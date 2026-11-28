@@ -150,6 +150,7 @@ if (isPackaged) {
     const GH_LATEST_API = 'https://api.github.com/repos/SUN-maker1/aivoice-releases/releases/latest';
     const ZIP_DL = 'https://github.com/SUN-maker1/aivoice-releases/releases/latest/download/desktop-dist.zip';
     const ZIP_DL_MIRROR = 'https://gh-proxy.com/https://github.com/SUN-maker1/aivoice-releases/releases/latest/download/desktop-dist.zip';
+    const ZIP_DL_GHNET = 'https://ghproxy.net/https://github.com/SUN-maker1/aivoice-releases/releases/latest/download/desktop-dist.zip';
     const overlayDir = path.join(dataDir, 'desktop-overlay');
     const overlayVerFile = path.join(dataDir, 'desktop-overlay-version.txt');
 
@@ -201,21 +202,69 @@ if (isPackaged) {
       return { latestTag: tag, overlayVer, hasZip: assets.includes('desktop-dist.zip'), appVersion: app.getVersion() };
     }
 
+    // 多源竞速下载：同时向所有源请求，谁先完整下完用谁（小文件最优解）
+    function raceDownload(urlList, dest) {
+      const attempts = urlList.map((url, i) => ({ url, dest: `${dest}.src${i}`, req: null }));
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        let pending = attempts.length;
+        const finish = (err, winner) => {
+          if (settled) return;
+          settled = true;
+          for (const a of attempts) {
+            try {
+              if (a.req) a.req.destroy();
+            } catch {}
+            if (a.dest !== winner) {
+              try {
+                fs.rmSync(a.dest, { force: true });
+              } catch {}
+            }
+          }
+          if (err) reject(new Error(err));
+          else resolve(winner);
+        };
+        for (const a of attempts) {
+          const req = https.get(a.url, { headers: { 'User-Agent': 'aivoice-updater' }, timeout: 60000 }, (res) => {
+            if (res.statusCode !== 200) {
+              res.resume();
+              pending -= 1;
+              if (!settled && pending <= 0) finish('全部下载源失败（HTTP 非 200）');
+              return;
+            }
+            const out = fs.createWriteStream(a.dest);
+            res.pipe(out);
+            out.on('finish', () => finish(null, a.dest));
+            out.on('error', () => {
+              pending -= 1;
+              if (!settled && pending <= 0) finish('写入失败');
+            });
+          });
+          req.on('timeout', () => {
+            try {
+              req.destroy(new Error('超时'));
+            } catch {}
+          });
+          req.on('error', () => {
+            pending -= 1;
+            if (!settled && pending <= 0) finish('全部下载源连接失败');
+          });
+          a.req = req;
+        }
+      });
+    }
+
     async function liteUpdate() {
       const info = await liteCheck();
       if (!info.hasZip) throw new Error('最新版本没有界面更新包');
       if (info.latestTag === info.overlayVer) return { ok: true, unchanged: true, version: info.latestTag };
       const zipPath = path.join(dataDir, 'desktop-dist.zip');
-      // 小文件：镜像优先（稳），直连兜底
-      try {
-        await httpsDownload(ZIP_DL_MIRROR, zipPath);
-      } catch {
-        await httpsDownload(ZIP_DL, zipPath);
-      }
+      // 三源竞速：gh-proxy 镜像 + GitHub 直连 + ghproxy.net 同时下载，最快的赢
+      const winner = await raceDownload([ZIP_DL_MIRROR, ZIP_DL, ZIP_DL_GHNET], zipPath);
       const tmp = overlayDir + '.new';
       try {
         if (fs.existsSync(tmp)) fs.rmSync(tmp, { recursive: true, force: true });
-        new AdmZip(zipPath).extractAllTo(tmp, true);
+        new AdmZip(winner).extractAllTo(tmp, true);
         if (!fs.existsSync(path.join(tmp, 'index.html'))) throw new Error('更新包内容异常');
         try {
           fs.rmSync(overlayDir, { recursive: true, force: true });
@@ -239,7 +288,7 @@ if (isPackaged) {
           /* 重载失败用户手动刷新即可 */
         }
         try {
-          fs.rmSync(zipPath, { force: true });
+          fs.rmSync(winner, { force: true });
         } catch {}
         return { ok: ok, version: info.latestTag };
       } catch (e) {
