@@ -696,10 +696,11 @@ export function renderMarkdown(text: string) {
   return mdToHtml(text)
 }
 
-/** 工具活动分类（聚合摘要「查阅 N · 修改 N · 工具 N」用） */
+/** 工具活动分类（聚合摘要「查阅 N · 命令 N · 修改 N」用） */
 function actKind(name: string, label: string): string {
   const n = name || ''
   if (n === 'web_search' || n === 'read_url' || n === 'search_knowledge' || n === 'ws_read_file' || n === 'ws_list_dir') return '查阅'
+  if (n === 'ws_run_command') return '命令'
   if (n === 'ws_write_file') return '修改'
   if (n === 'generate_image') return '生成'
   if (n === 'todo_write') return '清单'

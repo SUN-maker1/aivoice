@@ -97,10 +97,12 @@ export function wsPermLabel(p?: WsPerm): string {
 export interface ConfirmCard {
   id: string
   ws: string
-  path: string
-  exists: boolean
-  old_size: number
-  chars: number
+  /** 命令确认卡（ws_run_command）：cmd 非空 = 执行命令而非写文件 */
+  cmd?: string
+  path?: string
+  exists?: boolean
+  old_size?: number
+  chars?: number
   preview: string
 }
 

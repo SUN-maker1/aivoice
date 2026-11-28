@@ -142,11 +142,8 @@ DESKTOP_DIR = Path(_desktop_env) if _desktop_env else (BASE_DIR / "desktop" / "d
 
 
 def _current_desktop_dir() -> Path:
-    """界面轻量更新：数据目录里的 desktop-overlay 存在则优先。
-    每次请求动态解析——Electron 轻量更新写入后立刻热生效，无需重启服务。"""
-    overlay = DATA_DIR / "desktop-overlay"
-    if (overlay / "index.html").exists():
-        return overlay
+    """桌面界面目录：EXE 模式用 AIVOICE_DESKTOP_DIR，源码模式用工程内 desktop/dist。
+    （界面轻量更新机制已移除：统一完整更新，避免旧 UI 覆盖层和新壳混装的怪状态）"""
     return DESKTOP_DIR
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -977,6 +974,21 @@ _WS_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_run_command",
+            "description": "在工作区目录里执行一条命令（cmd 或 powershell），返回输出。用于运行构建/测试/查看目录/查系统信息/装依赖等。写文件优先用 ws_write_file（有确认卡和行数统计）；破坏性命令（格式化/关机/整盘删除）会被拦截。超时 60 秒。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["cmd", "powershell"], "description": "cmd=批处理命令，powershell=PowerShell 命令"},
+                    "command": {"type": "string", "description": "要执行的命令，如 python --version 或 Get-ChildItem src"},
+                },
+                "required": ["kind", "command"],
+            },
+        },
+    },
 ]
 
 
@@ -1356,6 +1368,62 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
             "for_model": f"文件已写入成功：{rel}（相对工作区 {wsrow['name']}），共 {len(content)} 字。请向用户简要汇报改了什么。",
             "label": "工作区 › 写入 " + rel,
             "diff": {"added": added, "removed": removed},
+        }
+    if name == "ws_run_command":
+        # 在工作区目录执行命令（cmd / powershell）。权限跟写入一致：chat_events 层先弹确认卡
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区，命令执行中止。请告诉用户先点输入栏的「工作区」按钮绑定一个文件夹。"}
+        kind = str(args.get("kind") or "cmd").strip().lower()
+        command = str(args.get("command") or "").strip()
+        if not command:
+            return {"summary": "缺少命令", "for_model": "ws_run_command 需要 command 参数（要执行的命令文本）。"}
+        if kind not in ("cmd", "powershell"):
+            kind = "cmd"
+        base = Path(str(wsrow["path"]))
+        # 极端破坏性命令提示级拦截（尽力而为，不构成安全边界——真正的边界是确认卡）
+        low = command.lower()
+        if re.search(r"format [a-z]:|shutdown|wmic.*delete|del\s+/[sfq].*c:\\($|\s)|rd\s+/s\s+/q\s+c:\\($|\s)", low):
+            return {
+                "summary": "命令已拦截",
+                "for_model": "这条命令有破坏性（格式化/关机/整盘删除类），已被拦截。请如实告诉用户，并换成更安全、范围更小的做法。",
+                "label": "工作区 › 命令",
+            }
+        shell_cmd = (
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]
+            if kind == "powershell"
+            else ["cmd", "/c", command]
+        )
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = await asyncio.create_subprocess_exec(
+                *shell_cmd,
+                cwd=str(base),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+                creationflags=flags,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return {"summary": "执行失败", "for_model": f"命令启动失败：{exc}", "label": "工作区 › 命令"}
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return {
+                "summary": f"命令超时（60 秒）：{command[:40]}",
+                "for_model": "命令超过 60 秒没跑完，已终止。请拆成更小的步骤执行，或告诉用户需要更长时间。",
+                "label": "工作区 › 命令",
+            }
+        text_out = (out or b"").decode("utf-8", errors="replace").strip()
+        if len(text_out) > 8000:
+            text_out = text_out[:8000] + "\n…（输出过长已截断）"
+        return {
+            "summary": f"已执行 {kind}：{command[:36]}（退出码 {proc.returncode}）",
+            "for_model": f"命令（{kind}，在工作区 {wsrow['name']} 目录下执行，退出码 {proc.returncode}）：\n{command}\n\n输出：\n{text_out or '（无输出）'}",
+            "label": "工作区 › 命令",
         }
     if name == "search_knowledge":
         query = str(args.get("query") or args.get("q") or args.get("keyword") or "").strip()
@@ -1935,6 +2003,14 @@ async def chat_events(body: dict[str, Any]):
             + "\n注意：只有当前会话真的注入了某个 MCP 工具时你才能调用它；没注入就如实说"
             "「这个会话用不了」，并提示用户在输入框的 ＋ 菜单里打开「工具」开关。"
         )
+    # 协作规范：本轮真的注入了工具时才加（纯聊天不需要）。让多步骤任务 reliably 出任务清单
+    tools_injected = bool(body.get("tools") or body.get("ws_id"))
+    if tools_injected and messages and messages[0]["role"] == "system":
+        messages[0]["content"] += (
+            "\n\n【协作规范】接到需要 3 步以上的多步骤任务时：动手前先用 todo_write 工具把计划列成清单"
+            "（界面会实时显示给用户），每完成一步立即调用一次把对应项的 done 改为 true，全部完成后再提交一次收尾；"
+            "执行中出现新的必要步骤也随时补进清单。改文件前必须先读原文件；跑命令验证结果优先于凭空推断。"
+        )
 
     try:
         root = api_root(cfg)
@@ -2369,6 +2445,32 @@ async def chat_events(body: dict[str, Any]):
                                 result = await run_tool(cfg, name, args, body)
                                 if perm == "auto":
                                     result["for_model"] = (result.get("for_model") or "") + "\n（自动审核模式：新建文件已直接写入；之后覆盖已有文件仍会先请用户确认。）"
+                    elif name == "ws_run_command":
+                        # 命令执行权限跟写入一致：ask=弹确认卡展示命令全文；auto/full=放行
+                        wsrow_c = _ws_get(str(body.get("ws_id") or ""))
+                        perm_c = _ws_perm(wsrow_c) if wsrow_c else "ask"
+                        if perm_c == "ask":
+                            command_c = str(args.get("command") or "")[:500]
+                            kind_c = str(args.get("kind") or "cmd")
+                            print(f"[工具] ws_run_command 弹确认卡（工作区权限 ask）", flush=True)
+                            cid = uuid.uuid4().hex[:12]
+                            ev = asyncio.Event()
+                            _PENDING_CONFIRMS[cid] = {"ev": ev, "ok": False}
+                            yield {"confirm": {"id": cid, "ws": (wsrow_c or {}).get("name", ""), "cmd": f"{kind_c}: {command_c}", "preview": command_c[:500]}}
+                            approved = False
+                            try:
+                                await asyncio.wait_for(ev.wait(), timeout=300)
+                                approved = bool(_PENDING_CONFIRMS.get(cid, {}).get("ok"))
+                            except asyncio.TimeoutError:
+                                approved = False
+                            _PENDING_CONFIRMS.pop(cid, None)
+                            if not approved:
+                                result = {"summary": "用户未批准执行", "for_model": "用户拒绝（或超时未确认）了这条命令。不要重复尝试同样的命令；先问清楚用户想怎么改。"}
+                            else:
+                                result = await run_tool(cfg, name, args, body)
+                        else:
+                            print(f"[工具] ws_run_command 权限放行（{perm_c}）", flush=True)
+                            result = await run_tool(cfg, name, args, body)
                     else:
                         result = await run_tool(cfg, name, args, body)
                     print(f"[工具] {name} → {str(result.get('summary') or '')[:90]}", flush=True)

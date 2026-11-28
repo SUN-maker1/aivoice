@@ -45,12 +45,6 @@ const appVer = ref('')
 const verBusy = ref(false)
 const verLatest = ref('')
 const verNote = ref('')
-const liteInfo = ref<{ latestTag: string; overlayVer: string; hasZip: boolean } | null>(null)
-const liteBusy = ref(false)
-const liteTag = computed(() => liteInfo.value?.latestTag || '')
-const liteAvail = computed(
-  () => !!liteInfo.value && liteInfo.value.hasZip && liteInfo.value.latestTag !== liteInfo.value.overlayVer,
-)
 const fmtSpeed = (b: number) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB/s` : `${Math.round(b / 1024)} KB/s`)
 const verStatusLine = computed(() => {
   if (verNote.value.startsWith('检查失败') || verNote.value.startsWith('检查超时')) return verNote.value
@@ -58,9 +52,6 @@ const verStatusLine = computed(() => {
   if (upd.status === 'downloading')
     return `完整更新包下载中… ${upd.percent}%${upd.speed ? ` · ${fmtSpeed(upd.speed)}` : ''}`
   if (upd.status === 'ready') return `完整更新已就绪：点「重启并安装」`
-  if (liteBusy.value) return '正在更新界面…'
-  if (liteAvail.value) return `有界面更新 v${liteTag.value}`
-  if (liteInfo.value && liteTag.value && !liteAvail.value) return '界面已是最新 ✓'
   return verNote.value
 })
 function verNewer(next: string) {
@@ -80,20 +71,17 @@ async function checkNow() {
   }
   verBusy.value = true
   try {
-    // 双通道并行检查：完整更新（electron-updater）+ 界面轻量更新（desktop-dist.zip）
-    const [r, li] = await Promise.all([
+    const [r] = await Promise.all([
       Promise.race([
         api.checkUpdate(),
         new Promise((resolve) => setTimeout(() => resolve({ error: '检查超时（15 秒无响应）' }), 15000)),
       ]),
-      api.liteCheck().catch(() => null),
     ])
-    if (li && !li.error) liteInfo.value = li
     if (!r || r.error) {
       verLatest.value = ''
       const reason = (r && r.error) || '网络不可达'
       verNote.value = `检查失败：${reason}`
-    } else if (verNewer(r.version) || liteAvail.value) {
+    } else if (verNewer(r.version)) {
       verLatest.value = r.version
       verNote.value = ''
     } else {
@@ -117,26 +105,6 @@ async function downloadNow() {
     // 全部下载源都失败：退回「可下载」状态，按钮重新出现
     upd.status = 'available'
     toast('下载失败：' + (r.error || '网络问题'), 4200)
-  }
-}
-async function liteNow() {
-  liteBusy.value = true
-  try {
-    const api = (window as any).aivoiceShell
-    const r = await api.liteUpdate()
-    if (r?.ok && !r.unchanged) {
-      // 界面包已生效、后端已带新目录重启：标记后刷新页面
-      sessionStorage.setItem('aivoice.ui-updated', r.version)
-      location.reload()
-    } else if (r?.unchanged) {
-      toast('界面已是该版本')
-    } else {
-      toast('界面更新失败：' + (r?.error || '未知'), 4200)
-    }
-  } catch (e: any) {
-    toast('界面更新失败：' + (e?.message || '未知'), 4200)
-  } finally {
-    liteBusy.value = false
   }
 }
 function installNow() {
@@ -1450,12 +1418,11 @@ async function delMemory(i: number) {
       <div class="section-title">版本更新</div>
       <div class="field ver-card">
         <div class="ver-row"><span>当前版本</span><b>{{ appVer ? 'v' + appVer : '—' }}</b></div>
-        <div class="ver-row"><span>最新版本</span><b>{{ liteTag || verLatest ? 'v' + (liteTag || verLatest) : '—' }}</b></div>
+        <div class="ver-row"><span>最新版本</span><b>{{ verLatest ? 'v' + verLatest : '—' }}</b></div>
         <div class="ver-status">{{ verStatusLine }}</div>
         <div class="ver-bar" v-if="upd.status === 'downloading'"><i :style="{ width: upd.percent + '%' }"></i></div>
         <div class="row">
           <button class="ver-btn" :disabled="verBusy" @click="checkNow">{{ verBusy ? '检查中…' : '检查更新' }}</button>
-          <button v-if="liteAvail" class="ver-btn primary" :disabled="liteBusy" @click="liteNow">更新界面 v{{ liteTag }}</button>
           <button v-if="upd.status === 'available'" class="ver-btn" @click="downloadNow">完整更新 v{{ upd.version }}</button>
           <button v-if="upd.status === 'ready'" class="ver-btn primary" @click="installNow">重启并安装 v{{ upd.version }}</button>
           <button class="ver-btn" @click="openReleases">打开下载页</button>

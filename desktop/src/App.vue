@@ -128,12 +128,12 @@ function tryResumeStream() {
   setTimeout(() => sendMessage('', { resume: true, taskId: info.taskId }), 200)
 }
 
-/* AI 写文件确认卡 */
+/* AI 写文件 / 执行命令确认卡 */
 function approveConfirm() {
   const c = state.pendingConfirm
   if (!c) return
   void answerConfirm(c.id, true)
-  if (live.active) live.note = '已批准，正在写入文件…'
+  if (live.active) live.note = c.cmd ? '已批准，正在执行命令…' : '已批准，正在写入文件…'
 }
 function denyConfirm() {
   const c = state.pendingConfirm
@@ -410,18 +410,24 @@ onUnmounted(() => {
     <div class="confirm-card">
       <div class="cf-head">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /><path d="M12 18v-6M9.5 14.5L12 12l2.5 2.5" /></svg>
-        <b>AI 请求写入文件</b>
+        <b>{{ state.pendingConfirm.cmd ? 'AI 请求执行命令' : 'AI 请求写入文件' }}</b>
       </div>
       <div class="cf-row"><span>工作区</span><i>{{ state.pendingConfirm.ws }}</i></div>
-      <div class="cf-row"><span>文件</span><i class="cf-path">{{ state.pendingConfirm.path }}</i></div>
-      <div class="cf-row">
-        <span>方式</span>
-        <i>{{ state.pendingConfirm.exists ? `覆盖已有文件（原 ${state.pendingConfirm.old_size} 字节）` : '新建文件' }} · {{ state.pendingConfirm.chars }} 字</i>
-      </div>
-      <CodeBlock :text="state.pendingConfirm.preview" :path="state.pendingConfirm.path" :max-h="220" />
+      <template v-if="state.pendingConfirm.cmd">
+        <div class="cf-row"><span>命令</span><i class="cf-path">{{ state.pendingConfirm.cmd }}</i></div>
+        <CodeBlock :text="state.pendingConfirm.preview" path="命令" :max-h="220" />
+      </template>
+      <template v-else>
+        <div class="cf-row"><span>文件</span><i class="cf-path">{{ state.pendingConfirm.path }}</i></div>
+        <div class="cf-row">
+          <span>方式</span>
+          <i>{{ state.pendingConfirm.exists ? `覆盖已有文件（原 ${state.pendingConfirm.old_size} 字节）` : '新建文件' }} · {{ state.pendingConfirm.chars }} 字</i>
+        </div>
+        <CodeBlock :text="state.pendingConfirm.preview" :path="state.pendingConfirm.path" :max-h="220" />
+      </template>
             <div class="cf-btns">
         <button class="cf-deny" @click="denyConfirm">拒绝</button>
-        <button class="cf-ok" @click="approveConfirm">批准写入</button>
+        <button class="cf-ok" @click="approveConfirm">{{ state.pendingConfirm.cmd ? '批准执行' : '批准写入' }}</button>
       </div>
     </div>
   </div>

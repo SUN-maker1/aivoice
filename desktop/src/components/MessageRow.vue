@@ -93,7 +93,7 @@ const actSummary = computed(() => {
   if (!acts.length) return ''
   const c: Record<string, number> = {}
   for (const a of acts) c[a.kind] = (c[a.kind] || 0) + 1
-  const order = ['查阅', '修改', '生成', 'MCP', '清单', '执行']
+  const order = ['查阅', '命令', '修改', '生成', 'MCP', '清单', '执行']
   return order.filter((k) => c[k]).map((k) => `${k} ${c[k]}`).join(' · ')
 })
 

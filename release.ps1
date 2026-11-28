@@ -91,11 +91,6 @@ $body = @"
 不用手动下载——应用启动后会自动后台下载新版，退出再打开即为新版本。
 "@
 
-# 前端轻量更新包：version.txt 写入版本号后整体压缩（约 3MB，弱网也能秒更界面）
-$verFile = Join-Path $root 'desktop\dist\version.txt'
-Set-Content -Path $verFile -Value $Ver -Encoding Ascii
-Compress-Archive -Path (Join-Path $root 'desktop\dist\*') -DestinationPath (Join-Path $dist 'desktop-dist.zip') -Force
-Remove-Item $verFile -ErrorAction SilentlyContinue
 
 if ($AlsoGitHub) {
     # GitHub 兜底发布：v1.2.2 之后老用户都已迁移到新更新器（走 Gitee），平时不需要
@@ -106,7 +101,7 @@ if ($AlsoGitHub) {
     $json = @{ tag_name = "v$Ver"; name = "AI语音助手 v$Ver"; body = $body; draft = $false; prerelease = $false } | ConvertTo-Json
     $rel = Invoke-RestMethod -Method Post -Uri 'https://api.github.com/repos/SUN-maker1/aivoice-releases/releases' -Headers $h -ContentType 'application/json' -Body ([System.Text.Encoding]::UTF8.GetBytes($json))
     $rid = $rel.id
-    foreach ($f in @("AIVoice-Setup-$Ver.exe", "AIVoice-Setup-$Ver.exe.blockmap", 'latest.yml', 'desktop-dist.zip')) {
+    foreach ($f in @("AIVoice-Setup-$Ver.exe", "AIVoice-Setup-$Ver.exe.blockmap", 'latest.yml')) {
         Write-Host "  上传 $f ……"
         Invoke-RestMethod -Method Post -Uri "https://uploads.github.com/repos/SUN-maker1/aivoice-releases/releases/$rid/assets?name=$f" -Headers $h -ContentType 'application/octet-stream' -InFile (Join-Path $dist $f) -TimeoutSec 1800 | Out-Null
         Write-Host "  ✓ $f"
@@ -157,7 +152,7 @@ if (-not $gTok) {
         $partSize = 8 * 1024 * 1024
         $exeBytes = [IO.File]::ReadAllBytes($exePath)
         $gN = [Math]::Ceiling($exeBytes.Length / $partSize)
-        $gFiles = @("AIVoice-Setup-$Ver.exe", 'latest.yml', 'desktop-dist.zip')
+        $gFiles = @("AIVoice-Setup-$Ver.exe", 'latest.yml')
         for ($i = 0; $i -lt $gN; $i++) {
             $s = $i * $partSize
             $len = [Math]::Min($partSize, $exeBytes.Length - $s)

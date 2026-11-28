@@ -109,16 +109,19 @@ if (isPackaged) {
       return null;
     };
 
-    // ---- 安装：等 3 秒让本进程完全退出，再 NSIS 静默安装（/S --force-run 装完自动拉起新版）----
+    // ---- 安装：等 3 秒让本进程完全退出 → NSIS 静默安装（/S）→ 自动拉起新版应用 ----
+    // NSIS 会记住上次的安装目录，装完从旧 exe 同目录拉起的就是新版
     const installPending = () => {
       if (installing) return;
       installing = true;
       try {
         if (pendingSetup && fs.existsSync(pendingSetup)) {
+          const appDir = path.dirname(process.execPath);
+          const appName = path.basename(process.execPath);
           const bat = path.join(cacheDir, 'install-update.cmd');
           fs.writeFileSync(
             bat,
-            `@echo off\r\ntimeout /t 3 /nobreak >nul\r\nstart "" "${pendingSetup}" /S --force-run\r\n`,
+            `@echo off\r\ntimeout /t 3 /nobreak >nul\r\nstart "" "${pendingSetup}" /S\r\ntimeout /t 2 /nobreak >nul\r\nstart "" "${path.join(appDir, appName)}"\r\n`,
           );
           spawn(bat, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
         }
@@ -173,118 +176,6 @@ if (isPackaged) {
       }
     });
 
-    // ---- 轻量界面更新：只替换桌面 UI（几 MB 的 desktop-dist.zip），后端不动时秒级完成 ----
-    const https = require('https');
-    const AdmZip = require('adm-zip');
-    const overlayDir = path.join(dataDir, 'desktop-overlay');
-    const overlayVerFile = path.join(dataDir, 'desktop-overlay-version.txt');
-    const readOverlayVer = () => {
-      try {
-        return fs.readFileSync(overlayVerFile, 'utf8').trim();
-      } catch {
-        return '';
-      }
-    };
-
-    // 多源竞速下载：同时向所有源请求，谁先完整下完用谁（小文件最优解）
-    function raceDownload(urlList, dest) {
-      const attempts = urlList.map((url, i) => ({ url, dest: `${dest}.src${i}`, req: null }));
-      return new Promise((resolve, reject) => {
-        let settled = false;
-        let pending = attempts.length;
-        const finish = (err, winner) => {
-          if (settled) return;
-          settled = true;
-          for (const a of attempts) {
-            try {
-              if (a.req) a.req.destroy();
-            } catch {}
-            if (a.dest !== winner) {
-              try {
-                fs.rmSync(a.dest, { force: true });
-              } catch {}
-            }
-          }
-          if (err) reject(new Error(err));
-          else resolve(winner);
-        };
-        for (const a of attempts) {
-          const req = https.get(a.url, { headers: { 'User-Agent': 'aivoice-updater' }, timeout: 60000 }, (res) => {
-            if (res.statusCode !== 200) {
-              res.resume();
-              pending -= 1;
-              if (!settled && pending <= 0) finish('全部下载源失败（HTTP 非 200）');
-              return;
-            }
-            const out = fs.createWriteStream(a.dest);
-            res.pipe(out);
-            out.on('finish', () => finish(null, a.dest));
-            out.on('error', () => {
-              pending -= 1;
-              if (!settled && pending <= 0) finish('写入失败');
-            });
-          });
-          req.on('timeout', () => {
-            try {
-              req.destroy(new Error('超时'));
-            } catch {}
-          });
-          req.on('error', () => {
-            pending -= 1;
-            if (!settled && pending <= 0) finish('全部下载源连接失败');
-          });
-          a.req = req;
-        }
-      });
-    }
-
-    ipcMain.handle('aivoice:lite-check', async () => {
-      try {
-        const meta = await getMeta();
-        return {
-          latestTag: meta.version,
-          overlayVer: readOverlayVer(),
-          hasZip: meta.zip.urls.length > 0,
-          appVersion: app.getVersion(),
-        };
-      } catch (e) {
-        return { error: (e && e.message) || '检查失败' };
-      }
-    });
-    ipcMain.handle('aivoice:lite-update', async () => {
-      try {
-        const meta = await getMeta();
-        if (!meta.zip.urls.length) throw new Error('最新版本没有界面更新包');
-        const zipPath = path.join(dataDir, 'desktop-dist.zip');
-        // 四源竞速：Gitee + GitHub 直连 + 两个镜像同时下载，最快的赢
-        const winner = await raceDownload(meta.zip.urls, zipPath);
-        const tmp = overlayDir + '.new';
-        try {
-          if (fs.existsSync(tmp)) fs.rmSync(tmp, { recursive: true, force: true });
-          new AdmZip(winner).extractAllTo(tmp, true);
-          if (!fs.existsSync(path.join(tmp, 'index.html'))) throw new Error('更新包内容异常');
-          try {
-            fs.rmSync(overlayDir, { recursive: true, force: true });
-          } catch {
-            /* 旧目录不存在 */
-          }
-          fs.renameSync(tmp, overlayDir);
-          fs.writeFileSync(overlayVerFile, meta.version);
-          // 后端 /desktop/ 每次请求动态解析界面目录：写入即热生效，无需重启（前端自行刷新页面）
-          try {
-            fs.rmSync(winner, { force: true });
-          } catch {}
-          return { ok: true, version: meta.version };
-        } catch (e) {
-          try {
-            fs.rmSync(tmp, { recursive: true, force: true });
-          } catch {}
-          throw e;
-        }
-      } catch (e) {
-        return { ok: false, error: (e && e.message) || '界面更新失败' };
-      }
-    });
   } catch (e) {
     console.warn('[updater] 初始化失败', e && e.message);
   }
