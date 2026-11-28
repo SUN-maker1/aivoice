@@ -35,6 +35,10 @@ export function initUpdaterBridge() {
       toast(`已更新到 v${info.version} ✨`)
     } else if (info.status === 'welcome') {
       toast(`欢迎使用 AI 语音助手 v${info.version}`)
+    } else if (info.status === 'mirror') {
+      toast('直连较慢/失败，已切换加速镜像重试…', 2500)
+    } else if (info.status === 'mirror-fail') {
+      /* 回退链内部尝试，不逐个打扰 */
     } else if (info.status === 'error') {
       toast('自动更新失败（可能无法访问 GitHub），可在 设置 → 版本更新 里手动检查或去下载页', 4200)
     }

@@ -1,20 +1,24 @@
 ﻿# AI 语音助手 - 一键发版
 # 版本号自动 +1 → 电脑端前端构建 → Electron 打包（NSIS）→ git 提交推送 → GitHub Release 上传
 # 注意：只改了 ios/ 后端代码时，先喊 AI 跑 build_exe.py 更新 dist-exe，再跑本脚本
-param([string]$Ver = "")
+param([string]$Ver = "", [switch]$DevPack)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 
 # ---- 1. 版本号：读 electron/package.json，默认 patch +1（也可 -Ver 1.2.0 指定）----
-$pkgPath = Join-Path $root 'electron\package.json'
-$pkgRaw = Get-Content $pkgPath -Raw -Encoding UTF8
-$cur = ([regex]::Match($pkgRaw, '"version":\s*"([^"]+)"')).Groups[1].Value
-if (-not $Ver) {
-    $p = $cur.Split('.'); $p[2] = [string]([int]$p[2] + 1); $Ver = $p -join '.'
+if ($DevPack) {
+    Write-Host '[预览打包] 不改版本号、不提交 git、不发 Release，只出本地包。'
+} else {
+    $pkgPath = Join-Path $root 'electron\package.json'
+    $pkgRaw = Get-Content $pkgPath -Raw -Encoding UTF8
+    $cur = ([regex]::Match($pkgRaw, '"version":\s*"([^"]+)"')).Groups[1].Value
+    if (-not $Ver) {
+        $p = $cur.Split('.'); $p[2] = [string]([int]$p[2] + 1); $Ver = $p -join '.'
+    }
+    $pkgRaw = $pkgRaw -replace ('"version":\s*"' + [regex]::Escape($cur) + '"'), ('"version": "' + $Ver + '"')
+    [System.IO.File]::WriteAllText($pkgPath, $pkgRaw, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "版本号：$cur  ->  $Ver"
 }
-$pkgRaw = $pkgRaw -replace ('"version":\s*"' + [regex]::Escape($cur) + '"'), ('"version": "' + $Ver + '"')
-[System.IO.File]::WriteAllText($pkgPath, $pkgRaw, (New-Object System.Text.UTF8Encoding($false)))
-Write-Host "版本号：$cur  ->  $Ver"
 
 # ---- 2. 电脑端前端构建 ----
 Write-Host ''
@@ -55,6 +59,13 @@ Push-Location (Join-Path $root 'electron')
 & cmd /c "npx.cmd electron-builder --win 2>&1" | Select-Object -Last 3 | ForEach-Object { Write-Host "  $_" }
 Pop-Location
 if ($LASTEXITCODE -ne 0) { Write-Host '[x] 打包失败。' -ForegroundColor Red; exit 1 }
+
+if ($DevPack) {
+    Write-Host ''
+    Write-Host '================= 本地打包完成（未发版） =================' -ForegroundColor Green
+    Write-Host '直接运行验收：dist-electron\win-unpacked\AI语音助手.exe'
+    exit 0
+}
 
 # ---- 4. git 提交 + 推送 ----
 Write-Host '[3/4] git 提交推送……'

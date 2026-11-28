@@ -59,6 +59,15 @@ if (isPackaged) {
     autoUpdater.autoInstallOnAppQuit = true;
     autoUpdater.setFeedURL({ provider: 'github', owner: 'SUN-maker1', repo: 'aivoice-releases' });
 
+    // ---- 下载源回退链：GitHub 直连慢/失败时自动切国内可达的加速镜像 ----
+    const MIRRORS = [
+      'https://gh-proxy.com/https://github.com/SUN-maker1/aivoice-releases/releases/download',
+      'https://ghfast.top/https://github.com/SUN-maker1/aivoice-releases/releases/download',
+    ];
+    let preferredMirror = ''; // 会话内记住上次成功的镜像，下次优先用
+    let lastKnownVersion = ''; // 检查更新成功后记录，镜像 URL 需要它拼版本目录
+    let chainBusy = false; // 回退链尝试期间，抑制 error 事件的重复 toast
+
     const sendUpdate = (payload) => {
       try {
         if (win && !win.isDestroyed()) win.webContents.send('aivoice:update', payload);
@@ -73,8 +82,8 @@ if (isPackaged) {
     autoUpdater.on('update-downloaded', (i) => sendUpdate({ status: 'ready', version: i.version }));
     autoUpdater.on('error', (e) => {
       console.warn('[updater]', e && e.message);
-      // 失败不再静默：告诉用户原因和出路（国内网络连 GitHub 不稳是常态）
-      sendUpdate({ status: 'error', message: (e && e.message) || '未知错误' });
+      // 回退链自己会消化错误（逐个换源重试），只有链外失败才打扰用户
+      if (!chainBusy) sendUpdate({ status: 'error', message: (e && e.message) || '未知错误' });
     });
 
     ipcMain.on('aivoice:install-update', () => {
@@ -85,11 +94,35 @@ if (isPackaged) {
       }
     });
     ipcMain.handle('aivoice:download-update', async () => {
+      // 下载源顺序：上次成功的镜像（若有）→ GitHub 直连 → 其余镜像，逐个回退
+      const sources = [];
+      if (preferredMirror) sources.push(preferredMirror);
+      sources.push(null); // null = GitHub 直连
+      for (const m of MIRRORS) if (m !== preferredMirror) sources.push(m);
+      let lastErr = '';
+      chainBusy = true;
       try {
-        await autoUpdater.downloadUpdate();
-        return { ok: true };
-      } catch (e) {
-        return { ok: false, error: (e && e.message) || '下载失败' };
+        for (const mirror of sources) {
+          try {
+            if (mirror) {
+              if (!lastKnownVersion) throw new Error('还没有版本信息，先点「检查更新」');
+              autoUpdater.setFeedURL({ provider: 'generic', url: `${mirror}/v${lastKnownVersion}` });
+              sendUpdate({ status: 'mirror', mirror });
+            } else {
+              autoUpdater.setFeedURL({ provider: 'github', owner: 'SUN-maker1', repo: 'aivoice-releases' });
+            }
+            await autoUpdater.downloadUpdate();
+            if (mirror) preferredMirror = mirror;
+            return { ok: true, via: mirror || 'github' };
+          } catch (e) {
+            lastErr = (e && e.message) || String(e);
+            console.warn('[updater] 下载失败 via', mirror || 'github', '：', lastErr);
+            sendUpdate({ status: 'mirror-fail', mirror: mirror || 'github' });
+          }
+        }
+        return { ok: false, error: lastErr || '全部下载源都失败了' };
+      } finally {
+        chainBusy = false;
       }
     });
     ipcMain.handle('aivoice:app-version', () => app.getVersion());
@@ -100,6 +133,7 @@ if (isPackaged) {
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           const r = await autoUpdater.checkForUpdates();
+          if (r && r.updateInfo) lastKnownVersion = r.updateInfo.version;
           return r && r.updateInfo ? { version: r.updateInfo.version } : null;
         } catch (e) {
           lastErr = (e && e.message) || String(e);

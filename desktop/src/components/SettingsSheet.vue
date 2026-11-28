@@ -89,7 +89,11 @@ async function downloadNow() {
   const api = (window as any).aivoiceShell
   if (!api?.downloadUpdate) return
   const r = await api.downloadUpdate().catch(() => ({ ok: false, error: '下载失败' }))
-  if (r && r.ok === false) toast('下载失败：' + (r.error || '网络问题'), 4200)
+  if (r && r.ok === false) {
+    // 全部下载源（直连+镜像）都失败：退回「可下载」状态，按钮重新出现
+    upd.status = 'available'
+    toast('下载失败（已尝试直连和镜像）：' + (r.error || '网络问题'), 4200)
+  }
 }
 function installNow() {
   ;(window as any).aivoiceShell?.installUpdate?.()
