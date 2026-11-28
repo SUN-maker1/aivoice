@@ -109,11 +109,14 @@ async function checkNow() {
 async function downloadNow() {
   const api = (window as any).aivoiceShell
   if (!api?.downloadUpdate) return
+  // 立即切到下载态：隐藏「重启并安装」，防止下载中误点安装（旧包引用已作废）
+  upd.status = 'downloading'
+  upd.percent = 0
   const r = await api.downloadUpdate().catch(() => ({ ok: false, error: '下载失败' }))
   if (r && r.ok === false) {
-    // 全部下载源（直连+镜像）都失败：退回「可下载」状态，按钮重新出现
+    // 全部下载源都失败：退回「可下载」状态，按钮重新出现
     upd.status = 'available'
-    toast('下载失败（已尝试直连和镜像）：' + (r.error || '网络问题'), 4200)
+    toast('下载失败：' + (r.error || '网络问题'), 4200)
   }
 }
 async function liteNow() {

@@ -232,6 +232,15 @@ async function downloadUpdate({ cacheDir, onProgress = () => {}, log = () => {} 
   const meta = await checkUpdate({ log });
   const dest = path.join(cacheDir, `AIVoice-Setup-${meta.version}.exe`);
   await downloadFile({ urls: meta.exe.urls, dest, size: meta.exe.size, sha512: meta.exe.sha512, onProgress, log });
+  // 元数据落盘：安装器万一没生效，下次启动可校验缓存里的包直接续用，不必重下
+  try {
+    fs.writeFileSync(
+      path.join(cacheDir, 'meta.json'),
+      JSON.stringify({ version: meta.version, sha512: meta.exe.sha512, size: meta.exe.size }),
+    );
+  } catch {
+    /* 写不进去只影响救援，不影响本次安装 */
+  }
   return { dest, version: meta.version, via: meta.from };
 }
 

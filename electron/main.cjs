@@ -54,6 +54,7 @@ let upd = null;
 let checked = null; // 最近一次检查的元数据（完整下载 / 界面轻量更新共用）
 let pendingSetup = ''; // 已下载待安装的安装包路径
 let installing = false; // 防止 before-quit 与手动安装互相递归
+let downloading = false; // 是否正在下载新包（下载中退出 = 打断下载，绝不自动装半成品）
 
 const sendUpdate = (payload) => {
   try {
@@ -70,28 +71,67 @@ if (isPackaged) {
     fs.mkdirSync(cacheDir, { recursive: true });
     const ulog = (s) => console.warn('[updater]', s);
     const getMeta = async () => {
-      if (!checked) checked = await upd.checkUpdate({ log: ulog });
+      if (!checked) {
+        checked = await upd.checkUpdate({ log: ulog });
+        // 启动救援：缓存里有下载完成、校验通过、且正好是最新版的安装包
+        //（上次装失败/没装成）→ 直接当作待安装，不用重新下载
+        const saved = readSavedUpdate();
+        if (saved && saved.version === checked.version) {
+          try {
+            const sha = await upd.sha512File(saved.dest);
+            if (sha === saved.sha512) {
+              pendingSetup = saved.dest;
+              sendUpdate({ status: 'ready', version: saved.version });
+            } else {
+              fs.rmSync(saved.dest, { force: true });
+              fs.rmSync(savedMetaPath, { force: true });
+            }
+          } catch {
+            /* 校验不了就当没有，走正常下载 */
+          }
+        }
+      }
       return checked;
     };
 
-    // ---- 安装：等 2 秒让本进程退出，再 NSIS 静默安装（/S），装完自动拉起新版 ----
+    // 读取上次下载留下的安装包元数据（downloadUpdate 成功后写入 meta.json）
+    const savedMetaPath = path.join(cacheDir, 'meta.json');
+    const readSavedUpdate = () => {
+      try {
+        const m = JSON.parse(fs.readFileSync(savedMetaPath, 'utf8'));
+        const exe = path.join(cacheDir, `AIVoice-Setup-${m.version}.exe`);
+        if (m.version && m.sha512 && m.size && fs.existsSync(exe) && fs.statSync(exe).size === m.size) {
+          return { dest: exe, version: m.version, sha512: m.sha512 };
+        }
+      } catch {
+        /* 没有就当没有 */
+      }
+      return null;
+    };
+
+    // ---- 安装：等 3 秒让本进程完全退出，再 NSIS 静默安装（/S --force-run 装完自动拉起新版）----
     const installPending = () => {
       if (installing) return;
       installing = true;
       try {
         if (pendingSetup && fs.existsSync(pendingSetup)) {
           const bat = path.join(cacheDir, 'install-update.cmd');
-          fs.writeFileSync(bat, `@echo off\r\ntimeout /t 2 /nobreak >nul\r\nstart "" "${pendingSetup}" /S\r\n`);
+          fs.writeFileSync(
+            bat,
+            `@echo off\r\ntimeout /t 3 /nobreak >nul\r\nstart "" "${pendingSetup}" /S --force-run\r\n`,
+          );
           spawn(bat, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
         }
       } catch {
         /* 起不动安装器就只退出，用户下次手动开还是旧版（少见） */
       }
+      pendingSetup = ''; // 一次性：装完（或装失败）都不再用同一个包自动重装
       app.quit();
     };
     ipcMain.on('aivoice:install-update', installPending);
     app.on('before-quit', () => {
-      if (pendingSetup && fs.existsSync(pendingSetup)) installPending(); // 下载完退出应用也自动装
+      // 下载中退出 = 打断下载：绝不把半新半旧的预分配文件装进去（上次卡住的根因）
+      if (!downloading && pendingSetup && fs.existsSync(pendingSetup)) installPending();
     });
 
     ipcMain.handle('aivoice:app-version', () => app.getVersion());
@@ -113,6 +153,8 @@ if (isPackaged) {
     });
 
     ipcMain.handle('aivoice:download-update', async () => {
+      downloading = true;
+      pendingSetup = ''; // 开新下载即作废旧包引用（防止退出时把重下中的文件装进去）
       try {
         const meta = await getMeta();
         const r = await upd.downloadUpdate({
@@ -126,6 +168,8 @@ if (isPackaged) {
       } catch (e) {
         console.warn('[updater] 下载失败：', e && e.message);
         return { ok: false, error: (e && e.message) || '下载失败' };
+      } finally {
+        downloading = false;
       }
     });
 
