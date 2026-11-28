@@ -31,7 +31,21 @@ let quitting = false;
 
 // 页面主题切换 → 原生标题栏跟随（nativeTheme 驱动 Windows 标题栏深/浅色）
 ipcMain.on('aivoice:theme', (_e, mode) => {
-  if (mode === 'dark' || mode === 'light') nativeTheme.themeSource = mode;
+  if (mode === 'dark' || mode === 'light') {
+    nativeTheme.themeSource = mode;
+    // 无边框模式的 overlay 按钮底色同步主题（配合前端 --tbh 顶部拖拽条）
+    try {
+      if (win && !win.isDestroyed() && win.setTitleBarOverlay) {
+        win.setTitleBarOverlay(
+          mode === 'dark'
+            ? { color: '#1e1e1e', symbolColor: '#ececec' }
+            : { color: '#ffffff', symbolColor: '#1f1f1f' },
+        );
+      }
+    } catch {
+      /* 旧系统不支持 overlay 颜色热更新 */
+    }
+  }
 });
 
 // ---------------- 自动更新（electron-updater，feed = 公开仓库 aivoice-releases） ----------------
@@ -62,6 +76,7 @@ if (isPackaged) {
         /* 已在卸载流程时忽略 */
       }
     });
+    ipcMain.handle('aivoice:app-version', () => app.getVersion());
     ipcMain.handle('aivoice:check-update', async () => {
       try {
         const r = await autoUpdater.checkForUpdates();
@@ -212,6 +227,10 @@ async function createWindow() {
     title: APP_NAME,
     backgroundColor: '#1e1e1e',
     autoHideMenuBar: true,
+    // 无边框化：去掉原生标题栏的图标和「AI 语音助手」文字，保留右上角原生
+    // 最小化/最大化/关闭按钮（overlay），顶部 36px 由前端做拖拽区
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: '#1e1e1e', symbolColor: '#ececec', height: 36 },
     show: true,
     webPreferences: {
       contextIsolation: true,
@@ -298,9 +317,20 @@ function notifyIfUpdated() {
           /* 窗口不在就算了 */
         }
       }, 1500);
+    } else if (!last) {
+      // 首次安装：没有任何版本记录，也欢迎一下（用户要求的「装完要有感知」）
+      setTimeout(() => {
+        try {
+          if (win && !win.isDestroyed()) {
+            win.webContents.send('aivoice:update', { status: 'welcome', version: app.getVersion() });
+          }
+        } catch {
+          /* 窗口不在就算了 */
+        }
+      }, 1500);
     }
   } catch {
-    /* 首次安装没有版本记录，不提示 */
+    /* 读不了就跳过 */
   }
   try {
     fs.writeFileSync(verFile, app.getVersion());

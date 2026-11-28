@@ -565,3 +565,24 @@ kbd {
 .md .code-lc .tk-x {
   color: #4b5158;
 }
+
+/* ---------------- Electron 无边框标题栏：内容整体下移，顶部 36px 为拖拽区 ---------------- */
+/* 仅 html.electron（安装版/Electron 壳）生效；源码模式 pywebview 保留原生标题栏 */
+html.electron #app {
+  margin-top: 36px;
+  height: calc(100% - 36px);
+}
+html.electron body::before {
+  content: '';
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 36px;
+  -webkit-app-region: drag;
+  z-index: 300;
+}
+html.electron body #settingsSheet {
+  top: 36px;
+  height: calc(100% - 36px);
+}

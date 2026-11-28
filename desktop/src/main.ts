@@ -7,6 +7,9 @@ import App from './App.vue'
 import { state, ui } from './lib/state'
 import { initUpdaterBridge } from './lib/updater'
 
+// Electron 壳里挂 html.electron 标记：CSS 据此做无边框标题栏的顶部让位与拖拽条
+if ((window as any).aivoiceShell) document.documentElement.classList.add('electron')
+
 /* 全局 401 拦截：任何一个 /api 接口撞到口令失效（换了电脑服务端换了口令、口令被清等），
    立即清掉本地口令并弹出输入框。没有它，PWA 从后台恢复旧页面或服务端换口令后，
    界面“看起来已进入”，所有请求只弹错误提示、永远不再弹口令框，形成死循环。 */

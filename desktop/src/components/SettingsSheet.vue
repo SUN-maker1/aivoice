@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { state, ui, toast, theme, setTheme, type ThemeMode } from '../lib/state'
 import {
   postConfig, closeSettings, withToken, apiHeaders, loadProviders, saveToken, openModelSheet,
@@ -9,7 +9,7 @@ import {
 } from '../lib/api'
 import { enablePush, disablePush, pushReady } from '../lib/push'
 import { stopSpeaking } from '../lib/tts'
-import { useSheetDrag } from '../lib/sheetDrag'
+import { upd } from '../lib/updater'
 
 const form = reactive({
   vision_model: '',
@@ -25,15 +25,69 @@ const saving = ref(false)
 
 
 /* 设置页分段 Tab：助手 / 费用 / 通知 / 扩展(MCP) / 通用 */
-type SettingsTab = 'assistant' | 'billing' | 'push' | 'mcp' | 'general'
+type SettingsTab = 'assistant' | 'billing' | 'push' | 'mcp' | 'general' | 'version'
 const tab = ref<SettingsTab>('assistant')
-const TABS: { id: SettingsTab; label: string }[] = [
-  { id: 'assistant', label: '助手' },
-  { id: 'billing', label: '费用' },
-  { id: 'push', label: '通知' },
-  { id: 'mcp', label: '扩展' },
-  { id: 'general', label: '通用' },
+/* 页面式设置：左侧分组导航（Zed 风格），navQ 做标题过滤 */
+const NAV: { title: string; items: { id: SettingsTab; label: string }[] }[] = [
+  { title: '基础设置', items: [{ id: 'assistant', label: '助手与模型' }, { id: 'general', label: '通用与外观' }] },
+  { title: '通知与扩展', items: [{ id: 'push', label: '通知推送' }, { id: 'mcp', label: 'MCP 扩展' }] },
+  { title: '数据与系统', items: [{ id: 'billing', label: '费用统计' }, { id: 'version', label: '版本更新' }] },
 ]
+const navQ = ref('')
+function navHit(label: string) {
+  return !navQ.value.trim() || label.toLowerCase().includes(navQ.value.trim().toLowerCase())
+}
+const activeLabel = computed(() => NAV.flatMap((g) => g.items).find((i) => i.id === tab.value)?.label || '')
+
+/* ---- 版本更新面板 ---- */
+const appVer = ref('')
+const verBusy = ref(false)
+const verLatest = ref('')
+const verNote = ref('点击「检查更新」检测是否有新版本')
+function verNewer(next: string) {
+  const a = (appVer.value || '0').split('.').map((n) => parseInt(n) || 0)
+  const b = (next || '0').split('.').map((n) => parseInt(n) || 0)
+  for (let i = 0; i < 3; i++) {
+    if ((b[i] || 0) > (a[i] || 0)) return true
+    if ((b[i] || 0) < (a[i] || 0)) return false
+  }
+  return false
+}
+async function checkNow() {
+  const api = (window as any).aivoiceShell
+  if (!api?.checkUpdate) {
+    verNote.value = '网页 / 源码模式没有自动更新，仅安装版生效'
+    return
+  }
+  verBusy.value = true
+  try {
+    const r = await api.checkUpdate()
+    if (!r?.version) {
+      verLatest.value = ''
+      verNote.value = '检查失败：网络不可达或发布源暂时不可用'
+    } else if (verNewer(r.version)) {
+      verLatest.value = r.version
+      verNote.value = `发现新版本 v${r.version}，正在后台下载，完成后可一键安装`
+    } else {
+      verLatest.value = r.version
+      verNote.value = '已是最新版本 ✓'
+    }
+  } catch {
+    verNote.value = '检查失败'
+  } finally {
+    verBusy.value = false
+  }
+}
+function installNow() {
+  ;(window as any).aivoiceShell?.installUpdate?.()
+}
+onMounted(async () => {
+  try {
+    appVer.value = (await (window as any).aivoiceShell?.appVersion?.()) || ''
+  } catch {
+    /* 非安装版拿不到版本号 */
+  }
+})
 
 
 function fill() {
@@ -74,6 +128,7 @@ watch(
 // 切到「费用」页签时才去拉数据（要请求运营商接口，不必每次开设置都查一遍）
 watch(tab, (t) => {
   if (t === 'billing' && ui.settings) refreshBilling()
+  if (t === 'version' && !verLatest.value && !verBusy.value) checkNow()
 })
 
 function toggleTts() {
@@ -794,27 +849,31 @@ async function delMemory(i: number) {
     toast('删除失败')
   }
 }
-
-function sheetEl() {
-  return document.getElementById('settingsSheet')
-}
-const { down: onHeadDown } = useSheetDrag(sheetEl, closeSettings)
 </script>
 
 <template>
-  <div id="settingsSheet" class="sheet" :class="{ open: ui.settings }" :inert="!ui.settings">
-    <div class="sheet-head" @pointerdown="onHeadDown">
-      <button class="icon-btn" aria-label="关闭" @click="closeSettings">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
-      </button>
-      <h2>设置</h2>
-      <button class="save" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存' }}</button>
+  <div id="settingsSheet" class="sheet page" :class="{ open: ui.settings }" :inert="!ui.settings">
+  <aside class="set-nav">
+    <button class="back-btn" @click="closeSettings">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7" /></svg>
+      返回工作区
+    </button>
+    <div class="nav-search"><input v-model="navQ" type="text" placeholder="搜索设置" /></div>
+    <div class="nav-groups">
+      <template v-for="g in NAV" :key="g.title">
+        <div class="nav-group-title">{{ g.title }}</div>
+        <button v-for="it in g.items" v-show="navHit(it.label)" :key="it.id" class="nav-item" :class="{ on: tab === it.id }" @click="tab = it.id">{{ it.label }}</button>
+      </template>
+    </div>
+    <div class="nav-foot">AI 语音助手<template v-if="appVer"> · v{{ appVer }}</template></div>
+  </aside>
+  <div class="set-main">
+    <div class="set-main-head">
+      <h2>{{ activeLabel }}</h2>
+      <button v-show="tab === 'assistant'" class="save" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存' }}</button>
     </div>
 
     <div class="sheet-body">
-      <div class="tab-bar">
-        <button v-for="t in TABS" :key="t.id" :class="{ on: tab === t.id }" @click="tab = t.id">{{ t.label }}</button>
-      </div>
 
       <div v-show="tab === 'general'">
       <div class="section-title">外观</div>
@@ -1230,11 +1289,52 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeSettings)
         <div class="hint">还没有任务。</div>
       </div>
       </div>
+
+      <div v-show="tab === 'version'">
+      <div class="section-title">版本更新</div>
+      <div class="field ver-card">
+        <div class="ver-row"><span>当前版本</span><b>{{ appVer ? 'v' + appVer : '—' }}</b></div>
+        <div class="ver-row"><span>最新版本</span><b>{{ verLatest ? 'v' + verLatest : '—' }}</b></div>
+        <div class="ver-status">{{ verNote }}</div>
+        <div class="row">
+          <button class="ver-btn" :disabled="verBusy" @click="checkNow">{{ verBusy ? '检查中…' : '检查更新' }}</button>
+          <button v-if="upd.ready" class="ver-btn primary" @click="installNow">重启并安装 v{{ upd.version }}</button>
+        </div>
+        <div class="hint">安装版内置自动更新：启动后后台检查，下载完成后退出应用即自动安装，无需手动下载。</div>
+      </div>
+      </div>
     </div>
+  </div>
   </div>
 </template>
 
 <style scoped>
+/* ---- 页面式设置：左导航 + 右内容（覆盖全局 .sheet 弹层样式） ---- */
+#settingsSheet { position: fixed; inset: 0; width: auto; max-width: none; max-height: none; transform: none; border-radius: 0; border: none; box-shadow: none; flex-direction: row; }
+#settingsSheet.open { transform: none; }
+.set-nav { width: 236px; flex: none; background: var(--bg-soft); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 14px 12px 10px; overflow-y: auto; }
+.back-btn { display: flex; align-items: center; gap: 8px; width: 100%; height: 38px; padding: 0 12px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); color: var(--txt); font-size: 13.5px; cursor: pointer; }
+.back-btn:hover { border-color: var(--accent); }
+.nav-search { margin: 12px 0 4px; }
+.nav-search input { width: 100%; height: 34px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); color: var(--txt); padding: 0 12px; font-size: 13px; outline: none; }
+.nav-groups { flex: 1 1 auto; overflow-y: auto; margin-top: 4px; }
+.nav-group-title { font-size: 11.5px; color: var(--txt-faint); padding: 12px 10px 6px; }
+.nav-item { display: block; width: 100%; text-align: left; height: 36px; padding: 0 12px; border-radius: 9px; font-size: 13.5px; color: var(--txt-dim); cursor: pointer; border: none; background: transparent; margin-bottom: 2px; }
+.nav-item:hover { background: var(--surface); color: var(--txt); }
+.nav-item.on { background: var(--accent); color: #fff; font-weight: 600; }
+.nav-foot { flex: none; padding: 10px 10px 2px; font-size: 12px; color: var(--txt-faint); }
+.set-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; background: var(--bg); }
+.set-main-head { flex: none; display: flex; align-items: center; justify-content: space-between; padding: 12px 24px; border-bottom: 1px solid var(--line); }
+.set-main-head h2 { font-size: 16px; font-weight: 650; }
+#settingsSheet .set-main .sheet-body { flex: 1 1 auto; overflow-y: auto; padding: 18px 26px 46px; max-height: none; }
+.ver-card { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; max-width: 540px; }
+.ver-row { display: flex; justify-content: space-between; padding: 6px 0; font-size: 13.5px; color: var(--txt-dim); }
+.ver-row b { color: var(--txt); font-weight: 600; }
+.ver-status { margin: 10px 0 14px; font-size: 13px; color: var(--txt-dim); }
+.ver-btn { height: 36px; padding: 0 16px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); color: var(--txt); font-size: 13.5px; cursor: pointer; margin-right: 10px; }
+.ver-btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+.ver-btn:disabled { opacity: 0.6; cursor: default; }
+
 .tab-bar {
   display: flex;
   gap: 4px;

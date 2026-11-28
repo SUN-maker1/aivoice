@@ -3,6 +3,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('aivoiceShell', {
   setTheme: (mode) => ipcRenderer.send('aivoice:theme', mode),
+  // 当前应用版本（安装版里用于「版本更新」面板展示）
+  appVersion: () => ipcRenderer.invoke('aivoice:app-version'),
   // 主进程推送更新状态：{ status: 'available' | 'ready', version }
   onUpdate: (cb) => {
     if (typeof cb === 'function') ipcRenderer.on('aivoice:update', (_e, info) => cb(info));
