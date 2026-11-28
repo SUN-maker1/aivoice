@@ -54,7 +54,8 @@ let autoUpdater = null;
 if (isPackaged) {
   try {
     autoUpdater = require('electron-updater').autoUpdater;
-    autoUpdater.autoDownload = true;
+    // 用户决定制：发现新版只提醒，是否下载、何时安装都由用户在「版本更新」面板操作
+    autoUpdater.autoDownload = false;
     autoUpdater.autoInstallOnAppQuit = true;
     autoUpdater.setFeedURL({ provider: 'github', owner: 'SUN-maker1', repo: 'aivoice-releases' });
 
@@ -66,6 +67,9 @@ if (isPackaged) {
       }
     };
     autoUpdater.on('update-available', (i) => sendUpdate({ status: 'available', version: i.version }));
+    autoUpdater.on('download-progress', (p) =>
+      sendUpdate({ status: 'progress', percent: Math.round(p.percent || 0) }),
+    );
     autoUpdater.on('update-downloaded', (i) => sendUpdate({ status: 'ready', version: i.version }));
     autoUpdater.on('error', (e) => {
       console.warn('[updater]', e && e.message);
@@ -78,6 +82,14 @@ if (isPackaged) {
         autoUpdater.quitAndInstall(false, true); // 立即退出安装并重启应用
       } catch {
         /* 已在卸载流程时忽略 */
+      }
+    });
+    ipcMain.handle('aivoice:download-update', async () => {
+      try {
+        await autoUpdater.downloadUpdate();
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, error: (e && e.message) || '下载失败' };
       }
     });
     ipcMain.handle('aivoice:app-version', () => app.getVersion());
@@ -232,9 +244,14 @@ async function createWindow() {
     backgroundColor: '#1e1e1e',
     autoHideMenuBar: true,
     // 无边框化：去掉原生标题栏的图标和「AI 语音助手」文字，保留右上角原生
-    // 最小化/最大化/关闭按钮（overlay），顶部 36px 由前端做拖拽区
+    // 最小化/最大化/关闭按钮（overlay），顶部 36px 由前端做拖拽区。
+    // 初始颜色跟随系统深浅色，之后主题切换由前端 aivoice:theme 消息热同步。
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: '#1e1e1e', symbolColor: '#ececec', height: 36 },
+    titleBarOverlay: {
+      color: nativeTheme.shouldUseDarkColors ? '#1e1e1e' : '#ffffff',
+      symbolColor: nativeTheme.shouldUseDarkColors ? '#ececec' : '#1f1f1f',
+      height: 36,
+    },
     show: true,
     webPreferences: {
       contextIsolation: true,

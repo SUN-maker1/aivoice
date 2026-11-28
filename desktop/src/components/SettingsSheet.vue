@@ -67,7 +67,7 @@ async function checkNow() {
       verNote.value = '检查失败：网络不可达或发布源暂时不可用'
     } else if (verNewer(r.version)) {
       verLatest.value = r.version
-      verNote.value = `发现新版本 v${r.version}，正在后台下载，完成后可一键安装`
+      verNote.value = `发现新版本 v${r.version}，点「下载更新」开始安装`
     } else {
       verLatest.value = r.version
       verNote.value = '已是最新版本 ✓'
@@ -77,6 +77,12 @@ async function checkNow() {
   } finally {
     verBusy.value = false
   }
+}
+async function downloadNow() {
+  const api = (window as any).aivoiceShell
+  if (!api?.downloadUpdate) return
+  const r = await api.downloadUpdate().catch(() => ({ ok: false, error: '下载失败' }))
+  if (r && r.ok === false) toast('下载失败：' + (r.error || '网络问题'), 4200)
 }
 function installNow() {
   ;(window as any).aivoiceShell?.installUpdate?.()
@@ -1299,13 +1305,18 @@ async function delMemory(i: number) {
       <div class="field ver-card">
         <div class="ver-row"><span>当前版本</span><b>{{ appVer ? 'v' + appVer : '—' }}</b></div>
         <div class="ver-row"><span>最新版本</span><b>{{ verLatest ? 'v' + verLatest : '—' }}</b></div>
-        <div class="ver-status">{{ verNote }}</div>
+        <div class="ver-status" v-if="upd.status === 'idle'">{{ verNote }}</div>
+        <div class="ver-status" v-else-if="upd.status === 'available'">发现新版本 v{{ upd.version }}，点下方「下载更新」开始（增量下载，通常很小）</div>
+        <div class="ver-status" v-else-if="upd.status === 'downloading'">正在下载更新… {{ upd.percent }}%</div>
+        <div class="ver-status" v-else-if="upd.status === 'ready'">v{{ upd.version }} 已下载完成，点「重启并安装」立即生效（不点的话，退出应用也会自动装好）</div>
+        <div class="ver-bar" v-if="upd.status === 'downloading'"><i :style="{ width: upd.percent + '%' }"></i></div>
         <div class="row">
           <button class="ver-btn" :disabled="verBusy" @click="checkNow">{{ verBusy ? '检查中…' : '检查更新' }}</button>
-          <button v-if="upd.ready" class="ver-btn primary" @click="installNow">重启并安装 v{{ upd.version }}</button>
+          <button v-if="upd.status === 'available'" class="ver-btn primary" @click="downloadNow">下载更新 v{{ upd.version }}</button>
+          <button v-if="upd.status === 'ready'" class="ver-btn primary" @click="installNow">重启并安装 v{{ upd.version }}</button>
           <button class="ver-btn" @click="openReleases">打开下载页</button>
         </div>
-        <div class="hint">安装版内置自动更新：启动后后台检查，下载完成后退出应用即自动安装，无需手动下载。</div>
+        <div class="hint">是否更新由你决定：启动时只检查并提醒，点「下载更新」才开始下载（进度条可见），下载完点「重启并安装」生效。</div>
       </div>
       </div>
     </div>
@@ -1339,6 +1350,8 @@ async function delMemory(i: number) {
 .ver-btn { height: 36px; padding: 0 16px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); color: var(--txt); font-size: 13.5px; cursor: pointer; margin-right: 10px; }
 .ver-btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
 .ver-btn:disabled { opacity: 0.6; cursor: default; }
+.ver-bar { height: 8px; max-width: 540px; background: var(--line); border-radius: 6px; overflow: hidden; margin: 4px 0 10px; }
+.ver-bar i { display: block; height: 100%; background: var(--accent); transition: width 0.3s; }
 
 .tab-bar {
   display: flex;

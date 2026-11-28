@@ -11,6 +11,8 @@ contextBridge.exposeInMainWorld('aivoiceShell', {
   },
   // 手动检查（设置页用）：返回 { version } 或 null（已是最新/失败）
   checkUpdate: () => ipcRenderer.invoke('aivoice:check-update'),
+  // 用户点「下载更新」后才开始下载（进度经 onUpdate 推送）
+  downloadUpdate: () => ipcRenderer.invoke('aivoice:download-update'),
   // 已下载完成后立即退出并安装（不传则退出应用时自动装）
   installUpdate: () => ipcRenderer.send('aivoice:install-update'),
 });
