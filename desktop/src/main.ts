@@ -4,7 +4,7 @@ import './style.css'
 import './styles/shell.css' // 桌面壳层（三栏布局）：必须排在 style.css 之后覆盖手机版骨架
 import './lib/boot' // 必须先于 App/state 执行：扫码带来的 ?token= 要在 state 读 localStorage 之前写入
 import App from './App.vue'
-import { state, ui } from './lib/state'
+import { state, ui, toast } from './lib/state'
 import { initUpdaterBridge } from './lib/updater'
 import { startEvents } from './lib/events'
 
@@ -40,6 +40,13 @@ initUpdaterBridge()
 
 // 跨设备实时事件：手机/电脑任一端变更，秒级拉取同步（断线自动重连）
 startEvents()
+
+// 界面轻量更新完成后的重载标记：进来先告诉用户
+const uiUpdated = sessionStorage.getItem('aivoice.ui-updated')
+if (uiUpdated) {
+  sessionStorage.removeItem('aivoice.ui-updated')
+  toast(`界面已更新到 v${uiUpdated} ✨`, 4200)
+}
 
 // 代码块「复制」按钮：事件委托，渲染器只负责注入按钮
 document.addEventListener('click', (e) => {

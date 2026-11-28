@@ -35,6 +35,8 @@ export function initUpdaterBridge() {
       toast(`已更新到 v${info.version} ✨`)
     } else if (info.status === 'welcome') {
       toast(`欢迎使用 AI 语音助手 v${info.version}`)
+    } else if (info.status === 'ui-restarting') {
+      toast(`正在重启服务加载新界面 v${info.version}…`, 4000)
     } else if (info.status === 'mirror') {
       toast('直连较慢/失败，已切换加速镜像重试…', 2500)
     } else if (info.status === 'mirror-fail') {

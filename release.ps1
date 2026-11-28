@@ -96,7 +96,13 @@ $rel = Invoke-RestMethod -Method Post -Uri 'https://api.github.com/repos/SUN-mak
 $rid = $rel.id
 
 $dist = Join-Path $root 'dist-electron'
-foreach ($f in @("AIVoice-Setup-$Ver.exe", "AIVoice-Setup-$Ver.exe.blockmap", 'latest.yml')) {
+
+# 前端轻量更新包：version.txt 写入版本号后整体压缩（约 3MB，弱网也能秒更界面）
+$verFile = Join-Path $root 'desktop\dist\version.txt'
+Set-Content -Path $verFile -Value $Ver -Encoding Ascii
+Compress-Archive -Path (Join-Path $root 'desktop\dist\*') -DestinationPath (Join-Path $dist 'desktop-dist.zip') -Force
+Remove-Item $verFile -ErrorAction SilentlyContinue
+foreach ($f in @("AIVoice-Setup-$Ver.exe", "AIVoice-Setup-$Ver.exe.blockmap", 'latest.yml', 'desktop-dist.zip')) {
     Write-Host "  上传 $f ……"
     Invoke-RestMethod -Method Post -Uri "https://uploads.github.com/repos/SUN-maker1/aivoice-releases/releases/$rid/assets?name=$f" -Headers $h -ContentType 'application/octet-stream' -InFile (Join-Path $dist $f) -TimeoutSec 1800 | Out-Null
     Write-Host "  ✓ $f"

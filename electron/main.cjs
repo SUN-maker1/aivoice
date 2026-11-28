@@ -143,6 +143,117 @@ if (isPackaged) {
       }
       return { error: lastErr || '检查失败' };
     });
+
+    // ---- 轻量界面更新：只替换桌面 UI（几 MB 的 desktop-dist.zip），后端不动时秒级完成 ----
+    const https = require('https');
+    const AdmZip = require('adm-zip');
+    const GH_LATEST_API = 'https://api.github.com/repos/SUN-maker1/aivoice-releases/releases/latest';
+    const ZIP_DL = 'https://github.com/SUN-maker1/aivoice-releases/releases/latest/download/desktop-dist.zip';
+    const ZIP_DL_MIRROR = 'https://gh-proxy.com/https://github.com/SUN-maker1/aivoice-releases/releases/latest/download/desktop-dist.zip';
+    const overlayDir = path.join(dataDir, 'desktop-overlay');
+    const overlayVerFile = path.join(dataDir, 'desktop-overlay-version.txt');
+
+    function httpsGetText(url, timeoutMs = 10000) {
+      return new Promise((resolve, reject) => {
+        const req = https.get(url, { headers: { 'User-Agent': 'aivoice-updater', Accept: 'application/vnd.github+json' }, timeout: timeoutMs }, (res) => {
+          if (res.statusCode !== 200) {
+            res.resume();
+            reject(new Error('HTTP ' + res.statusCode));
+            return;
+          }
+          let s = '';
+          res.on('data', (c) => (s += c));
+          res.on('end', () => resolve(s));
+        });
+        req.on('timeout', () => req.destroy(new Error('请求超时')));
+        req.on('error', reject);
+      });
+    }
+
+    function httpsDownload(url, dest, timeoutMs = 120000) {
+      return new Promise((resolve, reject) => {
+        const req = https.get(url, { headers: { 'User-Agent': 'aivoice-updater' }, timeout: timeoutMs }, (res) => {
+          if (res.statusCode !== 200) {
+            res.resume();
+            reject(new Error('HTTP ' + res.statusCode));
+            return;
+          }
+          const out = fs.createWriteStream(dest);
+          res.pipe(out);
+          out.on('finish', () => out.close(() => resolve(dest)));
+          out.on('error', reject);
+        });
+        req.on('timeout', () => req.destroy(new Error('下载超时')));
+        req.on('error', reject);
+      });
+    }
+
+    async function liteCheck() {
+      const j = JSON.parse(await httpsGetText(GH_LATEST_API));
+      const tag = (j.tag_name || '').replace(/^v/, '');
+      const assets = (j.assets || []).map((a) => a.name);
+      let overlayVer = '';
+      try {
+        overlayVer = fs.readFileSync(overlayVerFile, 'utf8').trim();
+      } catch {
+        /* 没装过界面更新包 */
+      }
+      return { latestTag: tag, overlayVer, hasZip: assets.includes('desktop-dist.zip'), appVersion: app.getVersion() };
+    }
+
+    async function liteUpdate() {
+      const info = await liteCheck();
+      if (!info.hasZip) throw new Error('最新版本没有界面更新包');
+      if (info.latestTag === info.overlayVer) return { ok: true, unchanged: true, version: info.latestTag };
+      const zipPath = path.join(dataDir, 'desktop-dist.zip');
+      // 小文件：镜像优先（稳），直连兜底
+      try {
+        await httpsDownload(ZIP_DL_MIRROR, zipPath);
+      } catch {
+        await httpsDownload(ZIP_DL, zipPath);
+      }
+      const tmp = overlayDir + '.new';
+      try {
+        if (fs.existsSync(tmp)) fs.rmSync(tmp, { recursive: true, force: true });
+        new AdmZip(zipPath).extractAllTo(tmp, true);
+        if (!fs.existsSync(path.join(tmp, 'index.html'))) throw new Error('更新包内容异常');
+        try {
+          fs.rmSync(overlayDir, { recursive: true, force: true });
+        } catch {
+          /* 旧目录不存在 */
+        }
+        fs.renameSync(tmp, overlayDir);
+        fs.writeFileSync(overlayVerFile, info.latestTag);
+        // 后端带新界面目录重启，窗口重载
+        process.env.AIVOICE_DESKTOP_DIR = overlayDir;
+        sendUpdate({ status: 'ui-restarting', version: info.latestTag });
+        killBackend();
+        startBackend(backendPort);
+        const ok = await waitReady(backendPort, 60);
+        try {
+          if (win && !win.isDestroyed()) {
+            const token = readToken();
+            await win.loadURL(`http://127.0.0.1:${backendPort}/desktop/` + (token ? `?token=${encodeURIComponent(token)}` : ''));
+          }
+        } catch {
+          /* 重载失败用户手动刷新即可 */
+        }
+        try {
+          fs.rmSync(zipPath, { force: true });
+        } catch {}
+        return { ok: ok, version: info.latestTag };
+      } catch (e) {
+        try {
+          fs.rmSync(tmp, { recursive: true, force: true });
+        } catch {}
+        throw e;
+      }
+    }
+
+    ipcMain.handle('aivoice:lite-check', () => liteCheck().catch((e) => ({ error: e && e.message })));
+    ipcMain.handle('aivoice:lite-update', () =>
+      liteUpdate().catch((e) => ({ ok: false, error: (e && e.message) || '界面更新失败' })),
+    );
   } catch (e) {
     console.warn('[updater] 初始化失败', e && e.message);
   }

@@ -13,6 +13,9 @@ contextBridge.exposeInMainWorld('aivoiceShell', {
   checkUpdate: () => ipcRenderer.invoke('aivoice:check-update'),
   // 用户点「下载更新」后才开始下载（进度经 onUpdate 推送）
   downloadUpdate: () => ipcRenderer.invoke('aivoice:download-update'),
+  // 轻量界面更新（几 MB 的 desktop-dist.zip，秒级）：检查 / 执行
+  liteCheck: () => ipcRenderer.invoke('aivoice:lite-check'),
+  liteUpdate: () => ipcRenderer.invoke('aivoice:lite-update'),
   // 已下载完成后立即退出并安装（不传则退出应用时自动装）
   installUpdate: () => ipcRenderer.send('aivoice:install-update'),
 });
