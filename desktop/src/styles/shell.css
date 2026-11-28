@@ -571,8 +571,7 @@ kbd {
    按钮叠在右上角；交互元素一律 no-drag。仅 html.electron（安装版壳）生效，
    源码模式 pywebview 保留原生标题栏不受影响。 */
 html.electron body { background: var(--bg); }
-html.electron .sb { padding-top: 36px; }
-html.electron .sb-top { -webkit-app-region: drag; }
+html.electron .sb-top { height: 84px; padding-top: 36px; -webkit-app-region: drag; }
 html.electron .sb-top button { -webkit-app-region: no-drag; }
 html.electron .conv-head { height: 84px; padding-top: 36px; -webkit-app-region: drag; }
 html.electron .conv-head button,
