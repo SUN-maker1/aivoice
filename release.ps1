@@ -25,6 +25,17 @@ Pop-Location
 if ($LASTEXITCODE -ne 0) { Write-Host '[x] 前端构建失败。' -ForegroundColor Red; exit 1 }
 
 # ---- 3. Electron 打包（NSIS 安装包 + latest.yml + blockmap）----
+# ---- 2.5 把最新前端同步进 backend-bundle（electron-builder 从这里取桌面端资源）----
+# 没有这一步，安装包里永远是旧的前端！
+$innerDist = Join-Path $root 'electron\backend-bundle\_internal\desktop\dist'
+if (-not (Test-Path (Join-Path $root 'electron\backend-bundle\_internal'))) {
+    Write-Host '[x] 缺 electron\backend-bundle（后端产物包）。先跑 build_exe.py + build_electron.py 生成后再发版。' -ForegroundColor Red
+    exit 1
+}
+if (Test-Path $innerDist) { Remove-Item -Recurse -Force $innerDist }
+Copy-Item -Recurse -Force (Join-Path $root 'desktop\dist') $innerDist
+Write-Host '  已把最新 desktop/dist 同步进 backend-bundle'
+
 Write-Host '[2/4] 打包 Electron 安装包（几分钟）……'
 Push-Location (Join-Path $root 'electron')
 & cmd /c "npx.cmd electron-builder --win 2>&1" | Select-Object -Last 3 | ForEach-Object { Write-Host "  $_" }
