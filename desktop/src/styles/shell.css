@@ -566,24 +566,24 @@ kbd {
   color: #4b5158;
 }
 
-/* ---------------- Electron 无边框标题栏：内容整体下移，顶部 36px 为拖拽区 ---------------- */
-/* 仅 html.electron（安装版/Electron 壳）生效；源码模式 pywebview 保留原生标题栏 */
-html.electron #app {
-  margin-top: 36px;
-  height: calc(100% - 36px);
-}
-.tb-drag { display: none; }
-html.electron .tb-drag {
-  display: block;
-  position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  height: 36px;
-  -webkit-app-region: drag;
-  z-index: 300;
-}
-html.electron body #settingsSheet {
-  top: 36px;
-  height: calc(100% - 36px);
-}
+/* ---------------- Electron 无边框标题栏（Zed 式一体化） ---------------- */
+/* 应用自己的头部填满窗口顶部：头部加高 36px 并作为拖拽区，原生最小化/最大化/关闭
+   按钮叠在右上角；交互元素一律 no-drag。仅 html.electron（安装版壳）生效，
+   源码模式 pywebview 保留原生标题栏不受影响。 */
+html.electron body { background: var(--bg); }
+html.electron .sb { padding-top: 36px; }
+html.electron .sb-top { -webkit-app-region: drag; }
+html.electron .sb-top button { -webkit-app-region: no-drag; }
+html.electron .conv-head { height: 84px; padding-top: 36px; -webkit-app-region: drag; }
+html.electron .conv-head button,
+html.electron .conv-head input,
+html.electron .conv-head .ch-title { -webkit-app-region: no-drag; }
+html.electron .rp-head { height: 84px; padding-top: 36px; -webkit-app-region: drag; }
+html.electron .rp-head button { -webkit-app-region: no-drag; }
+html.electron .rp-resizer { -webkit-app-region: no-drag; }
+html.electron #voice { padding-top: 36px; }
+html.electron .set-nav { padding-top: 36px; -webkit-app-region: drag; }
+html.electron .set-nav input,
+html.electron .set-nav button { -webkit-app-region: no-drag; }
+html.electron .set-main-head { padding-top: 36px; -webkit-app-region: drag; }
+html.electron .set-main-head .save { -webkit-app-region: no-drag; }
