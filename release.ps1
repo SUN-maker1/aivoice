@@ -1,0 +1,72 @@
+﻿# AI 语音助手 - 一键发版
+# 版本号自动 +1 → 电脑端前端构建 → Electron 打包（NSIS）→ git 提交推送 → GitHub Release 上传
+# 注意：只改了 ios/ 后端代码时，先喊 AI 跑 build_exe.py 更新 dist-exe，再跑本脚本
+param([string]$Ver = "")
+$ErrorActionPreference = 'Stop'
+$root = $PSScriptRoot
+
+# ---- 1. 版本号：读 electron/package.json，默认 patch +1（也可 -Ver 1.2.0 指定）----
+$pkgPath = Join-Path $root 'electron\package.json'
+$pkgRaw = Get-Content $pkgPath -Raw -Encoding UTF8
+$cur = ([regex]::Match($pkgRaw, '"version":\s*"([^"]+)"')).Groups[1].Value
+if (-not $Ver) {
+    $p = $cur.Split('.'); $p[2] = [string]([int]$p[2] + 1); $Ver = $p -join '.'
+}
+$pkgRaw = $pkgRaw -replace ('"version":\s*"' + [regex]::Escape($cur) + '"'), ('"version": "' + $Ver + '"')
+[System.IO.File]::WriteAllText($pkgPath, $pkgRaw, (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "版本号：$cur  ->  $Ver"
+
+# ---- 2. 电脑端前端构建 ----
+Write-Host ''
+Write-Host '[1/4] 构建电脑端前端（desktop/）……'
+Push-Location (Join-Path $root 'desktop')
+& cmd /c "npm.cmd run build 2>&1" | Select-Object -Last 2 | ForEach-Object { Write-Host "  $_" }
+Pop-Location
+if ($LASTEXITCODE -ne 0) { Write-Host '[x] 前端构建失败。' -ForegroundColor Red; exit 1 }
+
+# ---- 3. Electron 打包（NSIS 安装包 + latest.yml + blockmap）----
+Write-Host '[2/4] 打包 Electron 安装包（几分钟）……'
+Push-Location (Join-Path $root 'electron')
+& cmd /c "npx.cmd electron-builder --win 2>&1" | Select-Object -Last 3 | ForEach-Object { Write-Host "  $_" }
+Pop-Location
+if ($LASTEXITCODE -ne 0) { Write-Host '[x] 打包失败。' -ForegroundColor Red; exit 1 }
+
+# ---- 4. git 提交 + 推送 ----
+Write-Host '[3/4] git 提交推送……'
+git -C $root add -A
+git -C $root commit -m "发版 v$Ver"
+git -C $root push origin main
+if ($LASTEXITCODE -ne 0) {
+    Write-Host '[!] git push 失败（检查网络），继续发 Release。' -ForegroundColor Yellow
+}
+
+# ---- 5. GitHub Release + 上传三件套 ----
+Write-Host '[4/4] 发布 GitHub Release……'
+$cred = "protocol=https`nhost=github.com`n`n" | git credential fill
+$token = ($cred | Select-String '^password=').ToString().Substring(9)
+$h = @{ Authorization = "token $token" }
+
+$body = @"
+## AI 语音助手 v$Ver（Windows 安装版）
+
+### 安装
+下载 AIVoice-Setup-$Ver.exe 双击安装。若 Windows 提示「已保护你的电脑」：点「更多信息」→「仍要运行」。
+
+### 已装旧版？
+不用手动下载——应用启动后会自动后台下载新版，退出再打开即为新版本。
+"@
+$json = @{ tag_name = "v$Ver"; name = "AI语音助手 v$Ver"; body = $body; draft = $false; prerelease = $false } | ConvertTo-Json
+$rel = Invoke-RestMethod -Method Post -Uri 'https://api.github.com/repos/SUN-maker1/aivoice-releases/releases' -Headers $h -ContentType 'application/json' -Body ([System.Text.Encoding]::UTF8.GetBytes($json))
+$rid = $rel.id
+
+$dist = Join-Path $root 'dist-electron'
+foreach ($f in @("AIVoice-Setup-$Ver.exe", "AIVoice-Setup-$Ver.exe.blockmap", 'latest.yml')) {
+    Write-Host "  上传 $f ……"
+    Invoke-RestMethod -Method Post -Uri "https://uploads.github.com/repos/SUN-maker1/aivoice-releases/releases/$rid/assets?name=$f" -Headers $h -ContentType 'application/octet-stream' -InFile (Join-Path $dist $f) -TimeoutSec 1800 | Out-Null
+    Write-Host "  ✓ $f"
+}
+
+Write-Host ''
+Write-Host "==================== v$Ver 发布完成 ====================" -ForegroundColor Green
+Write-Host "下载页：https://github.com/SUN-maker1/aivoice-releases/releases/tag/v$Ver"
+Write-Host '已装旧版的用户会在下次启动时自动收到这次更新。'
