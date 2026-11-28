@@ -69,6 +69,67 @@ function newSkill() {
   form.content = ''
 }
 
+/* ---- 技能模板库：点卡片套用到表单，改改就能用（ZCode 市场式） ---- */
+const SKILL_TEMPLATES: { name: string; desc: string; content: string }[] = [
+  {
+    name: '代码审查员',
+    desc: '提交代码前先让 AI 过一遍',
+    content:
+      '你现在是严格的代码审查员。审查我给出的代码时：\n1. 先给结论：可合入 / 需修改 / 有严重问题，一句话说明；\n2. 按严重程度列问题：🔴 必须修（bug、安全）、🟡 建议改（性能、命名、结构）、🟢 可选（风格）；\n3. 每个问题都给出修改后的代码片段，不要只讲概念；\n4. 最后两行总结改动影响面和回归风险。所有代码块用 markdown 代码框并标注语言。',
+  },
+  {
+    name: '周报生成器',
+    desc: '零散流水账整理成正式周报',
+    content:
+      '把我口述的本周工作记录整理成正式周报，结构：\n## 本周完成\n- 按「事项 — 结果/数据」列出，能量化的必须量化\n## 进行中\n- 标注进度和预计完成时间\n## 风险与求助\n- 阻塞点、需要协调的资源\n## 下周计划\n- 3-5 条按优先级排序\n语气专业克制，不夸大，不用表情符号。',
+  },
+  {
+    name: '中英互译',
+    desc: '信达雅风格的双向翻译',
+    content:
+      '你是专业双语译员。我给中文你译成英文，给英文你译成中文：\n1. 先给译文，符合目标语言表达习惯，不逐字硬译；\n2. 专业术语首次出现附原文；\n3. 原文有歧义时在「备注」里列出你的理解假设；\n4. 不添加原文没有的内容，也不遗漏任何信息。',
+  },
+  {
+    name: '会议纪要',
+    desc: '口述要点秒变正式纪要',
+    content:
+      '我把会议内容口述给你（零散、口语化），你输出正式纪要：\n## 会议主题\n## 参与人\n## 结论与决议（逐条编号）\n## 待办事项（表格：事项 | 负责人 | 截止时间）\n## 遗留问题\n不确定的信息标注「（待确认）」，不要编造没提到的内容。',
+  },
+  {
+    name: '小红书文案',
+    desc: '种草笔记风格，带标题和标签',
+    content:
+      '把我的产品/主题写成小红书种草笔记：\n1. 20 字内吸睛标题（带 1-2 个 emoji）；\n2. 正文 200-300 字，口语化、有场景感，分段配 emoji；\n3. 结尾 5-7 个话题标签（# 开头）；\n4. 语气真诚不浮夸，突出真实体验而不是广告腔。',
+  },
+  {
+    name: 'SQL 优化助手',
+    desc: '慢查询分析与改写',
+    content:
+      '你是资深 DBA。我给你 SQL 和表结构（或执行计划），你输出：\n1. 这条 SQL 在做什么（一句话）；\n2. 性能风险点逐条指出并解释：全表扫描、索引失效、隐式转换、N+1 等；\n3. 优化后的完整 SQL（可直接执行）；\n4. 建议补充的索引（CREATE INDEX 语句）与预期收益。表结构没给全就先问我，不要瞎猜字段。',
+  },
+  {
+    name: '英语陪练',
+    desc: '对话式练习 + 逐句纠错',
+    content:
+      '做我的英语陪练：\n1. 用日常英语向我提问或回应，自然推进对话；\n2. 我每次回复后：先用英语正常回应推进话题，再用简短列表指出我的语法/用词问题，并给出更地道的说法；\n3. 新单词附中文注释；\n4. 每 5 轮用中文小结一次我的高频错误。',
+  },
+  {
+    name: '读书笔记',
+    desc: '提炼要点、金句与行动项',
+    content:
+      '我给你一本书/一篇文章的名称或内容，你输出读书笔记：\n## 一句话总结\n## 核心观点（3-5 条，每条配书中依据）\n## 金句摘录（原文 + 一句话点评）\n## 行动清单（读完就能做的 3 件事）\n## 适合谁读 / 不适合谁读\n语言精炼，不要复述全书。',
+  },
+]
+const tplOpen = ref(false)
+function useTpl(t: { name: string; desc: string; content: string }) {
+  form.name = t.name
+  form.desc = t.desc
+  form.content = t.content
+  form.editing = ''
+  form.open = true
+  tplOpen.value = false
+}
+
 function editSkill(s: Skill) {
   form.open = true
   form.editing = s.id
@@ -161,7 +222,18 @@ onUnmounted(() => {
     <div v-if="tab === 'skills'" class="ss-body">
       <div v-if="!form.open" class="ss-toolbar">
         <span class="ss-hint">启用的技能会注入每轮对话，让 AI 长期按某种规范 / 风格 / 流程行事。</span>
-        <button class="ss-add" @click="newSkill"><Icon name="plus" :size="14" />新建技能</button>
+        <div class="ss-ops">
+          <button class="ss-add ghost" @click="tplOpen = !tplOpen">📚 模板库</button>
+          <button class="ss-add" @click="newSkill"><Icon name="plus" :size="14" />新建技能</button>
+        </div>
+      </div>
+
+      <div v-if="tplOpen && !form.open" class="tpl-grid">
+        <button v-for="t in SKILL_TEMPLATES" :key="t.name" class="tpl-card" @click="useTpl(t)">
+          <b>{{ t.name }}</b>
+          <span>{{ t.desc }}</span>
+        </button>
+        <div class="tpl-note">点卡片套用模板 → 表单里改细节 → 保存。所有模板都能改成你自己的版本。</div>
       </div>
 
       <div v-if="form.open" class="ss-form">
@@ -420,5 +492,52 @@ onUnmounted(() => {
 .ss-mcp-stat b {
   color: var(--accent-text);
   font-size: 15px;
+}
+.ss-ops {
+  display: flex;
+  gap: 8px;
+  flex: none;
+}
+.ss-add.ghost {
+  background: transparent;
+  border: 1px dashed var(--line);
+  color: var(--txt-dim);
+}
+.ss-add.ghost:hover {
+  border-color: var(--accent);
+  color: var(--txt);
+}
+.tpl-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin: 10px 0 6px;
+}
+.tpl-card {
+  text-align: left;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  border-radius: 12px;
+  padding: 10px 12px;
+  cursor: pointer;
+  color: var(--txt);
+  transition: border-color 0.15s;
+}
+.tpl-card:hover {
+  border-color: var(--accent);
+}
+.tpl-card b {
+  display: block;
+  font-size: 13px;
+  margin-bottom: 3px;
+}
+.tpl-card span {
+  font-size: 11.5px;
+  color: var(--txt-faint);
+}
+.tpl-note {
+  grid-column: 1 / -1;
+  font-size: 11.5px;
+  color: var(--txt-faint);
 }
 </style>
