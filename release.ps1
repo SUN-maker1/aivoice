@@ -2,7 +2,7 @@
 # 版本号自动 +1 → 电脑端前端构建 → Electron 打包（NSIS）→ git 提交推送
 # → GitHub Release 上传 → Gitee Release 双发（国内主下载源，令牌放 gitee-token.txt）
 # 注意：只改了 ios/ 后端代码时，先喊 AI 跑 build_exe.py 更新 dist-exe，再跑本脚本
-param([string]$Ver = "", [switch]$DevPack)
+param([string]$Ver = "", [switch]$DevPack, [switch]$AlsoGitHub)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 
@@ -77,11 +77,9 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host '[!] git push 失败（检查网络），继续发 Release。' -ForegroundColor Yellow
 }
 
-# ---- 5. GitHub Release + 上传三件套 ----
-Write-Host '[4/4] 发布 GitHub Release……'
-$cred = "protocol=https`nhost=github.com`n`n" | git credential fill
-$token = ($cred | Select-String '^password=').ToString().Substring(9)
-$h = @{ Authorization = "token $token" }
+# ---- 5. 发布 Release：默认只发 Gitee（国内快源）；-AlsoGitHub 可选同步 GitHub ----
+# 说明：latest.yml 由 electron-builder 打包时生成（yml/blockmap 依赖 electron-builder.yml 的 publish 配置，保留不动）
+$dist = Join-Path $root 'dist-electron'
 
 $body = @"
 ## AI 语音助手 v$Ver（Windows 安装版）
@@ -92,21 +90,29 @@ $body = @"
 ### 已装旧版？
 不用手动下载——应用启动后会自动后台下载新版，退出再打开即为新版本。
 "@
-$json = @{ tag_name = "v$Ver"; name = "AI语音助手 v$Ver"; body = $body; draft = $false; prerelease = $false } | ConvertTo-Json
-$rel = Invoke-RestMethod -Method Post -Uri 'https://api.github.com/repos/SUN-maker1/aivoice-releases/releases' -Headers $h -ContentType 'application/json' -Body ([System.Text.Encoding]::UTF8.GetBytes($json))
-$rid = $rel.id
-
-$dist = Join-Path $root 'dist-electron'
 
 # 前端轻量更新包：version.txt 写入版本号后整体压缩（约 3MB，弱网也能秒更界面）
 $verFile = Join-Path $root 'desktop\dist\version.txt'
 Set-Content -Path $verFile -Value $Ver -Encoding Ascii
 Compress-Archive -Path (Join-Path $root 'desktop\dist\*') -DestinationPath (Join-Path $dist 'desktop-dist.zip') -Force
 Remove-Item $verFile -ErrorAction SilentlyContinue
-foreach ($f in @("AIVoice-Setup-$Ver.exe", "AIVoice-Setup-$Ver.exe.blockmap", 'latest.yml', 'desktop-dist.zip')) {
-    Write-Host "  上传 $f ……"
-    Invoke-RestMethod -Method Post -Uri "https://uploads.github.com/repos/SUN-maker1/aivoice-releases/releases/$rid/assets?name=$f" -Headers $h -ContentType 'application/octet-stream' -InFile (Join-Path $dist $f) -TimeoutSec 1800 | Out-Null
-    Write-Host "  ✓ $f"
+
+if ($AlsoGitHub) {
+    # GitHub 兜底发布：v1.2.2 之后老用户都已迁移到新更新器（走 Gitee），平时不需要
+    Write-Host '[4/5] 发布 GitHub Release……'
+    $cred = "protocol=https`nhost=github.com`n`n" | git credential fill
+    $token = ($cred | Select-String '^password=').ToString().Substring(9)
+    $h = @{ Authorization = "token $token" }
+    $json = @{ tag_name = "v$Ver"; name = "AI语音助手 v$Ver"; body = $body; draft = $false; prerelease = $false } | ConvertTo-Json
+    $rel = Invoke-RestMethod -Method Post -Uri 'https://api.github.com/repos/SUN-maker1/aivoice-releases/releases' -Headers $h -ContentType 'application/json' -Body ([System.Text.Encoding]::UTF8.GetBytes($json))
+    $rid = $rel.id
+    foreach ($f in @("AIVoice-Setup-$Ver.exe", "AIVoice-Setup-$Ver.exe.blockmap", 'latest.yml', 'desktop-dist.zip')) {
+        Write-Host "  上传 $f ……"
+        Invoke-RestMethod -Method Post -Uri "https://uploads.github.com/repos/SUN-maker1/aivoice-releases/releases/$rid/assets?name=$f" -Headers $h -ContentType 'application/octet-stream' -InFile (Join-Path $dist $f) -TimeoutSec 1800 | Out-Null
+        Write-Host "  ✓ $f"
+    }
+} else {
+    Write-Host '[4/5] 跳过 GitHub Release（默认只发 Gitee；需要同步 GitHub 时加 -AlsoGitHub 参数）'
 }
 
 # ---- 6. Gitee Release 双发（国内主下载源：免费，实测附件 2-4MB/s，比 GitHub 快几十倍） ----
@@ -199,6 +205,6 @@ if (-not $gTok) {
 
 Write-Host ''
 Write-Host "==================== v$Ver 发布完成 ====================" -ForegroundColor Green
-Write-Host "GitHub：https://github.com/SUN-maker1/aivoice-releases/releases/tag/v$Ver"
-if ($gTok) { Write-Host "Gitee ：https://gitee.com/$($gCfg.giteeOwner)/$($gCfg.giteeRepo)/releases/tag/v$Ver（国内主下载源）" }
+Write-Host "Gitee ：https://gitee.com/$($gCfg.giteeOwner)/$($gCfg.giteeRepo)/releases/tag/v$Ver（国内主下载源）"
+if ($AlsoGitHub) { Write-Host "GitHub：https://github.com/SUN-maker1/aivoice-releases/releases/tag/v$Ver" }
 Write-Host '已装旧版的用户会在下次启动时自动收到这次更新。'

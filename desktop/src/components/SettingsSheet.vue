@@ -141,8 +141,8 @@ function installNow() {
   ;(window as any).aivoiceShell?.installUpdate?.()
 }
 function openReleases() {
-  // 主进程会把外链转交系统浏览器
-  window.open('https://github.com/SUN-maker1/aivoice-releases/releases/latest', '_blank')
+  // 主进程会把外链转交系统浏览器；下载页指向 Gitee（国内主下载源，直下整包）
+  window.open('https://gitee.com/SUM11123/aimyapp/releases/latest', '_blank')
 }
 onMounted(async () => {
   try {
