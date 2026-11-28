@@ -94,12 +94,20 @@ if (isPackaged) {
     });
     ipcMain.handle('aivoice:app-version', () => app.getVersion());
     ipcMain.handle('aivoice:check-update', async () => {
-      try {
-        const r = await autoUpdater.checkForUpdates();
-        return r && r.updateInfo ? { version: r.updateInfo.version } : null;
-      } catch {
-        return null; // 断网/私有 feed 不可达：静默
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      let lastErr = '';
+      // 网络抖动是常态（国内连 GitHub 尤其）：失败自动重试 3 次，间隔递增
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          const r = await autoUpdater.checkForUpdates();
+          return r && r.updateInfo ? { version: r.updateInfo.version } : null;
+        } catch (e) {
+          lastErr = (e && e.message) || String(e);
+          console.warn('[updater] check 失败，第', attempt + 1, '次：', lastErr);
+          if (attempt < 2) await wait(1500 * (attempt + 1));
+        }
       }
+      return { error: lastErr || '检查失败' };
     });
   } catch (e) {
     console.warn('[updater] 初始化失败', e && e.message);

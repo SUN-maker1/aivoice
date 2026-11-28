@@ -61,10 +61,17 @@ async function checkNow() {
   }
   verBusy.value = true
   try {
-    const r = await api.checkUpdate()
-    if (!r?.version) {
+    // 15 秒超时保护：electron-updater 网络卡住时不再无限「检查中…」
+    const r = await Promise.race([
+      api.checkUpdate(),
+      new Promise((resolve) => setTimeout(() => resolve({ error: '检查超时（15 秒无响应）' }), 15000)),
+    ])
+    if (!r || r.error) {
       verLatest.value = ''
-      verNote.value = '检查失败：网络不可达或发布源暂时不可用'
+      const reason = (r && r.error) || '网络不可达'
+      verNote.value =
+        `检查失败：${reason}。已自动重试 3 次；若你开了代理/VPN 请切换节点，` +
+        '或直接点「打开下载页」手动下载'
     } else if (verNewer(r.version)) {
       verLatest.value = r.version
       verNote.value = `发现新版本 v${r.version}，点「下载更新」开始安装`
