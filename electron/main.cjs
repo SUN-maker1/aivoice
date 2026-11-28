@@ -67,7 +67,11 @@ if (isPackaged) {
     };
     autoUpdater.on('update-available', (i) => sendUpdate({ status: 'available', version: i.version }));
     autoUpdater.on('update-downloaded', (i) => sendUpdate({ status: 'ready', version: i.version }));
-    autoUpdater.on('error', (e) => console.warn('[updater]', e && e.message));
+    autoUpdater.on('error', (e) => {
+      console.warn('[updater]', e && e.message);
+      // 失败不再静默：告诉用户原因和出路（国内网络连 GitHub 不稳是常态）
+      sendUpdate({ status: 'error', message: (e && e.message) || '未知错误' });
+    });
 
     ipcMain.on('aivoice:install-update', () => {
       try {

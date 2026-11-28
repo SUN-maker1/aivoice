@@ -572,8 +572,9 @@ html.electron #app {
   margin-top: 36px;
   height: calc(100% - 36px);
 }
-html.electron body::before {
-  content: '';
+.tb-drag { display: none; }
+html.electron .tb-drag {
+  display: block;
   position: fixed;
   top: 0;
   left: 0;

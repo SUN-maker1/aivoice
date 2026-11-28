@@ -290,6 +290,8 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <!-- Electron 无边框模式的窗口拖拽条：必须是真实元素（伪元素不支持 app-region） -->
+  <div class="tb-drag" aria-hidden="true"></div>
   <Sidebar />
 
   <div class="center" :class="{ 'is-empty': isEmpty }">

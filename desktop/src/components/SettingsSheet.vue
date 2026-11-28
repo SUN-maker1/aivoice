@@ -81,6 +81,10 @@ async function checkNow() {
 function installNow() {
   ;(window as any).aivoiceShell?.installUpdate?.()
 }
+function openReleases() {
+  // 主进程会把外链转交系统浏览器
+  window.open('https://github.com/SUN-maker1/aivoice-releases/releases/latest', '_blank')
+}
 onMounted(async () => {
   try {
     appVer.value = (await (window as any).aivoiceShell?.appVersion?.()) || ''
@@ -1299,6 +1303,7 @@ async function delMemory(i: number) {
         <div class="row">
           <button class="ver-btn" :disabled="verBusy" @click="checkNow">{{ verBusy ? '检查中…' : '检查更新' }}</button>
           <button v-if="upd.ready" class="ver-btn primary" @click="installNow">重启并安装 v{{ upd.version }}</button>
+          <button class="ver-btn" @click="openReleases">打开下载页</button>
         </div>
         <div class="hint">安装版内置自动更新：启动后后台检查，下载完成后退出应用即自动安装，无需手动下载。</div>
       </div>
