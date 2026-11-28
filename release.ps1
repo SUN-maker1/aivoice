@@ -25,6 +25,20 @@ Pop-Location
 if ($LASTEXITCODE -ne 0) { Write-Host '[x] 前端构建失败。' -ForegroundColor Red; exit 1 }
 
 # ---- 3. Electron 打包（NSIS 安装包 + latest.yml + blockmap）----
+# ---- 2.4 后端产物同步：dist-exe 比 bundle 里的新（=跑过 build_exe.py）→ 整体刷新 ----
+$beSrc = Join-Path $root 'dist-exe\AI语音助手'
+$beDst = Join-Path $root 'electron\backend-bundle'
+$innerDist = Join-Path $beDst '_internal\desktop\dist'
+if (Test-Path "$beSrc\AI语音助手.exe") {
+    $srcExe = Get-Item (Join-Path $beSrc 'AI语音助手.exe')
+    $dstExe = Get-Item (Join-Path $beDst 'AI语音助手.exe') -ErrorAction SilentlyContinue
+    if (-not $dstExe -or $srcExe.LastWriteTime -gt $dstExe.LastWriteTime) {
+        Remove-Item -Recurse -Force $beDst
+        Copy-Item -Recurse -Force $beSrc $beDst
+        Write-Host '  已同步最新后端（dist-exe，含 main.py）进 backend-bundle'
+    }
+}
+
 # ---- 2.5 把最新前端同步进 backend-bundle（electron-builder 从这里取桌面端资源）----
 # 没有这一步，安装包里永远是旧的前端！
 $innerDist = Join-Path $root 'electron\backend-bundle\_internal\desktop\dist'

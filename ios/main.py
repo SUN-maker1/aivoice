@@ -113,7 +113,7 @@ def ensure_deps() -> None:
 ensure_deps()
 
 import httpx  # noqa: E402
-from fastapi import FastAPI, File, Form, Query, Request, UploadFile, WebSocket  # noqa: E402
+from fastapi import FastAPI, File, Form, Query, Request, UploadFile, WebSocket, WebSocketDisconnect  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from starlette.middleware.gzip import GZipMiddleware  # noqa: E402
@@ -3894,12 +3894,47 @@ def _log_usage(row: dict[str, Any]) -> None:
         print(f"[usage] 记账失败: {exc}", flush=True)
 
 
+# ---------------- 跨设备实时事件广播（WebSocket）：任一端变更，其它端秒级感知 ----------------
+_ws_clients: set[WebSocket] = set()
+
+
+async def _ws_broadcast(payload: dict) -> None:
+    """向所有在线客户端广播事件；断开的连接顺手清理。"""
+    dead = []
+    for ws in list(_ws_clients):
+        try:
+            await ws.send_json(payload)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        _ws_clients.discard(ws)
+
+
+@app.websocket("/api/events")
+async def events_ws(ws: WebSocket):
+    """事件通道：客户端连上后只收不发（保活 ping/pong）。鉴权由 /api/* 中间件统一处理。"""
+    await ws.accept()
+    _ws_clients.add(ws)
+    try:
+        while True:
+            msg = await ws.receive_text()
+            if msg == "ping":
+                await ws.send_json({"type": "pong"})
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        _ws_clients.discard(ws)
+
+
 @app.post("/api/sync")
 async def sync_convs(req: Request):
     """多设备会话同步：上传本地会话与删除记录，按更新时间新者胜，返回合并后全量。
 
     删除用墓碑记录（tombstones）表达：其它设备凭 since 拉取比它新的墓碑并同步删除，
     且被删除的会话若其更新时间早于删除时间，不会再被旧数据复活。
+    服务端状态真正发生变化时，通过 /api/events 广播 convs-changed，其它设备立刻拉取。
     """
     try:
         body = await req.json()
@@ -3912,12 +3947,14 @@ async def sync_convs(req: Request):
     now = int(time.time() * 1000)
     out_convs: list[dict[str, Any]] = []
     out_deleted: list[str] = []
+    changed = False  # 服务端状态是否真的变了（变了才广播，防止客户端之间广播风暴）
     with _db_lock:
         conn = sqlite3.connect(DB_PATH, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         try:
             for cid in deleted_in[:100]:
                 cid = str(cid)[:64]
+                changed = True
                 conn.execute("DELETE FROM convs WHERE id=?", (cid,))
                 conn.execute("INSERT OR REPLACE INTO tombstones(id, ts) VALUES(?, ?)", (cid, now))
             for c in (convs_in or [])[:300]:
@@ -3927,10 +3964,11 @@ async def sync_convs(req: Request):
                 updated = int(c.get("ts") or 0)
                 row = conn.execute("SELECT updated FROM convs WHERE id=?", (cid,)).fetchone()
                 tomb = conn.execute("SELECT ts FROM tombstones WHERE id=?", (cid,)).fetchone()
-                if row and row["updated"] > updated:
-                    continue  # 服务端已有一份更新的，保留
+                if row and row["updated"] >= updated:
+                    continue  # 服务端已有同样新（或更新）的：同 ts 视为幂等重推，跳过且不广播
                 if tomb and tomb["ts"] > updated:
                     continue  # 已在其它设备删除（删除晚于本条更新），不恢复
+                changed = True
                 conn.execute(
                     "INSERT INTO convs(id,title,updated,starred,messages,device,folder,ws_id) VALUES(?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(id) DO UPDATE SET title=excluded.title, updated=excluded.updated, "
@@ -3960,6 +3998,11 @@ async def sync_convs(req: Request):
             conn.commit()
         finally:
             conn.close()
+    if changed and _ws_clients:
+        try:
+            await _ws_broadcast({"type": "convs-changed"})
+        except Exception:
+            pass
     return JSONResponse({"ok": True, "convs": out_convs, "deleted_ids": out_deleted, "now": now})
 
 

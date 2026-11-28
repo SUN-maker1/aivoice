@@ -6,6 +6,7 @@ import './lib/boot' // 必须先于 App/state 执行：扫码带来的 ?token= �
 import App from './App.vue'
 import { state, ui } from './lib/state'
 import { initUpdaterBridge } from './lib/updater'
+import { startEvents } from './lib/events'
 
 // Electron 壳里挂 html.electron 标记：CSS 据此做无边框标题栏的顶部让位与拖拽条
 if ((window as any).aivoiceShell) document.documentElement.classList.add('electron')
@@ -36,6 +37,9 @@ createApp(App).mount('#app')
 
 // 自动更新桥：Electron 壳里生效（源码模式/浏览器静默跳过）
 initUpdaterBridge()
+
+// 跨设备实时事件：手机/电脑任一端变更，秒级拉取同步（断线自动重连）
+startEvents()
 
 // 代码块「复制」按钮：事件委托，渲染器只负责注入按钮
 document.addEventListener('click', (e) => {
