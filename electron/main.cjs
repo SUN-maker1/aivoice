@@ -34,6 +34,60 @@ ipcMain.on('aivoice:theme', (_e, mode) => {
   if (mode === 'dark' || mode === 'light') nativeTheme.themeSource = mode;
 });
 
+// ---------------- 自动更新（electron-updater，feed = 公开仓库 aivoice-releases） ----------------
+// 仅打包态启用；后台静默下载，退出应用时自动安装，前端经 aivoice:update 事件收提示
+let autoUpdater = null;
+if (isPackaged) {
+  try {
+    autoUpdater = require('electron-updater').autoUpdater;
+    autoUpdater.autoDownload = true;
+    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.setFeedURL({ provider: 'github', owner: 'SUN-maker1', repo: 'aivoice-releases' });
+
+    const sendUpdate = (payload) => {
+      try {
+        if (win && !win.isDestroyed()) win.webContents.send('aivoice:update', payload);
+      } catch {
+        /* 窗口不在就算了 */
+      }
+    };
+    autoUpdater.on('update-available', (i) => sendUpdate({ status: 'available', version: i.version }));
+    autoUpdater.on('update-downloaded', (i) => sendUpdate({ status: 'ready', version: i.version }));
+    autoUpdater.on('error', (e) => console.warn('[updater]', e && e.message));
+
+    ipcMain.on('aivoice:install-update', () => {
+      try {
+        autoUpdater.quitAndInstall(false, true); // 立即退出安装并重启应用
+      } catch {
+        /* 已在卸载流程时忽略 */
+      }
+    });
+    ipcMain.handle('aivoice:check-update', async () => {
+      try {
+        const r = await autoUpdater.checkForUpdates();
+        return r && r.updateInfo ? { version: r.updateInfo.version } : null;
+      } catch {
+        return null; // 断网/私有 feed 不可达：静默
+      }
+    });
+  } catch (e) {
+    console.warn('[updater] 初始化失败', e && e.message);
+  }
+}
+
+function scheduleUpdateChecks() {
+  if (!autoUpdater) return; // 开发态不检查
+  const check = () => {
+    try {
+      autoUpdater.checkForUpdates();
+    } catch {
+      /* 网络抖动下次再查 */
+    }
+  };
+  setTimeout(check, 8000); // 启动 8 秒后首查，给后端留足启动时间
+  setInterval(check, 6 * 60 * 60 * 1000); // 之后每 6 小时
+}
+
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
@@ -225,4 +279,5 @@ async function createWindow() {
     }
   }
   win.show();
+  scheduleUpdateChecks();
 }

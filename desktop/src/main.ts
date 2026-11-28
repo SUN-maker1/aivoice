@@ -5,6 +5,7 @@ import './styles/shell.css' // 桌面壳层（三栏布局）：必须排在 sty
 import './lib/boot' // 必须先于 App/state 执行：扫码带来的 ?token= 要在 state 读 localStorage 之前写入
 import App from './App.vue'
 import { state, ui } from './lib/state'
+import { initUpdaterBridge } from './lib/updater'
 
 /* 全局 401 拦截：任何一个 /api 接口撞到口令失效（换了电脑服务端换了口令、口令被清等），
    立即清掉本地口令并弹出输入框。没有它，PWA 从后台恢复旧页面或服务端换口令后，
@@ -29,6 +30,9 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 document.getElementById('sk')?.remove()
 
 createApp(App).mount('#app')
+
+// 自动更新桥：Electron 壳里生效（源码模式/浏览器静默跳过）
+initUpdaterBridge()
 
 // 代码块「复制」按钮：事件委托，渲染器只负责注入按钮
 document.addEventListener('click', (e) => {

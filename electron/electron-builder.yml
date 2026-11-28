@@ -12,7 +12,26 @@ extraResources:
     to: backend
 asar: true
 compression: maximum
+# electron-updater 的 feed：指向公开发布仓库（源码仓保持私有）
+# 构建时会生成 latest.yml + blockmap，发布时与安装包一起传上去
+publish:
+  provider: github
+  owner: SUN-maker1
+  repo: aivoice-releases
 win:
   icon: ../app.ico
   target:
     - target: dir
+    - target: nsis
+
+# NSIS 安装向导：下一步式安装、可选安装目录、桌面+开始菜单快捷方式
+# （向导语言自动跟随 Windows 系统语言，中文系统出中文向导）
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: AI语音助手
+  uninstallDisplayName: AI语音助手
+  artifactName: AIVoice-Setup-${version}.${ext}
