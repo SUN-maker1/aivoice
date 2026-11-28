@@ -280,4 +280,29 @@ async function createWindow() {
   }
   win.show();
   scheduleUpdateChecks();
+  notifyIfUpdated();
+}
+
+/** 版本更新完成提醒：上次运行版本 ≠ 当前版本 → 页面 toast「已更新到 vX.Y.Z」 */
+function notifyIfUpdated() {
+  const verFile = path.join(dataDir, 'app-version.txt');
+  try {
+    const last = fs.readFileSync(verFile, 'utf8').trim();
+    if (last && last !== app.getVersion()) {
+      setTimeout(() => {
+        try {
+          if (win && !win.isDestroyed()) {
+            win.webContents.send('aivoice:update', { status: 'updated', version: app.getVersion() });
+          }
+        } catch {
+          /* 窗口不在就算了 */
+        }
+      }, 1500);
+    }
+  } catch {
+    /* 首次安装没有版本记录，不提示 */
+  }
+  try {
+    fs.writeFileSync(verFile, app.getVersion());
+  } catch {}
 }
