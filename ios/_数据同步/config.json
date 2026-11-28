@@ -1,0 +1,294 @@
+{
+  "base_url": "https://api.stepfun.com/v1",
+  "api_key": "3J49HocOZQCcAb03MtddoDJ7aW7uaZD6tT9eUxiOOr2AjXEYrVkT6MoXeW6yLjkLT",
+  "model": "step-5-preview",
+  "system_prompt": "你是一个专业、友好的中文 AI 助手。回答清晰、完整，篇幅按问题需要决定，可以正常使用 Markdown（标题、列表、表格、代码块）。",
+  "temperature": 0.7,
+  "max_tokens": 0,
+  "asr_model": "step-asr-1.1",
+  "tts_model": "step-tts-2",
+  "tts_voice": "qingchunshaonv",
+  "tts_enabled": true,
+  "search_mode": "auto",
+  "vision_model": "step-1o-turbo-vision",
+  "planner_model": "step-3.5-flash",
+  "memory_notes": [],
+  "asr_stream_model": "step-asr-1.1-stream",
+  "push_subscriptions": [],
+  "vapid_public": "BCMWO6ryJsw-J1x3sfIDwa7ox8uL0QKn3NYVGPAo95b4k5l-pXpvn8MoWKP83vzUN5hFpMI3CADe0yHvxKnO1nc",
+  "vapid_private": "v7A1Y96JjwNMAfJ5XCKD-GQrBdTdpDmWrb69mBmVO0s",
+  "jobs": [],
+  "mcp_servers": [
+    {
+      "name": "files",
+      "command": "C:\\Users\\GT029604\\Desktop\\ios\\tools\\node\\node.exe",
+      "args": [
+        "C:\\Users\\GT029604\\Desktop\\ios\\tools\\mcp-packages\\node_modules\\@modelcontextprotocol\\server-filesystem\\dist\\index.js",
+        "C:\\Users\\GT029604\\Desktop\\ios\\mcp_files"
+      ],
+      "enabled": true
+    }
+  ],
+  "skills": [],
+  "prices": {
+    "deepseek-3.2": {
+      "in": 2.409,
+      "cached_in": 0.2044,
+      "out": 3.504,
+      "source": "EazyData API 站点价目（默认分组），阶梯计费按首档估算"
+    },
+    "deepseek-v4.1-flash-1017": {
+      "in": 7.3,
+      "cached_in": 0.146,
+      "out": 29.2,
+      "source": "EazyData API 站点价目（默认分组）"
+    },
+    "deepseek-v4-pro": {
+      "in": 32.85,
+      "cached_in": 1.095,
+      "out": 98.55,
+      "source": "EazyData API 站点价目（默认分组）"
+    },
+    "gemini-3.8-flash": {
+      "in": 5.475,
+      "cached_in": 0.5475,
+      "out": 27.375,
+      "source": "EazyData API 站点价目（默认分组），阶梯计费按首档估算"
+    },
+    "gemini-3.6-flash": {
+      "in": 5.475,
+      "cached_in": 0.5475,
+      "out": 27.375,
+      "source": "EazyData API 站点价目（默认分组）"
+    },
+    "gpt-5.6-luna": {
+      "in": 547.5,
+      "cached_in": 547.5,
+      "out": 4380.0,
+      "source": "EazyData API 站点价目（默认分组），阶梯计费按首档估算"
+    },
+    "grok-4.7": {
+      "in": 547.5,
+      "cached_in": 547.5,
+      "out": 547.5,
+      "source": "EazyData API 站点价目（默认分组），阶梯计费按首档估算"
+    },
+    "claude-sonnet-4.5": {
+      "in": 21.9,
+      "cached_in": 2.19,
+      "out": 109.5,
+      "source": "EazyData API 站点价目（默认分组），阶梯计费按首档估算"
+    },
+    "gpt-6-luna": {
+      "in": 21.9,
+      "cached_in": 21.9,
+      "out": 43.8,
+      "source": "EazyData API 站点价目（默认分组），阶梯计费按首档估算"
+    },
+    "claude-haiku-4.5": {
+      "in": 7.3,
+      "cached_in": 0.73,
+      "out": 36.5,
+      "source": "EazyData API 站点价目（默认分组）"
+    },
+    "deepseek-v4.1-flash": {
+      "in": 7.3,
+      "cached_in": 0.146,
+      "out": 29.2,
+      "source": "EazyData API 站点价目（默认分组）"
+    },
+    "gpt-5.6-terra": {
+      "in": 547.5,
+      "cached_in": 547.5,
+      "out": 4380.0,
+      "source": "EazyData API 站点价目（默认分组），阶梯计费按首档估算"
+    },
+    "glm-5": {
+      "in": 547.5,
+      "cached_in": 547.5,
+      "out": 547.5,
+      "source": "EazyData API 站点价目（默认分组），阶梯计费按首档估算"
+    }
+  },
+  "pairing_enabled": true,
+  "pair_devices": [
+    {
+      "id": "d08359496c223",
+      "name": "iPhone · 微信",
+      "platform": "iPhone",
+      "token_sha": "0eee56f4b8cdb51b9e742700de9de524cd99058d274c26e01c0e007241631116",
+      "added": 1795855034,
+      "last": 1795855034
+    }
+  ],
+  "public_url": "https://www.u4213828.nyat.app:26381",
+  "tunnel_port": 8443,
+  "https_port": 8444,
+  "tunnel_on": true,
+  "providers": [
+    {
+      "id": "default",
+      "name": "api.stepfun.com",
+      "base_url": "https://api.stepfun.com/v1",
+      "api_key": "3J49HocOZQCcAb03MtddoDJ7aW7uaZD6tT9eUxiOOr2AjXEYrVkT6MoXeW6yLjkLT",
+      "models": [
+        "dr-search-api",
+        "search-image",
+        "step-1o-audio",
+        "step-1o-turbo-vision",
+        "step-3.5-flash",
+        "step-3.5-flash-2603",
+        "step-3.7-flash",
+        "step-5-preview",
+        "step-asr",
+        "step-asr-1.1",
+        "step-asr-1.1-stream",
+        "step-audio-2",
+        "step-audio-2-mini",
+        "step-audio-2-think",
+        "step-audio-r1.1",
+        "step-audio-r1.5",
+        "step-gui",
+        "step-router-v1",
+        "step-tts-2",
+        "step-tts-mini",
+        "step-tts-vivid",
+        "stepaudio-2-asr-pro",
+        "stepaudio-2.5-asr",
+        "stepaudio-2.5-asr-stream",
+        "stepaudio-2.5-chat",
+        "stepaudio-2.5-realtime",
+        "stepaudio-2.5-tts",
+        "stepaudio-3-asr-max",
+        "stepaudio-3-chat-preview",
+        "stepaudio-3-gen",
+        "stepaudio-3-gen-preview",
+        "stepaudio-3-music-preview",
+        "stepaudio-3-realtime-preview",
+        "stepaudio-3-tts",
+        "stepaudio-3.0-gen"
+      ],
+      "vision_model": "step-1o-turbo-vision",
+      "planner_model": "step-3.5-flash",
+      "asr_model": "step-asr-1.1",
+      "tts_model": "step-tts-2",
+      "tts_voice": "qingchunshaonv",
+      "model_meta": {
+        "step-5-preview": {
+          "ctx": 128000,
+          "thinking": "high"
+        }
+      }
+    },
+    {
+      "id": "p9bb909fc",
+      "name": "easydata",
+      "base_url": "https://eazydata.org/v1",
+      "api_key": "sk-9L5f3hhwy9EjYWdv148RJgpu2UTgNGsJSq3kQjIidJH9QkOn",
+      "models": [
+        "claude-haiku-4.5",
+        "claude-sonnet-4.5",
+        "deepseek-3.2",
+        "deepseek-v4-pro",
+        "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash-1017",
+        "gemini-3.1-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-3.8-flash",
+        "glm-5",
+        "gpt-5.6-luna",
+        "gpt-5.6-terra",
+        "gpt-6-luna",
+        "grok-4.7"
+      ],
+      "vision_model": "",
+      "planner_model": "",
+      "asr_model": "",
+      "tts_model": "",
+      "tts_voice": "",
+      "model_meta": {}
+    },
+    {
+      "id": "p00416fb5",
+      "name": "讯飞",
+      "base_url": "https://maas-api.cn-huabei-1.xf-yun.com/v2/chat/completions",
+      "api_key": "ak-b85dc0fe13c7d0bb345b95b4320f6ea1",
+      "models": [
+        "spark-x2.6"
+      ],
+      "vision_model": "",
+      "planner_model": "",
+      "asr_model": "",
+      "tts_model": "",
+      "tts_voice": "",
+      "model_meta": {}
+    },
+    {
+      "id": "p103f2f03",
+      "name": "日日新",
+      "base_url": "https://token.sensenova.cn/v1/chat/completions",
+      "api_key": "sk-TW5BbEcPrH9NrQ4bQZvQasOZ4RcKoPze",
+      "models": [
+        "deepseek-flash",
+        "deepseek-v4-flash",
+        "glm-5.3",
+        "kimi-k3",
+        "sensenova-6.8-flash",
+        "sensenova-6.8-flash-lite",
+        "sensenova-u1.5-lite"
+      ],
+      "vision_model": "",
+      "planner_model": "",
+      "asr_model": "",
+      "tts_model": "",
+      "tts_voice": "",
+      "model_meta": {}
+    },
+    {
+      "id": "pfc5bc34c",
+      "name": "bailu",
+      "base_url": "https://bailucode.com/openapi",
+      "api_key": "sk-fefe8fbe4134da32c5cabe8068d4edd5",
+      "models": [
+        "Yuyu-Legend-Preview",
+        "bailu-2.6",
+        "bailu-2.7",
+        "bailu-2.7-1m",
+        "bailu-2.7-free",
+        "bailu-2.7-lite",
+        "bailu-2.7-lite-vl",
+        "bailu-2.8",
+        "bailu-2.8-lite",
+        "bailu-2.8-nvfp8",
+        "bailu-2.8-vl-2B",
+        "bailu-2.9-preview",
+        "bailu-apex-1b",
+        "bailu-apex-2.1",
+        "bailu-apex-2.5",
+        "bailu-apex-2.6",
+        "bailu-apex-2.7",
+        "bailu-apex-openclaw",
+        "bailu-auto",
+        "bailu-edge",
+        "bailu-im-30b-test",
+        "bailu-image-1.5",
+        "bailu-image-2.0",
+        "bailu-image-remove",
+        "bailu-ocr",
+        "bailu-video-1.5",
+        "yuyu-air"
+      ],
+      "vision_model": "",
+      "planner_model": "",
+      "asr_model": "",
+      "tts_model": "",
+      "tts_voice": "",
+      "model_meta": {}
+    }
+  ],
+  "active": {
+    "provider": "default",
+    "model": "step-5-preview"
+  },
+  "access_token": "xS5YdKzE96RMenjeY_09xcML"
+}
