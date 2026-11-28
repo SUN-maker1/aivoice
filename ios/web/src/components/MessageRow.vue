@@ -1,0 +1,840 @@
+<script setup lang="ts">
+import { computed, ref, watch, onUnmounted } from 'vue'
+import { mdToHtml, createStreamMarkdownRenderer, escapeHtml, extractCodeBlocks } from '../lib/md'
+import { speak } from '../lib/tts'
+import { toast, activeConv, type Source, type Usage } from '../lib/state'
+import { openCodeViewer } from '../lib/api'
+
+const props = withDefaults(
+  defineProps<{
+    role: 'user' | 'assistant'
+  content: string
+  ts?: number
+  images?: string[]
+  files?: { name: string; chars: number; truncated?: boolean; text?: string }[]
+  sources?: Source[] | null
+  wsFiles?: { path: string; written?: boolean }[]
+  error?: string
+  streaming?: boolean
+  thinking?: boolean
+  note?: string
+  reasoning?: string
+  actions?: boolean
+  index?: number
+  /** 多版本回答分支：数量/当前指针/各版本预览文本 */
+  branchCount?: number
+  branchActive?: number
+  branchPreviews?: string[]
+  /** 是否是最后一条助手消息（面板里才出现“重新生成”） */
+  canRegen?: boolean
+  /** 本次回答的 token 用量与估算费用 */
+  usage?: Usage | null
+}>(), {
+  branchCount: 0,
+  branchActive: -1,
+  branchPreviews: () => [],
+  canRegen: false,
+})
+
+const emit = defineEmits<{
+  (e: 'regenerate'): void
+  (e: 'edit', index: number, content: string, images?: string[]): void
+  (e: 'switchBranch', idx: number): void
+}>()
+
+const renderStream = createStreamMarkdownRenderer()
+const html = computed(() =>
+  props.content ? (props.streaming ? renderStream(props.content) : mdToHtml(props.content)) : '',
+)
+const hasText = computed(() => !!props.content.trim())
+/** 只有“还在思考、还没开始回答”时自动展开，正文一出就收起来，不挤占版面 */
+const reasoningOpen = computed(() => !!props.streaming && !hasText.value)
+const menu = ref(false)
+const pressing = ref(false)
+let holdTimer: ReturnType<typeof setTimeout> | null = null
+let closeHandler: ((e: Event) => void) | null = null
+let startX = 0
+let startY = 0
+
+function openMenu() {
+  menu.value = true
+  pressing.value = false
+  closeHandler = (ev: Event) => {
+    if (!(ev.target as HTMLElement)?.closest?.('.msg-menu')) {
+      menu.value = false
+      if (closeHandler) window.removeEventListener('pointerdown', closeHandler)
+    }
+  }
+  setTimeout(() => {
+    if (closeHandler) window.addEventListener('pointerdown', closeHandler)
+  }, 0)
+}
+
+function onDown(e: PointerEvent) {
+  startX = e.clientX
+  startY = e.clientY
+  pressing.value = true
+  if (holdTimer) clearTimeout(holdTimer)
+  holdTimer = setTimeout(() => {
+    // 长按成立：给一下震动反馈（支持的设备）
+    navigator.vibrate?.(8)
+    openMenu()
+  }, 480)
+}
+
+/** 手指一移动就取消长按——否则滚屏时会在半路弹出菜单 */
+function onMove(e: PointerEvent) {
+  if (!pressing.value) return
+  if (Math.abs(e.clientX - startX) > 8 || Math.abs(e.clientY - startY) > 8) {
+    if (holdTimer) clearTimeout(holdTimer)
+    holdTimer = null
+    pressing.value = false
+  }
+}
+
+function onUp() {
+  if (holdTimer) clearTimeout(holdTimer)
+  holdTimer = null
+  pressing.value = false
+}
+onUnmounted(() => {
+  if (holdTimer) clearTimeout(holdTimer)
+  if (closeHandler) window.removeEventListener('pointerdown', closeHandler)
+  document.removeEventListener('pointerdown', onDocDown, true)
+})
+
+async function copy() {
+  menu.value = false
+  try {
+    await navigator.clipboard.writeText(props.content)
+    toast('已复制')
+  } catch {
+    toast('复制失败')
+  }
+}
+
+async function shareIt() {
+  menu.value = false
+  try {
+    if (navigator.share) {
+      await navigator.share({ text: props.content })
+    } else {
+      await navigator.clipboard.writeText(props.content)
+      toast('此设备不支持分享面板，已复制全文')
+    }
+  } catch {
+    /* 用户取消分享不算错误 */
+  }
+}
+
+function speakIt() {
+  menu.value = false
+  speak(props.content)
+}
+
+function edit() {
+  menu.value = false
+  if (typeof props.index === 'number') emit('edit', props.index, props.content, props.images)
+}
+
+function regen() {
+  menu.value = false
+  emit('regenerate')
+}
+
+/* 工作区文件条目：点开代码阅读器，直接看 AI 改完的文件 */
+function openWsFile(path: string) {
+  const ws = activeConv()?.ws
+  if (!ws) {
+    toast('这个对话没有绑定工作区')
+    return
+  }
+  void openCodeViewer(ws, path)
+}
+
+/* ---------------- Artifacts 预览（HTML 代码块渲染） ---------------- */
+const htmlBlocks = computed(() =>
+  extractCodeBlocks(props.content || '').filter(
+    (b) => b.lang.toLowerCase() === 'html' || /<html[\s>]|<!doctype/i.test(b.code),
+  ),
+)
+const previewing = ref(false)
+const previewIdx = ref(0)
+const previewSrc = ref('')
+const refreshKey = ref(0)
+let previewTimer: ReturnType<typeof setTimeout> | null = null
+
+function openPreview() {
+  previewIdx.value = 0
+  previewSrc.value = htmlBlocks.value[0]?.code || ''
+  refreshKey.value++
+  previewing.value = true
+}
+
+function switchBlock(i: number) {
+  previewIdx.value = i
+  previewSrc.value = htmlBlocks.value[i]?.code || ''
+  refreshKey.value++
+}
+
+function refreshPreview() {
+  previewSrc.value = htmlBlocks.value[previewIdx.value]?.code || ''
+  refreshKey.value++
+}
+
+function closePreview() {
+  previewing.value = false
+}
+
+watch(
+  () => props.content,
+  () => {
+    if (!previewing.value) return
+    if (previewTimer) clearTimeout(previewTimer)
+    // 生成中节流刷新，避免 iframe 每帧重载闪烁
+    previewTimer = setTimeout(() => {
+      previewSrc.value = htmlBlocks.value[previewIdx.value]?.code || ''
+    }, 900)
+  },
+)
+
+/* ---------------- 版本切换器（多版本回答，回答下方 ‹ n/m ›，GPT 式） ---------------- */
+const railExpanded = ref(false)
+
+function toggleRail() {
+  railExpanded.value = !railExpanded.value
+  if (railExpanded.value) navigator.vibrate?.(8)
+}
+
+function pickBranch(idx: number) {
+  railExpanded.value = false
+  navigator.vibrate?.(8)
+  emit('switchBranch', idx)
+}
+
+function onDocDown(e: PointerEvent) {
+  if (!(e.target as HTMLElement | null)?.closest?.('.ver-wrap')) railExpanded.value = false
+}
+
+watch(railExpanded, (v) => {
+  if (v) document.addEventListener('pointerdown', onDocDown, true)
+  else document.removeEventListener('pointerdown', onDocDown, true)
+})
+
+const sourcesHtml = computed(() => {
+  const list = props.sources || []
+  if (!list.length) return ''
+  const items = list
+    .map(
+      (s) =>
+        `<li><b>[${s.index}]</b><span><a href="${escapeHtml(s.url)}" target="_blank" rel="noopener">${escapeHtml(
+          s.title,
+        )}</a><span class="meta">${escapeHtml([s.site, s.date].filter(Boolean).join(' · '))}</span></span></li>`,
+    )
+    .join('')
+  return `<details class="sources"><summary>引用 ${list.length} 篇资料</summary><ol>${items}</ol></details>`
+})
+
+/* ---------------- 用量与费用（回答下方的小字） ---------------- */
+function fmtTok(n?: number) {
+  const v = Number(n || 0)
+  return v >= 1000 ? (v / 1000).toFixed(1).replace(/\.0$/, '') + 'k' : String(v)
+}
+function fmtCost(c: number) {
+  return c >= 1 ? c.toFixed(2) : c >= 0.01 ? c.toFixed(3) : c.toFixed(4)
+}
+const usageTitle = computed(() => {
+  const u = props.usage
+  if (!u) return ''
+  const parts = [u.model ? `模型 ${u.model}` : '', u.cached ? `缓存命中 ${u.cached} tokens` : '', u.price_source ? `单价来源：${u.price_source}` : '']
+  return parts.filter(Boolean).join(' · ')
+})
+</script>
+
+<template>
+  <div
+    v-if="role === 'user'"
+    class="msg user"
+    :class="{ pressing }"
+    @pointerdown="onDown"
+    @pointermove="onMove"
+    @pointerup="onUp"
+    @pointercancel="onUp"
+    @pointerleave="onUp"
+    @contextmenu.prevent="openMenu"
+  >
+    <div class="bubble">
+      <div v-if="files && files.length" class="file-chips">
+        <span v-for="(f, i) in files" :key="i" class="file-chip">📄 {{ f.name }} · {{ f.chars }} 字</span>
+      </div>
+      <div v-if="images && images.length" class="ub-imgs">
+        <img v-for="(u, i) in images" :key="i" :src="u" alt="" />
+      </div>
+      <template v-if="content">{{ content }}</template>
+    </div>
+    <div v-if="menu" class="msg-menu user-menu">
+      <button @click="edit">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" /></svg>
+        编辑并重发
+      </button>
+      <button @click="copy">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg>
+        复制
+      </button>
+    </div>
+  </div>
+
+  <div
+    v-else
+    class="msg assistant"
+    :class="{ pressing }"
+    @pointerdown="onDown"
+    @pointermove="onMove"
+    @pointerup="onUp"
+    @pointercancel="onUp"
+    @pointerleave="onUp"
+    @contextmenu.prevent="openMenu"
+  >
+    <div class="assistant-body">
+      <div v-if="note" class="search-line"><i class="spin"></i>{{ note }}</div>
+      <div v-if="thinking" class="dots"><i></i><i></i><i></i></div>
+      <details v-if="reasoning" class="reasoning" :open="reasoningOpen">
+        <summary>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0-3.6 10.8c.5.4.8 1 .8 1.6V17h5.6v-1.6c0-.6.3-1.2.8-1.6A6 6 0 0 0 12 3z" /><path d="M10 20h4" /></svg>
+          <span>{{ streaming && !hasText ? '正在思考…' : '思考过程' }}</span>
+          <span class="r-count">{{ reasoning.length }} 字</span>
+        </summary>
+        <div class="r-body">{{ reasoning }}</div>
+      </details>
+      <div v-if="html" class="md" v-html="html"></div>
+      <span v-if="streaming && hasText" class="caret"></span>
+
+      <div v-if="images && images.length" class="ub-imgs ai-imgs">
+        <img v-for="(u, i) in images" :key="i" :src="u" alt="生成的图片" />
+      </div>
+
+      <!-- AI 读/写过的工作区文件：点一行进代码阅读器 -->
+      <div v-if="wsFiles && wsFiles.length" class="ws-files">
+        <button v-for="f in wsFiles" :key="f.path" class="ws-file" @click="openWsFile(f.path)">
+          <span class="wf-badge" :class="{ w: f.written }">{{ f.written ? '改' : '读' }}</span>
+          <span class="wf-path">{{ f.path }}</span>
+          <span class="wf-go">查看</span>
+        </button>
+      </div>
+
+      <div v-if="actions && hasText" class="msg-actions">
+        <button v-if="htmlBlocks.length" class="pv-open" aria-label="预览" @click="openPreview">▶ 预览</button>
+        <button class="speak" aria-label="朗读" @click="speakIt">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H3v6h3l5 4V5z" /><path d="M15.5 8.5a5 5 0 0 1 0 7" /></svg>
+        </button>
+        <button class="copy" aria-label="复制" @click="copy">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg>
+        </button>
+        <button class="regen" aria-label="重新生成" @click="regen">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.4-5.7" /><path d="M20 5v5h-5" /></svg>
+        </button>
+      </div>
+
+      <div v-if="usage && !streaming" class="usage-line" :title="usageTitle">
+        <span>↑{{ fmtTok(usage.prompt) }} ↓{{ fmtTok(usage.completion) }}</span>
+        <span v-if="usage.cost != null">¥{{ fmtCost(usage.cost) }}</span>
+        <span v-else>未计价</span>
+      </div>
+
+      <div v-if="sourcesHtml" class="src-holder" v-html="sourcesHtml"></div>
+      <div v-if="error" class="err-note">{{ error }}</div>
+
+      <div v-if="branchCount > 1" class="ver-wrap">
+        <div class="ver-nav">
+          <button class="ver-btn" :disabled="branchActive <= 0" aria-label="上一版本" @click.stop="pickBranch(branchActive - 1)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6" /></svg>
+          </button>
+          <button class="ver-count" aria-label="版本列表" @click.stop="toggleRail">{{ branchActive + 1 }} / {{ branchCount }}</button>
+          <button class="ver-btn" :disabled="branchActive >= branchCount - 1" aria-label="下一版本" @click.stop="pickBranch(branchActive + 1)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6" /></svg>
+          </button>
+        </div>
+        <Transition name="bp">
+          <div v-if="railExpanded" class="branch-panel" @pointerdown.stop>
+            <div class="bp-list">
+              <button
+                v-for="n in branchCount"
+                :key="n"
+                class="bp-row"
+                :class="{ on: n - 1 === branchActive }"
+                @click.stop="pickBranch(n - 1)"
+              >
+                <span class="bp-txt">{{ branchPreviews[n - 1] || '（空）' }}</span>
+                <svg class="bp-arrow" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6" /></svg>
+              </button>
+              <button v-if="canRegen" class="bp-row bp-regen" @click.stop="emit('regenerate'); railExpanded = false">
+                <svg class="bp-arrow" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.4-5.7" /><path d="M20 5v5h-5" /></svg>
+                <span class="bp-txt">重新生成回答</span>
+              </button>
+            </div>
+            <div class="bp-hint">点箭头快速切换 · 点数字看全部版本</div>
+          </div>
+        </Transition>
+      </div>
+    </div>
+
+    <div v-if="menu" class="msg-menu">
+      <button v-if="htmlBlocks.length" @click="openPreview">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="3" /><path d="M10 9l5 3-5 3z" /></svg>
+        预览
+      </button>
+      <button @click="speakIt">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H3v6h3l5 4V5z" /><path d="M15.5 8.5a5 5 0 0 1 0 7" /></svg>
+        朗读
+      </button>
+      <button @click="copy">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg>
+        复制
+      </button>
+      <button @click="shareIt">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 15V4M8 7l4-4 4 4" /><path d="M5 12v7a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-7" /></svg>
+        分享
+      </button>
+      <button @click="regen">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.4-5.7" /><path d="M20 5v5h-5" /></svg>
+        重新生成
+      </button>
+    </div>
+  </div>
+
+  <Teleport to="body">
+    <Transition name="pv">
+      <div v-if="previewing" class="pv-overlay" @click.self="closePreview">
+        <div class="pv-sheet">
+          <div class="pv-handle"></div>
+          <div class="pv-head">
+            <span class="pv-t">HTML 预览</span>
+            <span v-if="htmlBlocks.length > 1" class="pv-tabs">
+              <button v-for="(_, i) in htmlBlocks" :key="i" :class="{ on: previewIdx === i }" @click="switchBlock(i)">{{ i + 1 }}</button>
+            </span>
+            <button class="pv-btn" @click="refreshPreview">刷新</button>
+            <button class="pv-btn close" @click="closePreview">关闭</button>
+          </div>
+          <iframe v-if="previewSrc" :key="refreshKey" class="pv-frame" :srcdoc="previewSrc" sandbox="allow-scripts allow-modals allow-forms allow-popups"></iframe>
+        </div>
+      </div>
+    </Transition>
+  </Teleport>
+</template>
+
+<style scoped>
+/* 长按按压反馈：轻微缩放 + 气泡变亮，明确「按住有反应」 */
+.msg.pressing :deep(.bubble) {
+  transform: scale(0.975);
+  filter: brightness(1.12);
+}
+.msg.pressing :deep(.md) {
+  opacity: 0.86;
+}
+/* 用量与费用：回答下方的一行小字（↑输入 ↓输出 · 估算费用） */
+.usage-line {
+  display: flex;
+  gap: 10px;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--txt-faint);
+  font-variant-numeric: tabular-nums;
+}
+.msg :deep(.bubble),
+.msg :deep(.md) {
+  transition: transform 0.16s cubic-bezier(0.2, 0.8, 0.2, 1), filter 0.16s, opacity 0.16s;
+}
+.file-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 10px;
+  background: rgba(var(--w-rgb), 0.08);
+  font-size: 12.5px;
+  color: var(--txt-dim);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.msg-menu {
+  position: absolute;
+  z-index: 25;
+  top: 100%;
+  left: 0;
+  margin-top: -12px;
+  display: flex;
+  gap: 2px;
+  padding: 5px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.3);
+}
+.msg.user .msg-menu {
+  left: auto;
+  right: 0;
+}
+.msg-menu button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  font-size: 13px;
+  color: var(--txt-dim);
+  white-space: nowrap;
+}
+.msg-menu button:active {
+  background: rgba(var(--w-rgb), 0.1);
+  color: var(--txt);
+}
+
+/* 生成的图片：和用户图片同一套圆角，但靠左摆 */
+.ai-imgs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 6px 0 4px;
+}
+.ai-imgs img {
+  max-width: 200px;
+  max-height: 200px;
+  border-radius: 12px;
+  object-fit: cover;
+  display: block;
+}
+
+/* AI 读/写过的工作区文件：一行一条，点击进代码阅读器 */
+.ws-files {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 8px 0 4px;
+}
+.ws-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  text-align: left;
+  font-size: 12px;
+}
+.ws-file:active {
+  background: rgba(var(--w-rgb), 0.08);
+}
+.wf-badge {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  line-height: 17px;
+  text-align: center;
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--accent);
+}
+.wf-badge.w {
+  background: rgba(209, 154, 102, 0.22);
+  color: #d19a66;
+}
+.wf-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, Consolas, monospace;
+  color: var(--txt);
+}
+.wf-go {
+  flex: none;
+  font-size: 11px;
+  color: var(--txt-faint);
+}
+
+.pv-open {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 14px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent-text);
+  background: rgba(var(--accent-rgb), 0.14);
+  margin-right: 2px;
+  flex: none;
+  white-space: nowrap;
+}
+.pv-open:active {
+  background: rgba(var(--accent-rgb), 0.26);
+}
+.pv-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 150;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+.pv-sheet {
+  width: 100%;
+  max-width: 860px;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  border-radius: 18px 18px 0 0;
+  overflow: hidden;
+  box-shadow: 0 -12px 40px rgba(0, 0, 0, 0.4);
+}
+.pv-handle {
+  flex: none;
+  width: 42px;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(var(--w-rgb), 0.28);
+  /* 顶部让出 iPhone 刘海/灵动岛（加到主屏幕后内容会延伸到刘海下） */
+  margin: calc(10px + env(safe-area-inset-top, 0px)) auto 6px;
+}
+.pv-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  /* 左右同样让出圆角/横屏刘海，按钮不再贴死屏幕边缘 */
+  padding: 4px calc(12px + env(safe-area-inset-right, 0px)) 10px calc(12px + env(safe-area-inset-left, 0px));
+  border-bottom: 1px solid var(--line);
+}
+.pv-t {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pv-tabs {
+  flex: none;
+  display: flex;
+  gap: 4px;
+  max-width: 45%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.pv-tabs::-webkit-scrollbar {
+  display: none;
+}
+.pv-tabs button {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 13px;
+  font-size: 12px;
+  color: var(--txt-dim);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.pv-tabs button.on {
+  background: var(--accent);
+  color: #fff;
+  border-color: transparent;
+}
+.pv-btn {
+  flex: none;
+  /* 34px 高 + 更大内边距：手指热点区变大，不再难点 */
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 17px;
+  font-size: 13px;
+  color: var(--txt-dim);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.pv-btn.close {
+  color: var(--danger);
+}
+.pv-frame {
+  flex: 1 1 auto;
+  width: 100%;
+  border: 0;
+  background: #fff;
+}
+
+/* ---------------- 版本切换器：回答下方 ‹ n/m ›（GPT 式） + 版本列表面板 ---------------- */
+.ver-wrap {
+  position: relative;
+  margin-top: 4px;
+}
+.ver-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.ver-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 14px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--txt-dim);
+  background: var(--surface);
+  border: 1px solid var(--line);
+}
+.ver-btn:disabled {
+  opacity: 0.35;
+}
+.ver-btn:active:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--txt);
+}
+.ver-count {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 14px;
+  font-size: 11.5px;
+  color: var(--txt-dim);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.ver-count:active {
+  background: var(--surface-2);
+  color: var(--txt);
+}
+.branch-panel {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 8px);
+  z-index: 8;
+  width: min(74vw, 320px);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.4);
+  overflow: hidden;
+}
+.bp-list {
+  max-height: 246px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 6px;
+}
+.bp-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+  padding: 9px 10px;
+  border-radius: 10px;
+  color: var(--txt-dim);
+  font-size: 13px;
+}
+.bp-row.on {
+  background: rgba(var(--accent-rgb), 0.12);
+  color: var(--txt);
+}
+.bp-row.on .bp-txt {
+  font-weight: 600;
+}
+.bp-txt {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.bp-arrow {
+  flex: none;
+  color: var(--txt-faint);
+}
+.bp-row.on .bp-arrow {
+  color: var(--accent);
+}
+.bp-regen {
+  color: var(--accent-text);
+}
+.bp-hint {
+  padding: 2px 10px 8px;
+  font-size: 10.5px;
+  color: var(--txt-faint);
+  text-align: center;
+}
+.bp-enter-active {
+  transition: opacity 0.2s ease, transform 0.22s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+.bp-leave-active {
+  transition: opacity 0.15s ease, transform 0.15s ease;
+}
+.bp-enter-from,
+.bp-leave-to {
+  opacity: 0;
+  transform: translateY(6px) scale(0.96);
+}
+.pv-enter-active,
+.pv-leave-active {
+  transition: opacity 0.2s ease;
+}
+.pv-enter-active .pv-sheet,
+.pv-leave-active .pv-sheet {
+  transition: transform 0.28s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+.pv-enter-from,
+.pv-leave-to {
+  opacity: 0;
+}
+.pv-enter-from .pv-sheet,
+.pv-leave-to .pv-sheet {
+  transform: translateY(40px);
+}
+
+/* 思考过程：默认折叠成一行，展开后是一段灰字，不抢正文的视觉重心 */
+.reasoning {
+  margin: 2px 0 8px;
+  border-left: 2px solid var(--line);
+  padding-left: 10px;
+}
+.reasoning summary {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--txt-faint);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.reasoning summary::-webkit-details-marker {
+  display: none;
+}
+.reasoning .r-count {
+  margin-left: auto;
+  font-size: 10.5px;
+  opacity: 0.7;
+}
+.reasoning .r-body {
+  margin-top: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--txt-faint);
+  white-space: pre-wrap;
+}
+</style>

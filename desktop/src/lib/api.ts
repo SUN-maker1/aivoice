@@ -1,0 +1,1021 @@
+import { state, toast, ui, codeView, type ModelMeta, type Provider, type Workspace, type WsPerm } from './state'
+
+/** 所有 /api 请求统一带上访问口令头 */
+export function apiHeaders(extra?: Record<string, string>): Record<string, string> {
+  const h: Record<string, string> = { ...(extra || {}) }
+  if (state.accessToken) h['X-Access-Token'] = state.accessToken
+  return h
+}
+
+/** GET 类请求（音频/WebSocket）用查询参数带口令 */
+export function withToken(url: string): string {
+  if (!state.accessToken) return url
+  return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(state.accessToken)
+}
+
+export function saveToken(token: string) {
+  state.accessToken = token.trim()
+  if (state.accessToken) localStorage.setItem('aivoice.token', state.accessToken)
+  else localStorage.removeItem('aivoice.token')
+}
+
+async function jsonFetch(url: string, init?: RequestInit) {
+  const res = await fetch(url, { cache: 'no-store', ...init, headers: apiHeaders(init?.headers as Record<string, string>) })
+  let body: any = null
+  try {
+    body = await res.json()
+  } catch {
+    body = null
+  }
+  return { res, body }
+}
+
+export async function loadConfig() {
+  let failed = false
+  try {
+    const { res, body } = await jsonFetch('/api/config')
+    if (res.status === 401) {
+      ui.tokenPrompt = true
+      state.cfg = {}
+      return
+    }
+    if (!res.ok) throw new Error('config ' + res.status)
+    state.cfg = body || {}
+    ui.tokenPrompt = false
+  } catch {
+    state.cfg = {}
+    failed = true
+  }
+  state.speakOn = state.cfg.tts_enabled !== false
+  if (!failed && !state.cfg.has_key && !localStorage.getItem('aivoice.seen')) {
+    setTimeout(() => {
+      ui.settings = true
+      ui.scrim = true
+      localStorage.setItem('aivoice.seen', '1')
+    }, 500)
+  }
+}
+
+export async function postConfig(body: Record<string, any>) {
+  const { res, body: j } = await jsonFetch('/api/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  if (j && j.config) state.cfg = j.config
+  return { ok: res.ok && !!j?.ok, error: j?.error || '', body: j }
+}
+
+export async function loadProviders() {
+  try {
+    const { res, body } = await jsonFetch('/api/providers')
+    if (!res.ok) throw new Error('providers ' + res.status)
+    state.providers = Array.isArray(body) ? (body as Provider[]) : []
+  } catch {
+    state.providers = []
+  }
+  if (!state.openGroups.size && activeProviderId()) state.openGroups.add(activeProviderId())
+}
+
+export function activeProviderId() {
+  return (state.cfg.active && state.cfg.active.provider) || ''
+}
+
+export function providerHost(url?: string) {
+  const value = (url || '').trim()
+  if (!value) return '尚未填写接口地址'
+  try {
+    return new URL(value).host || value
+  } catch {
+    return value.replace(/^https?:\/\//i, '').split('/')[0]
+  }
+}
+
+export async function selectModel(providerId: string, model: string) {
+  try {
+    const { res, body } = await jsonFetch('/api/active', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider: providerId, model }),
+    })
+    if (!res.ok || !body?.ok) {
+      toast(body?.error || '切换失败')
+      return false
+    }
+    state.cfg = body.config
+    state.openGroups.add(providerId)
+    closeModelSheet()
+    toast('已切换到 ' + model)
+    return true
+  } catch (e: any) {
+    toast('切换失败：' + e.message)
+    return false
+  }
+}
+
+export async function updateProviderModels(providerId: string, models: string[]) {
+  const { res, body } = await jsonFetch('/api/providers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ id: providerId, models }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '保存模型失败')
+  state.providers = body.providers || state.providers
+  state.openGroups.add(providerId)
+}
+
+/** 保存单个模型的能力标签 / 上下文窗口 / 思考强度（传 null 表示恢复自动） */
+export async function saveModelMeta(
+  providerId: string,
+  model: string,
+  patch: { caps?: string[] | null; ctx?: number | null; thinking?: string },
+) {
+  const { res, body } = await jsonFetch(`/api/providers/${providerId}/model_meta`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model, ...patch }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '保存失败')
+  await loadProviders()
+  const cfg = await jsonFetch('/api/config')
+  if (cfg.body) state.cfg = cfg.body
+  return body.meta as ModelMeta | undefined
+}
+
+export async function refreshProvider(id: string, silent: boolean) {
+  try {
+    const { body } = await jsonFetch(`/api/providers/${id}/refresh`, { method: 'POST' })
+    if (!body?.ok) {
+      if (!silent) toast(body?.error || '获取模型失败', 3200)
+      return body
+    }
+    await loadProviders()
+    if (!silent) toast('已获取 ' + (body.models || []).length + ' 个模型')
+    return body
+  } catch (e: any) {
+    if (!silent) toast('获取失败：' + e.message)
+    return null
+  }
+}
+
+export async function saveProvider(payload: {
+  id?: string | null
+  name: string
+  base_url: string
+  api_key: string
+  models: string[]
+}) {
+  const { res, body } = await jsonFetch('/api/providers', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '保存失败')
+  return body
+}
+
+export async function deleteProvider(id: string) {
+  const { res, body } = await jsonFetch(`/api/providers/${id}`, { method: 'DELETE' })
+  if (!res.ok || !body?.ok) {
+    toast(body?.error || '删除失败')
+    return false
+  }
+  const cfg = await jsonFetch('/api/config')
+  if (cfg.body) state.cfg = cfg.body
+  state.openGroups.delete(id)
+  await loadProviders()
+  return true
+}
+
+/* ---------------- 弹层开关（原版直接改 class，这里改响应式） ---------------- */
+
+export function openDrawer() {
+  ui.drawer = true
+  ui.scrim = true
+}
+
+export function closeDrawer() {
+  ui.drawer = false
+  if (!ui.settings && !ui.modelSheet && !ui.toolSheet) ui.scrim = false
+}
+
+export function openSettings(fresh = false, tab?: string) {
+  ui.settings = true
+  ui.scrim = true
+  if (tab) ui.settingsTab = tab
+  if (fresh) setTimeout(() => document.querySelector<HTMLInputElement>('#cfgBaseUrl')?.focus(), 260)
+}
+
+/* ---------------- 插件 & Skill 中心 ---------------- */
+export function openSkills() {
+  ui.skills = true
+  ui.scrim = true
+}
+export function closeSkills() {
+  ui.skills = false
+  if (!ui.settings && !ui.modelSheet && !ui.toolSheet && !ui.kbSheet && !ui.fsSheet && !ui.wsSheet && !ui.pair && !ui.drawer) {
+    ui.scrim = false
+  }
+}
+
+export function closeSettings() {
+  ui.settings = false
+  if (!ui.modelSheet && !ui.toolSheet && !ui.kbSheet && !ui.fsSheet) ui.scrim = false
+}
+
+export function openModelSheet() {
+  state.editingProvider = null
+  ui.modelSheet = true
+  ui.scrim = true
+  loadProviders()
+}
+
+export function closeModelSheet() {
+  ui.modelSheet = false
+  state.editingProvider = null
+  if (!ui.settings && !ui.toolSheet && !ui.kbSheet && !ui.fsSheet) ui.scrim = false
+}
+
+export function openToolSheet() {
+  ui.toolSheet = true
+  ui.scrim = true
+}
+
+export function closeToolSheet() {
+  ui.toolSheet = false
+  if (!ui.settings && !ui.modelSheet && !ui.kbSheet && !ui.fsSheet) ui.scrim = false
+}
+
+export function openFsSheet() {
+  closeToolSheet()
+  ui.fsSheet = true
+  ui.scrim = true
+}
+
+export function closeFsSheet() {
+  ui.fsSheet = false
+  if (!ui.settings && !ui.toolSheet) ui.scrim = false
+}
+
+export function openWsSheet() {
+  ui.wsSheet = true
+  ui.scrim = true
+  void loadWorkspaces()
+}
+
+export function closeWsSheet() {
+  ui.wsSheet = false
+  if (!ui.settings && !ui.toolSheet && !ui.modelSheet && !ui.kbSheet && !ui.fsSheet && !ui.pair && !codeView.open) ui.scrim = false
+}
+
+/* ---------------- 手机连接（扫码关联电脑端） ---------------- */
+
+export function openPairSheet() {
+  ui.pair = true
+  ui.scrim = true
+}
+
+export function closePairSheet() {
+  ui.pair = false
+  if (!ui.settings && !ui.toolSheet && !ui.modelSheet && !ui.kbSheet && !ui.fsSheet && !ui.wsSheet && !codeView.open) ui.scrim = false
+}
+
+/** 设备 ID：同一台手机保持稳定，重装应用/清缓存才会变 */
+function deviceId(): string {
+  let id = localStorage.getItem('aivoice.deviceId') || ''
+  if (!id) {
+    id = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8)
+    localStorage.setItem('aivoice.deviceId', id)
+  }
+  return id
+}
+
+/** 从 UA 推断设备显示名：iPhone · Safari / Android · Chrome / Windows · Edge … */
+export function deviceLabel(): string {
+  const ua = navigator.userAgent
+  let os = '手机'
+  if (/iPhone/i.test(ua)) os = 'iPhone'
+  else if (/iPad/i.test(ua)) os = 'iPad'
+  else if (/Android/i.test(ua)) os = 'Android'
+  else if (/Macintosh/i.test(ua)) os = 'Mac'
+  else if (/Windows/i.test(ua)) os = 'Windows'
+  let br = ''
+  if (/MicroMessenger/i.test(ua)) br = ' · 微信'
+  else if (/Edg\//i.test(ua)) br = ' · Edge'
+  else if (/Chrome\//i.test(ua)) br = ' · Chrome'
+  else if (/Firefox\//i.test(ua)) br = ' · Firefox'
+  else if (/Safari\//i.test(ua)) br = ' · Safari'
+  return os + br
+}
+
+/** 配对心跳：打开页面立即一次，之后每 25s 一次（服务端 90s 无心跳算离线） */
+export async function pairPing(): Promise<void> {
+  if (!state.accessToken) return
+  try {
+    await fetch('/api/pair', {
+      method: 'POST',
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ device_id: deviceId(), name: deviceLabel(), platform: navigator.platform || '' }),
+    })
+  } catch {
+    /* 心跳失败静默：下一轮再试 */
+  }
+}
+
+let pairTimer: ReturnType<typeof setInterval> | undefined
+
+export function startPairHeartbeat() {
+  void pairPing()
+  if (!pairTimer) pairTimer = setInterval(() => void pairPing(), 25000)
+}
+
+export type PairDevice = { name: string; platform: string; online: boolean; last: number }
+
+/** 电脑端面板轮询：已登记的设备及在线状态 */
+export async function pairDevices(): Promise<PairDevice[]> {
+  try {
+    const { res, body } = await jsonFetch('/api/pair/list')
+    if (res.ok && Array.isArray(body?.devices)) return body.devices as PairDevice[]
+  } catch {
+    /* 服务不可达时返回空列表 */
+  }
+  return []
+}
+
+/* ---------------- 扫码配对 v2：加入码 + 确认码 + 设备信任 ---------------- */
+
+export interface TrustedDevice {
+  id: string
+  name: string
+  platform: string
+  added: number
+  last: number
+  online: boolean
+}
+
+/** 领一次性加入码（二维码用，10 分钟有效，批准后即焚） */
+export async function newJoinCode(): Promise<{ code: string; expires_in: number } | null> {
+  try {
+    const { body } = await jsonFetch('/api/pair/code', { method: 'POST' })
+    return body?.ok ? { code: body.code, expires_in: body.expires_in } : null
+  } catch {
+    return null
+  }
+}
+
+export interface PairReq {
+  req_id: string
+  name: string
+  platform: string
+  confirm: string
+  code: string
+  expires_in: number
+}
+
+/** 电脑端轮询：扫码后等待确认的手机（含 4 位确认码） */
+export async function listPairRequests(): Promise<PairReq[]> {
+  try {
+    const { body } = await jsonFetch('/api/pair/requests')
+    return body?.ok && Array.isArray(body.requests) ? (body.requests as PairReq[]) : []
+  } catch {
+    return []
+  }
+}
+
+export async function approvePairReq(reqId: string): Promise<boolean> {
+  try {
+    const { body } = await jsonFetch('/api/pair/approve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ req_id: reqId }),
+    })
+    return !!body?.ok
+  } catch {
+    return false
+  }
+}
+
+export async function denyPairReq(reqId: string): Promise<boolean> {
+  try {
+    const { body } = await jsonFetch('/api/pair/deny', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ req_id: reqId }),
+    })
+    return !!body?.ok
+  } catch {
+    return false
+  }
+}
+
+/** 已信任设备列表（含在线状态） */
+export async function listTrustedDevices(): Promise<TrustedDevice[]> {
+  try {
+    const { body } = await jsonFetch('/api/pair/devices')
+    return body?.ok && Array.isArray(body.devices) ? (body.devices as TrustedDevice[]) : []
+  } catch {
+    return []
+  }
+}
+
+/** 移除信任设备：它的令牌立即失效 */
+export async function revokeTrustedDevice(id: string): Promise<boolean> {
+  try {
+    const { body } = await jsonFetch('/api/pair/revoke', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    })
+    return !!body?.ok
+  } catch {
+    return false
+  }
+}
+
+/** 重命名已信任设备 */
+export async function renameTrustedDevice(id: string, name: string): Promise<boolean> {
+  try {
+    const { body } = await jsonFetch('/api/pair/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, name }),
+    })
+    return !!body?.ok
+  } catch {
+    return false
+  }
+}
+
+export async function setPairingEnabled(enabled: boolean): Promise<boolean> {
+  try {
+    const { body } = await jsonFetch('/api/pair/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    })
+    return !!body?.ok
+  } catch {
+    return false
+  }
+}
+
+/** 保存公网隧道地址（Sakura TCP 隧道 → 本地 8443 HTTPS），证书几秒内自动热更新 */
+export async function saveTunnelUrl(url: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const { body } = await jsonFetch('/api/pair/public_url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+    })
+    return { ok: !!body?.ok, error: body?.error }
+  } catch (e: any) {
+    return { ok: false, error: e?.message || '网络错误' }
+  }
+}
+
+/* ---------------- 远程通道（Sakura frpc） ---------------- */
+
+export interface TunnelInfo {
+  ok: boolean
+  running: boolean
+  on: boolean
+  public_url?: string
+}
+
+export async function loadTunnel(): Promise<TunnelInfo | null> {
+  try {
+    const { body } = await jsonFetch('/api/tunnel')
+    return body?.ok ? (body as TunnelInfo) : null
+  } catch {
+    return null
+  }
+}
+
+export async function toggleTunnel(on: boolean): Promise<{ running: boolean; msg: string } | null> {
+  try {
+    const { body } = await jsonFetch('/api/tunnel/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ on }),
+    })
+    return body?.ok ? { running: !!body.running, msg: body.msg || '' } : null
+  } catch {
+    return null
+  }
+}
+
+/** 设置工作区分组（空串 = 移出分组） */
+export async function setWsGroup(id: string, grp: string) {
+  const { res, body } = await jsonFetch('/api/ws', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ wsid: id, grp }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '设置失败')
+  const w = state.workspaces.find((x) => x.id === id)
+  if (w) w.grp = grp
+}
+
+export function closeCodeViewer() {
+  codeView.open = false
+  codeView.tree = false
+  if (!ui.settings && !ui.toolSheet && !ui.modelSheet && !ui.kbSheet && !ui.fsSheet && !ui.wsSheet) ui.scrim = false
+}
+
+export function openKbSheet() {
+  closeToolSheet()
+  ui.kbSheet = true
+  ui.scrim = true
+}
+
+export function closeKbSheet() {
+  ui.kbSheet = false
+  if (!ui.settings && !ui.toolSheet) ui.scrim = false
+}
+
+export function closeAll() {
+  closeDrawer()
+  closeSettings()
+  closeModelSheet()
+  closeToolSheet()
+  closeKbSheet()
+  closeFsSheet()
+  closeWsSheet()
+  closePairSheet()
+  closeSkills()
+  closeCodeViewer()
+  ui.scrim = false
+}
+
+/* ---------------- 工作区（AI 直接读写电脑文件夹） ---------------- */
+
+export async function loadWorkspaces(): Promise<Workspace[]> {
+  try {
+    const { res, body } = await jsonFetch('/api/ws')
+    if (res.ok && Array.isArray(body?.workspaces)) state.workspaces = body.workspaces
+    return state.workspaces
+  } catch {
+    return state.workspaces
+  }
+}
+
+export async function createWorkspace(path: string, name?: string): Promise<Workspace | null> {
+  const { res, body } = await jsonFetch('/api/ws', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path, name }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '创建失败')
+  await loadWorkspaces()
+  return state.workspaces.find((w) => w.id === body.id) || null
+}
+
+export async function deleteWorkspace(id: string) {
+  const { res, body } = await jsonFetch('/api/ws/' + encodeURIComponent(id), { method: 'DELETE' })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '删除失败')
+  state.workspaces = state.workspaces.filter((w) => w.id !== id)
+}
+
+/** 改工作区的写入权限档位（ask/auto/full），成功后同步本地缓存 */
+export async function setWsPerm(id: string, perm: WsPerm) {
+  const { res, body } = await jsonFetch('/api/ws', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ wsid: id, perm }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '设置失败')
+  const w = state.workspaces.find((x) => x.id === id)
+  if (w) w.perm = perm
+}
+
+/** 浏览电脑文件夹（新建工作区时选目录）；path 为空返回入口列表 */
+export async function listFs(path: string) {
+  const { res, body } = await jsonFetch('/api/fs/list?path=' + encodeURIComponent(path))
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '读取失败')
+  return body as { path: string; up: string | null; entries: { path: string; name: string; dir: boolean; size?: number }[] }
+}
+
+export interface WsTreeEntry {
+  p: string
+  d: boolean
+  n?: string
+  s?: number
+  cut?: boolean
+}
+
+export async function wsTree(wsid: string): Promise<WsTreeEntry[]> {
+  const { res, body } = await jsonFetch('/api/ws/' + encodeURIComponent(wsid) + '/tree')
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '读取文件树失败')
+  return Array.isArray(body.entries) ? body.entries : []
+}
+
+export async function wsFile(wsid: string, path: string) {
+  const { res, body } = await jsonFetch(
+    '/api/ws/' + encodeURIComponent(wsid) + '/file?path=' + encodeURIComponent(path),
+  )
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '读取失败')
+  return body as { path: string; name: string; size: number; truncated: boolean; text: string }
+}
+
+/** 打开 IDE 风格代码阅读器（只读），withTree=true 同时展开左侧文件树；path 为空 = 浏览模式（只开文件树） */
+export async function openCodeViewer(wsid: string, path: string, withTree = false) {
+  codeView.open = true
+  codeView.wsId = wsid
+  codeView.path = path
+  codeView.tree = withTree
+  codeView.name = path.split('/').pop() || path
+  codeView.text = ''
+  codeView.error = ''
+  codeView.truncated = false
+  if (!path) {
+    // 浏览模式：不取文件，编辑区显示欢迎页
+    codeView.loading = false
+    return
+  }
+  codeView.loading = true
+  try {
+    const f = await wsFile(wsid, path)
+    codeView.text = f.text
+    codeView.truncated = f.truncated
+    codeView.name = f.name
+  } catch (e: any) {
+    codeView.error = e?.message || String(e)
+  } finally {
+    codeView.loading = false
+  }
+}
+
+/** 回应 AI 的写文件确认卡：ok=true 才真正落盘 */
+export async function answerConfirm(id: string, ok: boolean) {
+  try {
+    await jsonFetch('/api/tool_confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, ok }),
+    })
+  } catch {
+    /* 服务端 300s 超时同样按拒绝处理 */
+  }
+  if (state.pendingConfirm?.id === id) state.pendingConfirm = null
+}
+
+/* ---------------- 第二大脑：资料库 ---------------- */
+export interface KbDoc {
+  id: number
+  title: string
+  folder: string
+  source?: string
+  chars: number
+  truncated?: number
+  ts: number
+  date?: string
+  /** 搜索结果里带的上下文片段（带「」高亮） */
+  snip?: string
+  text?: string
+}
+export interface KbFolder {
+  name: string
+  n: number
+}
+
+export async function loadKbDocs(q: string, folder: string): Promise<KbDoc[]> {
+  try {
+    const { res, body } = await jsonFetch(`/api/kb/docs?q=${encodeURIComponent(q)}&folder=${encodeURIComponent(folder)}`)
+    return res.ok && Array.isArray(body?.docs) ? body.docs : []
+  } catch {
+    return []
+  }
+}
+
+export async function loadKbFolders(): Promise<KbFolder[]> {
+  try {
+    const { res, body } = await jsonFetch('/api/kb/folders')
+    return res.ok && Array.isArray(body?.folders) ? body.folders : []
+  } catch {
+    return []
+  }
+}
+
+export async function addKbDoc(payload: { title: string; text: string; folder?: string }) {
+  return postJson<{ ok: boolean; error?: string; id?: number; chars?: number; truncated?: boolean }>('/api/kb/docs', payload)
+}
+
+type KbUploadResult = { ok: boolean; error?: string; id?: number; title?: string; chars?: number; truncated?: boolean }
+
+export async function uploadKbFile(file: File, folder: string): Promise<KbUploadResult> {
+  const fd = new FormData()
+  fd.append('file', file)
+  if (folder) fd.append('folder', folder)
+  try {
+    const res = await fetch(withToken('/api/kb/upload'), { method: 'POST', headers: apiHeaders(), body: fd })
+    const j = await res.json().catch(() => null)
+    if (!res.ok || !j) throw new Error('HTTP ' + res.status)
+    return j as KbUploadResult
+  } catch (e: any) {
+    return { ok: false, error: e?.message || '上传失败' }
+  }
+}
+
+export async function getKbDoc(id: number): Promise<KbDoc | null> {
+  try {
+    const { res, body } = await jsonFetch(`/api/kb/docs/${id}`)
+    return res.ok && body?.doc ? body.doc : null
+  } catch {
+    return null
+  }
+}
+
+export async function delKbDoc(id: number) {
+  const { res, body: j } = await jsonFetch('/api/kb/docs/' + id, { method: 'DELETE' })
+  if (!res.ok || !j?.ok) throw new Error(j?.error || '删除失败')
+}
+
+/* ---------------- 文件访问码（扫码访问电脑文件夹） ---------------- */
+export interface FileShare {
+  id: string
+  path: string
+  note: string
+  ts: number
+  date?: string
+  exists?: boolean
+}
+export interface ServerInfo {
+  lan: string[]
+  lan_https?: string[]
+  public_url?: string
+  https_port?: number
+  https_active?: boolean
+  pairing_enabled?: boolean
+  port: number
+}
+
+export async function loadFileShares(): Promise<FileShare[]> {
+  try {
+    const { res, body } = await jsonFetch('/api/files_shares')
+    return res.ok && Array.isArray(body?.shares) ? body.shares : []
+  } catch {
+    return []
+  }
+}
+
+export async function addFileShare(payload: { path: string; note?: string }) {
+  return postJson<{ ok: boolean; error?: string; id?: string; path?: string }>('/api/files_shares', payload)
+}
+
+export async function delFileShare(id: string) {
+  const { res, body: j } = await jsonFetch('/api/files_shares/' + encodeURIComponent(id), { method: 'DELETE' })
+  if (!res.ok || !j?.ok) throw new Error(j?.error || '删除失败')
+}
+
+export async function loadServerInfo(): Promise<ServerInfo | null> {
+  try {
+    const { res, body } = await jsonFetch('/api/server_info')
+    return res.ok && body?.lan ? body : null
+  } catch {
+    return null
+  }
+}
+
+/* ---------------- MCP 扩展工具 ---------------- */
+export interface McpTool {
+  name: string
+  description: string
+}
+export interface McpServer {
+  name: string
+  transport: 'stdio' | 'http'
+  enabled: boolean
+  status: 'stopped' | 'starting' | 'running' | 'error'
+  error: string
+  connecting?: boolean
+  command: string
+  args: string[]
+  url: string
+  env_keys: string[]
+  header_keys: string[]
+  desc: string
+  tools: McpTool[]
+  log: string[]
+  stderr: string[]
+}
+/** 推荐预置：本机已装好的一键接入；needs_key 非空表示要用户先补一个 Key */
+export interface McpPreset {
+  id: string
+  title: string
+  name: string
+  desc: string
+  needs_key: string
+  command?: string
+  args?: string[]
+  env?: Record<string, string>
+  url?: string
+  header_key?: string
+  header_value_prefix?: string
+}
+export interface McpServerPayload {
+  name: string
+  enabled?: boolean
+  command?: string
+  args?: string | string[]
+  env?: Record<string, string>
+  url?: string
+  headers?: Record<string, string>
+}
+
+async function postJson<T = any>(url: string, payload: unknown): Promise<T> {
+  const { res, body } = await jsonFetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload ?? {}),
+  })
+  // 4xx/5xx 或没有 JSON 体才算异常；业务上的 ok=false 由调用方按提示处理
+  if (!res.ok || !body || typeof body !== 'object') throw new Error(body?.error || 'HTTP ' + res.status)
+  return body as T
+}
+
+/* ---------------- 技能插件 ---------------- */
+export interface Skill {
+  id: string
+  name: string
+  desc?: string
+  content: string
+  enabled: boolean
+  ts?: number
+}
+
+export async function loadSkills(): Promise<Skill[]> {
+  try {
+    const { body } = await jsonFetch('/api/skills')
+    return Array.isArray(body) ? (body as Skill[]) : []
+  } catch {
+    return []
+  }
+}
+
+export async function saveSkill(payload: { id?: string; name: string; desc?: string; content: string; enabled?: boolean }) {
+  return postJson<{ ok: boolean; id?: string; error?: string }>('/api/skills', payload)
+}
+
+export async function toggleSkill(id: string) {
+  return postJson<{ ok: boolean; enabled?: boolean; error?: string }>(`/api/skills/${encodeURIComponent(id)}/toggle`, {})
+}
+
+export async function delSkill(id: string) {
+  const { res, body } = await jsonFetch('/api/skills/' + encodeURIComponent(id), { method: 'DELETE' })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '删除失败')
+}
+
+export async function loadMcp(): Promise<McpServer[]> {
+  try {
+    const { body } = await jsonFetch('/api/mcp')
+    return Array.isArray(body) ? body : []
+  } catch {
+    return []
+  }
+}
+
+export async function loadMcpPresets(): Promise<McpPreset[]> {
+  try {
+    const { body } = await jsonFetch('/api/mcp/presets')
+    return Array.isArray(body) ? body : []
+  } catch {
+    return []
+  }
+}
+
+/** 添加/更新服务器。连不上也已经保存了，调用方根据 ok / error 分别提示。 */
+export async function saveMcpServer(payload: McpServerPayload) {
+  return postJson<{ ok: boolean; error: string; replaced: boolean; status: string; tools: string[] }>(
+    '/api/mcp/servers',
+    payload,
+  )
+}
+
+export async function importMcpServers(text: string) {
+  return postJson<{ ok: boolean; results: { name: string; ok: boolean; error: string; tools: number }[] }>(
+    '/api/mcp/servers/import',
+    { text },
+  )
+}
+
+export async function toggleMcpServer(name: string) {
+  return postJson<{ ok: boolean; enabled: boolean; error: string }>(
+    `/api/mcp/servers/${encodeURIComponent(name)}/toggle`,
+    {},
+  )
+}
+
+export async function reconnectMcpServer(name: string) {
+  return postJson<{ ok: boolean; error: string; status: string; tools: string[] }>(
+    `/api/mcp/servers/${encodeURIComponent(name)}/reconnect`,
+    {},
+  )
+}
+
+export async function delMcpServer(name: string) {
+  const { res, body: j } = await jsonFetch('/api/mcp/servers/' + encodeURIComponent(name), { method: 'DELETE' })
+  if (!res.ok || !j?.ok) throw new Error(j?.error || '删除失败')
+}
+
+/** 手动调用一个 MCP 工具（设置页试一试）；args 是 JSON 字符串，空串表示无参数 */
+export async function callMcpTool(server: string, tool: string, args: string) {
+  return postJson<{ ok: boolean; text: string; images?: string[] }>('/api/mcp/call', {
+    server,
+    tool,
+    arguments: args,
+  })
+}
+
+/* ---------------- 余额 / 单价 / 用量 ---------------- */
+export interface BalanceRow {
+  provider_id: string
+  name: string
+  /** balance=查到余额；usage=只能查到这把 Key 的累计已用；none=这家没有接口；error=查询出错 */
+  kind: 'balance' | 'usage' | 'none' | 'error'
+  balance?: number | null
+  currency?: string
+  used?: number | null
+  system?: string
+  detail?: string
+  text: string
+}
+export interface UsageTotal {
+  requests: number
+  prompt: number
+  completion: number
+  cached: number
+  cost: number
+  unpriced: number
+}
+export interface UsageByModel {
+  model: string
+  provider: string
+  requests: number
+  prompt: number
+  completion: number
+  cost: number
+  priced: boolean
+}
+export interface UsageByDay {
+  day: string
+  requests: number
+  tokens: number
+  cost: number
+}
+export interface BillingUsage {
+  days: number
+  total: UsageTotal
+  by_model: UsageByModel[]
+  by_day: UsageByDay[]
+}
+export interface PriceRow {
+  model: string
+  in: number | null
+  cached_in: number | null
+  out: number | null
+  source: string
+}
+
+export async function loadBalance(): Promise<BalanceRow[]> {
+  try {
+    const { body } = await jsonFetch('/api/billing/balance')
+    return body && Array.isArray(body.rows) ? body.rows : []
+  } catch {
+    return []
+  }
+}
+
+export async function loadBillingUsage(days = 30, range?: { start: string; end: string }): Promise<BillingUsage | null> {
+  try {
+    const qs = range?.start && range?.end ? `start=${encodeURIComponent(range.start)}&end=${encodeURIComponent(range.end)}` : `days=${days}`
+    const { res, body } = await jsonFetch(`/api/billing/usage?${qs}`)
+    return res.ok && body?.total ? body : null
+  } catch {
+    return null
+  }
+}
+
+export async function loadPrices(): Promise<PriceRow[]> {
+  try {
+    const { res, body } = await jsonFetch('/api/billing/prices')
+    return res.ok && Array.isArray(body?.prices) ? body.prices : []
+  } catch {
+    return []
+  }
+}
+
+export async function setPrice(model: string, p: { in: number; cached_in: number; out: number }) {
+  return postJson<PriceRow>('/api/billing/prices', { model, ...p })
+}
+
+export async function clearPrice(model: string) {
+  return postJson<PriceRow>('/api/billing/prices', { model, clear: true })
+}
+
+/** 从运营商站点拉它公布的单价（目前支持 NewAPI 系聚合站，如 easydata） */
+export async function refreshPrices(providerId: string) {
+  return postJson<{ ok: boolean; error?: string; system?: string; updated?: string[] }>(
+    '/api/billing/prices/refresh',
+    { provider_id: providerId },
+  )
+}

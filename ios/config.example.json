@@ -1,0 +1,23 @@
+{
+  "_说明": "配置模板（本文件入库，真正的 config.json 含密钥不入库）。新电脑克隆本仓库后：双击 setup.bat 装依赖 → 双击 prod.bat 启动，首次启动会在窗口里让你设置访问口令并自动生成 config.json；运营商 API Key 可以在手机/网页的「设置 → 模型」里填，或把旧电脑的 config.json 整个拷到工程目录再重启服务。",
+  "_说明_mcp_servers": "MCP 扩展工具服务器，建议在「设置 → 扩展」里添加（推荐 / 粘贴 JSON / 手动填写），不用手改这里。本机程序型写 command + args + env，远程型写 url + headers。env/headers 里可能含密钥，所以 config.json 永远不要外发。",
+  "base_url": "",
+  "api_key": "",
+  "model": "",
+  "providers": [
+    {
+      "id": "default",
+      "name": "默认运营商",
+      "base_url": "",
+      "api_key": "",
+      "models": []
+    }
+  ],
+  "active": {
+    "provider": "default",
+    "model": ""
+  },
+  "mcp_servers": [],
+  "_说明_prices": "模型单价（人民币元 / 百万 tokens）：{ \"模型名\": { \"in\": 输入, \"cached_in\": 缓存命中输入, \"out\": 输出, \"source\": \"来源\" } }。在「设置 → 费用」里手填或从站点拉取，会写到这里；阶跃模型的官方价已内置，不用填。",
+  "prices": {}
+}

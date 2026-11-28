@@ -1,0 +1,681 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { state, saveStore, newConv, type Conv, type Workspace } from '../lib/state'
+import { openSettings, openWsSheet, openSkills, loadWorkspaces, pairDevices } from '../lib/api'
+import { shell, toggleSidebar, openPalette, toggleRemotePage } from '../lib/shell'
+import Icon from './Icon.vue'
+
+/**
+ * 桌面常驻侧栏（WorkBuddy / Claude Desktop 式）：
+ *   品牌 + 收起  →  新对话 / 搜索  →  工作区树（二级对话）  →  收藏  →  按时间分组的对话  →  手机状态 / 设置
+ * 数据与手机端完全一致（convs / workspaces / folder / starred），只是换了组织方式。
+ */
+
+onMounted(() => {
+  void loadWorkspaces()
+  void pollPhones()
+  phoneTimer = setInterval(() => void pollPhones(), 15000)
+})
+let phoneTimer: ReturnType<typeof setInterval> | undefined
+onUnmounted(() => {
+  if (phoneTimer) clearInterval(phoneTimer)
+})
+
+/* ---------------- 手机在线状态（小圆点） ---------------- */
+const phoneOnline = ref(0)
+async function pollPhones() {
+  try {
+    const list = await pairDevices()
+    phoneOnline.value = list.filter((d) => d.online).length
+  } catch {
+    /* 静默 */
+  }
+}
+
+/* ---------------- 工作区树 ---------------- */
+const wsCollapsed = ref(new Set<string>())
+function toggleWs(id: string) {
+  const s = new Set(wsCollapsed.value)
+  if (s.has(id)) s.delete(id)
+  else s.add(id)
+  wsCollapsed.value = s
+}
+
+const convsByWs = computed(() => {
+  const m = new Map<string, Conv[]>()
+  for (const c of state.convs) {
+    if (!c.ws) continue
+    const arr = m.get(c.ws)
+    if (arr) arr.push(c)
+    else m.set(c.ws, [c])
+  }
+  return m
+})
+
+const activeWs = computed(() => state.convs.find((c) => c.id === state.activeId)?.ws || '')
+
+function newWsConv(w: Workspace, e: Event) {
+  e.stopPropagation()
+  newConv(undefined, w)
+}
+
+/* ---------------- 普通对话（未绑定工作区） ---------------- */
+const folderNames = computed(() => {
+  const set = new Set<string>()
+  for (const c of state.convs) if (c.folder) set.add(c.folder)
+  return [...set].sort()
+})
+
+const plain = computed(() => {
+  let list = state.convs.filter((c) => !c.ws)
+  const ff = state.folderFilter
+  if (ff === '__ungrouped__') list = list.filter((c) => !c.folder)
+  else if (ff) list = list.filter((c) => c.folder === ff)
+  return [...list].sort((a, b) => (b.ts || 0) - (a.ts || 0))
+})
+
+const starred = computed(() => plain.value.filter((c) => c.starred))
+
+function groupLabel(ts: number): string {
+  const d = new Date(ts)
+  const now = new Date()
+  const startOf = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
+  const diff = Math.round((startOf(now) - startOf(d)) / 86400000)
+  if (diff <= 0) return '今天'
+  if (diff === 1) return '昨天'
+  if (diff < 7) return '最近 7 天'
+  if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1} 月`
+  return `${d.getFullYear()} 年`
+}
+
+const groups = computed(() => {
+  const out: { label: string; items: Conv[] }[] = []
+  const idx = new Map<string, number>()
+  for (const c of plain.value) {
+    if (c.starred) continue
+    const label = groupLabel(c.ts)
+    let i = idx.get(label)
+    if (i === undefined) {
+      i = out.length
+      idx.set(label, i)
+      out.push({ label, items: [] })
+    }
+    out[i].items.push(c)
+  }
+  return out
+})
+
+const hasPlain = computed(() => state.convs.some((c) => !c.ws))
+
+/* ---------------- 操作 ---------------- */
+function pick(id: string) {
+  state.activeId = id
+  saveStore()
+}
+
+function newChat() {
+  const ff = state.folderFilter
+  newConv(ff && ff !== '__ungrouped__' ? ff : undefined)
+}
+
+function star(id: string, e: Event) {
+  e.stopPropagation()
+  const c = state.convs.find((x) => x.id === id)
+  if (!c) return
+  c.starred = !c.starred
+  saveStore()
+}
+
+function del(id: string, e: Event) {
+  e.stopPropagation()
+  state.deletedIds.push(id)
+  state.convs = state.convs.filter((x) => x.id !== id)
+  if (state.activeId === id) state.activeId = state.convs[0]?.id || ''
+  saveStore(true)
+}
+
+function onFolderFilter(e: Event) {
+  state.folderFilter = (e.target as HTMLSelectElement).value
+}
+
+function onPhone() {
+  // 中心视图整页开关（AutoClaw 式「远程控制」页）：已停在该页再点就回到对话
+  toggleRemotePage()
+}
+</script>
+
+<template>
+  <aside v-if="shell.sidebar" class="sb">
+    <div class="sb-top">
+      <div class="brand">
+        <span class="brand-mark"><Icon name="sparkle" :size="15" /></span>
+        <span class="brand-name">AI 语音助手</span>
+      </div>
+      <button class="icon-btn" title="收起侧栏  Ctrl+B" @click="toggleSidebar">
+        <Icon name="sidebar" :size="17" />
+      </button>
+    </div>
+
+    <nav class="sb-nav">
+      <button class="sb-nav-item" title="新建对话  Ctrl+Shift+O" @click="newChat">
+        <Icon name="plus" :size="16" />
+        <span>新对话</span>
+      </button>
+      <button class="sb-nav-item" title="搜索对话与命令  Ctrl+K" @click="openPalette">
+        <Icon name="search" :size="16" />
+        <span>搜索</span>
+      </button>
+      <button class="sb-nav-item" title="插件、Skill 与 MCP 连接器" @click="openSkills">
+        <Icon name="layers" :size="16" />
+        <span>插件 &amp; Skill</span>
+      </button>
+      <button class="sb-nav-item" :class="{ on: shell.page === 'remote' }" title="手机连接与远程使用" @click="onPhone">
+        <Icon name="phone" :size="16" />
+        <span>手机连接</span>
+        <span class="dot" :class="{ on: phoneOnline > 0 }" :title="phoneOnline ? `${phoneOnline} 台在线` : '无设备在线'"></span>
+      </button>
+    </nav>
+
+    <div class="sb-divider"></div>
+
+    <div class="sb-scroll">
+      <!-- 工作区：一级工作区，二级对话 -->
+      <div class="sb-sec">
+        <div class="sb-sec-head">
+          <span>工作区</span>
+          <button class="sb-sec-act" title="管理工作区" @click="openWsSheet"><Icon name="folder-plus" :size="14" /></button>
+        </div>
+        <div v-if="!state.workspaces.length" class="sb-empty">
+          还没有工作区。<button class="lnk" @click="openWsSheet">添加文件夹</button>后，AI 就能读写里面的文件。
+        </div>
+        <template v-for="w in state.workspaces" :key="w.id">
+          <div
+            class="sb-ws"
+            :class="{ act: activeWs === w.id }"
+            @click="toggleWs(w.id)"
+          >
+            <Icon class="chev" :class="{ open: !wsCollapsed.has(w.id) }" name="chevron-right" :size="12" />
+            <Icon name="folder" :size="15" />
+            <span class="t" :title="w.path">{{ w.name }}</span>
+            <span v-if="w.exists === false" class="miss">路径不存在</span>
+            <button class="hover-act" title="在此工作区新建对话" @click="newWsConv(w, $event)"><Icon name="plus" :size="14" /></button>
+          </div>
+          <template v-if="!wsCollapsed.has(w.id)">
+            <div
+              v-for="c in convsByWs.get(w.id) || []"
+              :key="c.id"
+              class="sb-item sub"
+              :class="{ act: c.id === state.activeId }"
+              @click="pick(c.id)"
+            >
+              <Icon v-if="c.starred" class="star-mini" name="star-filled" :size="11" />
+              <span class="t">{{ c.title || '新对话' }}</span>
+              <span class="acts">
+                <button :title="c.starred ? '取消收藏' : '收藏'" @click="star(c.id, $event)"><Icon :name="c.starred ? 'star-filled' : 'star'" :size="13" /></button>
+                <button class="danger" title="删除" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
+              </span>
+            </div>
+            <div v-if="!(convsByWs.get(w.id) || []).length" class="sb-ws-empty">还没有对话，点右侧 ＋ 新建</div>
+          </template>
+        </template>
+      </div>
+
+      <!-- 收藏 -->
+      <div v-if="starred.length" class="sb-sec">
+        <div class="sb-sec-head"><span>收藏</span></div>
+        <div
+          v-for="c in starred"
+          :key="c.id"
+          class="sb-item"
+          :class="{ act: c.id === state.activeId }"
+          @click="pick(c.id)"
+        >
+          <Icon class="star-mini on" name="star-filled" :size="12" />
+          <span class="t">{{ c.title || '新对话' }}</span>
+          <span v-if="c.folder" class="tag">{{ c.folder }}</span>
+          <span class="acts">
+            <button title="取消收藏" @click="star(c.id, $event)"><Icon name="star-filled" :size="13" /></button>
+            <button class="danger" title="删除" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
+          </span>
+        </div>
+      </div>
+
+      <!-- 对话：按时间分组（工作区里已有对话时，不再显示空的「对话」区） -->
+      <div v-if="plain.length || !state.workspaces.length" class="sb-sec">
+        <div class="sb-sec-head">
+          <span>对话</span>
+          <select
+            v-if="folderNames.length"
+            class="sb-filter"
+            :value="state.folderFilter"
+            title="按文件夹筛选"
+            @change="onFolderFilter"
+          >
+            <option value="">全部</option>
+            <option value="__ungrouped__">未分组</option>
+            <option v-for="f in folderNames" :key="f" :value="f">{{ f }}</option>
+          </select>
+        </div>
+        <template v-for="g in groups" :key="g.label">
+          <div v-if="groups.length > 1" class="sb-group">{{ g.label }}</div>
+          <div
+            v-for="c in g.items"
+            :key="c.id"
+            class="sb-item"
+            :class="{ act: c.id === state.activeId }"
+            @click="pick(c.id)"
+          >
+            <Icon name="message" :size="13" class="ico-dim" />
+            <span class="t">{{ c.title || '新对话' }}</span>
+            <span v-if="c.folder" class="tag">{{ c.folder }}</span>
+            <span class="acts">
+              <button title="收藏" @click="star(c.id, $event)"><Icon name="star" :size="13" /></button>
+              <button class="danger" title="删除" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
+            </span>
+          </div>
+        </template>
+        <div v-if="!plain.length" class="sb-empty">
+          {{ hasPlain ? '当前筛选下没有对话' : '还没有普通对话。点上方「新对话」开始。' }}
+        </div>
+      </div>
+    </div>
+
+    <div class="sb-foot">
+      <button class="sb-foot-item" @click="openSettings(false)">
+        <Icon name="settings" :size="16" />
+        <span>设置</span>
+      </button>
+    </div>
+  </aside>
+</template>
+
+<style scoped>
+.sb {
+  flex: 0 0 var(--sb-w);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--bg-soft);
+  border-right: 1px solid var(--line);
+}
+
+/* 顶栏 */
+.sb-top {
+  flex: none;
+  height: 48px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px 0 14px;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+.brand-mark {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  background: linear-gradient(140deg, #19c39c, #0b7f65);
+  box-shadow: 0 0 0 1px rgba(var(--w-rgb), 0.08) inset;
+}
+.brand-name {
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -0.1px;
+  color: var(--txt);
+  white-space: nowrap;
+}
+
+/* 操作区：普通导航行（WorkBuddy 式，无描边按钮、无快捷键标签） */
+.sb-nav {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px 10px 8px;
+}
+.sb-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--radius-s);
+  color: var(--txt);
+  font-size: 13px;
+  text-align: left;
+  transition: background 0.15s;
+}
+.sb-nav-item:hover {
+  background: rgba(var(--w-rgb), 0.07);
+}
+.sb-nav-item.on {
+  background: rgba(var(--w-rgb), 0.09);
+  color: var(--accent-text);
+}
+.sb-nav-item .dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--txt-faint);
+  opacity: 0.4;
+  margin-left: auto;
+}
+.sb-nav-item .dot.on {
+  background: var(--accent);
+  opacity: 1;
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.16);
+}
+/* 导航组与列表区的分隔线（WorkBuddy 式分区） */
+.sb-divider {
+  flex: none;
+  height: 1px;
+  margin: 10px 12px 2px;
+  background: var(--line);
+}
+
+/* 滚动区 */
+.sb-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px 10px 12px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(var(--w-rgb), 0.14) transparent;
+}
+.sb-scroll::-webkit-scrollbar {
+  width: 8px;
+}
+.sb-scroll::-webkit-scrollbar-thumb {
+  background: rgba(var(--w-rgb), 0.14);
+  border-radius: 4px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.sb-sec {
+  margin-top: 10px;
+}
+.sb-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 26px;
+  padding: 0 6px 0 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--txt-faint);
+  user-select: none;
+}
+.sb-sec-act {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--txt-faint);
+}
+.sb-sec-act:hover {
+  background: rgba(var(--w-rgb), 0.08);
+  color: var(--txt);
+}
+.sb-filter {
+  height: 22px;
+  max-width: 110px;
+  padding: 0 4px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--txt-dim);
+  font-size: 11.5px;
+  font-family: inherit;
+  outline: none;
+  cursor: pointer;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.sb-filter:hover {
+  background: rgba(var(--w-rgb), 0.07);
+  border-color: var(--line);
+}
+.sb-group {
+  padding: 8px 8px 2px;
+  font-size: 11px;
+  color: var(--txt-faint);
+  user-select: none;
+}
+
+/* 工作区行 */
+.sb-ws {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 6px 0 4px;
+  border-radius: var(--radius-s);
+  color: var(--txt);
+  cursor: pointer;
+  user-select: none;
+  position: relative;
+}
+.sb-ws:hover {
+  background: rgba(var(--w-rgb), 0.06);
+}
+.sb-ws.act {
+  color: var(--accent-text);
+}
+.sb-ws .chev {
+  color: var(--txt-faint);
+  transition: transform 0.15s;
+}
+.sb-ws .chev.open {
+  transform: rotate(90deg);
+}
+.sb-ws > :nth-child(2) {
+  color: var(--txt-dim);
+}
+.sb-ws.act > :nth-child(2) {
+  color: var(--accent-text);
+}
+.sb-ws .t {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sb-ws .t {
+  color: inherit;
+}
+.sb-ws .miss {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--danger);
+  opacity: 0.85;
+}
+
+/* 通用条目 */
+.sb-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 6px 0 8px;
+  border-radius: var(--radius-s);
+  color: var(--txt-dim);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+  position: relative;
+}
+.sb-item.sub {
+  padding-left: 30px;
+}
+.sb-item:hover {
+  background: rgba(var(--w-rgb), 0.06);
+  color: var(--txt);
+}
+.sb-item.act {
+  background: rgba(var(--w-rgb), 0.09);
+  color: var(--txt);
+}
+.sb-item .t {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sb-item .ico-dim {
+  color: var(--txt-faint);
+  opacity: 0.7;
+}
+.star-mini {
+  color: #e8b339;
+}
+.sb-item .tag {
+  flex: none;
+  max-width: 70px;
+  padding: 0 6px;
+  height: 17px;
+  line-height: 17px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  color: var(--txt-faint);
+  background: rgba(var(--w-rgb), 0.06);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* hover 才出现的操作：绝对定位悬浮在行右端（渐变压住文字尾巴），不再把标题挤短 */
+.acts {
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  padding-left: 22px;
+  background: linear-gradient(to right, transparent, var(--bg-soft) 32%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+.hover-act {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s ease;
+}
+.sb-item:hover .acts,
+.sb-ws:hover .hover-act {
+  opacity: 1;
+  pointer-events: auto;
+}
+.acts button,
+.hover-act {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--txt-faint);
+}
+.acts button:hover {
+  background: rgba(var(--w-rgb), 0.12);
+  color: var(--txt);
+}
+.acts button.danger:hover {
+  color: var(--danger);
+}
+.sb-item:hover .tag {
+  display: none;
+}
+
+.sb-empty {
+  padding: 6px 8px 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--txt-faint);
+}
+.sb-empty .lnk {
+  color: var(--accent-text);
+  padding: 0 2px;
+}
+.sb-empty .lnk:hover {
+  text-decoration: underline;
+}
+.sb-ws-empty {
+  padding: 2px 8px 6px 30px;
+  font-size: 12px;
+  color: var(--txt-faint);
+}
+
+/* 底部 */
+.sb-foot {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 8px;
+  border-top: 1px solid var(--line);
+}
+.sb-foot-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--radius-s);
+  color: var(--txt-dim);
+  font-size: 13px;
+  text-align: left;
+}
+.sb-foot-item:hover,
+.sb-foot-item.on {
+  background: rgba(var(--w-rgb), 0.07);
+  color: var(--txt);
+}
+.sb-foot-item span:nth-child(2) {
+  flex: 1;
+}
+.sb-foot-item .dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--txt-faint);
+  opacity: 0.4;
+}
+.sb-foot-item .dot.on {
+  background: var(--accent);
+  opacity: 1;
+  box-shadow: 0 0 0 3px rgba(var(--accent-rgb), 0.16);
+}
+.sb-foot-item em {
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent-text);
+  min-width: 12px;
+}
+</style>

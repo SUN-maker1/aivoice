@@ -1,0 +1,33 @@
+# ================================================================
+#  AI 语音助手 · 统一仓库
+#  程序根目录 = 仓库根：ios（后端+手机端）+ desktop（电脑端前端）
+#  + 构建脚本 + 同步脚本，两台电脑只认 git 一条通道。
+# ================================================================
+
+# ---- 重产物：可由 build_exe.py / build_electron.py / npm 重新生成 ----
+dist-exe/
+dist-electron/
+electron/backend-bundle/
+node_modules/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# ---- 构建日志 ----
+*.log
+_build_log.txt
+_electron_build.log
+
+# ---- 本机数据 / 密钥：同步走 ios/_数据同步 通道，不直接入库 ----
+# （ios/ 内的细则见 ios/.gitignore：config.json、sessions.db、kb.db、
+#   certs/、tools/node/、mcp_files/memory.json 等；_数据同步 有反向规则放行）
+ios/certs/
+ios/tools/node/
+
+# ---- ios/desktop 是 main.py 直跑时的 dist 拷贝（构建产物副本）----
+# 电脑端.bat 和打包版都走各自的最新 dist，这里不入库避免过期文件误导
+ios/desktop/
+
+# ---- 开发过程的手工备份 ----
+desktop/.backup/

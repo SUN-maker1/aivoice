@@ -1,0 +1,562 @@
+<script setup lang="ts">
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { state, live, ui, loadStore, saveStore, newConv, activeConv, isTouch, syncToServer, toast } from './lib/state'
+import { loadConfig, closeAll, saveToken, openWsSheet, startPairHeartbeat } from './lib/api'
+import { sendMessage, scrollToBottom, updateJumpLatest } from './lib/chat'
+import { ensureTtsCtx } from './lib/tts'
+
+import TopBar from './components/TopBar.vue'
+import EmptyState from './components/EmptyState.vue'
+import MessageRow from './components/MessageRow.vue'
+import Composer from './components/Composer.vue'
+import AppDrawer from './components/AppDrawer.vue'
+import SettingsSheet from './components/SettingsSheet.vue'
+import ModelSheet from './components/ModelSheet.vue'
+import ToolSheet from './components/ToolSheet.vue'
+import KbSheet from './components/KbSheet.vue'
+import FsSheet from './components/FsSheet.vue'
+import WsSheet from './components/WsSheet.vue'
+import PairSheet from './components/PairSheet.vue'
+import PairJoin from './components/PairJoin.vue'
+import CodeViewer from './components/CodeViewer.vue'
+import VoiceOverlay from './components/VoiceOverlay.vue'
+import QaRail from './components/QaRail.vue'
+import ToastHost from './components/ToastHost.vue'
+import EditSheet from './components/EditSheet.vue'
+import CodeBlock from './components/CodeBlock.vue'
+import { answerConfirm } from './lib/api'
+
+const conv = computed(() => activeConv())
+const messages = computed(() => conv.value?.messages || [])
+const hasMessages = computed(() => messages.value.length > 0)
+
+/* ---------------- 访问口令弹窗 ---------------- */
+const tokenInput = ref('')
+const tokenError = ref('')
+async function submitToken() {
+  const t = tokenInput.value.trim()
+  if (!t) return
+  saveToken(t)
+  tokenError.value = ''
+  await loadConfig()
+  if (!ui.tokenPrompt) {
+    tokenInput.value = ''
+  } else {
+    tokenError.value = '口令不对，请再试一次'
+  }
+}
+
+function onScroll(e: Event) {
+  const sc = e.target as HTMLElement
+  ui.stick = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 90
+  ui.topbarScrolled = sc.scrollTop > 4
+  updateJumpLatest()
+}
+
+watch(
+  () => state.activeId,
+  () => nextTick(() => scrollToBottom(true)),
+)
+
+function onEdit(index: number, content: string, images?: string[]) {
+  ui.editIndex = index
+  ui.editText = content
+  ui.editImages = images || []
+  ui.scrim = true
+}
+
+function regenerate() {
+  const c = activeConv()
+  if (!c || state.streaming) return
+  let i = c.messages.length - 1
+  while (i >= 0 && c.messages[i].role !== 'user') i--
+  if (i < 0) return
+  const um = c.messages[i]
+  // 当前回答存为该提问的分支（可随时切回）
+  if (i + 1 < c.messages.length && c.messages[i + 1].role === 'assistant') {
+    const cur = c.messages[i + 1]
+    if (!um.branches) um.branches = []
+    if (!um.branches.includes(cur)) um.branches.push(cur)
+    um.activeBranch = um.branches.indexOf(cur)
+  }
+  c.messages.splice(i + 1)
+  saveStore()
+  sendMessage('', { resume: true })
+}
+
+/** 第 i 条（助手）消息的分支信息：数量/当前指针/预览文本；没有分支返回 null（不显示切换器） */
+function branchInfo(i: number) {
+  const um = messages.value[i - 1]
+  if (!um || um.role !== 'user' || !um.branches || !um.branches.length) return null
+  return {
+    count: um.branches.length,
+    active: um.activeBranch ?? um.branches.length - 1,
+    previews: um.branches.map((b) => {
+      const t = (b.content || '').replace(/\s+/g, ' ').trim()
+      return t ? t.slice(0, 46) : b.images?.length ? '（图片）' : '（空）'
+    }),
+  }
+}
+
+/** 切换某条提问的分支：把对应版本的回答替换到当前路径上 */
+function switchBranch(userIdx: number, idx: number) {
+  const c = activeConv()
+  if (!c || state.streaming) return
+  const um = c.messages[userIdx]
+  if (!um?.branches || idx < 0 || idx >= um.branches.length) return
+  um.activeBranch = idx
+  c.messages.splice(userIdx + 1, 1, um.branches[idx])
+  saveStore(true)
+  navigator.vibrate?.(8)
+  nextTick(() => scrollToBottom(false))
+}
+
+/* 切后台断流后自动续跑 */
+function tryResumeStream() {
+  const info = state.resumeTask
+  if (!info || !info.taskId || state.streaming) return
+  if (document.visibilityState === 'hidden') return
+  state.resumeTask = null
+  if (info.convId !== state.activeId) return
+  setTimeout(() => sendMessage('', { resume: true, taskId: info.taskId }), 200)
+}
+
+/* AI 写文件确认卡：批准了服务端才真正落盘（人在环） */
+function approveConfirm() {
+  const c = state.pendingConfirm
+  if (!c) return
+  void answerConfirm(c.id, true)
+  if (live.active) live.note = '已批准，正在写入文件…'
+}
+function denyConfirm() {
+  const c = state.pendingConfirm
+  if (!c) return
+  void answerConfirm(c.id, false)
+}
+
+function onVisible() {
+  if (document.visibilityState === 'visible') {
+    tryResumeStream()
+    void syncToServer() // 回到前台同步一次，接上其它设备的改动
+  }
+}
+
+function flushStore() {
+  saveStore(true)
+}
+
+/* iOS 首次点击解锁音频播放 */
+let audioUnlocked = false
+function unlockAudio() {
+  if (audioUnlocked) return
+  audioUnlocked = true
+  try {
+    const Ctx = window.AudioContext || (window as any).webkitAudioContext
+    if (!Ctx) return
+    const c = new Ctx()
+    c.resume().catch(() => {})
+    const buf = c.createBuffer(1, 1, 22050)
+    const src = c.createBufferSource()
+    src.buffer = buf
+    src.connect(c.destination)
+    src.start(0)
+    setTimeout(() => c.close().catch(() => {}), 400)
+  } catch {
+    /* ignore */
+  }
+}
+
+/** 让应用高度始终等于「当前真正可见」的高度：
+ *  iOS Safari 底部工具栏收起时布局视口不会跟着变，用 100% 会在底部留一条空白；
+ *  键盘弹出时也需要缩短，否则输入框会被挡住。 */
+let kbTimer: ReturnType<typeof setTimeout> | undefined
+let scrollTimer: ReturnType<typeof setTimeout> | undefined
+let kbWasOpen = false
+let composerRO: ResizeObserver | null = null
+
+/** iOS 在输入框聚焦时会把整个页面往上顶（把光标滚进视野），
+ *  导致固定顶栏被推出屏幕、消息文字顶到状态栏底下。
+ *  我们本来就把 #app 缩到可视高度了，所以这里把页面滚动强制归零即可。 */
+function resetPageScroll() {
+  if (window.scrollY) window.scrollTo(0, 0)
+  const se = document.scrollingElement as HTMLElement | null
+  if (se && se.scrollTop) se.scrollTop = 0
+}
+
+function syncViewport() {
+  const vv = (window as any).visualViewport
+  const root = document.documentElement
+  const kbOpen = !!vv && vv.height < window.innerHeight - 100
+  // 只有键盘真正弹出时才用 visualViewport 缩短；平时交给 100dvh，
+  // 避免 visualViewport 偶尔少算一截（浏览器工具栏/安全区）而永久留白。
+  if (kbOpen) {
+    clearTimeout(kbTimer)
+    // 先挂上 transition 所在 class，并强制一次样式计算，
+    // 否则同一帧内改高度不会有过渡（浏览器只算最终值，等于瞬跳）
+    root.classList.add('kb-open')
+    void root.offsetHeight
+    const h = Math.round(vv!.height) + 'px'
+    root.style.setProperty('--app-h', h)
+    document.body.style.height = h
+    resetPageScroll()
+    requestAnimationFrame(resetPageScroll)
+  } else {
+    // 收起时先让高度带着过渡回到 100dvh，过渡结束再撤掉 kb-open
+    clearTimeout(kbTimer)
+    root.style.removeProperty('--app-h')
+    document.body.style.height = ''
+    kbTimer = setTimeout(() => root.classList.remove('kb-open'), 260)
+  }
+  // 键盘动画期间 vv 会连续触发，只在新状态落定时滚一次，避免抖动；
+  // 并且只有原本就贴底才滚，保持用户的阅读位置。
+  if (kbOpen !== kbWasOpen) {
+    kbWasOpen = kbOpen
+    clearTimeout(scrollTimer)
+    scrollTimer = setTimeout(() => {
+      // 键盘弹起：平滑回到最新消息（有“弹一下”的过渡）；
+      // 收起：只有原本贴底才滚，避免把正在读的位置拉走
+      if (kbOpen) scrollToBottom(true, true)
+      else if (ui.stick) scrollToBottom(true)
+    }, 240)
+  }
+}
+
+onMounted(async () => {
+  loadStore()
+  await loadConfig()
+  void syncToServer() // 开机即同步：本地会话上云，其它设备的会话接回来
+  if (!state.convs.length) newConv()
+  nextTick(() => scrollToBottom(true))
+
+  // 手机扫码关联：设备心跳（电脑端「手机连接」面板显示在线状态）
+  startPairHeartbeat()
+  // 扫码进来的一次性引导：口令已由 boot.ts 自动带入
+  if (sessionStorage.getItem('aivoice.paired')) {
+    sessionStorage.removeItem('aivoice.paired')
+    toast('已关联电脑端：访问口令已自动填好', 4200)
+  }
+  // 配对链接带 #ws：直达工作区面板（绑工作区 → 下发任务）
+  if (sessionStorage.getItem('aivoice.openws')) {
+    sessionStorage.removeItem('aivoice.openws')
+    setTimeout(() => openWsSheet(), 600)
+  }
+
+  document.addEventListener('pointerdown', unlockAudio, { once: true, capture: true })
+  document.addEventListener('pointerdown', () => ensureTtsCtx(), { once: true, passive: true })
+  document.addEventListener('visibilitychange', onVisible)
+  window.addEventListener('online', tryResumeStream)
+  window.addEventListener('focus', tryResumeStream)
+  window.addEventListener('beforeunload', flushStore)
+  window.addEventListener('pagehide', flushStore)
+  const vv = (window as any).visualViewport
+  syncViewport()
+  if (vv) {
+    vv.addEventListener('resize', syncViewport)
+    vv.addEventListener('scroll', syncViewport)
+  }
+  window.addEventListener('resize', syncViewport)
+  window.addEventListener('orientationchange', syncViewport)
+  window.addEventListener('pageshow', syncViewport)
+
+  // 输入框高度会变（换行、清空、附件栏、键盘），底部整体会跟着上下动；
+  // 只要用户本来是贴底看最新消息的，就继续保持贴底，别让刚发的消息被压住。
+  const composerEl = document.getElementById('composer')
+  if (composerEl && typeof ResizeObserver !== 'undefined') {
+    let prevH = composerEl.offsetHeight
+    composerRO = new ResizeObserver(() => {
+      const h = composerEl.offsetHeight
+      if (Math.abs(h - prevH) < 1) return
+      prevH = h
+      if (ui.stick) requestAnimationFrame(() => scrollToBottom(false))
+    })
+    composerRO.observe(composerEl)
+  }
+
+  void isTouch
+})
+
+onUnmounted(() => {
+  document.removeEventListener('visibilitychange', onVisible)
+  window.removeEventListener('online', tryResumeStream)
+  window.removeEventListener('focus', tryResumeStream)
+  window.removeEventListener('beforeunload', flushStore)
+  window.removeEventListener('pagehide', flushStore)
+  window.removeEventListener('resize', syncViewport)
+  window.removeEventListener('orientationchange', syncViewport)
+  window.removeEventListener('pageshow', syncViewport)
+  composerRO?.disconnect()
+  composerRO = null
+  const vv = (window as any).visualViewport
+  if (vv) {
+    vv.removeEventListener('resize', syncViewport)
+    vv.removeEventListener('scroll', syncViewport)
+  }
+})
+</script>
+
+<template>
+  <TopBar />
+
+  <main id="scroller" @scroll.passive="onScroll">
+    <EmptyState v-show="!hasMessages" />
+    <div id="messages">
+      <MessageRow
+        v-for="(m, i) in messages"
+        :key="i"
+        :role="m.role"
+        :ts="m.ts"
+        :content="m.content"
+        :images="m.images"
+        :files="m.files"
+        :sources="m.sources"
+        :ws-files="m.wsFiles"
+        :error="m.error"
+        :reasoning="m.reasoning"
+        :usage="m.usage"
+        :actions="m.role === 'assistant' && !!m.content"
+        :index="i"
+        :branch-count="branchInfo(i)?.count || 0"
+        :branch-active="branchInfo(i)?.active ?? -1"
+        :branch-previews="branchInfo(i)?.previews || []"
+        :can-regen="m.role === 'assistant' && i === messages.length - 1 && !state.streaming"
+        @regenerate="regenerate"
+        @switch-branch="switchBranch(i - 1, $event)"
+        @edit="onEdit"
+      />
+      <MessageRow
+        v-if="live.active"
+        role="assistant"
+        :content="live.text"
+        :sources="live.sources"
+        :error="live.error"
+        :reasoning="live.reasoning"
+        :note="live.note"
+        :thinking="live.thinking"
+        :usage="live.streaming ? null : live.usage"
+        :streaming="live.streaming"
+      />
+    </div>
+  </main>
+
+  <Composer />
+
+  <QaRail />
+
+  <div id="scrim" :class="{ show: ui.scrim }" @click="closeAll" />
+
+  <div v-if="ui.tokenPrompt" class="token-gate">
+    <div class="token-card">
+      <h3>请输入访问口令</h3>
+      <p>本服务已开启访问保护。口令在电脑端启动窗口里（[鉴权] 访问口令：开头那行），或在电脑端打开本页面，在「设置 → 通用 → 访问口令」里复制。新电脑首次启动时可在启动窗口里自己设一个口令；也可以把旧电脑的 config.json 拷到工程目录后重启服务。</p>
+      <input
+        v-model="tokenInput"
+        type="text"
+        placeholder="访问口令"
+        autocapitalize="off"
+        autocorrect="off"
+        spellcheck="false"
+        @keydown.enter="submitToken"
+      />
+      <button :disabled="!tokenInput.trim()" @click="submitToken">进入</button>
+      <div v-if="tokenError" class="token-err">{{ tokenError }}</div>
+    </div>
+  </div>
+
+  <AppDrawer />
+  <SettingsSheet />
+  <ModelSheet />
+  <ToolSheet />
+  <KbSheet />
+  <FsSheet />
+  <WsSheet />
+  <PairSheet />
+  <PairJoin />
+  <CodeViewer />
+  <VoiceOverlay />
+  <EditSheet />
+  <ToastHost />
+
+  <!-- AI 写文件确认卡：批准前服务端一直挂着等待，写入不会发生 -->
+  <div v-if="state.pendingConfirm" class="confirm-wrap">
+    <div class="confirm-card">
+      <div class="cf-head">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /><path d="M12 18v-6M9.5 14.5L12 12l2.5 2.5" /></svg>
+        <b>AI 请求写入文件</b>
+      </div>
+      <div class="cf-row"><span>工作区</span><i>{{ state.pendingConfirm.ws }}</i></div>
+      <div class="cf-row"><span>文件</span><i class="cf-path">{{ state.pendingConfirm.path }}</i></div>
+      <div class="cf-row">
+        <span>方式</span>
+        <i>{{ state.pendingConfirm.exists ? `覆盖已有文件（原 ${state.pendingConfirm.old_size} 字节）` : '新建文件' }} · {{ state.pendingConfirm.chars }} 字</i>
+      </div>
+      <CodeBlock
+        :text="state.pendingConfirm.preview"
+        :path="state.pendingConfirm.path"
+        :max-h="200"
+      />
+      <p class="cf-hint">批准后内容会写入电脑上这个文件；拒绝则 AI 会换方式跟你确认。</p>
+      <div class="cf-btns">
+        <button class="cf-deny" @click="denyConfirm">拒绝</button>
+        <button class="cf-ok" @click="approveConfirm">批准写入</button>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+/* 访问口令弹窗：全屏盖住，口令对不上不让进 */
+.token-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg);
+}
+.token-card {
+  width: min(360px, 100%);
+  padding: 22px;
+  border-radius: 18px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.35);
+}
+.token-card h3 {
+  margin: 0 0 8px;
+  font-size: 17px;
+}
+.token-card p {
+  margin: 0 0 14px;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--txt-dim);
+}
+.token-card input {
+  width: 100%;
+  height: 42px;
+  padding: 0 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--txt);
+  font-size: 15px;
+}
+.token-card button {
+  width: 100%;
+  height: 42px;
+  margin-top: 10px;
+  border-radius: 12px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 15px;
+  font-weight: 600;
+}
+.token-card button:disabled {
+  opacity: 0.45;
+}
+.token-err {
+  margin-top: 8px;
+  font-size: 12px;
+  color: #d9534f;
+}
+
+/* 写文件确认卡 */
+.confirm-wrap {
+  position: fixed;
+  inset: 0;
+  z-index: 230;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 18px;
+  padding-bottom: calc(18px + var(--safe-b));
+  background: rgba(0, 0, 0, 0.45);
+}
+.confirm-card {
+  width: min(420px, 100%);
+  max-height: 82vh;
+  overflow-y: auto;
+  padding: 18px;
+  border-radius: 18px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.4);
+  animation: cfpop 0.22s cubic-bezier(0.2, 0.9, 0.3, 1) both;
+}
+@keyframes cfpop {
+  from {
+    opacity: 0;
+    transform: translateY(16px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.cf-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 12px;
+  color: var(--txt);
+}
+.cf-head b {
+  font-size: 15.5px;
+}
+.cf-row {
+  display: flex;
+  gap: 10px;
+  padding: 3.5px 0;
+  font-size: 12.5px;
+}
+.cf-row span {
+  flex: none;
+  color: var(--txt-faint);
+  width: 40px;
+}
+.cf-row i {
+  flex: 1;
+  min-width: 0;
+  font-style: normal;
+  color: var(--txt-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cf-row .cf-path {
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+.cf-code {
+  margin: 10px 0 0;
+}
+.cf-hint {
+  margin: 10px 0 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--txt-faint);
+}
+.cf-btns {
+  display: flex;
+  gap: 10px;
+  margin-top: 14px;
+}
+.cf-btns button {
+  flex: 1;
+  height: 44px;
+  border-radius: 13px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.cf-deny {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--txt-dim);
+}
+.cf-ok {
+  background: var(--accent);
+  color: #fff;
+}
+</style>

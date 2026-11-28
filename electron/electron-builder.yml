@@ -1,0 +1,18 @@
+appId: com.gt029604.aivoice
+productName: AI语音助手
+directories:
+  output: ../dist-electron
+  buildResources: .
+files:
+  - main.cjs
+  - preload.cjs
+  - package.json
+extraResources:
+  - from: backend-bundle
+    to: backend
+asar: true
+compression: maximum
+win:
+  icon: ../app.ico
+  target:
+    - target: dir

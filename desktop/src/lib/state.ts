@@ -1,0 +1,443 @@
+import { reactive } from 'vue'
+
+export interface Source {
+  index: number
+  title: string
+  url: string
+  site?: string
+  date?: string
+}
+
+/** 一次回答的 token 用量与估算费用（服务端在回答结束时下发，挂在回答下方） */
+export interface Usage {
+  model: string
+  prompt: number
+  completion: number
+  /** 缓存命中的输入 tokens */
+  cached?: number
+  /** 估算费用（人民币元）；null = 单价表没收录，算不出 */
+  cost: number | null
+  price_source?: string
+}
+
+export interface Msg {
+  role: 'user' | 'assistant'
+  content: string
+  ts: number
+  images?: string[]
+  /** 附件文件（已解析为文本，随消息进入上下文） */
+  files?: { name: string; chars: number; truncated?: boolean; text: string }[]
+  /** 用户消息：重新生成/编辑产生的多个回答分支（activeBranch 指向当前显示的） */
+  branches?: Msg[]
+  activeBranch?: number
+  sources?: Source[]
+  error?: string
+  /** 本轮回答里 AI 读/写过的工作区文件（点开进代码阅读器） */
+  wsFiles?: { path: string; written?: boolean }[]
+  /** 思考模型的推理过程（可折叠展示） */
+  reasoning?: string
+  usage?: Usage
+  /** 本轮回答总耗时（毫秒，前端从发送计到落库） */
+  elapsed?: number
+}
+
+export interface Conv {
+  id: string
+  title: string
+  messages: Msg[]
+  ts: number
+  starred?: boolean
+  /** 会话所属文件夹（自由命名标签，空 = 未分组） */
+  folder?: string
+  /** 会话绑定的工作区 id（空 = 普通对话，AI 不能碰电脑文件） */
+  ws?: string
+  /** 工作区显示名（冗余存一份，工作区列表没加载时输入栏也能显示） */
+  wsName?: string
+}
+
+/** 电脑上登记的工作区（AI 可读写的文件夹边界） */
+export interface Workspace {
+  id: string
+  name: string
+  path: string
+  ts: number
+  /** 该工作区下的会话数（服务端统计） */
+  n: number
+  /** 文件夹在磁盘上是否还存在 */
+  exists?: boolean
+  /** 写入权限档位（服务端持久化，跟随工作区对所有对话生效） */
+  perm?: WsPerm
+  /** 分组名（空 = 未分组） */
+  grp?: string
+}
+
+/** 工作区写入权限：ask=默认（每次弹卡确认）/ auto=自动审核（新建直写、覆盖仍确认）/ full=完全访问（不再弹卡） */
+export type WsPerm = 'ask' | 'auto' | 'full'
+
+export const WS_PERM_OPTS: { v: WsPerm; n: string; s: string; d: string }[] = [
+  { v: 'ask', n: '默认权限', s: '默认', d: '每次写入都弹确认卡，你批准了才落盘' },
+  { v: 'auto', n: '自动审核', s: '自动', d: '新建文件直接写入；覆盖已有文件前仍会问你' },
+  { v: 'full', n: '完全访问', s: '完全', d: '全部直接写入，不再弹卡（仍限工作区范围内）' },
+]
+
+export function wsPermLabel(p?: WsPerm): string {
+  return (WS_PERM_OPTS.find((o) => o.v === (p || 'ask')) || WS_PERM_OPTS[0]).s
+}
+
+/** AI 请求写文件时弹的确认卡（人在环：批准了才真正落盘） */
+export interface ConfirmCard {
+  id: string
+  ws: string
+  path: string
+  exists: boolean
+  old_size: number
+  chars: number
+  preview: string
+}
+
+export interface ModelMeta {
+  /** vision 看图 · image 生图 · audio 语音 · video 视频 · reasoning 推理 · realtime 实时 */
+  caps: string[]
+  /** 上下文窗口（token） */
+  ctx: number
+  /** 思考强度：auto / off / low / medium / high */
+  thinking: string
+  custom?: boolean
+}
+
+export interface Provider {
+  id: string
+  name?: string
+  base_url?: string
+  has_key?: boolean
+  models?: string[]
+  model_meta?: Record<string, ModelMeta>
+}
+
+const LS_CONV = 'aivoice.convs.v1'
+const LS_ACTIVE = 'aivoice.active.v1'
+
+/* ---------------- 主题：跟随系统 / 浅色 / 深色 ---------------- */
+export type ThemeMode = 'system' | 'light' | 'dark'
+const LS_THEME = 'aivoice.theme'
+const media = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: light)') : null
+
+export const theme = reactive({ mode: (localStorage.getItem(LS_THEME) || 'system') as ThemeMode })
+
+export function applyTheme() {
+  const light =
+    theme.mode === 'light' || (theme.mode === 'system' && !!media && media.matches)
+  document.documentElement.dataset.theme = light ? 'light' : 'dark'
+  document
+    .querySelector('meta[name="theme-color"]')
+    ?.setAttribute('content', light ? '#ffffff' : '#212121')
+  syncNativeTheme(light)
+}
+
+/** 原生壳标题栏跟随主题：pywebview 走 DWM（desktop.py 的 js_api），Electron 走 nativeTheme */
+function syncNativeTheme(light: boolean) {
+  try {
+    const shell = window as any
+    shell.pywebview?.api?.set_titlebar?.(!light)
+    shell.aivoiceShell?.setTheme?.(light ? 'light' : 'dark')
+  } catch {
+    /* 普通浏览器无壳能力 */
+  }
+}
+
+export function setTheme(mode: ThemeMode) {
+  theme.mode = mode
+  localStorage.setItem(LS_THEME, mode)
+  applyTheme()
+}
+
+applyTheme()
+// pywebview 的 js_api 就绪晚于首次 applyTheme，补发一次当前主题（Electron 无此事件，preload 直发）
+window.addEventListener('pywebviewready', () => {
+  syncNativeTheme(document.documentElement.dataset.theme === 'light')
+})
+media?.addEventListener?.('change', () => {
+  if (theme.mode === 'system') applyTheme()
+})
+
+export const isTouch = typeof matchMedia === 'function' && matchMedia('(pointer:coarse)').matches
+export const reduceMotion =
+  typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches
+
+/** 全局业务状态，对应原版 static/index.html 里的 state */
+export const state = reactive({
+  cfg: {} as Record<string, any>,
+  convs: [] as Conv[],
+  activeId: '' as string,
+  streaming: false,
+  speakOn: true,
+  // 回答完成的提示音效（气泡音），设置里可关（默认开）
+  soundOn: localStorage.getItem('aivoice.sound') !== '0',
+  handsFree: false,
+  searchMode: (localStorage.getItem('aivoice.search') || 'auto') as 'auto' | 'on' | 'off',
+  pendingImages: [] as string[],
+  providers: [] as Provider[],
+  openGroups: new Set<string>(),
+  editingProvider: null as string | null,
+  resumeTask: null as null | { convId: string; taskId: string },
+  activeTask: null as string | null,
+  abort: null as AbortController | null,
+  models: [] as string[],
+  // 下一条消息临时使用的模型（长按发送/模型 chip 选择），不改动默认模型
+  nextModel: null as null | { provider: string; model: string },
+  // 访问口令：所有 /api 请求都要带（服务端鉴权，防公网白嫖）
+  accessToken: localStorage.getItem('aivoice.token') || '',
+  // 下一条消息直接生图（工具面板开关）
+  imageGen: false,
+  // 工具调用模式：模型自动决定联网搜索 / 生图
+  toolsMode: false,
+  // 实时语音（全双工、服务端 VAD、可打断）
+  realtimeMode: localStorage.getItem('aivoice.rt') === '1',
+  // 待发送的文件附件（解析后的文本）
+  pendingFiles: [] as { name: string; chars: number; truncated?: boolean; text: string }[],
+  // 流式识别：按住说话边说边出字（用上游 step-asr-*-stream）
+  streamAsr: localStorage.getItem('aivoice.sasr') === '1',
+  // 语音回答长度档位：short=简短（≤120字），detail=详细（≤400字）
+  voiceLen: (localStorage.getItem('aivoice.voicelen') || 'short') as 'short' | 'detail',
+  // 本设备删除的会话 id（同步到服务端作墓碑，防止其它设备复活）
+  deletedIds: JSON.parse(localStorage.getItem('aivoice.deleted') || '[]') as string[],
+  // 侧栏当前选中的文件夹（'' = 全部，'__ungrouped__' = 未分组）
+  folderFilter: '' as string,
+  // 每个会话各自的草稿，切走再回来不丢
+  drafts: {} as Record<
+    string,
+    { text: string; images: string[]; files?: { name: string; chars: number; truncated?: boolean; text: string }[] }
+  >,
+  // 电脑上登记的工作区列表（打开工作区面板时从服务端拉）
+  workspaces: [] as Workspace[],
+  // AI 写文件确认卡（流式回答中途弹出，批准后对话继续）
+  pendingConfirm: null as ConfirmCard | null,
+})
+
+/** 界面状态：抽屉/弹层/语音层/提示，对应原版直接改 DOM class 的那些地方 */
+export const ui = reactive({
+  drawer: false,
+  settings: false,
+  modelSheet: false,
+  toolSheet: false,
+  kbSheet: false,
+  fsSheet: false,
+  wsSheet: false,
+  // 手机连接（配对二维码 + 在线设备）
+  pair: false,
+  scrim: false,
+  voiceOpen: false,
+  // 服务端开启访问口令后，首次进入要填一次
+  tokenPrompt: false,
+  phase: 'idle' as 'idle' | 'listening' | 'thinking' | 'speaking',
+  voiceText: '',
+  voiceDim: true,
+  level: 0,
+  holding: false,
+  recording: false,
+  topbarScrolled: false,
+  stick: true,
+  jumpLatest: false,
+  toastMsg: '',
+  toastShow: false,
+  toastTop: false,
+  // 编辑消息弹层
+  editIndex: -1,
+  editText: '',
+  editImages: [] as string[],
+  // 模型快切弹层
+  modelPick: false,
+  // 插件 & Skill 中心
+  skills: false,
+  // 打开设置页时指定的初始页签（如 'mcp'），用一次就清
+  settingsTab: '' as string,
+})
+
+/** 正在流式输出的那条回答（还没落库） */
+export const live = reactive({
+  active: false,
+  text: '',
+  reasoning: '',
+  sources: null as Source[] | null,
+  error: '',
+  note: '',
+  thinking: false,
+  streaming: false,
+  usage: null as Usage | null,
+  /** 流式进行中的秒数（每秒跳动，回答结束后归零） */
+  elapsedSec: 0,
+})
+
+/** 跨模块回调，避免循环依赖 */
+export const hooks = {
+  startVoiceTurn: () => {},
+}
+
+/** 代码阅读器（IDE 风格只读查看工作区文件） */
+export const codeView = reactive({
+  open: false,
+  wsId: '',
+  /** 文件树侧栏是否展开 */
+  tree: false,
+  path: '',
+  name: '',
+  text: '',
+  loading: false,
+  error: '',
+  truncated: false,
+})
+
+let toastTimer: ReturnType<typeof setTimeout> | undefined
+export function toast(msg: string, ms = 2200) {
+  ui.toastMsg = msg
+  ui.toastShow = true
+  clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => (ui.toastShow = false), ms)
+}
+
+export function activeConv(): Conv | null {
+  return state.convs.find((c) => c.id === state.activeId) || null
+}
+
+export function loadStore() {
+  try {
+    state.convs = JSON.parse(localStorage.getItem(LS_CONV) || '[]')
+  } catch {
+    state.convs = []
+  }
+  if (!Array.isArray(state.convs)) state.convs = []
+  try {
+    state.deletedIds = JSON.parse(localStorage.getItem('aivoice.deleted') || '[]')
+  } catch {
+    state.deletedIds = []
+  }
+  if (!Array.isArray(state.deletedIds)) state.deletedIds = []
+  state.activeId = localStorage.getItem(LS_ACTIVE) || ''
+  if (!state.convs.some((c) => c.id === state.activeId)) state.activeId = state.convs[0]?.id || ''
+}
+
+let saveTimer: ReturnType<typeof setTimeout> | undefined
+
+export function saveStore(immediate = false) {
+  const write = () => {
+    saveTimer = undefined
+    localStorage.setItem(LS_CONV, JSON.stringify(state.convs.slice(0, 80)))
+    if (state.activeId) localStorage.setItem(LS_ACTIVE, state.activeId)
+    else localStorage.removeItem(LS_ACTIVE)
+    localStorage.setItem('aivoice.deleted', JSON.stringify(state.deletedIds.slice(-100)))
+  }
+  if (immediate) {
+    clearTimeout(saveTimer)
+  } else {
+    clearTimeout(saveTimer)
+    saveTimer = setTimeout(() => saveStore(true), 250)
+    return
+  }
+  try {
+    write()
+  } catch {
+    // 图片占满存储：只保留最近两条带图消息
+    try {
+      let kept = 0
+      for (const c of state.convs) {
+        for (let i = c.messages.length - 1; i >= 0; i--) {
+          const m = c.messages[i]
+          if (m.images && m.images.length) {
+            kept++
+            if (kept > 2) m.images = undefined
+          }
+          // 文件正文太占空间：只留前 2000 字
+          if (m.files?.length) {
+            m.files = m.files.slice(0, 1).map((f) => ({ ...f, text: (f.text || '').slice(0, 2000) }))
+          }
+        }
+      }
+      write()
+    } catch {
+      /* 仍旧失败就放弃本次保存 */
+    }
+  }
+  // 服务端同步：本地写完排一次（防抖），保证多设备/换机不丢
+  if (syncTimer) clearTimeout(syncTimer)
+  syncTimer = setTimeout(() => void syncToServer(), immediate ? 800 : 3000)
+}
+
+/* ---------------- 服务端会话同步（SQLite） ---------------- */
+let syncTimer: ReturnType<typeof setTimeout> | undefined
+let syncing = false
+let pendingSync = false
+
+export async function syncToServer() {
+  if (!state.accessToken || (typeof navigator !== 'undefined' && !navigator.onLine)) return
+  if (syncing) {
+    pendingSync = true // 当前一轮在跑，跑完自动补一轮，不丢更新
+    return
+  }
+  syncing = true
+  try {
+    const res = await fetch('/api/sync?token=' + encodeURIComponent(state.accessToken), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Access-Token': state.accessToken },
+      body: JSON.stringify({
+        convs: state.convs,
+        deleted_ids: state.deletedIds,
+        since: Number(localStorage.getItem('aivoice.sync.ts') || 0),
+      }),
+    })
+    const j = await res.json()
+    if (!j?.ok || !Array.isArray(j.convs)) return
+    // 其它设备的删除：本地同步移除
+    const gone: string[] = j.deleted_ids || []
+    if (gone.length) {
+      const set = new Set(gone)
+      state.convs = state.convs.filter((c) => !set.has(c.id))
+    }
+    // 按更新时间合并：服务端版本只有比本地新（或本地没有）才采纳。
+    // 否则"发送后 3s 的旧快照"的慢响应会在回答刚生成完时把它冲掉。
+    if (!state.streaming) {
+      const local = new Map(state.convs.map((c) => [c.id, c]))
+      for (const sc of j.convs) {
+        const lc = local.get(sc.id)
+        if (!lc || (sc.ts || 0) >= (lc.ts || 0)) local.set(sc.id, sc)
+      }
+      state.convs = [...local.values()].sort((a, b) => (b.ts || 0) - (a.ts || 0))
+      if (state.activeId && !state.convs.some((c) => c.id === state.activeId)) {
+        state.activeId = state.convs[0]?.id || ''
+      }
+    }
+    localStorage.setItem('aivoice.sync.ts', String(j.now || Date.now()))
+    localStorage.setItem(LS_CONV, JSON.stringify(state.convs.slice(0, 80)))
+    state.deletedIds = []
+    localStorage.setItem('aivoice.deleted', '[]')
+  } catch {
+    /* 静默：下次保存再试 */
+  } finally {
+    syncing = false
+    if (pendingSync) {
+      pendingSync = false
+      setTimeout(() => void syncToServer(), 300)
+    }
+  }
+}
+
+export function newConv(folder?: string, ws?: Workspace | string): Conv {
+  const conv: Conv = { id: 'c' + Date.now().toString(36), title: '新对话', messages: [], ts: Date.now() }
+  if (folder && folder !== '__ungrouped__') conv.folder = folder.trim().slice(0, 40)
+  if (ws) {
+    const w = typeof ws === 'string' ? state.workspaces.find((x) => x.id === ws) : ws
+    conv.ws = typeof ws === 'string' ? ws : ws.id
+    conv.wsName = w?.name || ''
+  }
+  state.convs.unshift(conv)
+  state.activeId = conv.id
+  saveStore()
+  // 返回数组里的响应式代理，否则后续 push 消息不会触发渲染
+  return state.convs[0]
+}
+
+/** 当前会话绑定的工作区（没有绑定返回 null） */
+export function activeWorkspace(): Workspace | null {
+  const conv = activeConv()
+  if (!conv?.ws) return null
+  return state.workspaces.find((w) => w.id === conv.ws) || null
+}

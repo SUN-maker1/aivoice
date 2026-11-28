@@ -1,0 +1,228 @@
+/**
+ * AI 语音助手 · Electron 壳
+ *
+ * 与 pywebview 版（desktop.py）等价的行为：
+ *   单实例锁 → 拉起后端（PyInstaller 产物，--no-window 只跑服务，数据目录 %APPDATA%\AIVoice）
+ *   → 随机空闲端口（不再固定 8080，避免与 prod.bat / 手机端服务打架）
+ *   → 轮询 /desktop/ 就绪 → 读 config.json 里的访问口令 → 开窗加载 /desktop/?token=xxx
+ *   外部链接交给系统浏览器；导出自动落「下载」文件夹；关窗 = 后端随之退出。
+ */
+
+const { app, BrowserWindow, shell, dialog, ipcMain, nativeTheme } = require('electron');
+const { spawn, execFile } = require('child_process');
+const path = require('path');
+const fs = require('fs');
+const net = require('net');
+
+const APP_NAME = 'AI 语音助手';
+
+// 打包后后端在 resources\backend；开发态直接用 ../dist-exe/AI语音助手
+const isPackaged = app.isPackaged;
+const resourcesBase = isPackaged ? process.resourcesPath : path.join(__dirname, '..', 'dist-exe');
+const backendDir = path.join(resourcesBase, isPackaged ? 'backend' : 'AI语音助手');
+const backendExe = path.join(backendDir, 'AI语音助手.exe');
+const dataDir = path.join(app.getPath('appData'), 'AIVoice');
+
+let win = null;
+let backend = null;
+let backendPort = 0;
+let backendRestarts = 0;
+let quitting = false;
+
+// 页面主题切换 → 原生标题栏跟随（nativeTheme 驱动 Windows 标题栏深/浅色）
+ipcMain.on('aivoice:theme', (_e, mode) => {
+  if (mode === 'dark' || mode === 'light') nativeTheme.themeSource = mode;
+});
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  main();
+}
+
+function main() {
+  app.on('second-instance', () => {
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.focus();
+    }
+  });
+  app.on('window-all-closed', () => {
+    quitting = true;
+    killBackend();
+    app.quit();
+  });
+  app.on('before-quit', () => {
+    quitting = true;
+    killBackend();
+  });
+  app.whenReady().then(bootstrap);
+}
+
+function findFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const p = srv.address().port;
+      srv.close(() => resolve(p));
+    });
+  });
+}
+
+function startBackend(p) {
+  backend = spawn(backendExe, ['--no-window', '--port', String(p)], {
+    cwd: backendDir,
+    windowsHide: true,
+    stdio: 'ignore', // desktop.py 检测到 stdout 为 None 会把日志落到 %APPDATA%\AIVoice\desktop.log
+  });
+  backend.on('exit', () => {
+    backend = null;
+    if (quitting) return;
+    if (backendRestarts < 3) {
+      backendRestarts += 1;
+      setTimeout(() => startBackend(p), 1500);
+    } else if (win) {
+      dialog.showErrorBox(
+        APP_NAME,
+        '后台服务多次异常退出，应用将关闭。\n日志：%APPDATA%\\AIVoice\\desktop.log',
+      );
+      app.quit();
+    }
+  });
+}
+
+function readToken() {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8'));
+    return (cfg.access_token || '').trim();
+  } catch {
+    return '';
+  }
+}
+
+async function waitReady(p, seconds) {
+  const deadline = Date.now() + seconds * 1000;
+  while (Date.now() < deadline) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${p}/desktop/`);
+      if (r.status === 200) return true;
+    } catch {
+      /* 还没起来 */
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return false;
+}
+
+function killBackend() {
+  if (!backend || !backend.pid) return;
+  try {
+    execFile('taskkill', ['/PID', String(backend.pid), '/T', '/F'], { windowsHide: true }, () => {});
+  } catch {
+    /* 退出阶段尽力而为 */
+  }
+  backend = null;
+}
+
+async function bootstrap() {
+  if (!fs.existsSync(backendExe)) {
+    dialog.showErrorBox(APP_NAME, '找不到后台服务：\n' + backendExe);
+    app.quit();
+    return;
+  }
+  try {
+    backendPort = await findFreePort();
+  } catch {
+    backendPort = 18888;
+  }
+  startBackend(backendPort);
+  const ok = await waitReady(backendPort, 120);
+  if (!ok) {
+    dialog.showErrorBox(
+      APP_NAME,
+      '后台服务启动超时。\n日志：%APPDATA%\\AIVoice\\desktop.log',
+    );
+    app.quit();
+    return;
+  }
+  await createWindow();
+}
+
+async function createWindow() {
+  win = new BrowserWindow({
+    width: 1280,
+    height: 860,
+    minWidth: 960,
+    minHeight: 620,
+    title: APP_NAME,
+    backgroundColor: '#1e1e1e',
+    autoHideMenuBar: true,
+    show: true,
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      spellcheck: false,
+      preload: path.join(__dirname, 'preload.cjs'),
+    },
+  });
+
+  // 外站链接交给系统浏览器（对齐 pywebview 的 OPEN_EXTERNAL_LINKS_IN_BROWSER）
+  const localPrefix = `http://127.0.0.1:${backendPort}`;
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/i.test(url) && !url.startsWith(localPrefix)) {
+      shell.openExternal(url);
+      return { action: 'deny' };
+    }
+    return { action: 'allow' };
+  });
+  win.webContents.on('will-navigate', (e, url) => {
+    if (!url.startsWith(localPrefix)) {
+      e.preventDefault();
+      if (/^https?:/i.test(url)) shell.openExternal(url);
+    }
+  });
+
+  // 导出（Markdown / 长图）自动落「下载」文件夹，对齐 pywebview 的 ALLOW_DOWNLOADS
+  win.webContents.session.on('will-download', (e, item) => {
+    const dir = app.getPath('downloads');
+    const name = item.getFilename() || 'download';
+    item.setSavePath(path.join(dir, name));
+  });
+
+  // 渲染验证截图：加载完成后存到数据目录（不影响正常使用）
+  win.webContents.on('did-finish-load', () => {
+    setTimeout(() => {
+      if (!win || win.isDestroyed()) return;
+      win.webContents
+        .capturePage()
+        .then((img) => {
+          try {
+            fs.writeFileSync(path.join(dataDir, 'electron-shot.png'), img.toPNG());
+          } catch {
+            /* 验证辅助，失败无妨 */
+          }
+        })
+        .catch(() => {});
+    }, 2500);
+  });
+
+  win.on('closed', () => {
+    win = null;
+  });
+
+  const token = readToken();
+  const url = `http://127.0.0.1:${backendPort}/desktop/` + (token ? `?token=${encodeURIComponent(token)}` : '');
+  try {
+    await win.loadURL(url);
+  } catch (e) {
+    // 首次加载偶尔因服务刚就绪抖动失败：重试一次，别把窗口留在白屏
+    try {
+      await new Promise((r) => setTimeout(r, 1200));
+      await win.loadURL(url);
+    } catch {
+      /* 保留当前页面，用户可手动刷新 */
+    }
+  }
+  win.show();
+}

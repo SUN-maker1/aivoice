@@ -1,0 +1,58 @@
+AI 语音助手 · 电脑端
+====================
+
+【日常使用】
+  双击「AI语音助手.exe」（在 dist-exe\AI语音助手\ 里）。
+  整个「AI语音助手」文件夹可以挪到任意位置（桌面、D:\ 都行），
+  但 _internal 文件夹必须和 exe 待在一起，缺了就打不开。
+
+  启动后会发生什么：
+    · 第一次运行自动把 ios\ 里的 config.json / sessions.db / kb.db / certs 复制到
+      %APPDATA%\AIVoice\，之后以这里为准（API 密钥、会话都带过来了）
+    · 8080 端口没有服务就在程序内部起一个（和手机端共用同一个服务端代码）；
+      已经有服务在跑（比如手机端先启动了）就直接复用，不重复起
+    · 关掉窗口 = 退出；如果手机端正连着这个服务，也会跟着断开
+
+【界面】
+  三栏：左侧栏（工作区树 / 收藏 / 按时间分组的对话）｜ 对话区 ｜ 右侧面板（文件 / 变更 / 手机）
+
+  快捷键
+    Ctrl + K          命令面板：搜对话、切主题、开设置、手机连接……
+    Ctrl + Shift + O  新建对话
+    Ctrl + B          收起 / 展开左侧栏
+    Ctrl + Shift + E  展开 / 收起右侧面板
+    Ctrl + ,          设置
+    Space（按住）      说话，松开即发送（光标不在输入框时，任何位置都行）
+    Enter 发送 · Shift + Enter 换行 · 对话标题双击可重命名
+
+  右侧面板
+    文件  当前会话工作区的文件树，点文件直接预览，⤢ 打开完整代码阅读器
+    变更  本对话里 AI 读 / 写过的工作区文件
+    手机  配对二维码（局域网 / 公网）+ 在线设备
+
+【文件说明】
+  AI语音助手.exe      打包好的应用（发给别人只给 dist-exe\AI语音助手 这个文件夹）
+  desktop.py          应用入口（源码启动 + 打包入口）
+  电脑端.bat          开发用：源码方式启动（和 exe 行为一致，数据放在 ios\ 里）
+  desktop\            电脑端界面工程（Vue3 + Vite）
+    src\              界面源码（只改这里；手机端 web\ 完全独立）
+    dist\             构建产物
+  build_exe.py        一键重新打包
+  make_icon.py        生成 app.ico
+  app.ico             应用图标
+  dist-exe\           打包输出
+  .backup\            改版前界面源码备份（src-before-redesign-*.zip）
+
+【改界面 → 重新打包】
+  1. 改 desktop\src
+  2. 在 desktop\ 目录执行：npm run build
+     源码模式（电脑端.bat）重启窗口即可看到
+  3. 要更新 exe：C:\Python314\python.exe build_exe.py
+
+【数据与手机端】
+  · 数据目录：%APPDATA%\AIVoice（config.json、sessions.db、kb.db、certs、desktop.log）
+    临时换位置：AI语音助手.exe --data D:\某目录，或设环境变量 AIVOICE_DATA
+  · 手机端继续用 tunnel.bat（cloudflared → localhost:8080）；扫码入口：侧栏「手机连接」
+  · 服务端代码来自 ios\（main.py 等）打包时一起进了 exe；
+    改了服务端代码要重新跑 build_exe.py 才会更新到 exe
+  · 手机端局域网直连要麦克风：AI语音助手.exe --https（和 python main.py --https 一样签本地证书）

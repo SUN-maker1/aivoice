@@ -1,0 +1,6855 @@
+"""
+AI 语音对话服务（OpenAI 兼容接口）
+
+- /api/config  读写模型配置（Base URL / API Key / 模型）
+- /api/models  拉取上游模型列表（连通性测试）
+- /api/chat    流式对话（SSE 透传上游 delta）
+- /api/asr     语音转文字（/audio/transcriptions）
+- /api/tts     文字转语音（/audio/speech，返回 mp3）
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import copy
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+# ---------------------------------------------------------------- 依赖自检
+# 必须放在第三方库导入之前：缺什么就地装什么（装进“当前正在运行的解释器”），
+# 装完再继续导入，避免 ModuleNotFoundError 直接崩掉。
+REQUIRED_DEPS: list[tuple[tuple[str, ...], str]] = [
+    (("fastapi",), "fastapi"),
+    (("uvicorn",), "uvicorn"),
+    (("httpx",), "httpx"),
+    (("python_multipart", "multipart"), "python-multipart"),  # FastAPI 的表单/文件上传
+    (("websockets",), "websockets"),  # /api/realtime 实时语音中继
+    (("cryptography",), "cryptography"),  # Web Push 加密 + VAPID 签名 + HTTPS 证书
+]
+
+MIRRORS = ("", "https://pypi.tuna.tsinghua.edu.cn/simple")
+
+
+def _nowindow() -> int:
+    """Windows 下让子进程不弹控制台窗口。
+
+    电脑端（Electron / PyInstaller 无窗口模式）在进程内跑本服务，子进程默认会
+    新建控制台闪一下——「手机连接」页每 15 秒轮询一次 frpc 状态（tasklist），
+    不隐藏就会反复弹窗。非 Windows 返回 0，creationflags 传 0 无副作用。
+    """
+    return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _pip(args: list[str]) -> bool:
+    cmd = [sys.executable, "-m", "pip", *args, "--disable-pip-version-check"]
+    try:
+        return subprocess.run(cmd, creationflags=_nowindow()).returncode == 0
+    except Exception:
+        return False
+
+
+def _ensure_pkg(mods: tuple[str, ...], pkg: str) -> bool:
+    """按需安装可选依赖（pdf/docx/xlsx 解析库），装进当前解释器。"""
+    if any(importlib.util.find_spec(m) for m in mods):
+        return True
+    print(f"[依赖] {pkg} 首次使用，开始安装……", flush=True)
+    for index in MIRRORS:
+        args = ["install", pkg] + (["-i", index] if index else [])
+        if _pip(args):
+            break
+    importlib.invalidate_caches()
+    return any(importlib.util.find_spec(m) for m in mods)
+
+
+def _missing_deps() -> list[str]:
+    missing: list[str] = []
+    for mods, pkg in REQUIRED_DEPS:
+        if not any(importlib.util.find_spec(m) for m in mods):
+            missing.append(pkg)
+    return missing
+
+
+def ensure_deps() -> None:
+    missing = _missing_deps()
+    if not missing:
+        return
+    print(f"[依赖] 缺少 {'、'.join(missing)}，开始自动安装……", flush=True)
+    if not _pip(["--version"]):
+        _pip(["install", "pip", "--upgrade"])
+    for pkg in missing:
+        for index in MIRRORS:
+            args = ["install", pkg]
+            if index:
+                args += ["-i", index]
+            print(f"[依赖] {sys.executable} -m pip {' '.join(args)}", flush=True)
+            if _pip(args):
+                break
+    importlib.invalidate_caches()
+    still = _missing_deps()
+    if still:
+        raise SystemExit(
+            "[依赖] 安装失败，仍缺少：" + "、".join(still)
+            + "\n请手动执行：" + sys.executable + " -m pip install " + " ".join(still)
+        )
+    print("[依赖] 安装完成，继续启动。", flush=True)
+
+
+ensure_deps()
+
+import httpx  # noqa: E402
+from fastapi import FastAPI, File, Form, Query, Request, UploadFile, WebSocket  # noqa: E402
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse  # noqa: E402
+from fastapi.staticfiles import StaticFiles  # noqa: E402
+from starlette.middleware.gzip import GZipMiddleware  # noqa: E402
+
+import websearch  # noqa: E402
+import mcpclient  # noqa: E402
+
+# MCP 扩展工具管理器（见 mcpclient.py）：从 config 的 mcp_servers 惰性连接外部工具服务器
+_mcp = mcpclient.McpManager()
+
+BASE_DIR = Path(__file__).resolve().parent
+# 可写数据目录（config.json / sessions.db / kb.db / 证书 / mcp_files）：
+# 默认就是工程目录，行为与以前完全一致；打包成 EXE 时由启动器通过环境变量 AIVOICE_DATA
+# 指到用户目录（%APPDATA%\AIVoice），避免往程序目录里写数据。
+DATA_DIR = Path(os.environ.get("AIVOICE_DATA", "").strip() or BASE_DIR)
+CONFIG_PATH = DATA_DIR / "config.json"
+STATIC_DIR = BASE_DIR / "static"
+DIST_DIR = BASE_DIR / "web" / "dist"
+# 有前端构建产物就用它（Vue 版），否则回退到旧的 static/
+WEB_DIR = DIST_DIR if (DIST_DIR / "index.html").exists() else STATIC_DIR
+# 桌面端独立文件夹（desktop.py 拉起服务时用环境变量 AIVOICE_DESKTOP_DIR 告知
+# 界面构建产物的位置）；直接跑 main.py（手机端）时无该变量，用工程内旧位置。
+_desktop_env = os.environ.get("AIVOICE_DESKTOP_DIR", "").strip()
+DESKTOP_DIR = Path(_desktop_env) if _desktop_env else (BASE_DIR / "desktop" / "dist")
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "base_url": "https://api.openai.com/v1",
+    "api_key": "",
+    "model": "gpt-4o-mini",
+    "system_prompt": "你是一个专业、友好的中文 AI 助手。回答清晰、完整，篇幅按问题需要决定，可以正常使用 Markdown（标题、列表、表格、代码块）。",
+    "temperature": 0.7,
+    "max_tokens": 0,
+    "asr_model": "whisper-1",
+    "tts_model": "tts-1",
+    "tts_voice": "alloy",
+    "tts_enabled": True,
+    "search_mode": "auto",
+    "vision_model": "step-1o-turbo-vision",
+    "planner_model": "step-3.5-flash",
+    "memory_notes": [],
+    "asr_stream_model": "step-asr-1.1-stream",
+    "push_subscriptions": [],
+    "vapid_public": "",
+    "vapid_private": "",
+    "jobs": [],
+    "mcp_servers": [],
+    "skills": [],  # 技能插件（插件中心）：{id, name, desc, content, enabled}，启用的会注入 system prompt
+    "prices": {},  # 用户自填 / 从站点拉取的单价：{模型: {in, cached_in, out, source}}（元/百万 tokens）
+    "pairing_enabled": True,  # 「允许新手机配对」总开关（电脑端手机连接页可关）
+    "pair_devices": [],  # 已信任手机：{id, name, platform, token_sha, added, last}；只存设备令牌的哈希
+    "public_url": "",  # 公网隧道地址，如 https://www.xxx.nyat.app:26381（Sakura TCP 隧道 → 本地 8443）
+    "tunnel_port": 8443,  # 固定本地回源端口（纯 HTTP）：Sakura「自动 HTTPS」在节点终结 TLS 后回源到这里；0 = 关闭
+    "https_port": 8444,  # 本地 HTTPS 监听端口（局域网加密访问，需手机装一次本地证书）；0 = 关闭
+    "tunnel_on": True,  # 远程通道（Sakura frpc）期望状态：服务启动时按它拉起；关只由用户在面板操作
+}
+
+# ---------------------------------------------------------------- 费用估算（单价表）
+# 内置单价：人民币元 / 百万 tokens，格式 (输入, 缓存命中输入, 输出)。
+# 来源：阶跃星辰开放平台「API 定价」https://platform.stepfun.com/docs/zh/guides/pricing/details（2026-11-26 核对）
+BUILT_IN_PRICES: dict[str, tuple[float, float, float]] = {
+    "step-5-preview": (7.0, 0.70, 20.0),
+    "step-3.7-flash": (1.35, 0.27, 8.1),
+    "step-3.5-flash": (0.7, 0.14, 2.1),
+    "step-3.5-flash-2603": (0.7, 0.14, 2.1),
+    "step-1o-turbo-vision": (2.5, 0.5, 8.0),
+}
+PRICE_SOURCE_OFFICIAL = "阶跃官方价目（2026-11-26）"
+
+
+def lookup_price(cfg: dict[str, Any], model: str) -> tuple[float, float, float, str] | None:
+    """查某模型单价（元/百万 tokens）：先看用户自填/站点拉取的，再查内置表。返回 (输入, 缓存命中, 输出, 来源)。"""
+    m = str(model or "").strip()
+    if not m:
+        return None
+    custom = cfg.get("prices") if isinstance(cfg.get("prices"), dict) else {}
+    for table, source in ((custom, ""), (BUILT_IN_PRICES, PRICE_SOURCE_OFFICIAL)):
+        hit = table.get(m) if isinstance(table, dict) else None
+        if hit is None and isinstance(table, dict):
+            # 没有精确匹配就按「最长前缀」找：step-3.5-flash-xxxx → step-3.5-flash
+            for key in sorted((k for k in table if isinstance(k, str) and k and m.startswith(k + "-")), key=len, reverse=True):
+                hit = table[key]
+                break
+        if hit is None:
+            continue
+        try:
+            if isinstance(hit, dict):
+                pin = float(hit.get("in") or 0)
+                pcached = float(hit.get("cached_in") or hit.get("in") or 0)
+                pout = float(hit.get("out") or 0)
+                src = str(hit.get("source") or "自定义单价")
+            else:
+                pin, pcached, pout = (float(x) for x in hit)
+                src = PRICE_SOURCE_OFFICIAL
+        except (TypeError, ValueError):
+            return None
+        return pin, pcached, pout, (source or src)
+    return None
+
+
+def estimate_cost(cfg: dict[str, Any], model: str, prompt: int, completion: int, cached: int) -> tuple[float | None, str]:
+    """按单价表估算一次调用的费用（元）。单价表没收录时返回 (None, 原因)。"""
+    price = lookup_price(cfg, model)
+    if price is None:
+        return None, "单价表未收录"
+    pin, pcached, pout, source = price
+    prompt = int(prompt or 0)
+    cached = max(0, min(int(cached or 0), prompt))
+    cost = ((prompt - cached) * pin + cached * pcached + int(completion or 0) * pout) / 1_000_000
+    return cost, source
+
+
+def _usage_of(obj: dict[str, Any]) -> dict[str, int] | None:
+    """从流式末包 / 非流式响应里取 token 用量，兼容 OpenAI、阶跃及其它国产接口的字段名。"""
+    u = obj.get("usage") if isinstance(obj, dict) else None
+    if not isinstance(u, dict):
+        return None
+    prompt = int(u.get("prompt_tokens") or u.get("input_tokens") or 0)
+    completion = int(u.get("completion_tokens") or u.get("output_tokens") or 0)
+    if not prompt and not completion:
+        return None
+    details = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), dict) else {}
+    cached = int(
+        details.get("cached_tokens")
+        or u.get("prompt_cache_hit_tokens")  # 阶跃：缓存命中的输入 tokens
+        or u.get("cached_tokens")
+        or 0
+    )
+    return {"prompt": prompt, "completion": completion, "cached": cached}
+
+# ------------------------------------------------- 模型能力 / 上下文窗口推断
+# 能力标签：vision 看图 · image 生图 · audio 语音 · video 视频 · reasoning 推理 · realtime 实时
+CAP_KEYS = ("vision", "image", "audio", "video", "reasoning", "realtime")
+
+# 只做“明显命中”的推断，模糊的一律不猜，留给用户手动勾选。
+# 生图/视频必须命中明确的生成类关键词，绝不能靠名字里带个 "image" 就贴标——
+# search-image / image-remove / xxx-ocr 这类工具模型被误标成“能生图”，
+# 用户真去让它画图时模型只会回答“我没有生成图片的能力”。
+CAP_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("image", (
+        "dall-e", "dalle", "flux", "seedream", "imagen", "kolors", "midjourney", "mj-",
+        "sd3", "sdxl", "stable-diffusion", "text2img", "txt2img", "image-gen", "imagegen",
+        "cogview", "ideogram", "recraft", "playground-v", "wanx", "janus",
+        "bailu-image", "-image", "text-to-image", "step-1x",
+    )),
+    ("video", ("sora", "veo", "kling", "hailuo", "runway", "pika", "cogvideo", "video-gen")),
+    ("vision", (
+        "-vl", "vl-", "vision", "-4v", "4.5v", "omni", "multimodal", "pixtral", "llava",
+        "internvl", "minicpm-v", "gemini", "claude-3", "claude-4", "claude-sonnet", "claude-opus",
+        "claude-haiku", "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "step-1o", "step-1x", "step-1v",
+        "qwen-vl", "qwen2-vl", "qwen2.5-vl", "qwen3-vl", "doubao-vision", "yi-vision",
+    )),
+    ("audio", (
+        "asr", "whisper", "transcribe", "sensevoice", "paraformer", "tts", "speech",
+        "-audio", "audio-", "stepaudio", "cosyvoice", "voice-clone",
+    )),
+    ("realtime", ("realtime", "live-audio", "speech-to-speech")),
+    ("reasoning", ("-think", "thinking", "reasoner", "deepseek-r", "qwq", "-r1", "r1-", "o1-", "o3-", "o4-")),
+]
+
+# 出现这些词的模型多半是检索/识别/编辑类工具，不能当生成模型
+CAP_BLOCK = (
+    "search", "ocr", "remove", "upscale", "matting", "segment", "caption",
+    "embed", "rerank", "moderation", "detect", "parse", "edit", "describe",
+)
+
+# 上下文窗口（token），按前缀从具体到宽泛匹配，命中即返回
+CTX_RULES: list[tuple[str, int]] = [
+    ("bailu-2.7-1m", 1_000_000), ("-1m", 1_000_000), ("1m-", 1_000_000),
+    ("gemini", 1_000_000), ("claude", 200_000), ("gpt-4.1", 1_000_000),
+    ("gpt-5", 400_000), ("gpt-6", 400_000), ("o1", 200_000), ("o3", 200_000), ("o4", 200_000),
+    ("gpt-4o", 128_000), ("kimi", 256_000), ("deepseek", 128_000), ("glm", 128_000),
+    ("qwen", 131_072), ("grok", 131_072), ("spark", 128_000), ("step-3", 128_000),
+    ("step-5", 128_000), ("step-1o", 32_000), ("step-audio", 32_000),
+]
+DEFAULT_CTX = 128_000
+
+
+def infer_caps(model: str) -> list[str]:
+    low = (model or "").lower()
+    if not low:
+        return []
+    utility = any(w in low for w in CAP_BLOCK)
+    caps: list[str] = []
+    for cap, words in CAP_RULES:
+        if cap in ("image", "video") and utility:
+            continue
+        if any(w in low for w in words):
+            caps.append(cap)
+    # 生图模型通常不擅长看图，避免同时打两个标
+    if "image" in caps and "vision" in caps:
+        caps.remove("vision")
+    return caps
+
+
+def infer_ctx(model: str) -> int:
+    low = (model or "").lower()
+    for key, size in CTX_RULES:
+        if key in low:
+            return size
+    return DEFAULT_CTX
+
+
+THINK_LEVELS = ("auto", "off", "low", "medium", "high")
+
+
+def provider_model_meta(prov: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """把「用户覆盖」与「自动推断」合并成每个模型的有效元数据。"""
+    stored = prov.get("model_meta") if isinstance(prov.get("model_meta"), dict) else {}
+    out: dict[str, dict[str, Any]] = {}
+    for model in prov.get("models") or []:
+        meta = stored.get(model) if isinstance(stored.get(model), dict) else {}
+        raw_caps = meta.get("caps")
+        if isinstance(raw_caps, list):
+            caps = [c for c in raw_caps if c in CAP_KEYS]
+            custom_caps = True
+        else:
+            caps = infer_caps(model)
+            custom_caps = False
+        ctx = meta.get("ctx")
+        ctx = int(ctx) if isinstance(ctx, int) and ctx > 0 else infer_ctx(model)
+        thinking = meta.get("thinking")
+        if thinking not in THINK_LEVELS:
+            thinking = "auto"
+        out[model] = {
+            "caps": caps,
+            "ctx": ctx,
+            "thinking": thinking,
+            "custom": custom_caps or bool(meta.get("ctx")),
+        }
+    return out
+
+
+def resolve_thinking(cfg: dict[str, Any], model: str, override: Any = None) -> str:
+    if isinstance(override, str) and override in THINK_LEVELS:
+        return override
+    for prov in cfg.get("providers") or []:
+        if model in (prov.get("models") or []):
+            meta = provider_model_meta(prov).get(model) or {}
+            level = meta.get("thinking") or "auto"
+            if level != "auto":
+                return level
+    level = cfg.get("thinking")
+    return level if level in THINK_LEVELS else "auto"
+
+
+def thinking_params(model: str, level: str) -> dict[str, Any]:
+    """把统一的思考强度翻译成各家的请求字段。level 为 auto 时不加任何字段。"""
+    if level not in ("off", "low", "medium", "high"):
+        return {}
+    low = (model or "").lower()
+    budget = {"low": 1024, "medium": 4096, "high": 16000}[level]
+    if "claude" in low or "anthropic" in low:
+        if level == "off":
+            return {"thinking": {"type": "disabled"}}
+        return {"thinking": {"type": "enabled", "budget_tokens": budget}}
+    if any(k in low for k in ("qwen", "glm", "kimi", "hunyuan", "ernie")):
+        params: dict[str, Any] = {"enable_thinking": level != "off"}
+        if level != "off":
+            params["thinking_budget"] = budget
+        return params
+    return {"reasoning_effort": {"off": "minimal"}.get(level, level)}
+
+
+SEARCH_SYSTEM = (
+    "\n\n【实时信息】今天是 {today}。\n"
+    "下面是我刚刚通过联网搜索拿到的资料，请优先依据这些资料回答，"
+    "并在用到的地方标注来源编号（如 [1]）。这些资料就是最新的实时信息，"
+    "**不要回答“我无法联网/无法获取实时信息”**；资料没覆盖的部分说明不确定即可，不要编造。\n\n{context}"
+)
+
+NO_SEARCH_SYSTEM = (
+    "\n\n【实时信息】今天是 {today}。如果用户问的是需要联网才能确认的实时信息，"
+    "而你没有拿到资料，就直接说明当前无法核实，并给出可行的查询方向，不要编造。"
+)
+
+app = FastAPI(title="AI Voice Chat")
+
+
+class SelectiveGZip:
+    """只压缩静态资源，跳过 /api。
+
+    SSE（text/event-stream）被 gzip 会攒包，首字反而更慢；
+    TTS 的 mp3 本身已压缩，再压一遍纯属浪费。
+    """
+
+    def __init__(self, app):  # noqa: A002
+        self.app = app
+        self.gz = GZipMiddleware(app, minimum_size=1024)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and not str(scope.get("path", "")).startswith("/api/"):
+            await self.gz(scope, receive, send)
+        else:
+            await self.app(scope, receive, send)
+
+
+app.add_middleware(SelectiveGZip)
+
+
+class AccessAuth:
+    """所有 /api/* 都要带访问口令：优先 X-Access-Token 头，兼容 ?token= 查询参数。
+
+    静态页面与证书下载不拦（页面本身不含密钥，前端拿到口令后才调 /api）。
+    隧道把服务暴露到公网后，拿到 URL 的陌生人没有口令就无法消耗你的 Key。
+    """
+
+    def __init__(self, app):  # noqa: A002
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") in ("http", "websocket") and str(scope.get("path", "")).startswith("/api/"):
+            # 扫码配对的前两步是公开的：安全依赖一次性加入码 + 电脑端人工核对确认码，
+            # 通过之后才签发设备令牌，令牌才有权访问其余 /api
+            if scope.get("path") in ("/api/pair/join", "/api/pair/poll"):
+                await self.app(scope, receive, send)
+                return
+            token = ""
+            for key, value in scope.get("headers") or []:
+                if key == b"x-access-token":
+                    token = value.decode("latin-1").strip()
+                    break
+            if not token:
+                qs = urllib.parse.parse_qs(scope.get("query_string", b"").decode("utf-8", "ignore"))
+                token = (qs.get("token") or [""])[0].strip()
+            ok = _token_ok(token)  # 主口令或任一已信任设备的令牌
+            if not ok:
+                if scope.get("type") == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                else:
+                    resp = JSONResponse(
+                        {"ok": False, "error": "需要访问口令（服务端启动日志或设置页可查看）"},
+                        status_code=401,
+                    )
+                    await resp(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(AccessAuth)
+
+
+# ---------------------------------------------------------------- 配置读写
+# 每条消息都会读一次配置，磁盘 IO + JSON 解析其实没必要重复做；
+# 用 mtime 做缓存键，写文件后 mtime 变化会自动失效。
+_cfg_cache: dict[str, Any] = {"mtime": None, "data": None}
+
+
+def load_config() -> dict[str, Any]:
+    try:
+        mtime = CONFIG_PATH.stat().st_mtime
+    except OSError:
+        mtime = None
+    if mtime is not None and _cfg_cache["data"] is not None and _cfg_cache["mtime"] == mtime:
+        # 调用方会就地改配置，必须返回副本
+        return copy.deepcopy(_cfg_cache["data"])
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.exists():
+        try:
+            cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    # 旧版本 8443 是本地 HTTPS（隧道直传）；现在 8443 归隧道回源（纯 HTTP），HTTPS 挪到 8444
+    if int(cfg.get("https_port") or 0) == 8443 and int(cfg.get("tunnel_port") or 8443) == 8443:
+        cfg["https_port"] = 8444
+    if mtime is not None:
+        _cfg_cache["mtime"] = mtime
+        _cfg_cache["data"] = copy.deepcopy(cfg)
+    return cfg
+
+
+def save_config(cfg: dict[str, Any]) -> None:
+    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    _cfg_cache["data"] = None
+    _cfg_cache["mtime"] = None
+
+
+def _ensure_access_token() -> str:
+    """取（或首次生成）本服务的访问口令。所有 /api/* 都必须带上它。"""
+    cfg = load_config()
+    token = (cfg.get("access_token") or "").strip()
+    if not token:
+        token = secrets.token_urlsafe(18)
+        cfg["access_token"] = token
+        save_config(cfg)
+        print("[鉴权] 已生成访问口令（手机端首次打开要填一次；iOS 快捷指令用 ?token= 传参）：", token, flush=True)
+    return token
+
+
+def _sha256_hex(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _token_ok(token: str) -> bool:
+    """主口令或任一已信任设备的令牌都算通过。设备令牌由配对流程签发，可随时在电脑端吊销。"""
+    token = (token or "").strip()
+    if not token:
+        return False
+    try:
+        if secrets.compare_digest(token, _ensure_access_token()):
+            return True
+    except Exception:
+        pass
+    digest = _sha256_hex(token)
+    for dev in load_config().get("pair_devices") or []:
+        if isinstance(dev, dict) and dev.get("token_sha") == digest:
+            return True
+    return False
+
+
+def _master_required(request: Request) -> JSONResponse | None:
+    """配对管理接口只认主口令：设备令牌不能批准别的设备，也不能改服务器配置。"""
+    token = (request.headers.get("x-access-token") or request.query_params.get("token") or "").strip()
+    try:
+        if token and secrets.compare_digest(token, _ensure_access_token()):
+            return None
+    except Exception:
+        pass
+    return JSONResponse({"ok": False, "error": "该操作需要在电脑端执行（主口令）"}, status_code=403)
+
+
+def bootstrap_first_run() -> None:
+    """新电脑首次启动（还没有 config.json）时，把访问口令在控制台里定下来。
+
+    克隆仓库后 config.json 不会跟着来（里面有密钥，不入库）；如果这时静默生成随机口令，
+    用户在手机上就永远拿不到它。所以：优先用环境变量 AI_VOICE_TOKEN 固定口令；
+    否则在交互终端里让用户自己设一个（直接回车则自动生成随机口令），
+    保证“克隆 -> 启动 -> 手机输口令”这条链路走得通。
+    """
+    env_token = (os.environ.get("AI_VOICE_TOKEN") or "").strip()
+    if env_token:
+        cfg = load_config()
+        if (cfg.get("access_token") or "").strip() != env_token:
+            cfg["access_token"] = env_token
+            save_config(cfg)
+            print("[鉴权] 已按环境变量 AI_VOICE_TOKEN 固定访问口令", flush=True)
+        return
+    if CONFIG_PATH.exists():
+        return
+    print("[首次启动] 没有发现 config.json（新电脑克隆后的正常现象），开始初始化配置。", flush=True)
+    token = ""
+    try:
+        if sys.stdin is not None and sys.stdin.isatty():
+            token = input("[首次启动] 请设置访问口令（手机浏览器首次打开要输入；直接回车 = 自动生成随机口令）: ").strip()
+    except Exception:
+        token = ""
+    cfg = load_config()
+    if token:
+        cfg["access_token"] = token
+        save_config(cfg)
+        print(f"[鉴权] 已使用你设置的访问口令：{token}", flush=True)
+    else:
+        _ensure_access_token()
+
+
+def urllib_host(url: str) -> str:
+    try:
+        host = re.sub(r"^https?://", "", (url or "").strip())
+        return host.split("/")[0]
+    except Exception:
+        return ""
+
+
+def mask_key(key: str) -> str:
+    key = (key or "").strip()
+    if not key:
+        return ""
+    return key[:4] + "•" * 6 + key[-4:] if len(key) > 10 else "•" * 8
+
+
+PROVIDER_FIELDS = ("base_url", "api_key", "vision_model", "planner_model", "asr_model", "tts_model", "tts_voice")
+
+
+def normalize_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    """老配置（单运营商）自动迁移成 providers 结构。"""
+    providers = cfg.get("providers")
+    if not isinstance(providers, list):
+        providers = []
+    if not providers:
+        pid = "default"
+        providers = [{
+            "id": pid,
+            "name": urllib_host(cfg.get("base_url") or "") or "默认运营商",
+            "base_url": cfg.get("base_url") or "",
+            "api_key": cfg.get("api_key") or "",
+            "models": [cfg["model"]] if cfg.get("model") else [],
+            "vision_model": cfg.get("vision_model") or "",
+            "planner_model": cfg.get("planner_model") or "",
+            "asr_model": cfg.get("asr_model") or "",
+            "tts_model": cfg.get("tts_model") or "",
+            "tts_voice": cfg.get("tts_voice") or "",
+        }]
+    for p in providers:
+        p.setdefault("models", [])
+        if not isinstance(p.get("model_meta"), dict):
+            p["model_meta"] = {}
+        if p.get("name") in ("", "默认运营商", "https:", "http:", "https", "http") and p.get("base_url"):
+            p["name"] = urllib_host(p["base_url"])
+        for f in PROVIDER_FIELDS:
+            p.setdefault(f, "")
+
+    active = cfg.get("active") if isinstance(cfg.get("active"), dict) else {}
+    pid = active.get("provider") if active.get("provider") in {p["id"] for p in providers} else providers[0]["id"]
+    cur = next(p for p in providers if p["id"] == pid)
+    model = active.get("model") or cfg.get("model") or (cur["models"][0] if cur["models"] else "")
+    cfg["providers"] = providers
+    cfg["active"] = {"provider": pid, "model": model}
+
+    # 旧字段同步成“当前运营商”的值，其他逻辑无需改动
+    cfg["base_url"] = cur.get("base_url", "")
+    cfg["api_key"] = cur.get("api_key", "")
+    cfg["model"] = model
+    for f in ("vision_model", "planner_model", "asr_model", "tts_model", "tts_voice"):
+        if cur.get(f):
+            cfg[f] = cur[f]
+    return cfg
+
+
+def apply_active(cfg: dict[str, Any], provider_id: str, model: str) -> dict[str, Any]:
+    providers = cfg.get("providers") or []
+    cur = next((p for p in providers if p["id"] == provider_id), None)
+    if not cur:
+        return cfg
+    cfg["active"] = {"provider": provider_id, "model": model}
+    cfg["base_url"] = cur.get("base_url", "")
+    cfg["api_key"] = cur.get("api_key", "")
+    cfg["model"] = model
+    for f in ("vision_model", "planner_model", "asr_model", "tts_model", "tts_voice"):
+        if cur.get(f):
+            cfg[f] = cur[f]
+    return cfg
+
+
+def public_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    cfg = normalize_config(cfg)
+    key = cfg.get("api_key") or ""
+    out = {k: v for k, v in cfg.items() if k not in ("api_key", "providers", "mcp_servers", "skills")}
+    out["api_key"] = mask_key(key)
+    out["has_key"] = bool(key)
+    # 已通过口令鉴权才会走到这里，回显口令给设置页展示/复制
+    out["access_token"] = (cfg.get("access_token") or "").strip()
+    out["vapid_public"] = (cfg.get("vapid_public") or "").strip()
+    out["push_count"] = len(cfg.get("push_subscriptions") or [])
+    out["providers"] = [
+        {
+            "id": p["id"],
+            "name": p.get("name") or p["id"],
+            "base_url": p.get("base_url", ""),
+            "api_key": mask_key(p.get("api_key", "")),
+            "has_key": bool((p.get("api_key") or "").strip()),
+            "models": p.get("models", []),
+            "model_meta": provider_model_meta(p),
+            "vision_model": p.get("vision_model", ""),
+            "planner_model": p.get("planner_model", ""),
+        }
+        for p in cfg["providers"]
+    ]
+    return out
+
+
+def api_root(cfg: dict[str, Any]) -> str:
+    url = (cfg.get("base_url") or "").strip().rstrip("/")
+    if not url:
+        raise ValueError("请先在设置中填写 Base URL")
+    if not re.match(r"^https?://", url):
+        url = "https://" + url
+    for suffix in ("/chat/completions", "/completions", "/models", "/audio/speech", "/audio/transcriptions"):
+        if url.endswith(suffix):
+            url = url[: -len(suffix)]
+            break
+    if not re.search(r"/v\d+[a-z0-9]*$", url):
+        url = url + "/v1"
+    return url
+
+
+def auth_headers(cfg: dict[str, Any]) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    key = (cfg.get("api_key") or "").strip()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    return headers
+
+
+def sse(obj: dict[str, Any]) -> str:
+    return "data: " + json.dumps(obj, ensure_ascii=False) + "\n\n"
+
+
+TIMEOUT = httpx.Timeout(connect=20.0, read=300.0, write=120.0, pool=20.0)
+
+# 语音接口共用连接池：原来每句 TTS 都新建 client，等于每句重做一次 TLS 握手
+_http_client: httpx.AsyncClient | None = None
+
+
+def http_client() -> httpx.AsyncClient:
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=10.0, read=120.0, write=60.0, pool=10.0),
+            limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+        )
+    return _http_client
+
+PLANNER_PROMPT = """你是联网检索规划器。判断用户最后一句是否需要联网才能答好，并改写成 1-3 条精准搜索词。
+
+只输出一行 JSON，不要解释、不要代码块：
+{"search": true, "queries": ["查询1", "查询2"]}
+
+判断标准：
+- true（需要实时信息）：新闻、近况、现状、最新动态、价格/多少钱、发布/上市、财报、业绩、比赛比分、天气、政策法规、股价汇率、人事变动、版本更新，以及任何"现在怎样了"的问题
+- false（不需要）：常识问答、解释原理、写代码、数学计算、翻译、润色、闲聊
+
+查询写法：
+- 实体 + 关键限定词，不要整句、不要语气词、不要问号
+- 中文优先；时效性问题可带"最新"或当前年份月份
+- 最多 3 条，每条 ≤20 字，从不同角度覆盖（实体+事件 / 实体+时间 / 实体+对比）"""
+
+
+def _extract_json(text: str) -> dict | None:
+    if not text:
+        return None
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(0))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+async def plan_search(cfg: dict[str, Any], question: str, history: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """让模型决定要不要搜、搜什么（失败返回 None，由调用方回退到规则判断）。"""
+    try:
+        root = api_root(cfg)
+    except ValueError:
+        return None
+
+    recent = []
+    for item in history[-4:]:
+        content = item.get("content")
+        text = content if isinstance(content, str) else " ".join(
+            p.get("text", "") for p in content if isinstance(p, dict) and p.get("type") == "text"
+        )
+        text = (text or "").strip()
+        if text:
+            recent.append(f"{item.get('role')}: {text[:80]}")
+
+    model = (cfg.get("planner_model") or "step-3.5-flash").strip()
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": PLANNER_PROMPT + f"\n\n当前日期：{datetime.now().strftime('%Y年%m月%d日')}。"
+                                                           "改写查询时请用这个年份，不要用训练数据里的年份。"},
+            {"role": "user", "content": ("上文：\n" + "\n".join(recent[-3:]) + "\n\n" if len(recent) > 1 else "")
+             + f"最新问题：{question}"},
+        ],
+        "temperature": 0,
+        "max_tokens": 96,
+        "stream": False,
+    }
+    try:
+        res = await http_client().post(
+            f"{root}/chat/completions",
+            json=payload,
+            headers=auth_headers(cfg),
+            timeout=httpx.Timeout(1.8),  # 规划器只是锦上添花，不能拖慢首字
+        )
+        if res.status_code >= 400:
+            return None
+        data = res.json()
+        message = ((data.get("choices") or [{}])[0].get("message") or {})
+        content = message.get("content") or ""
+        plan = _extract_json(content) or _extract_json(message.get("reasoning_content") or "")
+        if not plan:
+            return None
+        queries = plan.get("queries")
+        queries = [str(q).strip()[:40] for q in queries if str(q).strip()][:3] if isinstance(queries, list) else []
+        if not queries and plan.get("search"):
+            queries = [question.strip()[:40]]
+        return {"search": bool(plan.get("search")), "queries": queries}
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- 工具调用 + 生图
+TOOLS_SPEC: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "联网搜索实时信息（新闻、价格、天气、版本、赛果、政策等）。当问题涉及实时/最新信息时调用，一次就够了。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "搜索词，简洁精准，实体+限定词"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_image",
+            "description": "根据文字描述生成一张图片。用户明确想要画图/生成图片/设计图/头像时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "画面描述，越具体越好（主体、风格、光线、构图）"},
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "manage_reminders",
+            "description": "创建/查看/取消定时提醒任务，到点会推送通知到用户 iPhone。当前时间见系统消息【当前时间】，相对时间（如半小时后、明早八点）必须先换算成 24 小时制 HH:MM。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["add", "list", "cancel"], "description": "add=新建，list=查看全部，cancel=取消"},
+                    "title": {"type": "string", "description": "提醒内容，如：喝水 / 给老板发周报 / 播报今日新闻"},
+                    "time": {"type": "string", "description": "24小时制 HH:MM，如 08:30"},
+                    "repeat": {"type": "string", "enum": ["daily", "weekly", "once"], "description": "daily=每天，weekly=每周指定日，once=只提醒一次；习惯类默认 daily，一次性用 once"},
+                    "weekdays": {"type": "array", "items": {"type": "integer"}, "description": "repeat=weekly 时必填，1=周一…7=周日"},
+                    "ai": {"type": "boolean", "description": "true=到点让 AI 围绕内容生成播报（适合新闻/天气/日报类），false=只推送提醒文字"},
+                    "job_id": {"type": "string", "description": "cancel 时必填，来自 list 结果里的 id"},
+                },
+                "required": ["op"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_url",
+            "description": "读取一个网页链接的正文内容。用户发来链接并希望了解/总结/分析网页内容时调用。一次读一个链接。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "要读取的网页地址，https:// 开头"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search_knowledge",
+            "description": "检索用户的私人资料库（第二大脑：他保存的笔记、文档、聊天记录、账单等）。凡是关于“我的/我说过/我的资料、笔记、文档里”的问题，先检索再回答；检索词选 3-8 个字、最可能出现在原文里的关键词。检索一次通常就够了，最多换个关键词再检索一次，然后直接用结果回答。资料库里没有就如实说没有，不要编造。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "检索关键词，3-8 个字最有效，多个词用空格分隔"},
+                    "top": {"type": "integer", "description": "返回片段数，默认 5"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_memory",
+            "description": "把用户的偏好、习惯或明确要求记住的事实存入长期记忆（跨会话生效）。当用户说“记住…”“以后…”“我喜欢…”时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "fact": {"type": "string", "description": "要记住的一句话，简洁明确，如：回答尽量简短 / 我是 iOS 开发者"},
+                },
+                "required": ["fact"],
+            },
+        },
+    },
+]
+
+
+# ---------------- 工作区（AI 直接读写电脑文件夹） ----------------
+# 待确认的写操作：confirm_id → {ev: 事件, ok: 用户是否批准}
+_PENDING_CONFIRMS: dict[str, dict[str, Any]] = {}
+
+# 工作区专属工具：只在会话绑定了工作区时注入，工具内部不需要传工作区参数
+_WS_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_list_dir",
+            "description": "列出当前工作区某个目录里的文件和子目录。改代码前先用它了解项目结构。path 留空表示工作区根目录。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对工作区根目录的路径，留空 = 根目录，如 vendor/app"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_read_file",
+            "description": "读取当前工作区里一个文本/代码文件的完整内容。修改任何文件之前必须先用它读原文件。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对工作区根目录的文件路径，如 src/main.c"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_write_file",
+            "description": "把完整的新内容写入工作区里的一个文件（不存在则创建，已存在则整文件覆盖）。这是写操作：服务端会先弹确认卡，用户批准后才真正落盘。改代码的固定流程：先用 ws_read_file 读原文件，再用本工具提交完整新内容，不要只写改动片段。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "相对工作区根目录的文件路径，如 src/main.c"},
+                    "content": {"type": "string", "description": "完整的新文件内容（不是增量补丁）"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+]
+
+
+def _ws_get(wsid: str):
+    wsid = (wsid or "").strip()
+    if not wsid:
+        return None
+    try:
+        with _db_lock:
+            conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            try:
+                return conn.execute("SELECT * FROM workspaces WHERE id=?", (wsid,)).fetchone()
+            finally:
+                conn.close()
+    except Exception:
+        return None
+
+
+def _ws_resolve(wsrow, relpath: str):
+    """把相对路径解析到工作区内的绝对路径（防 ../ 越界）。返回 (Path, None) 或 (None, 错误文案)。"""
+    base = Path(str(wsrow["path"])).resolve()
+    rel = (relpath or "").strip().replace("\\", "/").lstrip("/")
+    if rel in ("", "."):
+        return base, None
+    try:
+        target = (base / rel).resolve()
+    except Exception as exc:  # noqa: BLE001
+        return None, f"路径无效：{exc}"
+    if target != base and base not in target.parents:
+        return None, f"路径越界：{relpath} 不在工作区范围内。"
+    return target, None
+
+
+def _ws_file_stat(wsrow, relpath: str) -> tuple[bool, int]:
+    target, err = _ws_resolve(wsrow, relpath)
+    if err or not target.is_file():
+        return False, 0
+    try:
+        return True, target.stat().st_size
+    except Exception:
+        return False, 0
+
+
+def _fs_mcp_names() -> set[str]:
+    """识别「文件系统类」MCP 服务器（命令行带 server-filesystem，指向 mcp_files 沙盒的那类）。
+
+    它们的工具与工作区 ws_* 工具功能重叠但目录不同：绑定了工作区的会话必须把它们从
+    工具清单里藏起来并拦截误调用，否则模型会把该写进项目的文件写进 mcp_files。
+    """
+    out: set[str] = set()
+    for s in _mcp.servers.values():
+        c = getattr(s, "cfg", None)
+        if not isinstance(c, dict):
+            continue
+        cmd = " ".join([str(c.get("command") or "")] + [str(a) for a in (c.get("args") or []) if isinstance(a, str)])
+        if "server-filesystem" in cmd:
+            out.add(mcpclient.sanitize_name(s.name))
+    return out
+
+
+# 工作区写入权限档位：ask=默认（每次弹卡）/ auto=自动审核（新建直写、覆盖仍弹卡）/ full=完全访问（全部直写）
+_WS_PERMS = ("ask", "auto", "full")
+
+# 文件沙盒服务器的写类工具：未绑定工作区的对话不允许调用（防止把该进项目的文件写进 mcp_files）
+_FS_WRITE_TOOLS = {"write_file", "write_text_file", "edit_file", "create_directory", "move_file"}
+
+
+def _ws_perm(wsrow) -> str:
+    """读工作区的写入权限档位；旧记录无值或值非法时按默认（每次确认）。"""
+    try:
+        p = str(wsrow["perm"] or "").strip()
+    except (KeyError, IndexError):
+        p = ""
+    return p if p in _WS_PERMS else "ask"
+
+
+def _provider_for_model(cfg: dict[str, Any], model: str) -> dict[str, Any] | None:
+    """找到配置了这个模型的运营商（生图/实时接口要用对应运营商的 Key）。"""
+    for prov in cfg.get("providers") or []:
+        if model in (prov.get("models") or []):
+            return prov
+    return None
+
+
+def _image_candidates(cfg: dict[str, Any], prefer_model: str = "") -> list[tuple[dict[str, Any], str]]:
+    """按优先级列出可用于生图的 (运营商, 模型)：指定的生图模型 > 当前模型带生图标签 >
+    各运营商的生图标签模型 > 按名字兜底匹配。调用方逐个尝试，失败自动换下一个，实现跨运营商容错。
+
+    注意：指定的/当前的对话模型（如 step-1o）不能直接拿去画图，必须带生图标签才优先。
+    """
+    providers = cfg.get("providers") or []
+    prefer_model = (prefer_model or "").strip()
+    seen: set[tuple[str, str]] = set()
+    out: list[tuple[dict[str, Any], str]] = []
+
+    def _add(prov: dict[str, Any] | None, model: str) -> None:
+        if not prov or not (model or "").strip():
+            return
+        key = (str(prov.get("id")), model)
+        if key in seen:
+            return
+        seen.add(key)
+        out.append((prov, model))
+
+    if prefer_model:
+        prov = _provider_for_model(cfg, prefer_model)
+        if prov and "image" in ((provider_model_meta(prov).get(prefer_model) or {}).get("caps") or []):
+            _add(prov, prefer_model)
+    cur = (cfg.get("model") or "").strip()
+    if cur:
+        prov = _provider_for_model(cfg, cur)
+        if prov and "image" in ((provider_model_meta(prov).get(cur) or {}).get("caps") or []):
+            _add(prov, cur)
+    for prov in providers:
+        for model, meta in provider_model_meta(prov).items():
+            if "image" in (meta.get("caps") or []):
+                _add(prov, model)
+    # 兜底：按名字再找一遍（有的运营商不会带能力元数据）
+    image_words = (
+        "dall", "flux", "seedream", "imagen", "kolors", "midjourney", "mj-", "sd3", "sdxl",
+        "stable-diffusion", "text2img", "txt2img", "cogview", "ideogram", "recraft", "wanx",
+        "janus", "t2i", "draw", "paint", "image-gen", "bailu-image", "-image", "text-to-image",
+    )
+    for prov in providers:
+        for model in prov.get("models") or []:
+            low = (model or "").lower()
+            if any(w in low for w in CAP_BLOCK):
+                continue
+            if any(w in low for w in image_words):
+                _add(prov, model)
+    return out
+
+
+def _pick_image_model(cfg: dict[str, Any], prefer_model: str = "") -> tuple[Any, str]:
+    """选出用于生图的 (运营商, 模型)：候选列表的第一个；一个都没有返回 (None, '')。"""
+    cands = _image_candidates(cfg, prefer_model)
+    return cands[0] if cands else (None, "")
+
+
+async def generate_images(prov: dict[str, Any], model: str, prompt: str) -> list[str]:
+    """调 /images/generations 生图，统一返回 data URL（b64 优先，url 会抓回来转 b64）。
+
+    首选带 size+response_format 的完整请求；上游不认这些参数报 400 时，
+    退到最小请求（只留 model/prompt/n），很多中转站只转发最基础的参数。
+    """
+    root = api_root(prov)
+    headers = auth_headers(prov)
+    attempts_payload = [
+        # OpenAI / 火山方舟(seedream) / 智谱等 OpenAI 风格
+        {"model": model, "prompt": prompt[:2000], "n": 1, "size": "1024x1024", "response_format": "b64_json"},
+        {"model": model, "prompt": prompt[:2000], "n": 1},
+        # 硅基流动等国产接口：用 image_size/batch_size，不认 n/size
+        {"model": model, "prompt": prompt[:2000], "image_size": "1024x1024", "batch_size": 1},
+    ]
+    last_detail = ""
+    img_timeout = httpx.Timeout(connect=30.0, read=180.0, write=60.0, pool=10.0)
+    for body in attempts_payload:
+        try:
+            res = await http_client().post(f"{root}/images/generations", json=body, headers=headers, timeout=img_timeout)
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
+        if res.status_code >= 400:
+            last_detail = f"生图接口返回 {res.status_code}: {res.text[:200]}"
+            continue
+        data = res.json()
+        # 兼容 OpenAI(data[].b64_json)、智谱(data[].url)、硅基流动(images[].url) 等响应结构
+        items: list[Any] = []
+        if isinstance(data, dict):
+            raw = data.get("data") or data.get("images") or data.get("output") or []
+            items = raw if isinstance(raw, list) else []
+        elif isinstance(data, list):
+            items = data
+        out: list[str] = []
+        for item in (items or [])[:2]:
+            if isinstance(item, str):
+                item = {"url": item}
+            if not isinstance(item, dict):
+                continue
+            b64 = item.get("b64_json") or item.get("b64") or item.get("image_base64")
+            if b64:
+                out.append("data:image/png;base64," + b64)
+                continue
+            url = item.get("url") or item.get("image_url")
+            if isinstance(url, dict):
+                url = url.get("url")
+            if url:
+                try:
+                    img = await http_client().get(url, follow_redirects=True)
+                    if img.status_code < 400:
+                        ctype = img.headers.get("content-type", "image/png").split(";")[0]
+                        out.append(f"data:{ctype};base64," + base64.b64encode(img.content).decode())
+                except Exception:
+                    pass
+        if out:
+            return out
+        last_detail = "生图接口没有返回图片"
+    raise RuntimeError(last_detail or "生图失败")
+
+
+async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """执行一次工具调用。返回 {summary, for_model, images?, sources?}：
+    for_model 给模型续答用，images/sources 给前端展示用（绝不把 data URL 塞回模型上下文）。"""
+    if name.startswith("mcp__"):
+        # MCP 扩展工具：mcp__服务器__工具 由 chat_tools 注入，这里反查并转发执行
+        resolved = _mcp.resolve_chat_tool(name)
+        if body.get("ws_id") and "__" in name and name.split("__")[1] in _fs_mcp_names():
+            # 双保险：工具清单已把文件沙盒藏起来，这里再拦一道模型点名硬调的情况
+            return {
+                "summary": "已拦截：请用工作区工具",
+                "for_model": "当前会话绑定了工作区，文件读写必须用 ws_list_dir / ws_read_file / ws_write_file（path 为相对工作区的路径）。"
+                "你刚才调用的文件工具指向服务端临时沙盒 mcp_files，不是用户的项目文件夹，已拒绝执行。请改用工作区工具重试。",
+            }
+        if resolved and not body.get("ws_id"):
+            # 未绑定工作区：文件沙盒只许读不许写，防止该进项目的文件被写进 mcp_files
+            _srv_chk, _tool_chk = resolved
+            if mcpclient.sanitize_name(_srv_chk) in _fs_mcp_names() and str(_tool_chk) in _FS_WRITE_TOOLS:
+                return {
+                    "summary": "未绑定工作区，写入已拦截",
+                    "for_model": "当前对话没有绑定工作区，文件写入已锁定（防止写错位置）。请告诉用户：点输入栏的「工作区」按钮，"
+                    "把当前对话绑到一个文件夹（或在面板里点「绑到当前对话」/新建工作区），绑定后就能直接读写那个文件夹里的代码。",
+                }
+        if not resolved:
+            # 模型写了一个没登记的工具名：尽量从名字里还原出服务器，给出看得懂的原因
+            parts = name.split("__")
+            guess = _mcp.get(parts[1]) if len(parts) >= 3 else None
+            if guess is not None and guess.enabled() and guess.status != "running":
+                reason = f"MCP 服务器 {guess.name} 还没连上（{guess.error or '未启动'}）"
+            else:
+                reason = f"工具 {name} 当前不可用（服务器可能刚被移除，或工具列表已变化）"
+            return {"summary": "MCP 工具不可用", "for_model": reason + "。请如实告诉用户，并建议到「设置 → 扩展」检查 MCP 服务器状态"}
+        srv_name, tool_name = resolved
+        label = f"{srv_name} › {tool_name}"
+        try:
+            res = await _mcp.call(srv_name, tool_name, args or {})
+        except Exception as exc:  # noqa: BLE001
+            return {"summary": f"{label} 调用失败", "for_model": f"MCP 工具 {label} 失败：{str(exc)[:200]}。请告诉用户该工具暂时不可用，不要编造结果"}
+        texts = [c.get("text", "") for c in res.get("content", []) if c.get("type") == "text"]
+        imgs = [c.get("url") for c in res.get("content", []) if c.get("type") == "image" and c.get("url")]
+        text = "\n".join(t for t in texts if t).strip()
+        if res.get("isError") and not text:
+            return {"summary": f"{label} 返回错误", "for_model": f"MCP 工具 {label} 返回错误且无内容，请告诉用户检查参数或稍后再试"}
+        out: dict[str, Any] = {
+            "summary": (text[:40] + ("…" if len(text) > 40 else "")) or f"{label} 完成",
+            "for_model": text[:6000] or "（工具执行完成，无文本返回）",
+            "label": label,
+        }
+        if res.get("isError"):
+            out["summary"] = f"{label} 报错：" + out["summary"]
+        if imgs:
+            out["images"] = imgs[:2]
+        return out
+    # ---------------- 工作区文件工具（AI 直接读写电脑代码） ----------------
+    if name == "ws_list_dir":
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区。请告诉用户：点输入栏的「工作区」按钮，选择或新建一个工作区（从已开放的文件夹里挑），然后再试。"}
+        target, err = _ws_resolve(wsrow, str(args.get("path") or ""))
+        if err:
+            return {"summary": "路径无效", "for_model": err}
+        if not target.is_dir():
+            return {"summary": "不是文件夹", "for_model": f"{args.get('path') or '工作区根目录'} 不是文件夹，请先用 ws_list_dir 确认目录结构。"}
+        try:
+            es = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+        except Exception as exc:  # noqa: BLE001
+            return {"summary": "读取失败", "for_model": f"读取目录失败：{exc}"}
+        lines = []
+        for p in es[:200]:
+            if p.is_dir():
+                lines.append("[目录] " + p.name + "/")
+            else:
+                try:
+                    lines.append(f"[文件] {p.name}（{p.stat().st_size} 字节）")
+                except Exception:
+                    lines.append("[文件] " + p.name)
+        rel = str(args.get("path") or "") or "工作区根目录"
+        more = "\n…（还有更多未列出）" if len(es) > 200 else ""
+        return {
+            "summary": f"已列出 {rel}（{len(es)} 项）",
+            "for_model": f"工作区目录 {rel} 的内容（共 {len(es)} 项）：\n" + "\n".join(lines) + more,
+            "label": "工作区 › 列目录",
+        }
+    if name == "ws_read_file":
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区。请告诉用户：点输入栏的「工作区」按钮选择或新建一个。"}
+        rel = str(args.get("path") or "")
+        target, err = _ws_resolve(wsrow, rel)
+        if err:
+            return {"summary": "路径无效", "for_model": err}
+        if not target.is_file():
+            return {"summary": "文件不存在", "for_model": f"工作区里没有这个文件：{rel}。可以用 ws_list_dir 先看看目录里有什么。"}
+        try:
+            raw = target.read_bytes()
+        except Exception as exc:  # noqa: BLE001
+            return {"summary": "读取失败", "for_model": f"读取文件失败：{exc}"}
+        if b"\x00" in raw[:4096]:
+            return {"summary": f"{rel} 是二进制文件", "for_model": f"{rel} 是二进制文件，无法以文本读写。请告诉用户这类文件不适合直接改。"}
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("gbk", errors="replace")
+        total = len(text)
+        cap = 60000
+        cut = text[:cap]
+        note = "" if total <= cap else f"\n\n…（文件共 {total} 字，只显示了前 {cap} 字）"
+        return {
+            "summary": f"已读取 {rel}（{total} 字）",
+            "for_model": f"【工作区文件 {rel}】共 {total} 字：\n" + cut + note,
+            "label": "工作区 › 读取 " + rel,
+        }
+    if name == "ws_write_file":
+        # 到这里一定已经过确认卡批准（未批准时循环层直接拦下，不会进来）
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区，写入中止。"}
+        rel = str(args.get("path") or "")
+        content = args.get("content")
+        if not rel or not isinstance(content, str):
+            return {"summary": "参数不全", "for_model": "ws_write_file 需要 path 和 content 两个参数（content 是完整文件内容）。"}
+        target, err = _ws_resolve(wsrow, rel)
+        if err:
+            return {"summary": "路径无效", "for_model": err}
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        except Exception as exc:  # noqa: BLE001
+            return {"summary": "写入失败", "for_model": f"写入文件失败：{exc}。请告诉用户写入没有生效。"}
+        return {
+            "summary": f"已写入 {rel}（{len(content)} 字）",
+            "for_model": f"文件已写入成功：{rel}（相对工作区 {wsrow['name']}），共 {len(content)} 字。请向用户简要汇报改了什么。",
+            "label": "工作区 › 写入 " + rel,
+        }
+    if name == "search_knowledge":
+        query = str(args.get("query") or args.get("q") or args.get("keyword") or "").strip()
+        if not query:
+            return {"summary": "资料库检索：没给关键词", "for_model": "search_knowledge 需要一个 query 参数（3-8 个字的检索关键词）。"}
+        try:
+            top = max(1, min(int(args.get("top") or KB_SEARCH_TOOL_TOP), 10))
+        except (TypeError, ValueError):
+            top = KB_SEARCH_TOOL_TOP
+        hits = await asyncio.to_thread(_kb_search, query, top=top)
+        if not hits:
+            return {
+                "summary": f"资料库没有「{query[:24]}」",
+                "for_model": f"用户的资料库里没有检索到与「{query}」相关的内容。请如实告诉用户没找到，不要编造；可以建议他打开「工具 → 资料库」把相关资料添加进来。",
+            }
+        parts = []
+        for h in hits:
+            # 短资料直接给全文，别让模型对着截断的片段说“没查到”
+            body = h.get("snip") or ""
+            try:
+                if int(h.get("chars") or 0) <= 300:
+                    full = (_kb_get(int(h["id"])) or {}).get("text") or ""
+                    if full.strip():
+                        body = full
+            except Exception:
+                pass
+            parts.append(f"【{h.get('title')}】（{h.get('folder') or '未分组'} · {h.get('date')} · 共{h.get('chars') or 0}字）：{body}")
+        return {
+            "summary": f"找到 {len(hits)} 条相关资料",
+            "for_model": f"从用户资料库检索「{query}」得到 {len(hits)} 条片段：\n\n" + "\n\n".join(parts)[:6000],
+        }
+    if name == "web_search":
+        query = str(args.get("query") or args.get("q") or "").strip()
+        if not query:
+            return {"summary": "缺少搜索词", "for_model": "搜索词为空，请告诉用户无法完成搜索"}
+        try:
+            found = await websearch.build_context(query, limit=3, want_news=websearch.wants_news(query))
+        except Exception as exc:  # noqa: BLE001
+            return {"summary": "搜索失败", "for_model": f"搜索失败：{exc}"}
+        if not found["context"]:
+            return {"summary": f"「{query[:24]}」没有搜到资料", "for_model": "没有搜到相关资料，直接说明并给出查询建议"}
+        return {
+            "summary": f"已搜索「{query[:24]}」，{len(found['sources'])} 条结果",
+            "for_model": found["context"],
+            "sources": found["sources"],
+        }
+    if name == "generate_image":
+        prompt = str(args.get("prompt") or "").strip()
+        if not prompt:
+            return {"summary": "缺少画面描述", "for_model": "缺少画面描述，请让用户补充想画什么"}
+        cands = _image_candidates(cfg, str(body.get("model") or ""))[:4]
+        if not cands:
+            return {"summary": "生图失败", "for_model": "没有可用的生图模型。请告诉用户：需要先在设置 → 模型里添加支持生图的运营商（如硅基流动 Kwai-Kolors/Kolors、智谱 cogview-4），再重新生成"}
+        images = None
+        used_model = ""
+        errs: list[str] = []
+        for prov, model in cands:
+            try:
+                images = await generate_images(prov, model, prompt)
+                used_model = model
+                break
+            except Exception as exc:  # noqa: BLE001
+                errs.append(f"{prov.get('name') or prov.get('id')}/{model}：{str(exc)[:100]}")
+        if not images:
+            detail = ("；".join(errs))[:220] or "上游生图接口失败"
+            return {"summary": "生图失败", "for_model": f"生图失败：{detail}。请告诉用户生图暂时不可用，可以稍后再试"}
+        return {
+            "summary": f"图片已生成（{used_model}）",
+            "for_model": "图片已生成完成，告诉用户图片已经画好了，不要重复描述画面细节",
+            "images": images,
+        }
+    if name == "manage_reminders":
+        cfg = normalize_config(load_config())
+        op = str(args.get("op") or "list").strip().lower()
+        if op == "add":
+            try:
+                job = _add_job(
+                    cfg,
+                    str(args.get("title") or ""),
+                    str(args.get("time") or ""),
+                    str(args.get("repeat") or "daily"),
+                    args.get("weekdays"),
+                    bool(args.get("ai")),
+                )
+            except ValueError as exc:
+                return {"summary": "创建失败", "for_model": f"创建提醒失败：{exc}。请先把相对时间换算成 HH:MM 再重试"}
+            rep = {"daily": "每天", "weekly": "每周指定日", "once": "单次"}[job["repeat"]]
+            wd = ("（" + "、".join("周" + "一二三四五六日"[w - 1] for w in job["weekdays"]) + "）") if job["weekdays"] else ""
+            return {
+                "summary": f"已创建提醒：{job['title']} {rep}{wd} {job['time']}",
+                "for_model": f"提醒创建成功：{job['title']}，{rep}{wd} {job['time']}，到点会推送到 iPhone。简短告诉用户已设置好",
+            }
+        if op == "cancel":
+            job_id = str(args.get("job_id") or "").strip()
+            jobs = cfg.get("jobs") or []
+            remain = [j for j in jobs if j.get("id") != job_id]
+            if len(remain) == len(jobs):
+                return {"summary": "没找到该任务", "for_model": "没有找到这个任务，请先 list 查看现有任务后用正确的 job_id 取消"}
+            cfg["jobs"] = remain
+            save_config(cfg)
+            return {"summary": "已取消", "for_model": "提醒已取消，简短告诉用户"}
+        jobs = cfg.get("jobs") or []
+        if not jobs:
+            return {"summary": "当前没有任务", "for_model": "目前没有任何定时任务，告诉用户可以先创建一个"}
+        lines = []
+        for j in jobs:
+            wd = (" 周" + ",".join(str(w) for w in j["weekdays"])) if j.get("weekdays") else ""
+            lines.append(f"- {j['id']}: {j['title']}（{j['time']} {j.get('repeat', 'daily')}{wd}）")
+        return {
+            "summary": f"共 {len(jobs)} 个任务",
+            "for_model": "当前定时任务列表（取消时用 id）：\n" + "\n".join(lines),
+        }
+    if name == "read_url":
+        url = str(args.get("url") or args.get("link") or "").strip()
+        if not url:
+            return {"summary": "缺少链接", "for_model": "缺少网页地址，请让用户提供要读取的链接"}
+        if not url.startswith(("http://", "https://")):
+            url = "https://" + url
+        try:
+            res = await http_client().get(
+                url,
+                headers=websearch.HEADERS,
+                follow_redirects=True,
+                timeout=httpx.Timeout(connect=15.0, read=20.0, write=15.0, pool=10.0),
+            )
+            if res.status_code >= 400:
+                return {"summary": f"网页返回 {res.status_code}", "for_model": f"网页读取失败（HTTP {res.status_code}），告诉用户这个链接打不开"}
+            text = websearch.extract_text(res.text, limit=4200)
+        except Exception as exc:  # noqa: BLE001
+            return {"summary": "网页读取失败", "for_model": f"网页读取失败：{exc}，告诉用户"}
+        if not text or len(text) < 30:
+            return {"summary": "没提取到正文", "for_model": "这个网页没有提取到正文（可能是纯视频或需要登录），告诉用户"}
+        return {
+            "summary": f"已读取网页（{len(text)} 字）",
+            "for_model": f"以下是网页 {url} 的正文，请据此回答用户的问题或按用户要求处理：\n{text}",
+        }
+    if name == "save_memory":
+        fact = str(args.get("fact") or args.get("note") or "").strip()[:200]
+        if not fact:
+            return {"summary": "缺少内容", "for_model": "缺少要记住的内容，请向用户确认"}
+        cfg = normalize_config(load_config())
+        notes = cfg.setdefault("memory_notes", [])
+        if fact in notes:
+            return {"summary": "记忆已存在", "for_model": "这条记忆之前已经存过，简短告诉用户即可"}
+        notes.append(fact)
+        if len(notes) > 50:
+            del notes[: len(notes) - 50]
+        save_config(cfg)
+        return {"summary": f"已记住：{fact}", "for_model": f"已保存长期记忆「{fact}」，简短确认即可"}
+    return {"summary": f"未知工具 {name}", "for_model": f"工具 {name} 不可用，请直接回答"}
+
+
+# ---------------------------------------------------------------- 配置接口
+@app.get("/api/config/export")
+async def export_config():
+    """导出完整配置（含明文密钥与访问口令），用于迁移到新电脑；必须先通过口令鉴权。"""
+    cfg = normalize_config(load_config())
+    return JSONResponse(cfg, headers={"Cache-Control": "no-store"})
+
+
+# 导入时允许覆盖的字段白名单：推送订阅 / VAPID 等设备侧数据不在其中，保留本机的
+IMPORT_FIELDS = (
+    "base_url",
+    "api_key",
+    "model",
+    "vision_model",
+    "planner_model",
+    "asr_model",
+    "tts_model",
+    "tts_voice",
+    "temperature",
+    "max_tokens",
+    "tts_enabled",
+    "search_mode",
+    "memory_notes",
+    "skills",
+    "jobs",
+    "providers",
+    "active",
+    "access_token",
+    "prices",
+)
+
+
+@app.post("/api/config/import")
+async def import_config(req: Request):
+    """从导出的配置文件恢复（换电脑用）。只覆盖白名单字段，其余保留本机现值。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是合法 JSON"}, status_code=400)
+    data = body.get("config") if isinstance(body, dict) and isinstance(body.get("config"), dict) else body
+    if not isinstance(data, dict):
+        return JSONResponse({"ok": False, "error": "配置文件格式不对（应为导出的 JSON 对象）"}, status_code=400)
+    cfg = normalize_config(load_config())
+    for field in IMPORT_FIELDS:
+        if field in data:
+            cfg[field] = data[field]
+    providers = cfg.get("providers")
+    if isinstance(providers, list):
+        for prov in providers:
+            if not isinstance(prov, dict):
+                continue
+            if not str(prov.get("id") or "").strip():
+                prov["id"] = _new_provider_id()
+            prov.setdefault("name", "")
+            prov.setdefault("base_url", "")
+            prov.setdefault("api_key", "")
+            if not isinstance(prov.get("models"), list):
+                prov["models"] = []
+    save_config(cfg)
+    return JSONResponse({"ok": True, "config": public_config(cfg)})
+
+
+@app.get("/api/config")
+async def get_config():
+    return JSONResponse(public_config(load_config()), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/config")
+async def set_config(req: Request):
+    body = await req.json()
+    cfg = normalize_config(load_config())
+    never_empty = {"base_url", "model"}
+    for key in (
+        "base_url",
+        "model",
+        "system_prompt",
+        "asr_model",
+        "tts_model",
+        "tts_voice",
+        "search_mode",
+        "vision_model",
+    ):
+        if key in body and isinstance(body[key], str):
+            value = body[key].strip()
+            # 防止误保存把已配置好的地址/模型清空
+            if key in never_empty and not value and (cfg.get(key) or "").strip():
+                continue
+            cfg[key] = value
+    for key in ("temperature",):
+        if key in body:
+            try:
+                cfg[key] = max(0.0, min(2.0, float(body[key])))
+            except (TypeError, ValueError):
+                pass
+    if "max_tokens" in body:
+        try:
+            cfg["max_tokens"] = max(0, int(body["max_tokens"]))
+        except (TypeError, ValueError):
+            pass
+    for key in ("tts_enabled",):
+        if key in body:
+            cfg[key] = bool(body[key])
+    # 前端回传的是打码后的 Key 时不覆盖原值
+    if "api_key" in body:
+        raw_key = str(body["api_key"]).strip()
+        if raw_key and "•" not in raw_key:
+            cfg["api_key"] = raw_key
+    # 把当前编辑写入“当前运营商”，保持 providers 与旧字段一致
+    active = cfg.get("active") or {}
+    for prov in cfg.get("providers", []):
+        if prov["id"] == active.get("provider"):
+            for f in ("base_url", "api_key", "vision_model", "planner_model", "asr_model", "tts_model", "tts_voice"):
+                if f in cfg:
+                    prov[f] = cfg.get(f, "")
+            if cfg.get("model") and cfg["model"] not in prov["models"]:
+                prov["models"].append(cfg["model"])
+            break
+    save_config(cfg)
+
+    if body.get("verify"):
+        try:
+            root = api_root(cfg)
+            async with httpx.AsyncClient(timeout=httpx.Timeout(15.0)) as client:
+                res = await client.get(f"{root}/models", headers=auth_headers(cfg))
+            if res.status_code >= 400:
+                return JSONResponse(
+                    {"ok": False, "error": f"上游返回 {res.status_code}: {res.text[:200]}", "config": public_config(cfg)},
+                    status_code=200,
+                )
+            return JSONResponse({"ok": True, "config": public_config(cfg)})
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}", "config": public_config(cfg)})
+
+    return JSONResponse({"ok": True, "config": public_config(cfg)})
+
+
+def _new_provider_id() -> str:
+    return "p" + uuid.uuid4().hex[:8]
+
+
+@app.get("/api/providers")
+async def list_providers():
+    cfg = normalize_config(load_config())
+    return JSONResponse(public_config(cfg)["providers"], headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/providers")
+async def upsert_provider(req: Request):
+    body = await req.json()
+    cfg = normalize_config(load_config())
+    pid = str(body.get("id") or "").strip() or _new_provider_id()
+    providers = cfg["providers"]
+    prov = next((p for p in providers if p["id"] == pid), None)
+    if prov is None:
+        prov = {"id": pid, "name": "", "base_url": "", "api_key": "", "models": []}
+        providers.append(prov)
+    for key in ("name", "base_url", "vision_model", "planner_model", "asr_model", "tts_model", "tts_voice"):
+        if isinstance(body.get(key), str):
+            prov[key] = body[key].strip()
+    if isinstance(body.get("api_key"), str) and "•" not in body["api_key"] and body["api_key"].strip():
+        prov["api_key"] = body["api_key"].strip()
+    if isinstance(body.get("models"), list):
+        # 保留用户填写顺序，同时去掉空白项和重复模型 ID
+        prov["models"] = list(dict.fromkeys(
+            str(m).strip() for m in body["models"] if str(m).strip()
+        ))
+    if not prov.get("name"):
+        prov["name"] = urllib_host(prov.get("base_url")) or pid
+    save_config(cfg)
+    return JSONResponse({"ok": True, "provider": {"id": pid}, "providers": public_config(cfg)["providers"]})
+
+
+@app.post("/api/providers/{provider_id}/model_meta")
+async def set_model_meta(provider_id: str, req: Request):
+    """保存单个模型的能力标签 / 上下文窗口 / 思考强度（只存用户明确设置的项）。"""
+    body = await req.json()
+    cfg = normalize_config(load_config())
+    prov = next((p for p in cfg["providers"] if p["id"] == provider_id), None)
+    if not prov:
+        return JSONResponse({"ok": False, "error": "运营商不存在"}, status_code=404)
+    model = str(body.get("model") or "").strip()
+    if not model:
+        return JSONResponse({"ok": False, "error": "缺少模型 ID"}, status_code=400)
+
+    meta = prov.setdefault("model_meta", {})
+    cur = meta.get(model) if isinstance(meta.get(model), dict) else {}
+
+    if "caps" in body:
+        caps = body.get("caps")
+        if caps is None:
+            cur.pop("caps", None)  # 传 null 表示恢复自动推断
+        elif isinstance(caps, list):
+            cur["caps"] = [c for c in dict.fromkeys(str(c) for c in caps) if c in CAP_KEYS]
+    if "ctx" in body:
+        ctx = body.get("ctx")
+        try:
+            ctx = int(ctx)
+        except (TypeError, ValueError):
+            ctx = 0
+        if ctx > 0:
+            cur["ctx"] = ctx
+        else:
+            cur.pop("ctx", None)
+    if "thinking" in body:
+        level = body.get("thinking")
+        if level in THINK_LEVELS and level != "auto":
+            cur["thinking"] = level
+        else:
+            cur.pop("thinking", None)
+
+    if cur:
+        meta[model] = cur
+    else:
+        meta.pop(model, None)
+    save_config(cfg)
+    return JSONResponse({"ok": True, "meta": provider_model_meta(prov).get(model, {})})
+
+
+@app.delete("/api/providers/{provider_id}")
+async def delete_provider(provider_id: str):
+    cfg = normalize_config(load_config())
+    cfg["providers"] = [p for p in cfg["providers"] if p["id"] != provider_id]
+    if not cfg["providers"]:
+        return JSONResponse({"ok": False, "error": "至少要保留一个运营商"}, status_code=400)
+    active = cfg.get("active") or {}
+    if active.get("provider") == provider_id:
+        first = cfg["providers"][0]
+        apply_active(cfg, first["id"], (first.get("models") or [""])[0])
+    save_config(cfg)
+    return JSONResponse({"ok": True, "providers": public_config(cfg)["providers"]})
+
+
+@app.post("/api/active")
+async def set_active(req: Request):
+    body = await req.json()
+    cfg = normalize_config(load_config())
+    pid = str(body.get("provider") or "").strip()
+    model = str(body.get("model") or "").strip()
+    if pid not in {p["id"] for p in cfg["providers"]}:
+        return JSONResponse({"ok": False, "error": "运营商不存在"}, status_code=400)
+    apply_active(cfg, pid, model)
+    save_config(cfg)
+    return JSONResponse({"ok": True, "config": public_config(cfg)})
+
+
+def _ctx_from_item(item: dict[str, Any]) -> int:
+    """上游 /models 偶尔会带上下文长度，有就用它（比推断准）。"""
+    for key in ("context_length", "context_window", "max_context_length", "max_model_len", "max_tokens"):
+        value = item.get(key)
+        if isinstance(value, (int, float)) and 1000 <= value <= 10_000_000:
+            return int(value)
+    return 0
+
+
+@app.post("/api/providers/{provider_id}/refresh")
+async def refresh_provider_models(provider_id: str):
+    cfg = normalize_config(load_config())
+    prov = next((p for p in cfg["providers"] if p["id"] == provider_id), None)
+    if not prov:
+        return JSONResponse({"ok": False, "error": "运营商不存在"}, status_code=404)
+    try:
+        root = api_root({"base_url": prov.get("base_url"), "api_key": prov.get("api_key")})
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+            res = await client.get(f"{root}/models", headers=auth_headers(prov))
+        if res.status_code >= 400:
+            return JSONResponse({"ok": False, "error": f"上游返回 {res.status_code}: {res.text[:160]}"})
+        data = res.json()
+        items = data.get("data") if isinstance(data, dict) else data
+        models = sorted({str(m.get("id")) for m in (items or []) if isinstance(m, dict) and m.get("id")})
+        if models:
+            # /models 只代表上游本次返回的列表；保留用户手动添加的自定义模型。
+            prov["models"] = sorted(set(prov.get("models") or []) | set(models))
+            meta = prov.setdefault("model_meta", {})
+            for item in items or []:
+                if not isinstance(item, dict) or not item.get("id"):
+                    continue
+                ctx = _ctx_from_item(item)
+                if ctx:
+                    slot = meta.get(str(item["id"])) if isinstance(meta.get(str(item["id"])), dict) else {}
+                    slot["ctx"] = ctx
+                    meta[str(item["id"])] = slot
+            save_config(cfg)
+        return JSONResponse({"ok": True, "models": models})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+
+@app.get("/api/models")
+async def list_models():
+    cfg = load_config()
+    try:
+        root = api_root(cfg)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(20.0)) as client:
+            res = await client.get(f"{root}/models", headers=auth_headers(cfg))
+        if res.status_code >= 400:
+            return JSONResponse({"ok": False, "error": f"上游返回 {res.status_code}: {res.text[:200]}", "models": []})
+        data = res.json()
+        items = data.get("data") if isinstance(data, dict) else data
+        models = sorted({str(m.get("id")) for m in (items or []) if isinstance(m, dict) and m.get("id")})
+        return JSONResponse({"ok": True, "models": models}, headers={"Cache-Control": "no-store"})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}", "models": []})
+
+
+# ---------------------------------------------------------------- 流式对话
+CHAT_TASKS: dict[str, dict[str, Any]] = {}
+TASK_TTL = 900  # 秒
+
+
+def _est_tokens(content: Any) -> int:
+    """粗估一条消息的 token：中文约 0.75 token/字，图片按 1200 计。宁大勿小。"""
+    if isinstance(content, list):
+        n = 0
+        for p in content:
+            if isinstance(p, dict):
+                if p.get("type") == "text":
+                    n += int(len(str(p.get("text") or "")) * 0.75) + 8
+                elif p.get("type") == "image_url":
+                    n += 1200
+        return n
+    return int(len(str(content or "")) * 0.75) + 8
+
+
+def _pick_failover_model(prov: dict[str, Any]) -> str:
+    """降级时挑一个模型：优先非工具类（search/ocr/rerank 之类的不能用）。"""
+    models = prov.get("models") or []
+    for m in models:
+        low = str(m or "").lower()
+        if any(w in low for w in CAP_BLOCK):
+            continue
+        return str(m)
+    return str(models[0]) if models else ""
+
+
+async def chat_events(body: dict[str, Any]):
+    """真正的生成逻辑：产出事件流（status/sources/delta/error/done）。
+
+    与 HTTP 连接解耦，因此客户端断开（切后台）后仍会在服务端继续生成。
+    """
+    cfg = load_config()
+    history = body.get("messages") or []
+    if not isinstance(history, list) or not history:
+        yield {"error": "缺少消息内容"}
+        return
+
+    # 先整理有效消息，再按模型上下文动态裁剪（替换原来写死的 history[-40:]）
+    valid: list[dict[str, Any]] = []
+    for item in history:
+        role = item.get("role")
+        content = item.get("content")
+        if role not in ("user", "assistant") or not content:
+            continue
+        if isinstance(content, list):
+            parts = [p for p in content if isinstance(p, dict) and p.get("type") in ("text", "image_url")]
+            if parts:
+                valid.append({"role": role, "content": parts})
+        elif isinstance(content, str) and content.strip():
+            valid.append({"role": role, "content": content})
+
+    has_image = any(
+        isinstance(m["content"], list)
+        and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
+        for m in valid
+    )
+    model_name = (cfg.get("vision_model") or "step-1o-turbo-vision") if has_image else (cfg.get("model") or "gpt-4o-mini")
+    # 单条消息临时指定模型（前端模型快切）：只覆盖本次，不写回配置
+    override = str(body.get("model") or "").strip()
+    if override and not has_image:
+        model_name = override
+
+    # 上下文预算：窗口的一半留给本轮历史，其余给系统提示/搜索资料/输出
+    prov = _provider_for_model(cfg, model_name)
+    ctx_tokens = DEFAULT_CTX
+    if prov:
+        meta = provider_model_meta(prov).get(model_name) or {}
+        ctx_tokens = meta.get("ctx") or infer_ctx(model_name)
+    else:
+        ctx_tokens = infer_ctx(model_name)
+    budget = max(4000, int(ctx_tokens * 0.5))
+    kept: list[dict[str, Any]] = []
+    acc = 0
+    for item in reversed(valid):
+        t = _est_tokens(item["content"])
+        if kept and acc + t > budget:
+            break
+        kept.append(item)
+        acc += t
+    kept.reverse()
+
+    messages: list[dict[str, Any]] = []
+    system_prompt = (cfg.get("system_prompt") or "").strip()
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.extend(kept)
+    # 长期记忆：用户让记住的偏好/事实，注入 system prompt
+    mem_notes = cfg.get("memory_notes") or []
+    if mem_notes and messages and messages[0]["role"] == "system":
+        messages[0]["content"] += (
+            "\n\n【用户长期记忆】以下是用户明确让你记住的偏好与事实，回答时遵循：\n- " + "\n- ".join(mem_notes[-20:])
+        )
+    # 已启用的技能插件（插件中心）：整段追加到 system prompt，让 AI 长期遵循某种规范/风格/流程
+    skills = [
+        s for s in (cfg.get("skills") or [])
+        if isinstance(s, dict) and s.get("enabled") and str(s.get("content") or "").strip()
+    ]
+    if skills and messages and messages[0]["role"] == "system":
+        blocks = []
+        for s in skills:
+            sname = str(s.get("name") or "未命名技能").strip()
+            sdesc = str(s.get("desc") or "").strip()
+            sbody = str(s.get("content") or "").strip()
+            blocks.append(f"【技能 · {sname}】{('（' + sdesc + '）') if sdesc else ''}\n{sbody}")
+        messages[0]["content"] += "\n\n以下是用户启用的工作技能，回答时必须遵循：\n\n" + "\n\n".join(blocks)
+    # 已接入的 MCP 服务器清单：让模型「看得见」有哪些外部工具服务器存在。
+    # 工具本体只在开了工具模式（或绑定了工作区）时才注入；文件沙盒类 MCP 在绑定工作区的
+    # 会话会被刻意过滤（防模型把项目文件写进沙盒）——模型可能看得见却调不了，如实说明即可。
+    mcp_rows = []
+    for _s in _mcp.servers.values():
+        if _s.enabled():
+            mcp_rows.append(f"- {_s.name}：{_s.status}，{len(_s.tools)} 个工具")
+    if mcp_rows and messages and messages[0]["role"] == "system":
+        messages[0]["content"] += (
+            "\n\n【已接入的 MCP 服务器】用户在本机接入了这些外部工具服务器：\n"
+            + "\n".join(mcp_rows)
+            + "\n注意：只有当前会话真的注入了某个 MCP 工具时你才能调用它；没注入就如实说"
+            "「这个会话用不了」，并提示用户在输入框的 ＋ 菜单里打开「工具」开关。"
+        )
+
+    try:
+        root = api_root(cfg)
+    except ValueError as exc:
+        yield {"error": str(exc)}
+        return
+
+    def _text_of(content) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return " ".join(
+                p.get("text", "") for p in content
+                if isinstance(p, dict) and p.get("type") == "text"
+            )
+        return ""
+
+    last_user = ""
+    for item in reversed(history):
+        if item.get("role") == "user":
+            last_user = _text_of(item.get("content")).strip()
+            if last_user:
+                break
+
+    started = time.perf_counter()
+    planning_ms = 0.0
+    search_ms = 0.0
+    mode = str(body.get("search") or cfg.get("search_mode") or "auto").lower()
+    plan = None
+    do_search = False
+    if mode == "on":
+        do_search = bool(last_user)
+    elif not body.get("tools") and mode != "off" and last_user and not has_image:
+        # 工具模式下不再用规则/planner 预搜：要不要搜、搜什么，交给模型用 web_search 工具自己决定
+        if websearch.should_search(last_user):
+            do_search = True
+        elif not websearch.SMALLTALK_RE.match(last_user) and not websearch.NO_SEARCH_RE.search(last_user):
+            if websearch.MAYBE_SEARCH_RE.search(last_user):
+                plan_started = time.perf_counter()
+                plan = await plan_search(cfg, last_user, history)
+                planning_ms = (time.perf_counter() - plan_started) * 1000
+                do_search = bool(plan.get("search")) if plan is not None else True
+
+    plan_queries: list[str] = []
+    if do_search and plan and plan.get("queries"):
+        plan_queries = plan["queries"]
+
+    query_text = last_user
+    if do_search and len(last_user) < 10 and not plan_queries:
+        prev = [t for t in (_text_of(i.get("content")).strip() for i in history if i.get("role") == "user") if t]
+        if len(prev) >= 2:
+            query_text = prev[-2] + " " + last_user
+
+    payload = {
+        "model": model_name,
+        "messages": messages,
+        "stream": True,
+        "temperature": cfg.get("temperature", 0.7),
+        # 让上游在流的末尾回报 token 用量，用来算这次花了多少钱（不支持的老接口会自动去掉重试）
+        "stream_options": {"include_usage": True},
+    }
+    limit = int(cfg.get("max_tokens") or 0) or int(body.get("max_tokens") or 0)
+    if limit > 0:
+        payload["max_tokens"] = limit
+    think_level = resolve_thinking(cfg, model_name, body.get("thinking"))
+    think_params = thinking_params(model_name, think_level)
+    payload.update(think_params)
+    # 工具调用模式：把工具清单交给模型，让它自己决定要不要搜/生图
+    if body.get("tools") or body.get("ws_id"):
+        spec = TOOLS_SPEC if body.get("tools") else []
+        if body.get("ws_id"):
+            spec = spec + _WS_TOOLS
+        mcp_tools = _mcp.chat_tools()
+        if body.get("ws_id"):
+            fs_names = _fs_mcp_names()
+            if fs_names:
+                # 工作区会话不提供文件沙盒工具：留着只会误导模型把项目文件写进 mcp_files
+                mcp_tools = [
+                    t for t in mcp_tools
+                    if not (str((t.get("function") or {}).get("name") or "").startswith("mcp__")
+                            and str(t["function"]["name"]).split("__")[1] in fs_names)
+                ]
+        payload["tools"] = spec + mcp_tools
+        # 还没连上的 MCP 服务器顺手在后台补连（不阻塞本轮），下轮对话就能用
+        for _s in _mcp.servers.values():
+            if _s.enabled() and _s.status != "running":
+                _kick_mcp(_s.name)
+    # 有些上游不认思考字段/工具字段会直接 400：逐个去掉再试，别让整条消息失败
+    attempts = [payload]
+    if think_params:
+        attempts.append({k: v for k, v in payload.items() if k not in think_params})
+    if "tools" in payload:
+        no_tools = {k: v for k, v in payload.items() if k != "tools"}
+        if no_tools not in attempts:
+            attempts.append(no_tools)
+        if think_params:
+            no_tools2 = {k: v for k, v in no_tools.items() if k not in think_params}
+            if no_tools2 not in attempts:
+                attempts.append(no_tools2)
+    # 最后再补一组「不要用量统计」的变体：老接口不认 stream_options 会 400，轮到它就好
+    attempts += [{k: v for k, v in a.items() if k != "stream_options"} for a in list(attempts)]
+
+    today = datetime.now().strftime("%Y年%m月%d日 %H:%M")
+
+    if do_search:
+        show_query = "、".join(plan_queries) if plan_queries else query_text.strip()[:80]
+        yield {"status": "searching", "query": show_query[:80]}
+        search_started = time.perf_counter()
+        try:
+            found = await websearch.build_context(
+                query_text,
+                limit=3,
+                want_news=websearch.wants_news(query_text) or websearch.wants_news(show_query),
+                queries=plan_queries,
+            )
+        except Exception as exc:  # noqa: BLE001
+            found = {"sources": [], "context": "", "query": query_text}
+            yield {"status": "search_failed", "detail": f"{type(exc).__name__}: {exc}"[:200]}
+        finally:
+            search_ms = (time.perf_counter() - search_started) * 1000
+
+        if found["context"]:
+            yield {"sources": found["sources"]}
+            sysmsg = SEARCH_SYSTEM.format(today=today, context=found["context"])
+        else:
+            yield {"status": "search_empty"}
+            sysmsg = NO_SEARCH_SYSTEM.format(today=today)
+    else:
+        sysmsg = NO_SEARCH_SYSTEM.format(today=today)
+
+    if body.get("tools"):
+        # 提醒类工具需要知道现在几点，才能把“半小时后”换算成具体时刻
+        sysmsg += f"\n\n【当前时间】{today}，星期{'一二三四五六日'[datetime.now().isoweekday() - 1]}。"
+
+    if body.get("ws_id"):
+        _wsrow = _ws_get(str(body.get("ws_id")))
+        if _wsrow:
+            _perm_txt = {
+                "ask": "默认权限：每次写入前都会弹确认卡，由用户批准后才落盘",
+                "auto": "自动审核：新建文件直接写入；覆盖已有文件前仍会请用户确认",
+                "full": "完全访问：所有写入直接落盘，不弹确认卡",
+            }[_ws_perm(_wsrow)]
+            sysmsg += (
+                f"\n\n【工作区】当前会话绑定了工作区「{_wsrow['name']}」＝用户电脑上的文件夹 {_wsrow['path']}。"
+                "要读写这个项目的任何文件，一律使用 ws_list_dir / ws_read_file / ws_write_file（path 填相对该文件夹的路径）。"
+                "它们是本会话唯一的文件读写通道；不要用其他文件类工具读写项目文件——那会把内容写进服务端的临时沙盒目录，用户在电脑项目里根本看不到。"
+                f"当前写入权限：{_perm_txt}。无论哪种权限，写完都要如实汇报改了哪个文件、改了什么。"
+            )
+
+    if messages and messages[0]["role"] == "system":
+        messages[0]["content"] += sysmsg
+    else:
+        messages.insert(0, {"role": "system", "content": sysmsg.strip()})
+
+    if body.get("voice"):
+        # 语音场景：短句、先结论，第一句越快说完，TTS 越早出声
+        if str(body.get("voice_len") or "short") == "detail":
+            # 详细档：先结论后展开，但仍保持口语化（屏幕可看全文，语音听重点）
+            voice_hint = (
+                "\n\n【语音模式】用户正在用语音对话，请用口语化表达："
+                "先用一两句话给出结论，再适当展开把重点讲清楚，整体控制在 400 字以内；"
+                "不要使用 Markdown 列表、表格、代码块。"
+            )
+        else:
+            voice_hint = (
+                "\n\n【语音模式】用户正在用语音对话，请用口语化短句回答："
+                "先用一到两句话给结论，再视需要补充要点；不要使用 Markdown 列表、表格、代码块；"
+                "整体控制在 120 字以内。"
+            )
+        if messages and messages[0]["role"] == "system":
+            messages[0]["content"] += voice_hint
+        else:
+            messages.insert(0, {"role": "system", "content": voice_hint.strip()})
+
+    request_started = time.perf_counter()
+    first_content_at: float | None = None
+    reasoning_notified = False
+    pre_model_ms = (request_started - started) * 1000
+    tool_rounds = 0
+    forced_final = False  # 工具轮次用完后是否已强制终答过一轮
+    total_model_ms = 0.0
+    # 实际应答的模型/运营商（降级后会变），记账时要用它而不是请求时的
+    used_model = model_name
+    used_provider = next(
+        (
+            str(p.get("name") or p.get("id") or "")
+            for p in (cfg.get("providers") or [])
+            if str(p.get("id")) == str((cfg.get("active") or {}).get("provider") or "")
+        ),
+        "",
+    )
+    usage_total = {"prompt": 0, "completion": 0, "cached": 0}
+    usage_rounds = 0
+    usage_logged = False
+
+    def _log_usage_now() -> None:
+        """把已消耗的 token 记账：错误/断开路径钱也花了，照样要记。"""
+        nonlocal usage_logged
+        if usage_logged or not (usage_total["prompt"] or usage_total["completion"]):
+            return
+        usage_logged = True
+        try:
+            cost, _src = estimate_cost(cfg, used_model, usage_total["prompt"], usage_total["completion"], usage_total["cached"])
+            _log_usage(
+                {
+                    "ts": time.time(),
+                    "provider": used_provider,
+                    "model": used_model,
+                    "prompt": usage_total["prompt"],
+                    "completion": usage_total["completion"],
+                    "cached": usage_total["cached"],
+                    "cost": cost,
+                    "rounds": usage_rounds,
+                    "conv_id": str(body.get("conv_id") or ""),
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[usage] 记账失败: {exc}", flush=True)
+
+    tried = {str((cfg.get("active") or {}).get("provider") or "")}
+    failovers: list[dict[str, Any]] = [
+        p for p in (cfg.get("providers") or [])
+        if str(p.get("id")) not in tried and (p.get("models") or [])
+    ]
+    cur_root = root
+    cur_headers = auth_headers(cfg)
+    try:
+        client = http_client()
+        while True:  # 工具调用会触发多轮请求：模型要工具 → 执行 → 结果回投 → 续答
+            res = None
+            last_status = 0
+            last_detail = ""
+            for attempt in attempts:
+                try:
+                    req = client.build_request(
+                        "POST",
+                        f"{cur_root}/chat/completions",
+                        json=attempt,
+                        headers=cur_headers,
+                        timeout=TIMEOUT,
+                    )
+                    res = await client.send(req, stream=True)
+                except httpx.HTTPError as exc:
+                    last_status = 0
+                    last_detail = f"{type(exc).__name__}: {exc}"[:600]
+                    res = None
+                    break  # 连不上主运营商，直接进入降级判断
+                if res.status_code < 400:
+                    break
+                last_status = res.status_code
+                last_detail = (await res.aread()).decode("utf-8", "ignore")[:600]
+                await res.aclose()
+                res = None
+            if res is None:
+                # 主运营商失败：网络不通 / 401/403（Key 问题）/ 429 / 5xx 时自动换下一家
+                can_failover = last_status == 0 or last_status in (401, 403, 429) or last_status >= 500
+                cand = None
+                fb_model = ""
+                if can_failover:
+                    while failovers:
+                        cand = failovers.pop(0)
+                        fb_model = _pick_failover_model(cand)
+                        if fb_model:
+                            break
+                        cand = None
+                if cand is None or not fb_model:
+                    err = f"网络错误：{last_detail.split(':')[0]}" if last_status == 0 else f"上游返回 {last_status}"
+                    yield {"error": err, "detail": last_detail}
+                    return
+                try:
+                    cur_root = api_root(cand)
+                    cur_headers = auth_headers(cand)
+                except ValueError as exc:
+                    yield {"error": f"降级失败：{exc}", "detail": last_detail}
+                    return
+                used_model, used_provider = fb_model, str(cand.get("name") or cand.get("id") or "")
+                yield {"status": "failover", "model": fb_model, "provider": cand.get("name") or cand.get("id")}
+                # 换运营商后 tools 不一定支持，先不带；思考参数统一去掉避免不兼容
+                payload2 = {k: v for k, v in payload.items() if k != "tools"}
+                payload2["model"] = fb_model
+                if think_params:
+                    payload2 = {k: v for k, v in payload2.items() if k not in think_params}
+                attempts = [payload2]
+                continue
+            round_started = time.perf_counter()
+            round_content = ""
+            round_usage: dict[str, int] | None = None
+            tool_slots: dict[int, dict[str, str]] = {}
+            finish_reason = ""
+            try:
+                async for line in res.aiter_lines():
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if not data:
+                        continue
+                    if data == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data)
+                    except Exception:
+                        continue
+                    if isinstance(obj, dict) and obj.get("error"):
+                        yield {"error": str(obj.get("error"))[:300]}
+                        return
+                    delta = ((obj.get("choices") or [{}])[0].get("delta") or {})
+                    if isinstance(obj.get("usage"), dict):
+                        round_usage = _usage_of(obj) or round_usage
+                    reason_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                    if reason_piece:
+                        if not reasoning_notified:
+                            reasoning_notified = True
+                            yield {"status": "reasoning"}
+                        yield {"reasoning": reason_piece}
+                    piece = delta.get("content") or ""
+                    if piece:
+                        now = time.perf_counter()
+                        if first_content_at is None:
+                            first_content_at = now
+                            print(
+                                f"[chat timing] first_content={round((now - started) * 1000, 1)}ms "
+                                f"plan={round(planning_ms, 1)}ms search={round(search_ms, 1)}ms "
+                                f"pre_model={round(pre_model_ms, 1)}ms "
+                                f"model_ttft={round((now - request_started) * 1000, 1)}ms",
+                                flush=True,
+                            )
+                        round_content += piece
+                        yield {"delta": piece}
+                    for part in delta.get("tool_calls") or []:
+                        try:
+                            slot_idx = int(part.get("index") or 0)
+                        except (TypeError, ValueError):
+                            slot_idx = 0
+                        slot = tool_slots.setdefault(slot_idx, {"id": "", "name": "", "arguments": ""})
+                        if part.get("id"):
+                            slot["id"] = part["id"]
+                        fn = part.get("function") or {}
+                        if fn.get("name"):
+                            slot["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            slot["arguments"] += fn["arguments"]
+                    fr = (obj.get("choices") or [{}])[0].get("finish_reason")
+                    if fr:
+                        finish_reason = str(fr)
+            finally:
+                await res.aclose()
+            total_model_ms += (time.perf_counter() - round_started) * 1000
+            if round_usage:  # 多轮工具调用时每一轮都各自计费，累加
+                for _k in ("prompt", "completion", "cached"):
+                    usage_total[_k] += int(round_usage.get(_k, 0))
+                usage_rounds += 1
+
+            if tool_slots:
+                tool_rounds += 1
+                # 本轮 assistant 消息（可能带部分正文 + tool_calls）原样回投进上下文
+                payload["messages"].append(
+                    {
+                        "role": "assistant",
+                        "content": round_content or None,
+                        "tool_calls": [
+                            {
+                                "id": s["id"] or f"call_{i}",
+                                "type": "function",
+                                "function": {"name": s["name"], "arguments": s["arguments"] or "{}"},
+                            }
+                            for i, s in sorted(tool_slots.items())
+                        ],
+                    }
+                )
+                for i, slot in sorted(tool_slots.items()):
+                    name = slot["name"] or "unknown"
+                    # MCP 工具名 mcp__服务器__工具 太长，界面上显示成 服务器 › 工具
+                    mcp_label = name[5:].replace("__", " › ", 1) if name.startswith("mcp__") else ""
+                    try:
+                        args = json.loads(slot["arguments"]) if slot["arguments"].strip() else {}
+                    except Exception:
+                        args = {}
+                    if not isinstance(args, dict):
+                        args = {}
+                    yield {
+                        "tool": {
+                            "name": name,
+                            "label": mcp_label,
+                            "status": "running",
+                            "detail": json.dumps(args, ensure_ascii=False)[:120],
+                        }
+                    }
+                    if name == "ws_write_file":
+                        # 写操作确认卡：先弹卡等用户批准，批准了才真正执行（人在环）
+                        wsrow = _ws_get(str(body.get("ws_id") or ""))
+                        rel_arg = str(args.get("path") or "")
+                        content_arg = args.get("content")
+                        if not wsrow:
+                            result = {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区，写入中止。请告诉用户：点输入栏的「工作区」按钮，选择或新建一个工作区（从已开放的文件夹里挑），然后再试。"}
+                        elif not rel_arg or not isinstance(content_arg, str):
+                            result = {"summary": "参数不全", "for_model": "ws_write_file 需要 path（相对路径）和 content（完整新内容）两个参数。"}
+                        else:
+                            exists, old_size = _ws_file_stat(wsrow, rel_arg)
+                            # 写入权限：ask=每次弹卡（默认）；auto=新建文件直写、覆盖已有仍弹卡；full=全部直写（仍限工作区内）
+                            perm = _ws_perm(wsrow)
+                            need_confirm = perm == "ask" or (perm == "auto" and exists)
+                            if need_confirm:
+                                print(f"[工具] ws_write_file 弹确认卡：{rel_arg}（工作区 {wsrow['name']}，权限 {perm}）", flush=True)
+                                cid = uuid.uuid4().hex[:12]
+                                ev = asyncio.Event()
+                                _PENDING_CONFIRMS[cid] = {"ev": ev, "ok": False}
+                                yield {
+                                    "confirm": {
+                                        "id": cid,
+                                        "ws": wsrow["name"],
+                                        "path": rel_arg,
+                                        "exists": exists,
+                                        "old_size": old_size,
+                                        "chars": len(content_arg),
+                                        "preview": str(content_arg)[:1500],
+                                    }
+                                }
+                                approved = False
+                                try:
+                                    await asyncio.wait_for(ev.wait(), timeout=300)
+                                    approved = bool(_PENDING_CONFIRMS.get(cid, {}).get("ok"))
+                                except asyncio.TimeoutError:
+                                    approved = False
+                                _PENDING_CONFIRMS.pop(cid, None)
+                                if not approved:
+                                    result = {"summary": "用户未批准写入", "for_model": "用户拒绝（或超时未确认）了这次文件写入。不要重复尝试同样的写入；先问清楚用户想怎么改。"}
+                                else:
+                                    result = await run_tool(cfg, name, args, body)
+                            else:
+                                # 权限放行（自动审核的新建文件 / 完全访问）：直接落盘，工具内部的越界检查照常生效
+                                print(f"[工具] ws_write_file 权限放行（{perm}）：{rel_arg}", flush=True)
+                                result = await run_tool(cfg, name, args, body)
+                                if perm == "auto":
+                                    result["for_model"] = (result.get("for_model") or "") + "\n（自动审核模式：新建文件已直接写入；之后覆盖已有文件仍会先请用户确认。）"
+                    else:
+                        result = await run_tool(cfg, name, args, body)
+                    print(f"[工具] {name} → {str(result.get('summary') or '')[:90]}", flush=True)
+                    payload["messages"].append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": slot["id"] or f"call_{i}",
+                            "content": (result.get("for_model") or result.get("summary") or "ok")[:6000],
+                        }
+                    )
+                    yield {
+                        "tool": {
+                            "name": name,
+                            "label": mcp_label or result.get("label", ""),
+                            "status": "done",
+                            "summary": result.get("summary", ""),
+                            "images": result.get("images"),
+                            "sources": result.get("sources"),
+                        }
+                    }
+                if tool_rounds < 4:
+                    continue
+                if not forced_final:
+                    # 工具轮次到上限：拿掉工具清单再答一轮，让模型用已拿到的资料把话说完，
+                    # 而不是“我来查一下…”就戛然而止（部分上游返回 stop 也会走到这，统一兜底）
+                    forced_final = True
+                    payload.pop("tools", None)
+                    attempts = [payload]
+                    yield {"status": "tool_limit"}
+                    continue
+                break
+            break
+    except httpx.HTTPError as exc:
+        print(f"[chat timing] failed={type(exc).__name__} total={round((time.perf_counter() - started) * 1000, 1)}ms", flush=True)
+        yield {"error": f"网络错误：{type(exc).__name__}", "detail": str(exc)[:300]}
+        return
+    except Exception as exc:  # noqa: BLE001
+        print(f"[chat timing] failed={type(exc).__name__} total={round((time.perf_counter() - started) * 1000, 1)}ms", flush=True)
+        yield {"error": f"请求失败：{type(exc).__name__}", "detail": str(exc)[:300]}
+        return
+    finally:
+        # 生成器被关闭（客户端断开）或出错返回时，已消耗的 token 也要记账
+        _log_usage_now()
+
+    finished = time.perf_counter()
+    model_ttft = round((first_content_at - request_started) * 1000, 1) if first_content_at else None
+    print(
+        f"[chat timing] done plan={round(planning_ms, 1)}ms search={round(search_ms, 1)}ms "
+        f"pre_model={round(pre_model_ms, 1)}ms model_ttft={model_ttft}ms "
+        f"model={round(total_model_ms, 1)}ms tool_rounds={tool_rounds} "
+        f"total={round((finished - started) * 1000, 1)}ms",
+        flush=True,
+    )
+    if usage_total["prompt"] or usage_total["completion"]:
+        # 估算费用并推一条 usage 事件给前端；记账统一由 finally 里的 _log_usage_now 做（只记一次）
+        cost, source = estimate_cost(cfg, used_model, usage_total["prompt"], usage_total["completion"], usage_total["cached"])
+        yield {
+            "usage": {
+                "model": used_model,
+                "prompt": usage_total["prompt"],
+                "completion": usage_total["completion"],
+                "cached": usage_total["cached"],
+                "cost": round(cost, 6) if cost is not None else None,
+                "price_source": source,
+            }
+        }
+    yield {"done": True}
+
+
+_SENT_RE = re.compile(r"[^。！？!?\n]*[。！？!?\n]+")
+
+
+def _split_sentences(buf: str, force: bool = False) -> tuple[list[str], str]:
+    """按句子切分；还没等到句号但已够长时，先在逗号处切一段出来。"""
+    parts = _SENT_RE.findall(buf)
+    rest = buf[sum(len(p) for p in parts):]
+    if not parts and len(rest) >= 16:
+        cut = max(rest.rfind("，", 0, 16), rest.rfind("、", 0, 16), rest.rfind(",", 0, 16))
+        if cut >= 6:
+            parts = [rest[: cut + 1]]
+            rest = rest[cut + 1:]
+    if force and rest.strip():
+        parts.append(rest)
+        rest = ""
+    return parts, rest
+
+
+async def _synth_tts(cfg: dict[str, Any], text: str) -> bytes:
+    model = (cfg.get("tts_model") or "").strip()
+    if not model or not (text or "").strip():
+        return b""
+    payload = {
+        "model": model,
+        "input": text[:1000],
+        "voice": cfg.get("tts_voice") or "alloy",
+        "response_format": "mp3",
+    }
+    try:
+        res = await http_client().post(f"{api_root(cfg)}/audio/speech", json=payload, headers=auth_headers(cfg))
+        if res.status_code >= 400:
+            return b""
+        return res.content
+    except Exception:
+        return b""
+
+
+async def chat_events_with_tts(body: dict[str, Any]):
+    """在 chat_events 外套一层：模型边出字，语音就在服务端并行合成。
+
+    音频按句序号下发（{"audio": {"i", "text", "b64"}}），前端按 i 顺序播放，
+    这样既不用手机一句一个请求，也不会因为某句合成慢而卡住后面的句子。
+    """
+    cfg = load_config()
+    use_tts = (
+        bool(body.get("tts"))
+        and bool(cfg.get("tts_enabled"))
+        and bool((cfg.get("tts_model") or "").strip())
+    )
+    if not use_tts:
+        async for ev in chat_events(body):
+            yield ev
+        return
+
+    queue: asyncio.Queue = asyncio.Queue()
+    pending: set[asyncio.Task] = set()
+    sem = asyncio.Semaphore(4)  # 同时最多合成 4 句，别把上游打爆
+    buf = ""
+    idx = 0
+
+    def spawn(text: str) -> None:
+        nonlocal idx
+        piece = (text or "").strip()
+        if not piece:
+            return
+        i = idx
+        idx += 1
+
+        async def run() -> None:
+            async with sem:
+                audio = await _synth_tts(cfg, piece)
+            await queue.put(
+                {"audio": {"i": i, "text": piece, "b64": base64.b64encode(audio).decode() if audio else ""}}
+            )
+
+        task = asyncio.create_task(run())
+        pending.add(task)
+        task.add_done_callback(pending.discard)
+
+    async def pump_llm() -> None:
+        """读模型流：文字原样透传，碰到句子就丢给 TTS 并行合成。"""
+        nonlocal buf
+        try:
+            async for ev in chat_events(body):
+                if ev.get("delta"):
+                    buf += ev["delta"]
+                    parts, rest = _split_sentences(buf)
+                    buf = rest
+                    for piece in parts:
+                        spawn(piece)
+                if ev.get("done"):
+                    break          # 先压住 done，等语音都合成完再发
+                await queue.put(ev)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            await queue.put({"error": f"{type(exc).__name__}: {exc}"})
+        finally:
+            parts, rest = _split_sentences(buf, force=True)
+            buf = rest
+            for piece in parts:
+                spawn(piece)
+            if pending:
+                await asyncio.gather(*list(pending), return_exceptions=True)
+            await queue.put({"done": True})
+            await queue.put({"__end__": True})
+
+    producer = asyncio.create_task(pump_llm())
+    try:
+        while True:
+            ev = await queue.get()
+            if ev.get("__end__"):
+                break
+            yield ev
+    finally:
+        producer.cancel()
+        for task in list(pending):
+            task.cancel()
+
+
+def _publish(task: dict[str, Any], event: dict[str, Any]) -> None:
+    """写入事件并唤醒所有订阅者。
+
+    唤醒用「容量 1 的队列」而不是 Event：Event 的 set/clear 有竞态，
+    在排空事件与 clear 之间到达的 set 会被清掉，订阅端就要白等一个超时。
+    """
+    task["events"].append(event)
+    for q in list(task["subs"]):
+        try:
+            q.put_nowait(True)  # 队列满说明已有未消费的唤醒，忽略即可
+        except asyncio.QueueFull:
+            pass
+
+
+async def _run_chat_task(task_id: str, body: dict[str, Any]) -> None:
+    task = CHAT_TASKS[task_id]
+    try:
+        async for event in chat_events_with_tts(body):
+            _publish(task, event)
+    except Exception as exc:  # noqa: BLE001
+        _publish(task, {"error": f"{type(exc).__name__}: {exc}"[:300]})
+    finally:
+        task["done"] = True
+        for q in list(task["subs"]):
+            try:
+                q.put_nowait(True)
+            except asyncio.QueueFull:
+                pass
+        now = time.time()
+        for key in [k for k, v in CHAT_TASKS.items() if now - v["created"] > TASK_TTL]:
+            CHAT_TASKS.pop(key, None)
+
+
+def _new_task(task_id: str) -> dict[str, Any]:
+    return {
+        "id": task_id,
+        "events": [],
+        "subs": set(),
+        "done": False,
+        "created": time.time(),
+    }
+
+
+async def _task_event_stream(task: dict[str, Any], request: Request, cursor: int = 0, hello: dict[str, Any] | None = None):
+    q: asyncio.Queue = asyncio.Queue(maxsize=1)
+    task["subs"].add(q)
+    if hello is not None:
+        yield sse(hello)
+    try:
+        while True:
+            while cursor < len(task["events"]):
+                yield sse({"i": cursor, **task["events"][cursor]})
+                cursor += 1
+            if task["done"] and cursor >= len(task["events"]):
+                yield "data: [DONE]\n\n"
+                return
+            if await request.is_disconnected():
+                return
+            try:
+                await asyncio.wait_for(q.get(), timeout=15.0)
+            except asyncio.TimeoutError:
+                yield ": ping\n\n"
+    finally:
+        task["subs"].discard(q)
+
+
+SSE_HEADERS = {
+    "Cache-Control": "no-cache, no-transform",
+    "X-Accel-Buffering": "no",
+    "Connection": "keep-alive",
+}
+
+
+@app.post("/api/chat/start")
+async def chat_start(req: Request):
+    """建任务 + 收流合到一个请求里，省掉一次往返（首字更早）。
+
+    首个事件带 task_id；断线后仍可用 /api/chat/stream/{task_id} 从 0 续传。
+    """
+    body = await req.json()
+    task_id = uuid.uuid4().hex
+    task = _new_task(task_id)
+    CHAT_TASKS[task_id] = task
+    asyncio.create_task(_run_chat_task(task_id, body))
+    return StreamingResponse(
+        _task_event_stream(task, req, hello={"task_id": task_id}),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
+    )
+
+
+@app.get("/api/chat/stream/{task_id}")
+async def chat_stream(task_id: str, request: Request, from_: int = Query(0, alias="from")):
+    """从第 from 条事件开始补发，新事件产生时立即推送。"""
+    task = CHAT_TASKS.get(task_id)
+    if not task:
+        return JSONResponse({"error": "任务不存在或已过期"}, status_code=404)
+    return StreamingResponse(
+        _task_event_stream(task, request, max(0, int(from_))),
+        media_type="text/event-stream",
+        headers=SSE_HEADERS,
+    )
+
+
+@app.post("/api/chat")
+async def chat(req: Request):
+    """兼容接口：直接流式返回（不落任务）。"""
+    body = await req.json()
+
+    async def gen():
+        yield ": connected\n\n"
+        async for event in chat_events_with_tts(body):
+            yield sse(event)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
+
+# ---------------------------------------------------------------- 语音识别
+@app.post("/api/asr")
+async def asr(file: UploadFile = File(...), language: str = Form("zh")):
+    cfg = load_config()
+    data = await file.read()
+    if not data:
+        return JSONResponse({"ok": False, "error": "录音内容为空"}, status_code=400)
+    try:
+        root = api_root(cfg)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    model = (cfg.get("asr_model") or "").strip()
+    if not model:
+        return JSONResponse({"ok": False, "error": "未配置语音识别模型"}, status_code=400)
+
+    filename = file.filename or "audio.m4a"
+    files = {"file": (filename, data, file.content_type or "application/octet-stream")}
+    form = {"model": model}
+    if language:
+        form["language"] = language
+
+    try:
+        res = await http_client().post(
+            f"{root}/audio/transcriptions", files=files, data=form,
+            headers={"Authorization": auth_headers(cfg)["Authorization"]},
+        )
+        if res.status_code >= 400:
+            return JSONResponse({"ok": False, "error": f"识别服务返回 {res.status_code}: {res.text[:300]}"}, status_code=200)
+        payload = res.json()
+        text = (payload.get("text") or "").strip()
+        if not text:
+            return JSONResponse({"ok": False, "error": "没有识别到语音内容"}, status_code=200)
+        return JSONResponse({"ok": True, "text": text})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status_code=200)
+
+
+# ---------------------------------------------------------------- 语音合成
+@app.post("/api/tts")
+async def tts(req: Request):
+    body = await req.json()
+    text = (body.get("text") or "").strip()
+    if not text:
+        return JSONResponse({"ok": False, "error": "文本为空"}, status_code=400)
+    cfg = load_config()
+    if not cfg.get("tts_enabled"):
+        return JSONResponse({"ok": False, "error": "语音播报已关闭"}, status_code=400)
+    try:
+        root = api_root(cfg)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    model = (cfg.get("tts_model") or "").strip()
+    if not model:
+        return JSONResponse({"ok": False, "error": "未配置语音合成模型"}, status_code=400)
+
+    payload = {
+        "model": model,
+        "input": text[:1000],
+        "voice": body.get("voice") or cfg.get("tts_voice") or "alloy",
+        "response_format": body.get("format") or "mp3",
+    }
+    try:
+        res = await http_client().post(f"{root}/audio/speech", json=payload, headers=auth_headers(cfg))
+        if res.status_code >= 400:
+            return JSONResponse({"ok": False, "error": f"合成服务返回 {res.status_code}: {res.text[:300]}"}, status_code=200)
+        media = res.headers.get("content-type", "audio/mpeg")
+        return Response(content=res.content, media_type=media, headers={"Cache-Control": "no-store"})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, status_code=200)
+
+
+# ---------------------------------------------------------------- 生图
+@app.post("/api/images")
+async def api_images(req: Request):
+    """文生图：正文里点「生图」开关时，前端直接调这个接口拿 data URL。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    prompt = str(body.get("prompt") or "").strip()
+    if not prompt:
+        return JSONResponse({"ok": False, "error": "缺少画面描述"}, status_code=400)
+    cfg = normalize_config(load_config())
+    cands = _image_candidates(cfg, str(body.get("model") or ""))[:4]
+    if not cands:
+        return JSONResponse(
+            {"ok": False, "error": "没有可用的生图模型：请在「设置 → 模型」里给支持生图的运营商添加生图模型（如硅基流动 Kwai-Kolors/Kolors、智谱 cogview-4），并在模型能力里勾选「生图」"},
+            status_code=400,
+        )
+    errs: list[str] = []
+    images: list[str] = []
+    used_model = ""
+    for prov, model in cands:
+        try:
+            images = await generate_images(prov, model, prompt)
+            used_model = model
+            break
+        except Exception as exc:  # noqa: BLE001
+            errs.append(f"{prov.get('name') or prov.get('id')}/{model}：{type(exc).__name__} {str(exc)[:110]}")
+    if not images:
+        return JSONResponse(
+            {"ok": False, "error": (f"生图失败，已依次尝试 {len(cands)} 个模型 —— " + "；".join(errs))[:300]},
+            status_code=200,
+        )
+    return JSONResponse({"ok": True, "model": used_model, "images": images})
+
+
+# ---------------------------------------------------------------- MCP 扩展工具
+_mcp_pending: set[str] = set()
+
+
+def _kick_mcp(name: str) -> None:
+    """后台惰性连接某服务器（去重），不阻塞当前请求；结果写回实例状态，设置页轮询可见。"""
+    if name in _mcp_pending:
+        return
+    s = _mcp.get(name)
+    if s is None or not s.enabled():
+        return
+    _mcp_pending.add(name)
+
+    async def _run() -> None:
+        try:
+            await s.ensure()
+        except Exception:
+            pass  # 错误已记在 s.error，设置页会显示
+        finally:
+            _mcp_pending.discard(name)
+
+    try:
+        asyncio.get_running_loop().create_task(_run())
+    except RuntimeError:
+        _mcp_pending.discard(name)
+
+
+def _mcp_view(s: mcpclient.BaseMcpServer) -> dict[str, Any]:
+    """单个服务器给设置页看的状态（环境变量/请求头只给键名，不回显值）。"""
+    cfg = s.cfg
+    return {
+        "name": s.name,
+        "transport": "http" if cfg.get("url") else "stdio",
+        "enabled": s.enabled(),
+        "status": s.status,
+        "error": s.error,
+        "connecting": s.name in _mcp_pending,
+        "command": str(cfg.get("command") or ""),
+        "args": [str(a) for a in (cfg.get("args") or [])],
+        "url": str(cfg.get("url") or ""),
+        "env_keys": sorted((cfg.get("env") or {}).keys()),
+        "header_keys": sorted((cfg.get("headers") or {}).keys()),
+        "desc": s.describe(),
+        "tools": [{"name": t.get("name"), "description": str(t.get("description") or "")[:160]} for t in (s.tools or [])],
+        "log": s.log_tail(),
+        "stderr": s.stderr_tail(),
+    }
+
+
+def _mcp_parse_entry(body: dict[str, Any], name: str) -> tuple[dict[str, Any], str]:
+    """把添加/编辑表单整理成 config 里的一条服务器定义；返回 (定义, 错误信息)。"""
+    entry: dict[str, Any] = {"name": name, "enabled": body["enabled"] if isinstance(body.get("enabled"), bool) else True}
+    url = str(body.get("url") or "").strip()
+    if url:
+        if not re.match(r"^https?://", url):
+            return entry, "地址必须以 http:// 或 https:// 开头"
+        entry["url"] = url
+        if isinstance(body.get("headers"), dict):
+            entry["headers"] = {str(k).strip(): str(v) for k, v in body["headers"].items() if str(k).strip()}
+        return entry, ""
+    command = str(body.get("command") or "").strip()
+    if not command:
+        return entry, "程序型服务器需要启动命令（或改用网址接入）"
+    entry["command"] = command
+    raw_args = body.get("args")
+    if isinstance(raw_args, list):
+        args = [str(a) for a in raw_args]
+    elif isinstance(raw_args, str) and raw_args.strip():
+        text = raw_args.strip()
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except Exception:
+                return entry, "参数不是合法的 JSON 数组，如 [\"-y\",\"包名\"]"
+            if not isinstance(parsed, list):
+                return entry, "参数必须是 JSON 数组，如 [\"-y\",\"包名\"]"
+            args = [str(a) for a in parsed]
+        else:
+            # 图省事的写法：直接一行参数，按空格拆（带空格的路径请用 JSON 数组写法）
+            args = text.split()
+    else:
+        args = []
+    entry["args"] = args
+    if isinstance(body.get("env"), dict):
+        entry["env"] = {str(k).strip(): str(v) for k, v in body["env"].items() if str(k).strip()}
+    return entry, ""
+
+
+def _mcp_parse_config_json(text: str) -> list[dict[str, Any]]:
+    """解析用户粘贴的一段 MCP 配置，兼容几种常见写法：
+    1) Claude Desktop / Cursor：{"mcpServers": {"名字": {"command": "...", "args": [...], "env": {...}}}}
+    2) VS Code 等：{"servers": {...}}，条目可能是 {"type":"stdio",...} 或 {"type":"http","url":...}
+    3) 单个服务器：{"command": "...", "args": [...]} 或 {"url": "..."}
+    4) 本助手的数组格式：[{"name": ..., "command": ...}]
+    Windows 写法 {"command":"cmd","args":["/c","npx",...]} 原样可用。
+    """
+    text = (text or "").strip()
+    if text.startswith("```"):  # 从聊天里复制的代码块，去掉围栏
+        text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    obj = json.loads(text)
+    entries: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(obj, list):
+        entries = [(str(d.get("name") or ""), d) for d in obj if isinstance(d, dict)]
+    elif isinstance(obj, dict):
+        container = None
+        for k in ("mcpServers", "mcp-servers", "mcp_servers", "servers"):
+            if isinstance(obj.get(k), dict):
+                container = obj[k]
+                break
+        if container is not None:
+            entries = [(str(n), d) for n, d in container.items() if isinstance(d, dict)]
+        elif "command" in obj or "url" in obj or "serverUrl" in obj or "server_url" in obj:
+            entries = [("", obj)]
+        else:
+            raise ValueError("没认出服务器：需要 mcpServers（或 servers）字段，或者直接是一个带 command / url 的对象")
+    else:
+        raise ValueError("JSON 最外层必须是对象或数组")
+    out: list[dict[str, Any]] = []
+    for raw_name, d in entries:
+        if str(d.get("disabled") or "").lower() in ("1", "true", "yes"):
+            continue  # 原配置里停用的不导入
+        url = str(d.get("url") or d.get("serverUrl") or d.get("server_url") or "").strip()
+        name = mcpclient.sanitize_name(raw_name or d.get("name") or d.get("displayName") or "")
+        if url or str(d.get("type") or "").lower() in ("http", "sse", "streamable-http", "streamablehttp"):
+            if not url:
+                continue
+            if not name:
+                name = mcpclient.sanitize_name(urllib.parse.urlparse(url).netloc.split(":")[0] or "remote")
+            headers = d.get("headers") if isinstance(d.get("headers"), dict) else {}
+            out.append({"name": name, "url": url, "headers": {str(k): str(v) for k, v in headers.items()}})
+            continue
+        command = str(d.get("command") or "").strip()
+        args = [str(a) for a in (d.get("args") or [])] if isinstance(d.get("args"), list) else []
+        if not command:
+            continue
+        if not name:
+            # 没写名字就从包名猜：@scope/pkg、mcp-server-xxx、路径里的最后一段
+            pkg = next((a for a in args if isinstance(a, str) and (a.startswith("@") or a.startswith("mcp-") or "/" in a or "\\" in a)), "")
+            name = mcpclient.sanitize_name(os.path.basename(pkg.replace("\\", "/")) or command)
+        env = d.get("env") if isinstance(d.get("env"), dict) else {}
+        out.append({"name": name, "command": command, "args": args, "env": {str(k): str(v) for k, v in env.items()}})
+    return out
+
+
+def _mcp_presets() -> list[dict[str, Any]]:
+    """推荐服务器：本机已装好包的一键接入；需要 Key 的只预填表单，由用户补 Key。"""
+    node = mcpclient.BUNDLED_NODE / ("node.exe" if sys.platform == "win32" else "node")
+    pkgs = BASE_DIR / "tools" / "mcp-packages" / "node_modules"
+    data_dir = DATA_DIR / "mcp_files"
+    data_dir.mkdir(exist_ok=True)
+
+    def run(pkg: str, *args: str) -> dict[str, Any]:
+        index = pkgs / pkg / "dist" / "index.js"
+        if node.exists() and index.exists():
+            return {"command": str(node), "args": [str(index), *args]}
+        return {"command": "npx", "args": ["-y", pkg, *args]}
+
+    return [
+        {
+            "id": "filesystem",
+            "title": "本地文件",
+            "name": "files",
+            "desc": "文件沙盒：读写服务端 mcp_files 目录里的临时文件（不是你的项目文件夹；改项目代码请用「工作区」）。",
+            "needs_key": "",
+            **run("@modelcontextprotocol/server-filesystem", str(data_dir)),
+        },
+        {
+            "id": "memory",
+            "title": "知识图谱记忆",
+            "name": "memory",
+            "desc": "把人物、事件、偏好记成「实体-关系」图谱，随对话越用越懂你（第二大脑的雏形）。",
+            "needs_key": "",
+            "env": {"MEMORY_FILE_PATH": str(data_dir / "memory.json")},
+            **run("@modelcontextprotocol/server-memory"),
+        },
+        {
+            "id": "sequential-thinking",
+            "title": "顺序思考",
+            "name": "thinking",
+            "desc": "让模型分步推演复杂问题（数学、方案比较），不接入外部数据。",
+            "needs_key": "",
+            **run("@modelcontextprotocol/server-sequential-thinking"),
+        },
+        {
+            "id": "amap",
+            "title": "高德地图",
+            "name": "amap",
+            "desc": "查地点、算路线、看天气。需要先在高德开放平台申请一个「Web服务」Key。",
+            "needs_key": "AMAP_MAPS_API_KEY",
+            "command": "npx",
+            "args": ["-y", "@amap/amap-maps-mcp-server"],
+        },
+        {
+            "id": "github",
+            "title": "GitHub（远程）",
+            "name": "github",
+            "desc": "读仓库、看 Issue/PR。GitHub 官方托管，用网址 + 令牌接入（示范 HTTP 方式）。",
+            "needs_key": "GITHUB_PAT",
+            "url": "https://api.githubcopilot.com/mcp/",
+            "header_key": "Authorization",
+            "header_value_prefix": "Bearer ",
+        },
+    ]
+
+
+@app.get("/api/mcp")
+async def mcp_status():
+    """全部 MCP 服务器的状态快照。没连过的在后台惰性启动，接口立刻返回，前端轮询到「连接中」消失为止。"""
+    _mcp.configure(load_config())
+    for s in _mcp.servers.values():
+        if not s.enabled():
+            continue
+        if s.status == "running" and not s.alive():  # 进程悄悄挂了：标成未启动并拉起
+            s.status = "stopped"
+            s.error = "服务器进程已退出，正在自动重启"
+            s.note("检测到进程已退出，自动重启")
+        if s.status == "stopped":
+            _kick_mcp(s.name)
+    return JSONResponse([_mcp_view(s) for s in _mcp.servers.values()], headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/mcp/presets")
+async def mcp_presets():
+    return JSONResponse(_mcp_presets(), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/mcp/servers")
+async def mcp_add_server(req: Request):
+    """添加/更新一个 MCP 服务器并立刻尝试连接。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
+    name = mcpclient.sanitize_name(str(body.get("name") or "").strip())[:32]
+    if not re.match(r"^[A-Za-z0-9_-]{1,32}$", name):
+        return JSONResponse({"ok": False, "error": "名称只允许字母、数字、- 和 _（1-32 位）"}, status_code=400)
+    entry, err = _mcp_parse_entry(body, name)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    cfg = load_config()
+    old = [s for s in (cfg.get("mcp_servers") or []) if isinstance(s, dict)]
+    servers = [s for s in old if s.get("name") != name]
+    replaced = len(servers) != len(old)
+    if replaced:
+        # 编辑时密钥不回显：提交上来的空值表示「保持原值」
+        prev = next(s for s in old if s.get("name") == name)
+        for field in ("env", "headers"):
+            merged = {**(prev.get(field) or {}), **{k: v for k, v in (entry.get(field) or {}).items() if v != ""}}
+            if merged:
+                entry[field] = merged
+    servers.append(entry)
+    cfg["mcp_servers"] = servers
+    save_config(cfg)
+    _mcp.configure(cfg)
+    err = ""
+    try:
+        await _mcp.ensure(name)
+    except Exception as exc:  # noqa: BLE001
+        err = str(exc)[:300]
+    s = _mcp.get(name)
+    return JSONResponse({
+        "ok": bool(s and s.status == "running"),
+        "error": err,
+        "replaced": replaced,
+        "status": s.status if s else "missing",
+        "tools": [t.get("name") for t in (s.tools if s else []) or []],
+    })
+
+
+@app.post("/api/mcp/servers/import")
+async def mcp_import_servers(req: Request):
+    """粘贴一段 MCP 配置 JSON（Claude Desktop / VS Code / 单个服务器 / 本助手数组），批量导入并连接。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    try:
+        entries = _mcp_parse_config_json(str(body.get("text") or ""))
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": f"没认出这段配置：{str(exc)[:160]}"}, status_code=400)
+    if not entries:
+        return JSONResponse({"ok": False, "error": "这段配置里没有可导入的服务器"}, status_code=400)
+    cfg = load_config()
+    servers = [s for s in (cfg.get("mcp_servers") or []) if isinstance(s, dict)]
+    existing = {str(s.get("name")) for s in servers}
+    results: list[dict[str, Any]] = []
+    added: list[str] = []
+    for e in entries:
+        name = str(e.get("name") or "")
+        if not re.match(r"^[A-Za-z0-9_-]{1,32}$", name):
+            results.append({"name": name or "（未命名）", "ok": False, "error": "名字不合法（只能字母/数字/-/_）"})
+        elif name in existing:
+            results.append({"name": name, "ok": False, "error": "已有同名服务器，未覆盖"})
+        else:
+            existing.add(name)
+            added.append(name)
+            servers.append({**e, "enabled": True})
+    if added:
+        cfg["mcp_servers"] = servers
+        save_config(cfg)
+        _mcp.configure(cfg)
+
+    async def _connect(n: str) -> dict[str, Any]:
+        err = ""
+        try:
+            await _mcp.ensure(n)
+        except Exception as exc:  # noqa: BLE001
+            err = str(exc)[:300]
+        s = _mcp.get(n)
+        return {"name": n, "ok": bool(s and s.status == "running"), "error": err, "tools": len(s.tools) if s else 0}
+
+    results += await asyncio.gather(*(_connect(n) for n in added))
+    return JSONResponse({"ok": any(r["ok"] for r in results), "results": results})
+
+
+@app.post("/api/mcp/servers/{name}/toggle")
+async def mcp_toggle_server(name: str):
+    """启用/停用一个服务器；停用会立刻收掉它的进程。"""
+    cfg = load_config()
+    target = next((s for s in (cfg.get("mcp_servers") or []) if isinstance(s, dict) and s.get("name") == name), None)
+    if target is None:
+        return JSONResponse({"ok": False, "error": "没有这个名字的服务器"}, status_code=404)
+    target["enabled"] = target.get("enabled") is False
+    save_config(cfg)
+    _mcp.configure(cfg)
+    err = ""
+    if target["enabled"]:
+        try:
+            await _mcp.ensure(name)
+        except Exception as exc:  # noqa: BLE001
+            err = str(exc)[:300]
+    return JSONResponse({"ok": True, "enabled": target["enabled"], "error": err})
+
+
+@app.post("/api/mcp/servers/{name}/reconnect")
+async def mcp_reconnect_server(name: str):
+    """强制重连：停掉旧会话再重新握手、重拉工具列表。"""
+    _mcp.configure(load_config())
+    s = _mcp.get(name)
+    if s is None:
+        return JSONResponse({"ok": False, "error": "没有这个名字的服务器"}, status_code=404)
+    err = ""
+    try:
+        await s.restart()
+    except Exception as exc:  # noqa: BLE001
+        err = str(exc)[:300]
+    return JSONResponse({
+        "ok": s.status == "running",
+        "error": err,
+        "status": s.status,
+        "tools": [t.get("name") for t in s.tools or []],
+    })
+
+
+@app.delete("/api/mcp/servers/{name}")
+async def mcp_del_server(name: str):
+    cfg = load_config()
+    old = [s for s in (cfg.get("mcp_servers") or []) if isinstance(s, dict)]
+    servers = [s for s in old if s.get("name") != name]
+    if len(servers) == len(old):
+        return JSONResponse({"ok": False, "error": "没有这个名字的服务器"}, status_code=404)
+    cfg["mcp_servers"] = servers
+    save_config(cfg)
+    _mcp.configure(cfg)  # configure 会顺手停掉被删服务器的进程
+    return JSONResponse({"ok": True})
+
+
+# ---------------------------------------------------------------- 技能插件（插件中心）
+
+
+def _skills_norm(cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    out = cfg.get("skills")
+    if not isinstance(out, list):
+        out = []
+        cfg["skills"] = out
+    return [s for s in out if isinstance(s, dict)]
+
+
+@app.get("/api/skills")
+async def skills_list():
+    cfg = load_config()
+    return JSONResponse(_skills_norm(cfg), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/skills")
+async def skills_save(req: Request):
+    """新增/更新一个技能插件。body: {id?, name, desc?, content, enabled?}"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
+    name = str(body.get("name") or "").strip()[:40]
+    if not name:
+        return JSONResponse({"ok": False, "error": "技能名称不能为空"}, status_code=400)
+    content = str(body.get("content") or "").strip()
+    if not content:
+        return JSONResponse({"ok": False, "error": "技能内容（提示词）不能为空"}, status_code=400)
+    desc = str(body.get("desc") or "").strip()[:120]
+    enabled = body.get("enabled") if isinstance(body.get("enabled"), bool) else True
+    sid = str(body.get("id") or "").strip()
+    cfg = load_config()
+    skills = _skills_norm(cfg)
+    if sid:
+        target = next((s for s in skills if s.get("id") == sid), None)
+        if target is None:
+            return JSONResponse({"ok": False, "error": "技能不存在或已被删除"}, status_code=404)
+        target["name"] = name
+        target["desc"] = desc
+        target["content"] = content[:20000]
+        target["enabled"] = enabled
+        target["ts"] = int(time.time())
+    else:
+        sid = "sk" + secrets.token_urlsafe(6).replace("-", "_").replace("=", "")[:10]
+        skills.append({"id": sid, "name": name, "desc": desc, "content": content[:20000], "enabled": enabled, "ts": int(time.time())})
+        cfg["skills"] = skills
+    save_config(cfg)
+    return JSONResponse({"ok": True, "id": sid})
+
+
+@app.post("/api/skills/{sid}/toggle")
+async def skills_toggle(sid: str):
+    cfg = load_config()
+    skills = _skills_norm(cfg)
+    target = next((s for s in skills if s.get("id") == sid), None)
+    if target is None:
+        return JSONResponse({"ok": False, "error": "技能不存在"}, status_code=404)
+    target["enabled"] = not (target.get("enabled") is True)
+    save_config(cfg)
+    return JSONResponse({"ok": True, "enabled": target["enabled"]})
+
+
+@app.delete("/api/skills/{sid}")
+async def skills_delete(sid: str):
+    cfg = load_config()
+    skills = _skills_norm(cfg)
+    kept = [s for s in skills if s.get("id") != sid]
+    if len(kept) == len(skills):
+        return JSONResponse({"ok": False, "error": "技能不存在"}, status_code=404)
+    cfg["skills"] = kept
+    save_config(cfg)
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/mcp/call")
+async def mcp_call(req: Request):
+    """手动调用一次 MCP 工具（设置页「试一试」用）。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    _mcp.configure(load_config())
+    server = str(body.get("server") or "")
+    tool = str(body.get("tool") or "")
+    raw_args = body.get("arguments")
+    if isinstance(raw_args, str):
+        try:
+            raw_args = json.loads(raw_args) if raw_args.strip() else {}
+        except Exception:
+            return JSONResponse({"ok": False, "error": "参数不是合法的 JSON 对象，如 {\"path\": \"a.txt\"}"})
+    try:
+        res = await _mcp.call(server, tool, raw_args if isinstance(raw_args, dict) else {})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(exc)[:300]})
+    texts = [c.get("text", "") for c in res.get("content", []) if c.get("type") == "text"]
+    return JSONResponse({
+        "ok": not res.get("isError"),
+        "text": "\n".join(texts)[:4000],
+        "images": [c.get("url") for c in res.get("content", []) if c.get("type") == "image" and c.get("url")],
+    })
+
+
+# ---------------------------------------------------------------- 余额 / 单价 / 用量
+def _probe_balance(prov: dict[str, Any]) -> dict[str, Any]:
+    """用一个运营商的 Key 查余额。能查的查（阶跃有官方接口），查不到的说明原因，绝不猜测。"""
+    out: dict[str, Any] = {"provider_id": prov.get("id"), "name": prov.get("name") or prov.get("id"), "kind": "none", "text": ""}
+    key = (prov.get("api_key") or "").strip()
+    if not key:
+        out.update(kind="error", text="没有填写 API Key")
+        return out
+    try:
+        root = api_root(prov)
+    except ValueError as exc:
+        out.update(kind="error", text=str(exc))
+        return out
+    parsed = urllib.parse.urlparse(root)
+    host = parsed.netloc.lower()
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
+    try:
+        with httpx.Client(timeout=10) as c:
+            if host.endswith("stepfun.com"):
+                # 阶跃官方「获取账户信息」：GET /v1/accounts（文档 platform.stepfun.com/docs/zh/api-reference/accounts/get）
+                r = c.get(f"{root}/accounts", headers=headers)
+                try:
+                    j = r.json()
+                except Exception:
+                    j = {}
+                if r.status_code == 200 and isinstance(j.get("balance"), (int, float)):
+                    out.update(
+                        kind="balance",
+                        balance=float(j["balance"]),
+                        currency="CNY",
+                        detail=(
+                            f"充值 ¥{float(j.get('total_cash_balance') or 0):.2f} · 赠送 ¥{float(j.get('total_voucher_balance') or 0):.2f}"
+                            f" · {'预付费' if j.get('type') == 'prepaid' else '后付费'}"
+                        ),
+                    )
+                    return out
+                out.update(kind="error", text=f"余额接口返回 HTTP {r.status_code}")
+                return out
+            # NewAPI / OneAPI 系聚合站：没有账户余额接口，只能查到「这把 Key 累计用了多少」
+            st = c.get(f"{origin}/api/status", headers=headers)
+            try:
+                d = (st.json() or {}).get("data") if st.status_code == 200 else None
+            except Exception:
+                d = None
+            if isinstance(d, dict) and d.get("quota_per_unit"):
+                us = c.get(f"{root}/dashboard/billing/usage", headers=headers)
+                if us.status_code == 200:
+                    j = us.json()
+                    cents = float(j.get("total_usage") or 0)  # 接口单位是美分
+                    rate = float(d.get("usd_exchange_rate") or 0)
+                    out.update(
+                        kind="usage",
+                        used=round(cents / 100, 4),
+                        currency="USD",
+                        system=str(d.get("system_name") or ""),
+                        detail=(f"≈ ¥{cents / 100 * rate:.2f}" if rate > 0 else "") + " · 余额需登录站点查看",
+                    )
+                    return out
+            out.update(kind="none", text="这家没有给 API Key 用的余额接口，请到它的控制台查看")
+            return out
+    except Exception as exc:  # noqa: BLE001
+        out.update(kind="error", text=f"{type(exc).__name__}: {exc}"[:120])
+        return out
+
+
+def _fetch_newapi_prices(prov: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], str]:
+    """从 NewAPI 系聚合站的公开价目接口拉单价（元/百万 tokens）。
+    站点约定：model_ratio 1 = $2 / 百万 tokens 输入；输出 = 输入 × completion_ratio；缓存命中 = 输入 × cache_ratio。
+    实测对照：claude-haiku-4.5 ratio 0.5 → $1 输入 / $5 输出，与官方价一致。按次计费的模型不估。
+    """
+    root = api_root(prov)
+    parsed = urllib.parse.urlparse(root)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    with httpx.Client(timeout=12) as c:
+        st = c.get(f"{origin}/api/status")
+        d = (st.json() or {}).get("data") or {}
+        rate = float(d.get("usd_exchange_rate") or 0)
+        if rate <= 0:
+            raise ValueError("站点没有提供美元汇率，无法换算成人民币")
+        system = str(d.get("system_name") or parsed.netloc)
+        pr = c.get(f"{origin}/api/pricing").json()
+    group_ratio = float((pr.get("group_ratio") or {}).get("default") or 1)
+    out: dict[str, dict[str, Any]] = {}
+    for it in pr.get("data") or []:
+        if not isinstance(it, dict) or it.get("quota_type") != 0 or not it.get("model_ratio"):
+            continue
+        base = float(it["model_ratio"]) * 2 * rate * group_ratio
+        tiered = str(it.get("billing_mode") or "") == "tiered_expr"
+        out[str(it["model_name"])] = {
+            "in": round(base, 4),
+            "cached_in": round(base * float(it.get("cache_ratio") or 1), 4),
+            "out": round(base * float(it.get("completion_ratio") or 1), 4),
+            "source": f"{system} 站点价目（默认分组）" + ("，阶梯计费按首档估算" if tiered else ""),
+        }
+    return out, system
+
+
+@app.get("/api/billing/balance")
+async def billing_balance():
+    """逐个运营商查余额：并发探测、单个超时不拖累其它，结果里带「查得到 / 查不到」的原因。"""
+    cfg = normalize_config(load_config())
+
+    async def _one(p: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(_probe_balance, p), timeout=15)
+        except asyncio.TimeoutError:
+            return {"provider_id": p.get("id"), "name": p.get("name") or p.get("id"), "kind": "error", "text": "查询超时"}
+
+    rows = await asyncio.gather(*(_one(p) for p in cfg["providers"]))
+    return JSONResponse({"rows": list(rows), "checked_at": time.time()}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/billing/usage")
+async def billing_usage(days: int = 30, start: str = "", end: str = ""):
+    """用量与估算费用：总计 + 按模型 + 按天。默认近 N 天；带 start/end（YYYY-MM-DD）则查指定区间（费用日历用）。"""
+    if start and end:
+        try:
+            t0 = datetime.strptime(start.strip(), "%Y-%m-%d")
+            t1 = datetime.strptime(end.strip(), "%Y-%m-%d")
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "日期格式应为 YYYY-MM-DD"}, status_code=400)
+        since = time.mktime(t0.timetuple())
+        until = time.mktime(t1.timetuple()) + 86400
+        days = max(1, (t1 - t0).days + 1)
+    else:
+        days = max(1, min(int(days or 30), 365))
+        since = time.time() - days * 86400
+        until = time.time() + 3600
+    with _db_lock:
+        conn = sqlite3.connect(DB_PATH)
+        conn.row_factory = sqlite3.Row
+        try:
+            tot = conn.execute(
+                "SELECT COUNT(*) n, COALESCE(SUM(prompt),0) p, COALESCE(SUM(completion),0) c, COALESCE(SUM(cached),0) k, "
+                "COALESCE(SUM(cost),0) cost, SUM(CASE WHEN cost IS NULL THEN 1 ELSE 0 END) unpriced "
+                "FROM usage_log WHERE ts >= ? AND ts < ?",
+                (since, until),
+            ).fetchone()
+            by_model = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT model, provider, COUNT(*) n, SUM(prompt) p, SUM(completion) c, SUM(cost) cost "
+                    "FROM usage_log WHERE ts >= ? AND ts < ? GROUP BY model, provider ORDER BY cost DESC, (p + c) DESC",
+                    (since, until),
+                ).fetchall()
+            ]
+            by_day = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT date(ts, 'unixepoch', 'localtime') d, COUNT(*) n, SUM(prompt + completion) tokens, SUM(cost) cost "
+                    "FROM usage_log WHERE ts >= ? AND ts < ? GROUP BY d ORDER BY d",
+                    (since, until),
+                ).fetchall()
+            ]
+        finally:
+            conn.close()
+    return JSONResponse({
+        "days": days,
+        "total": {
+            "requests": int(tot["n"]),
+            "prompt": int(tot["p"]),
+            "completion": int(tot["c"]),
+            "cached": int(tot["k"]),
+            "cost": round(float(tot["cost"] or 0), 4),
+            "unpriced": int(tot["unpriced"] or 0),
+        },
+        "by_model": [
+            {
+                "model": r["model"],
+                "provider": r["provider"],
+                "requests": r["n"],
+                "prompt": int(r["p"] or 0),
+                "completion": int(r["c"] or 0),
+                "cost": round(float(r["cost"] or 0), 4),
+                "priced": r["cost"] is not None,
+            }
+            for r in by_model
+        ],
+        "by_day": [{"day": r["d"], "requests": r["n"], "tokens": int(r["tokens"] or 0), "cost": round(float(r["cost"] or 0), 4)} for r in by_day],
+    })
+
+
+@app.get("/api/billing/prices")
+async def billing_prices():
+    """单价表：本助手配置过的所有模型，逐个给出 (输入/缓存命中/输出, 来源)，没收录的明确标注。"""
+    cfg = normalize_config(load_config())
+    models = sorted({str(m) for p in cfg["providers"] for m in (p.get("models") or []) if m})
+    rows = []
+    for m in models:
+        price = lookup_price(cfg, m)
+        rows.append({
+            "model": m,
+            "in": price[0] if price else None,
+            "cached_in": price[1] if price else None,
+            "out": price[2] if price else None,
+            "source": price[3] if price else "未收录（不计费）",
+        })
+    return JSONResponse({"prices": rows, "official": [{"model": k, "in": v[0], "cached_in": v[1], "out": v[2]} for k, v in BUILT_IN_PRICES.items()]})
+
+
+@app.post("/api/billing/prices")
+async def billing_set_price(req: Request):
+    """手填/修改一个模型的单价（元/百万 tokens）。clear=true 表示删除自填，回到内置价。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    model = str(body.get("model") or "").strip()
+    if not model:
+        return JSONResponse({"ok": False, "error": "缺少模型名"}, status_code=400)
+    cfg = load_config()
+    prices = cfg.get("prices") if isinstance(cfg.get("prices"), dict) else {}
+    if body.get("clear"):
+        prices.pop(model, None)
+    else:
+        try:
+            pin, pout = float(body.get("in")), float(body.get("out"))
+            pcached = float(body.get("cached_in") if body.get("cached_in") not in (None, "") else body.get("in"))
+        except (TypeError, ValueError):
+            return JSONResponse({"ok": False, "error": "单价必须是数字（元 / 百万 tokens）"}, status_code=400)
+        if min(pin, pout, pcached) < 0:
+            return JSONResponse({"ok": False, "error": "单价不能是负数"}, status_code=400)
+        prices[model] = {"in": pin, "cached_in": pcached, "out": pout, "source": "自定义单价"}
+    cfg["prices"] = prices
+    save_config(cfg)
+    price = lookup_price(cfg, model)
+    return JSONResponse({"ok": True, "model": model, "in": price[0] if price else None, "cached_in": price[1] if price else None, "out": price[2] if price else None, "source": price[3] if price else "未收录"})
+
+
+@app.post("/api/billing/prices/refresh")
+async def billing_refresh_prices(req: Request):
+    """从运营商站点拉取它公布的单价（目前支持 NewAPI 系聚合站），写进单价表。"""
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    cfg = normalize_config(load_config())
+    prov = next((p for p in cfg["providers"] if str(p.get("id")) == str(body.get("provider_id") or "")), None)
+    if prov is None:
+        return JSONResponse({"ok": False, "error": "没有这个运营商"}, status_code=404)
+    try:
+        fetched, system = await asyncio.to_thread(_fetch_newapi_prices, prov)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": f"拉取失败：{str(exc)[:160]}（这家可能没有公开价目接口）"})
+    own = {str(m) for m in (prov.get("models") or [])}
+    picked = {m: v for m, v in fetched.items() if m in own}
+    if not picked:
+        return JSONResponse({"ok": False, "error": f"{system} 的价目里没有你配置的这些模型"})
+    prices = cfg.get("prices") if isinstance(cfg.get("prices"), dict) else {}
+    prices.update(picked)
+    cfg["prices"] = prices
+    save_config(cfg)
+    return JSONResponse({"ok": True, "system": system, "updated": sorted(picked)})
+
+
+# ---------------------------------------------------------------- 自动化任务 + iPhone 推送
+def _add_job(
+    cfg: dict[str, Any],
+    title: str,
+    time_hhmm: str,
+    repeat: str = "daily",
+    weekdays: list[int] | None = None,
+    ai: bool = False,
+) -> dict[str, Any]:
+    """新建一条定时任务并落盘。repeat: daily=每天 / weekly=每周指定日 / once=只一次。"""
+    title = (title or "").strip()
+    time_hhmm = (time_hhmm or "").strip()
+    if not title:
+        raise ValueError("任务内容不能为空")
+    m = re.match(r"^([01]?\d|2[0-3]):([0-5]\d)$", time_hhmm)
+    if not m:
+        raise ValueError("时间格式应为 HH:MM，如 08:30")
+    repeat = repeat if repeat in ("daily", "weekly", "once") else "daily"
+    weekdays = []
+    if repeat == "weekly":
+        weekdays = sorted({int(w) for w in (weekdays or []) if 1 <= int(w) <= 7})
+        if not weekdays:
+            raise ValueError("每周任务需要指定星期（1=周一 … 7=周日）")
+    now = datetime.now()
+    job: dict[str, Any] = {
+        "id": "j" + uuid.uuid4().hex[:8],
+        "title": title[:60],
+        "time": time_hhmm,
+        "repeat": repeat,
+        "weekdays": weekdays,
+        "ai": bool(ai),
+        "enabled": True,
+        "created": now.strftime("%Y-%m-%d %H:%M"),
+        "last_fire_date": "",
+    }
+    # 创建时今天的触发时间已过就今天不补发，避免“一建就响”
+    fire_at = now.replace(hour=int(m.group(1)), minute=int(m.group(2)), second=0, microsecond=0)
+    if now >= fire_at:
+        job["last_fire_date"] = now.strftime("%Y-%m-%d")
+    cfg.setdefault("jobs", []).append(job)
+    save_config(cfg)
+    return job
+
+
+def _ensure_vapid(cfg: dict[str, Any] | None = None) -> str:
+    """生成（或读取）Web Push 用的 VAPID 密钥对，返回公钥（b64url，65 字节未压缩点）。"""
+    cfg = cfg if cfg is not None else load_config()
+    pub = (cfg.get("vapid_public") or "").strip()
+    if pub:
+        return pub
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+    except ImportError:
+        return ""
+    key = ec.generate_private_key(ec.SECP256R1())
+    raw_priv = key.private_numbers().private_value.to_bytes(32, "big")
+    priv_b64 = base64.urlsafe_b64encode(raw_priv).rstrip(b"=").decode()
+    pub_bytes = key.public_key().public_bytes(
+        serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint
+    )
+    pub_b64 = base64.urlsafe_b64encode(pub_bytes).rstrip(b"=").decode()
+    cfg["vapid_private"] = priv_b64
+    cfg["vapid_public"] = pub_b64
+    save_config(cfg)
+    return pub_b64
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _b64url_int(data: str) -> int:
+    return int.from_bytes(base64.urlsafe_b64decode(data + "=" * (-len(data) % 4)), "big")
+
+
+def _webpush_jwt(endpoint: str, priv_b64: str) -> str:
+    """RFC 8292 VAPID：ES256 签名的 JWT（Authorization: vapid t=..., k=...）。"""
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+    priv = ec.derive_private_key(_b64url_int(priv_b64), ec.SECP256R1())
+    origin = urllib.parse.urlparse(endpoint)
+    claims = {
+        "aud": f"{origin.scheme}://{origin.netloc}",
+        "exp": int(time.time()) + 43200,
+        "sub": "mailto:aivoice@example.com",
+    }
+    seg = (
+        _b64url(json.dumps({"typ": "JWT", "alg": "ES256"}, separators=(",", ":")).encode())
+        + "."
+        + _b64url(json.dumps(claims, separators=(",", ":")).encode())
+    )
+    der = priv.sign(seg.encode(), ec.ECDSA(hashes.SHA256()))
+    r, s = decode_dss_signature(der)
+    return seg + "." + _b64url(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
+
+
+def _encrypt_payload(sub: dict[str, Any], body: bytes) -> bytes:
+    """RFC 8291 aes128gcm：用订阅里的 p256dh/auth 做密钥协商，返回含 86 字节头的密文体。"""
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    keys = sub.get("keys") or {}
+    ua_pub = base64.urlsafe_b64decode(keys.get("p256dh", "") + "=" * (-len(keys.get("p256dh", "")) % 4))
+    ua_auth = base64.urlsafe_b64decode(keys.get("auth", "") + "=" * (-len(keys.get("auth", "")) % 4))
+    if len(ua_pub) != 65:
+        raise ValueError("订阅的 p256dh 公钥格式不对")
+
+    as_priv = ec.generate_private_key(ec.SECP256R1())  # 每条消息的临时密钥（与 VAPID 无关）
+    as_pub = as_priv.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+    ecdh_secret = as_priv.exchange(ec.ECDH(), ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), ua_pub))
+    km = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=ua_auth,
+        info=b"WebPush: info\x00" + ua_pub + as_pub,
+    ).derive(ecdh_secret)
+    cek, nonce = km[:16], km[16:28]
+
+    rs = 4096
+    if len(body) + 1 > rs - 17:
+        raise ValueError("payload 过大")
+    salt = os.urandom(16)
+    plaintext = body + b"\x02" + b"\x00" * (rs - 17 - len(body) - 1)
+    ciphertext = AESGCM(cek).encrypt(nonce, plaintext, None)
+    header = salt + rs.to_bytes(4, "big") + bytes([len(as_pub)]) + as_pub
+    return header + ciphertext
+
+
+async def _push_web(cfg: dict[str, Any], title: str, body: str) -> tuple[bool, str]:
+    """Web Push 标准通道：把通知发到主屏幕里的助手应用（零第三方 App、零额外依赖）。"""
+    subs = cfg.get("push_subscriptions") or []
+    if not subs:
+        return False, "尚未开启 iPhone 通知（设置 → iPhone 通知推送 → 开启；网页需先添加到主屏幕）"
+    priv = (cfg.get("vapid_private") or "").strip()
+    pub = (cfg.get("vapid_public") or "").strip()
+    if not priv or not pub:
+        return False, "推送密钥未就绪，重启服务自动生成"
+    payload = json.dumps({"title": title[:60], "body": (body or title)[:400], "tag": "aivoice"}).encode()
+    ok_count = 0
+    dead: list[dict[str, Any]] = []
+    detail = ""
+    for sub in subs:
+        try:
+            enc = _encrypt_payload(sub, payload)
+            jwt = _webpush_jwt(str(sub.get("endpoint")), priv)
+            res = await http_client().post(
+                str(sub.get("endpoint")),
+                content=enc,
+                headers={
+                    "Content-Type": "application/octet-stream",
+                    "Content-Encoding": "aes128gcm",
+                    "TTL": "86400",
+                    "Authorization": f"vapid t={jwt}, k={pub}",
+                },
+                timeout=httpx.Timeout(20.0),
+            )
+            if res.status_code < 400:
+                ok_count += 1
+            elif res.status_code in (404, 410):
+                dead.append(sub)  # 订阅已失效（清了网站数据/换设备），自动清理
+            else:
+                detail = f"推送返回 {res.status_code}: {res.text[:120]}"
+        except Exception as exc:  # noqa: BLE001
+            detail = f"{type(exc).__name__}: {exc}"[:200]
+    if dead:
+        cfg["push_subscriptions"] = [s for s in subs if s not in dead]
+        save_config(cfg)
+    if ok_count:
+        return True, f"已推送到 {ok_count} 台设备"
+    return False, detail or "所有订阅均已失效"
+
+
+async def _run_job_ai(cfg: dict[str, Any], title: str) -> str:
+    """到点让 AI 围绕任务内容生成一段口语化播报。"""
+    now = datetime.now().strftime("%Y年%m月%d日 %H:%M")
+    prompt = (
+        f"现在是{now}。请围绕「{title}」生成一段简短口语化的中文播报，"
+        "100 字以内，直接说内容，不要开场白和客套话。"
+    )
+    pieces: list[str] = []
+    async for ev in chat_events({"messages": [{"role": "user", "content": prompt}], "voice": False, "tts": False}):
+        if ev.get("delta"):
+            pieces.append(ev["delta"])
+        elif ev.get("error"):
+            return f"AI 播报失败：{ev.get('error')}"
+    return "".join(pieces).strip() or "（AI 没有返回内容）"
+
+
+def _job_due(job: dict[str, Any], now: datetime) -> bool:
+    if job.get("done") or not job.get("time"):
+        return False
+    if job.get("last_fire_date") == now.strftime("%Y-%m-%d"):
+        return False
+    try:
+        hh, mm = str(job["time"]).split(":")
+        fire_at = now.replace(hour=int(hh), minute=int(mm), second=0, microsecond=0)
+    except ValueError:
+        return False
+    if now < fire_at:
+        return False
+    repeat = job.get("repeat", "daily")
+    if repeat == "weekly" and now.isoweekday() not in (job.get("weekdays") or []):
+        return False
+    return True
+
+
+async def _fire_job(cfg: dict[str, Any], job: dict[str, Any]) -> str:
+    title = job.get("title", "提醒")
+    body = await _run_job_ai(cfg, title) if job.get("ai") else title
+    ok, detail = await _push_web(cfg, title, body)
+    if not ok:
+        print(f"[jobs] 推送失败（{job.get('id')}）：{detail}", flush=True)
+    return body
+
+
+async def _job_loop() -> None:
+    """每 20 秒扫一遍任务表，到点就执行并推送 iPhone。"""
+    while True:
+        try:
+            # 顺手清理过期的聊天任务（平时靠新对话收尾时捎带清理，没人聊天时这里兜底）
+            now_ts = time.time()
+            for key in [k for k, v in CHAT_TASKS.items() if now_ts - v["created"] > TASK_TTL]:
+                CHAT_TASKS.pop(key, None)
+
+            cfg = load_config()
+            jobs = cfg.get("jobs") or []
+            now = datetime.now()
+            fired: list[tuple[str, bool]] = []  # (任务 id, 是否一次性)
+            for job in jobs:
+                if job.get("enabled") is False:
+                    continue
+                if not _job_due(job, now):
+                    continue
+                try:
+                    await _fire_job(cfg, job)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[jobs] 执行失败（{job.get('id')}）：{exc}", flush=True)
+                fired.append((str(job.get("id")), job.get("repeat") == "once"))
+            if fired:
+                # AI 播报可能耗时几秒，期间用户可能改过配置：重读再写，别把改动覆盖掉
+                cfg2 = load_config()
+                keep = []
+                for j2 in cfg2.get("jobs") or []:
+                    match = next((f for f in fired if f[0] == str(j2.get("id"))), None)
+                    if match is None:
+                        keep.append(j2)
+                        continue
+                    j2["last_fire_date"] = now.strftime("%Y-%m-%d")
+                    if not match[1]:
+                        keep.append(j2)
+                cfg2["jobs"] = keep
+                save_config(cfg2)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[jobs] 循环异常：{exc}", flush=True)
+        await asyncio.sleep(20)
+
+
+@app.on_event("startup")
+async def _start_job_loop() -> None:
+    _init_db()  # 会话同步数据库
+    _kb_init()  # 第二大脑资料库（kb.db，FTS5 全文索引）
+    _fs_init()  # 文件访问码（扫码开放文件夹）
+    _ensure_vapid(load_config())  # 首次启动生成 Web Push 密钥对
+    asyncio.create_task(_job_loop())
+    # MCP 服务器预热：后台惰性连接不阻塞启动，结果在设置页可见
+    _mcp.configure(load_config())
+
+    async def _mcp_warmup() -> None:
+        await asyncio.sleep(2)
+        for s in list(_mcp.servers.values()):
+            if s.enabled() and s.status == "stopped":
+                _kick_mcp(s.name)
+
+    asyncio.create_task(_mcp_warmup())
+    # 远程通道按期望状态拉起（tunnel_on=true 且 frpc 不在才拉，绝不主动关）。
+    # 直接跑 main.py（prod.bat / 手机端服务）时没有 desktop.py 代劳，必须在这里自启。
+    try:
+        maybe_autostart_tunnel()
+    except Exception:
+        pass
+
+
+def _next_run(job: dict[str, Any]) -> str:
+    """计算下次触发时间的展示文本（本地时间）。"""
+    now = datetime.now()
+    try:
+        hh, mm = str(job["time"]).split(":")
+        hh, mm = int(hh), int(mm)
+    except Exception:
+        return ""
+    repeat = job.get("repeat", "daily")
+    if repeat == "weekly":
+        for delta in range(0, 8):
+            d = now + timedelta(days=delta)
+            if d.isoweekday() in (job.get("weekdays") or []):
+                t = d.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                if t > now:
+                    return t.strftime("%m-%d %H:%M")
+        return ""
+    t = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if t <= now:
+        t += timedelta(days=1)
+    return t.strftime("%m-%d %H:%M")
+
+
+@app.get("/api/jobs")
+async def list_jobs():
+    cfg = normalize_config(load_config())
+    out = []
+    for j in cfg.get("jobs") or []:
+        j2 = dict(j)
+        j2["next_run"] = "" if j.get("enabled") is False else _next_run(j)
+        out.append(j2)
+    return JSONResponse(out, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/jobs/{job_id}/toggle")
+async def toggle_job(job_id: str):
+    """暂停 / 恢复一个任务。"""
+    cfg = normalize_config(load_config())
+    for j in cfg.get("jobs") or []:
+        if j.get("id") == job_id:
+            j["enabled"] = j.get("enabled") is False
+            save_config(cfg)
+            return JSONResponse({"ok": True, "job": j})
+    return JSONResponse({"ok": False, "error": "任务不存在"}, status_code=404)
+
+
+@app.post("/api/jobs")
+async def create_job(req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    cfg = normalize_config(load_config())
+    try:
+        job = _add_job(
+            cfg,
+            str(body.get("title") or ""),
+            str(body.get("time") or ""),
+            str(body.get("repeat") or "daily"),
+            body.get("weekdays"),
+            bool(body.get("ai")),
+        )
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    return JSONResponse({"ok": True, "job": job, "jobs": cfg.get("jobs")})
+
+
+@app.delete("/api/jobs/{job_id}")
+async def delete_job(job_id: str):
+    cfg = normalize_config(load_config())
+    jobs = cfg.get("jobs") or []
+    remain = [j for j in jobs if j.get("id") != job_id]
+    if len(remain) == len(jobs):
+        return JSONResponse({"ok": False, "error": "任务不存在"}, status_code=404)
+    cfg["jobs"] = remain
+    save_config(cfg)
+    return JSONResponse({"ok": True, "jobs": remain})
+
+
+# ---------------------------------------------------------------- 会话云同步（SQLite）
+DB_PATH = DATA_DIR / "sessions.db"
+_db_lock = threading.Lock()
+
+
+def _init_db() -> None:
+    with _db_lock:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS convs(
+                id TEXT PRIMARY KEY, title TEXT, updated INTEGER,
+                starred INTEGER DEFAULT 0, messages TEXT, device TEXT, folder TEXT
+            );
+            CREATE TABLE IF NOT EXISTS tombstones(id TEXT PRIMARY KEY, ts INTEGER);
+            CREATE TABLE IF NOT EXISTS usage_log(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, provider TEXT, model TEXT,
+                prompt INTEGER, completion INTEGER, cached INTEGER, cost REAL, rounds INTEGER, conv_id TEXT
+            );
+            CREATE INDEX IF NOT EXISTS usage_log_ts ON usage_log(ts);
+            """
+        )
+        # 旧库迁移：补 folder 列（文件夹/标签）与 ws_id 列（会话所属工作区）
+        try:
+            conn.execute("ALTER TABLE convs ADD COLUMN folder TEXT")
+        except Exception:
+            pass
+        try:
+            conn.execute("ALTER TABLE convs ADD COLUMN ws_id TEXT")
+        except Exception:
+            pass
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY, path TEXT, name TEXT, ts REAL)"
+        )
+        # 旧库迁移：补 perm 列（写入权限：ask=每次确认 / auto=自动审核 / full=完全访问）
+        try:
+            conn.execute("ALTER TABLE workspaces ADD COLUMN perm TEXT")
+        except Exception:
+            pass
+        # 旧库迁移：补 grp 列（工作区分组，空 = 未分组）
+        try:
+            conn.execute("ALTER TABLE workspaces ADD COLUMN grp TEXT")
+        except Exception:
+            pass
+        # 重复登记合并：同一路径只保留最早一条，指向重复项的会话改绑到保留项
+        try:
+            _rows = conn.execute("SELECT id, path, ts FROM workspaces ORDER BY ts ASC").fetchall()
+            _keep: dict[str, str] = {}
+            _drop: list[tuple[str, str]] = []
+            for _id, _path, _ts in _rows:
+                _p = str(_path)
+                if _p in _keep:
+                    _drop.append((str(_id), _keep[_p]))
+                else:
+                    _keep[_p] = str(_id)
+            for _did, _kid in _drop:
+                conn.execute("UPDATE convs SET ws_id=? WHERE ws_id=?", (_kid, _did))
+                conn.execute("DELETE FROM workspaces WHERE id=?", (_did,))
+            if _drop:
+                print(f"[工作区] 合并重复登记 {len(_drop)} 条（同路径保留最早一条，会话已改绑）", flush=True)
+        except Exception as _exc:
+            print(f"[工作区] 重复登记合并失败（不影响启动）：{_exc}", flush=True)
+        conn.commit()
+        conn.close()
+
+
+def _log_usage(row: dict[str, Any]) -> None:
+    """把一次对话的 token 用量与估算费用记进 sessions.db（失败只打日志，绝不影响回答）。"""
+    try:
+        with _db_lock:
+            conn = sqlite3.connect(DB_PATH)
+            conn.execute(
+                "INSERT INTO usage_log(ts, provider, model, prompt, completion, cached, cost, rounds, conv_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    float(row["ts"]), str(row.get("provider") or ""), str(row.get("model") or ""),
+                    int(row.get("prompt") or 0), int(row.get("completion") or 0), int(row.get("cached") or 0),
+                    row.get("cost"), int(row.get("rounds") or 0), str(row.get("conv_id") or ""),
+                ),
+            )
+            conn.commit()
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[usage] 记账失败: {exc}", flush=True)
+
+
+@app.post("/api/sync")
+async def sync_convs(req: Request):
+    """多设备会话同步：上传本地会话与删除记录，按更新时间新者胜，返回合并后全量。
+
+    删除用墓碑记录（tombstones）表达：其它设备凭 since 拉取比它新的墓碑并同步删除，
+    且被删除的会话若其更新时间早于删除时间，不会再被旧数据复活。
+    """
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    convs_in = body.get("convs") or []
+    deleted_in = body.get("deleted_ids") or []
+    since = int(body.get("since") or 0)
+    device = str(body.get("device") or "web")[:40]
+    now = int(time.time() * 1000)
+    out_convs: list[dict[str, Any]] = []
+    out_deleted: list[str] = []
+    with _db_lock:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            for cid in deleted_in[:100]:
+                cid = str(cid)[:64]
+                conn.execute("DELETE FROM convs WHERE id=?", (cid,))
+                conn.execute("INSERT OR REPLACE INTO tombstones(id, ts) VALUES(?, ?)", (cid, now))
+            for c in (convs_in or [])[:300]:
+                if not isinstance(c, dict) or not c.get("id"):
+                    continue
+                cid = str(c["id"])[:64]
+                updated = int(c.get("ts") or 0)
+                row = conn.execute("SELECT updated FROM convs WHERE id=?", (cid,)).fetchone()
+                tomb = conn.execute("SELECT ts FROM tombstones WHERE id=?", (cid,)).fetchone()
+                if row and row["updated"] > updated:
+                    continue  # 服务端已有一份更新的，保留
+                if tomb and tomb["ts"] > updated:
+                    continue  # 已在其它设备删除（删除晚于本条更新），不恢复
+                conn.execute(
+                    "INSERT INTO convs(id,title,updated,starred,messages,device,folder,ws_id) VALUES(?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(id) DO UPDATE SET title=excluded.title, updated=excluded.updated, "
+                    "starred=excluded.starred, messages=excluded.messages, device=excluded.device, folder=excluded.folder, ws_id=excluded.ws_id",
+                    (
+                        cid,
+                        str(c.get("title") or "")[:80],
+                        updated,
+                        1 if c.get("starred") else 0,
+                        json.dumps(c.get("messages") or [], ensure_ascii=False),
+                        device,
+                        (str(c.get("folder") or "").strip()[:40] or None),
+                        (str(c.get("ws") or "").strip()[:32] or None),
+                    ),
+                )
+            conn.commit()
+            for r in conn.execute("SELECT * FROM convs ORDER BY updated DESC").fetchall():
+                try:
+                    msgs = json.loads(r["messages"] or "[]")
+                except Exception:
+                    msgs = []
+                out_convs.append(
+                    {"id": r["id"], "title": r["title"], "ts": r["updated"], "starred": bool(r["starred"]), "folder": r["folder"] or "", "ws": r["ws_id"] or "", "messages": msgs}
+                )
+            out_deleted = [r["id"] for r in conn.execute("SELECT id FROM tombstones WHERE ts > ?", (since,)).fetchall()]
+            conn.execute("DELETE FROM tombstones WHERE ts < ?", (now - 7 * 86400 * 1000,))
+            conn.commit()
+        finally:
+            conn.close()
+    return JSONResponse({"ok": True, "convs": out_convs, "deleted_ids": out_deleted, "now": now})
+
+
+# ---------------------------------------------------------------- 长期记忆
+@app.get("/api/memory")
+async def get_memory():
+    cfg = normalize_config(load_config())
+    return JSONResponse({"ok": True, "notes": cfg.get("memory_notes") or []}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/memory")
+async def add_memory(req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    note = str(body.get("note") or "").strip()[:200]
+    if not note:
+        return JSONResponse({"ok": False, "error": "内容为空"}, status_code=400)
+    cfg = normalize_config(load_config())
+    notes = cfg.setdefault("memory_notes", [])
+    if note not in notes:
+        notes.append(note)
+        if len(notes) > 50:
+            del notes[: len(notes) - 50]
+        save_config(cfg)
+    return JSONResponse({"ok": True, "notes": notes})
+
+
+@app.delete("/api/memory/{idx}")
+async def del_memory(idx: int):
+    cfg = normalize_config(load_config())
+    notes = cfg.get("memory_notes") or []
+    if idx < 0 or idx >= len(notes):
+        return JSONResponse({"ok": False, "error": "序号不存在"}, status_code=404)
+    notes.pop(idx)
+    save_config(cfg)
+    return JSONResponse({"ok": True, "notes": notes})
+
+
+# ---------------------------------------------------------------- 流式 ASR 中继
+@app.websocket("/api/asr/ws")
+async def asr_stream_ws(ws: WebSocket, model: str = Query("")):
+    """流式 ASR 中继：浏览器 PCM16/16kHz → 上游 step-asr-*-stream → 增量转写回传。"""
+    token = ws.query_params.get("token") or ws.headers.get("x-access-token") or ""
+    if token != _ensure_access_token():
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    cfg = normalize_config(load_config())
+    asr_model = (model or cfg.get("asr_stream_model") or "step-asr-1.1-stream").strip() or "step-asr-1.1-stream"
+    prov = _provider_for_model(cfg, asr_model)
+    if prov is None:
+        await ws.send_json({"type": "error", "message": f"没有运营商配置了流式识别模型 {asr_model}"})
+        await ws.close()
+        return
+    try:
+        root = api_root(prov)
+    except ValueError as exc:
+        await ws.send_json({"type": "error", "message": str(exc)})
+        await ws.close()
+        return
+    ws_url = re.sub(r"^http", "ws", root.rstrip("/")) + "/realtime/asr/stream"
+    try:
+        import websockets
+
+        upstream = await websockets.connect(
+            ws_url,
+            additional_headers={"Authorization": f"Bearer {(prov.get("api_key") or "").strip()}"} if prov.get("api_key") else {},
+            max_size=None,
+            ping_interval=20,
+            open_timeout=15,
+        )
+    except Exception as exc:  # noqa: BLE001
+        try:
+            await ws.send_json({"type": "error", "message": f"无法连接流式识别：{type(exc).__name__}: {exc}"[:300]})
+        except Exception:
+            pass
+        await ws.close()
+        return
+    # 会话配置：16k pcm16 单声道 + 服务端 VAD + ITN 规范化 + 二遍纠错
+    session_cfg = {
+        "type": "session.update",
+        "session": {
+            "audio": {
+                "input": {
+                    "format": {"type": "pcm", "codec": "pcm_s16le", "rate": 16000, "bits": 16, "channel": 1},
+                    "transcription": {
+                        "model": asr_model,
+                        "language": "zh",
+                        "full_rerun_on_commit": True,
+                        "enable_itn": True,
+                    },
+                    "turn_detection": {"type": "server_vad", "silence_duration_ms": 700, "threshold": 0.5},
+                }
+            }
+        },
+    }
+    try:
+        await upstream.send(json.dumps(session_cfg, ensure_ascii=False))
+    except Exception:
+        pass
+    await ws.send_json({"type": "ready", "model": asr_model})
+    print(f"[asr-ws] 会话开始 model={asr_model}", flush=True)
+
+    async def pump_client() -> None:
+        try:
+            while True:
+                msg = await ws.receive_text()
+                await upstream.send(msg)
+        except Exception:
+            pass
+
+    async def pump_upstream() -> None:
+        try:
+            async for raw in upstream:
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", "ignore")
+                await ws.send_text(raw)
+        except Exception:
+            pass
+
+    t1 = asyncio.create_task(pump_client())
+    t2 = asyncio.create_task(pump_upstream())
+    done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+    for t in pending:
+        t.cancel()
+    try:
+        await upstream.close()
+    except Exception:
+        pass
+    try:
+        await ws.close()
+    except Exception:
+        pass
+    print(f"[asr-ws] 会话结束 model={asr_model}", flush=True)
+
+
+@app.post("/api/push/subscribe")
+async def push_subscribe(req: Request):
+    """浏览器/主屏幕应用订阅推送：存下订阅信息，通知从这里发到 iPhone。"""
+    try:
+        sub = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    if not isinstance(sub, dict) or not sub.get("endpoint") or not isinstance(sub.get("keys"), dict):
+        return JSONResponse({"ok": False, "error": "订阅信息不完整"}, status_code=400)
+    cfg = normalize_config(load_config())
+    _ensure_vapid(cfg)
+    remain = [s for s in (cfg.get("push_subscriptions") or []) if s.get("endpoint") != sub.get("endpoint")]
+    sub["id"] = "s" + uuid.uuid4().hex[:8]
+    sub["created"] = datetime.now().strftime("%Y-%m-%d %H:%M")
+    remain.append(sub)
+    cfg["push_subscriptions"] = remain
+    save_config(cfg)
+    return JSONResponse({"ok": True, "push_count": len(remain)})
+
+
+@app.post("/api/push/unsubscribe")
+async def push_unsubscribe(req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        body = {}
+    endpoint = str(body.get("endpoint") or "")
+    cfg = normalize_config(load_config())
+    remain = [s for s in (cfg.get("push_subscriptions") or []) if s.get("endpoint") != endpoint]
+    cfg["push_subscriptions"] = remain
+    save_config(cfg)
+    return JSONResponse({"ok": True, "push_count": len(remain)})
+
+
+@app.get("/api/push_test")
+async def push_test():
+    cfg = normalize_config(load_config())
+    ok, detail = await _push_web(cfg, "AI 助手", "通知通道测试成功 ✅")
+    return JSONResponse({"ok": ok, "error": detail})
+
+
+# ---------------------------------------------------------------- 实时语音中继
+@app.websocket("/api/realtime")
+async def realtime_ws(ws: WebSocket, model: str = Query("")):
+    """浏览器 ↔ 本服务 ↔ 上游实时语音 的双向中继。
+
+    浏览器的 WebSocket 没法带 Authorization 头，所以由服务端代为鉴权；
+    客户端事件（session.update / input_audio_buffer.append / response.cancel…）
+    原样透传，服务端只做鉴权、拨号与清理，不碰协议内容。
+    """
+    token = ws.query_params.get("token") or ws.headers.get("x-access-token") or ""
+    if token != _ensure_access_token():
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    cfg = normalize_config(load_config())
+    rt_model = (model or cfg.get("realtime_model") or "").strip() or "stepaudio-2.5-realtime"
+    prov = _provider_for_model(cfg, rt_model)
+    if prov is None:
+        await ws.send_json({"type": "error", "message": f"没有运营商配置了实时模型 {rt_model}"})
+        await ws.close()
+        return
+    key = (prov.get("api_key") or "").strip()
+    try:
+        root = api_root(prov)
+    except ValueError as exc:
+        await ws.send_json({"type": "error", "message": str(exc)})
+        await ws.close()
+        return
+    ws_url = re.sub(r"^http", "ws", root.rstrip("/")) + "/realtime?model=" + urllib.parse.quote(rt_model)
+    try:
+        import websockets
+
+        upstream = await websockets.connect(
+            ws_url,
+            additional_headers={"Authorization": f"Bearer {key}"} if key else {},
+            max_size=None,
+            ping_interval=20,
+            open_timeout=15,
+        )
+    except Exception as exc:  # noqa: BLE001
+        try:
+            await ws.send_json({"type": "error", "message": f"无法连接实时接口：{type(exc).__name__}: {exc}"[:300]})
+        except Exception:
+            pass
+        await ws.close()
+        return
+    await ws.send_json({"type": "session.ready", "model": rt_model})
+    print(f"[realtime] 会话开始 model={rt_model}", flush=True)
+
+    async def pump_client() -> None:
+        try:
+            while True:
+                msg = await ws.receive_text()
+                await upstream.send(msg)
+        except Exception:
+            pass
+
+    async def pump_upstream() -> None:
+        try:
+            async for raw in upstream:
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", "ignore")
+                await ws.send_text(raw)
+        except Exception:
+            pass
+
+    t1 = asyncio.create_task(pump_client())
+    t2 = asyncio.create_task(pump_upstream())
+    done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+    for t in pending:
+        t.cancel()
+    try:
+        await upstream.close()
+    except Exception:
+        pass
+    try:
+        await ws.close()
+    except Exception:
+        pass
+    print(f"[realtime] 会话结束 model={rt_model}", flush=True)
+
+
+# ---------------------------------------------------------------- 会话分享（只读链接）
+def _share_page_html(title: str, messages: list[dict[str, Any]]) -> str:
+    """生成自包含的只读分享页：无依赖、深色、气泡排版，代码块进 pre。"""
+    import html as _html
+
+    blocks: list[str] = []
+    for m in messages:
+        role = str(m.get("role") or "user")
+        content = str(m.get("content") or "")
+        if not content.strip():
+            continue
+        body_parts: list[str] = []
+        lines = content.split("\n")
+        buf: list[str] | None = None
+        for line in lines:
+            if line.strip().startswith("```"):
+                if buf is None:
+                    buf = []
+                else:
+                    body_parts.append("<pre>" + _html.escape("\n".join(buf)) + "</pre>")
+                    buf = None
+                continue
+            if buf is not None:
+                buf.append(line)
+            else:
+                body_parts.append("<p>" + _html.escape(line) + "</p>")
+        if buf is not None:
+            body_parts.append("<pre>" + _html.escape("\n".join(buf)) + "</pre>")
+        cls = "user" if role == "user" else "ai"
+        blocks.append(f'<div class="msg {cls}"><div class="who">{"我" if role == "user" else "AI"}</div>{"".join(body_parts)}</div>')
+    body = "\n".join(blocks) or '<div class="msg ai"><div class="who">AI</div><p>（空会话）</p></div>'
+    return f'''<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{_html.escape(title)} · 分享会话</title>
+<style>
+*{{box-sizing:border-box;margin:0;padding:0}}
+body{{background:#171717;color:#ececec;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;line-height:1.7;padding:20px 16px 40px;max-width:760px;margin:0 auto}}
+h1{{font-size:18px;font-weight:600;margin:6px 0 4px}}
+.meta{{color:#8a8a8a;font-size:12px;margin-bottom:18px}}
+.msg{{margin-bottom:22px}}
+.msg .who{{font-size:11px;color:#8a8a8a;margin-bottom:6px;letter-spacing:.08em}}
+.msg.user p{{background:#2f2f2f;border-radius:14px;display:inline-block;padding:9px 13px}}
+.msg.user{{text-align:right}}
+.msg.user .who{{text-align:right}}
+pre{{background:#141414;border:1px solid #333;border-radius:12px;padding:12px;overflow-x:auto;font-family:ui-monospace,Menlo,monospace;font-size:13px;line-height:1.55;margin:8px 0;white-space:pre-wrap;word-break:break-word}}
+p{{margin:0 0 10px;word-break:break-word;white-space:pre-wrap}}
+.foot{{margin-top:36px;color:#8a8a8a;font-size:12px;text-align:center}}
+</style></head><body>
+<h1>{_html.escape(title)}</h1>
+<div class="meta">只读分享 · {_html.escape(datetime.now().strftime("%Y-%m-%d %H:%M"))}</div>
+{body}
+<div class="foot">由 AI 语音助手生成</div>
+</body></html>'''
+
+
+@app.post("/api/share")
+async def create_share(req: Request):
+    """生成只读分享页：存入会话内容，返回随机分享 id（链接即凭据）。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    title = str(body.get("title") or "分享会话")[:80]
+    msgs = body.get("messages") or []
+    if not isinstance(msgs, list) or not msgs:
+        return JSONResponse({"ok": False, "error": "会话内容为空"}, status_code=400)
+    msgs = [m for m in msgs if isinstance(m, dict) and str(m.get("content") or "").strip()][:200]
+    if not msgs:
+        return JSONResponse({"ok": False, "error": "会话内容为空"}, status_code=400)
+    share_id = uuid.uuid4().hex[:12]
+    with _db_lock:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY, title TEXT, conv TEXT, created INTEGER)"
+            )
+            conn.execute(
+                "INSERT INTO shares(id, title, conv, created) VALUES(?,?,?,?)",
+                (share_id, title, json.dumps(msgs, ensure_ascii=False), int(time.time())),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    return JSONResponse({"ok": True, "id": share_id})
+
+
+@app.get("/s/{share_id}")
+async def share_page(share_id: str):
+    """公开只读分享页（/s/ 路径不走访问口令；随机 id 即访问凭据）。"""
+    if not re.fullmatch(r"[a-f0-9]{12}", share_id):
+        return Response("bad share id", status_code=400, media_type="text/plain")
+    row = None
+    with _db_lock:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("CREATE TABLE IF NOT EXISTS shares(id TEXT PRIMARY KEY, title TEXT, conv TEXT, created INTEGER)")
+            row = conn.execute("SELECT * FROM shares WHERE id=?", (share_id,)).fetchone()
+        finally:
+            conn.close()
+    if row is None:
+        return Response("分享不存在或已过期", status_code=404, media_type="text/plain; charset=utf-8")
+    try:
+        msgs = json.loads(row["conv"] or "[]")
+    except Exception:
+        msgs = []
+    return Response(_share_page_html(str(row["title"] or "分享会话"), msgs), media_type="text/html; charset=utf-8")
+
+
+# ---------------------------------------------------------------- 文件解析（PDF/Word/表格/文本）
+@app.post("/api/files")
+async def parse_file(file: UploadFile = File(...)):
+    """上传文档提取纯文本：pdf/docx/xlsx/文本类，供对话上下文使用（解析库按需安装）。"""
+    data = await file.read()
+    if not data:
+        return JSONResponse({"ok": False, "error": "文件为空"}, status_code=400)
+    if len(data) > 25 * 1024 * 1024:
+        return JSONResponse({"ok": False, "error": "文件超过 25MB"}, status_code=400)
+    name = (file.filename or "file").strip()
+    r = await asyncio.to_thread(_extract_upload_text, name, data)
+    if r["err"]:
+        return JSONResponse({"ok": False, "error": r["err"]}, status_code=200)
+    return JSONResponse({
+        "ok": True,
+        "name": name[:120],
+        "ext": r["ext"],
+        "chars": r["chars"],
+        "truncated": r["truncated"],
+        "text": r["text"],
+    })
+
+
+def _extract_upload_text(name: str, data: bytes, max_chars: int = 24_000) -> dict[str, Any]:
+    """把上传的文件解析成纯文本：pdf/docx/xlsx/文本类，多编码尝试、二进制嗅探。
+    返回 {text, err, chars, truncated, ext}；err 非空表示失败。资料库与对话附件共用。"""
+    err = ""
+    text = ""
+    ext = name.rsplit(".", 1)[-1].lower() if "." in name else ""
+    try:
+        if ext == "pdf":
+            import io as _io
+
+            if not _ensure_pkg(("pypdf",), "pypdf"):
+                err = "PDF 解析库安装失败，请手动执行 pip install pypdf"
+            else:
+                from pypdf import PdfReader
+
+                reader = PdfReader(_io.BytesIO(data))
+                pages = []
+                for i, page in enumerate(reader.pages[:400]):
+                    pages.append(f"[第{i + 1}页]\n" + (page.extract_text() or ""))
+                text = "\n\n".join(pages)
+        elif ext == "docx":
+            import io as _io
+
+            if not _ensure_pkg(("docx",), "python-docx"):
+                err = "Word 解析库安装失败，请手动执行 pip install python-docx"
+            else:
+                from docx import Document as DocxDocument
+
+                doc = DocxDocument(_io.BytesIO(data))
+                parts = [p.text for p in doc.paragraphs if p.text.strip()]
+                for tbl in doc.tables[:40]:
+                    for row in tbl.rows[:400]:
+                        parts.append(" | ".join(c.text.strip() for c in row.cells))
+                text = "\n".join(parts)
+        elif ext in ("xlsx", "xls"):
+            import io as _io
+
+            if not _ensure_pkg(("openpyxl",), "openpyxl"):
+                err = "表格解析库安装失败，请手动执行 pip install openpyxl"
+            else:
+                from openpyxl import load_workbook
+
+                wb = load_workbook(_io.BytesIO(data), read_only=True, data_only=True)
+                parts = []
+                for ws in wb.worksheets[:20]:
+                    parts.append(f"[工作表：{ws.title}]")
+                    for row in ws.iter_rows(max_row=1000, max_col=40, values_only=True):
+                        cells = ["" if v is None else str(v) for v in row]
+                        if any(cells):
+                            parts.append(" | ".join(cells))
+                text = "\n".join(parts)
+        else:
+            # 未识别的扩展名先做二进制嗅探：开头含 NUL 字节基本可断定不是文本
+            if b"\x00" in data[:4096] and ext not in ("txt", "md", "csv", "json", "log", "xml", "html", "htm", "py", "js", "ts", "css"):
+                err = "无法识别的文件类型（支持 pdf/docx/xlsx/txt/md/csv 及各类文本）"
+            else:
+                # 文本类：txt/md/csv/json/log/各类代码，多编码尝试
+                for enc in ("utf-8", "gbk", "utf-16"):
+                    try:
+                        text = data.decode(enc)
+                        break
+                    except Exception:
+                        continue
+                # 健壮性：解码出来大多是控制字符/替换符就当二进制拒绝
+                if text:
+                    bad = sum(1 for ch in text if ord(ch) < 9 or ch == "\ufffd")
+                    if bad / max(1, len(text)) > 0.05:
+                        text = ""
+                if not text:
+                    err = "无法识别的文件类型（支持 pdf/docx/xlsx/txt/md/csv 及各类文本）"
+    except Exception as exc:  # noqa: BLE001
+        err = f"{type(exc).__name__}: {exc}"[:200]
+    if err:
+        return {"text": "", "err": err, "chars": 0, "truncated": False, "ext": ext}
+    raw_len = len(text)
+    truncated = raw_len > max_chars
+    if truncated:
+        text = text[:max_chars]
+    if not text.strip():
+        return {"text": "", "err": "没有提取到文本内容", "chars": raw_len, "truncated": False, "ext": ext}
+    return {"text": text, "err": "", "chars": raw_len, "truncated": truncated, "ext": ext}
+
+
+# ---------------------------------------------------------------- 第二大脑：资料库（kb.db）
+# 设计：一个 SQLite 文件（kb.db）放全部资料；全文检索用 FTS5 的 trigram 分词器
+# （中文按 3 字滑片匹配 + bm25 排序），查询拆成滑片 OR 起来，短词（<3 字）退化为 LIKE。
+# 资料只存在这台电脑上，不上 git（.gitignore 已拦），也不随会话云同步——它属于服务器端数据。
+KB_PATH = DATA_DIR / "kb.db"
+_kb_lock = threading.Lock()
+KB_MAX_CHARS = 200_000  # 单篇资料入库上限（超出截断并标记）
+KB_SEARCH_TOOL_TOP = 5
+_KB_FTS = False
+
+
+def _kb_init() -> None:
+    """建库：kb_docs 存正文与元信息；kb_fts 是 trigram 全文索引（不可用时退化为 LIKE）。"""
+    global _KB_FTS
+    with _kb_lock:
+        conn = sqlite3.connect(KB_PATH)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS kb_docs("
+            "id INTEGER PRIMARY KEY, ts REAL, title TEXT, folder TEXT, source TEXT,"
+            "chars INTEGER, truncated INTEGER, text TEXT)"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS kb_docs_ts ON kb_docs(ts)")
+        try:
+            conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS kb_fts USING fts5(title, text, tokenize='trigram')")
+            conn.execute("SELECT rowid FROM kb_fts LIMIT 1")
+            _KB_FTS = True
+        except Exception as exc:  # noqa: BLE001
+            _KB_FTS = False
+            print(f"[kb] FTS5 不可用（{exc}），资料库退化为 LIKE 检索", flush=True)
+        conn.commit()
+        conn.close()
+
+
+def _kb_add(title: str, text: str, folder: str = "", source: str = "manual") -> int:
+    """入库一篇资料，返回 id。"""
+    text = (text or "").lstrip()
+    truncated = len(text) > KB_MAX_CHARS
+    if truncated:
+        text = text[:KB_MAX_CHARS]
+    title = (title or "").strip()[:120] or time.strftime("%Y-%m-%d %H:%M 的资料")
+    with _kb_lock:
+        conn = sqlite3.connect(KB_PATH)
+        cur = conn.execute(
+            "INSERT INTO kb_docs(ts, title, folder, source, chars, truncated, text) VALUES (?,?,?,?,?,?,?)",
+            (time.time(), title, (folder or "").strip()[:40], source, len(text), 1 if truncated else 0, text),
+        )
+        doc_id = int(cur.lastrowid or 0)
+        if _KB_FTS:
+            try:
+                conn.execute("INSERT INTO kb_fts(rowid, title, text) VALUES (?,?,?)", (doc_id, title, text))
+            except Exception as exc:  # noqa: BLE001
+                print(f"[kb] 写入索引失败 doc={doc_id}: {exc}", flush=True)
+        conn.commit()
+        conn.close()
+    return doc_id
+
+
+def _kb_del(doc_id: int) -> bool:
+    with _kb_lock:
+        conn = sqlite3.connect(KB_PATH)
+        cur = conn.execute("DELETE FROM kb_docs WHERE id=?", (doc_id,))
+        if _KB_FTS:
+            try:
+                conn.execute("DELETE FROM kb_fts WHERE rowid=?", (doc_id,))
+            except Exception:
+                pass
+        conn.commit()
+        deleted = cur.rowcount > 0
+        conn.close()
+    return deleted
+
+
+def _kb_match_expr(q: str) -> str:
+    """把检索词变成 FTS5 表达式：整串 + 3 字滑片 OR（中文没有分词器，滑片最实用）。"""
+    terms: list[str] = []
+    for tok in re.split(r"\s+", q):
+        tok = tok.strip("，。！？、；：“”‘’…·,.!?;:()（）[]【】《》-")
+        if len(tok) >= 3:
+            terms.append(tok)
+            terms += [tok[i : i + 3] for i in range(len(tok) - 2)]
+        if len(terms) >= 18:
+            break
+    seen: set[str] = set()
+    out: list[str] = []
+    for t in terms:
+        if t and t not in seen:
+            seen.add(t)
+            out.append('"' + t.replace('"', " ") + '"')
+    return " OR ".join(out)
+
+
+def _like_snippet(text: str, q: str, width: int = 120) -> str:
+    """LIKE 命中时手工截一段上下文。"""
+    i = text.lower().find(q.lower())
+    if i < 0:
+        return text[:width] + ("…" if len(text) > width else "")
+    start = max(0, i - 24)
+    return ("…" if start > 0 else "") + text[start : start + width] + "…"
+
+
+def _kb_search(query: str, top: int = 8) -> list[dict[str, Any]]:
+    """检索资料库：FTS5 优先（bm25 排序 + 摘要），没命中或不可用退化为 LIKE（按新到旧）。"""
+    q = (query or "").strip()
+    if not q or top <= 0:
+        return []
+    rows: list[dict[str, Any]] = []
+    with _kb_lock:
+        conn = sqlite3.connect(KB_PATH)
+        conn.row_factory = sqlite3.Row
+        expr = _kb_match_expr(q) if _KB_FTS else ""
+        if expr:
+            try:
+                rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        "SELECT d.id, d.title, d.folder, d.ts, d.chars, d.truncated, "
+                        "snippet(kb_fts, 1, '「', '」', '…', 24) AS snip "
+                        "FROM kb_fts JOIN kb_docs d ON d.id = kb_fts.rowid "
+                        "WHERE kb_fts MATCH ? ORDER BY bm25(kb_fts) LIMIT ?",
+                        (expr, top),
+                    )
+                ]
+            except Exception:
+                rows = []
+        if not rows:
+            # FTS 没命中（或不可用）：LIKE 兜底，按词拆开逐个试，命中词多的排前面
+            tokens = [q] + [t for t in re.split(r"\s+", q) if t]
+            likes: list[str] = []
+            args: list[Any] = []
+            for t in tokens[:4]:
+                likes.append("(title LIKE ? OR text LIKE ?)")
+                args += [f"%{t}%", f"%{t}%"]
+            cand: list[dict[str, Any]] = []
+            for r in conn.execute(
+                "SELECT id, title, folder, ts, chars, truncated, text FROM kb_docs WHERE "
+                + " OR ".join(likes)
+                + " ORDER BY ts DESC LIMIT 60",
+                args,
+            ):
+                text = r["text"] or ""
+                hits = sum(1 for t in tokens[:4] if t in text or t in (r["title"] or ""))
+                d = dict(r)
+                d.pop("text", None)
+                d["score"] = hits
+                d["snip"] = _like_snippet(text, next((t for t in tokens if t in text), q))
+                cand.append(d)
+            cand.sort(key=lambda x: (-x["score"], -float(x["ts"] or 0)))
+            rows = cand[:top]
+        conn.close()
+    for d in rows:
+        d["date"] = time.strftime("%Y-%m-%d", time.localtime(float(d.get("ts") or 0)))
+    return rows
+
+
+def _kb_list(folder: str = "", limit: int = 200) -> list[dict[str, Any]]:
+    """资料列表（不含正文）。folder：''=全部，'-'=未分组，其它=精确分区名。"""
+    with _kb_lock:
+        conn = sqlite3.connect(KB_PATH)
+        conn.row_factory = sqlite3.Row
+        if folder == "-":
+            sql, args = "SELECT id, title, folder, source, chars, truncated, ts FROM kb_docs WHERE folder='' ORDER BY ts DESC LIMIT ?", (limit,)
+        elif folder:
+            sql, args = "SELECT id, title, folder, source, chars, truncated, ts FROM kb_docs WHERE folder=? ORDER BY ts DESC LIMIT ?", (folder, limit)
+        else:
+            sql, args = "SELECT id, title, folder, source, chars, truncated, ts FROM kb_docs ORDER BY ts DESC LIMIT ?", (limit,)
+        rows = [dict(r) for r in conn.execute(sql, args)]
+        conn.close()
+    return rows
+
+
+def _kb_folders() -> list[dict[str, Any]]:
+    """分区清单（不含“未分组”，前端有专门入口）。"""
+    with _kb_lock:
+        conn = sqlite3.connect(KB_PATH)
+        rows = [{"name": r[0] or "", "n": r[1]} for r in conn.execute("SELECT folder, COUNT(*) FROM kb_docs WHERE folder != '' GROUP BY folder ORDER BY COUNT(*) DESC, folder")]
+        conn.close()
+    return rows
+
+
+def _kb_get(doc_id: int) -> dict[str, Any] | None:
+    with _kb_lock:
+        conn = sqlite3.connect(KB_PATH)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM kb_docs WHERE id=?", (doc_id,)).fetchone()
+        conn.close()
+    return dict(row) if row else None
+
+
+@app.get("/api/kb/docs")
+async def kb_docs(q: str = "", folder: str = "", limit: int = 200):
+    """资料列表；带 q 时是全文检索（结果带上下文片段）。folder：''=全部，'-'=未分组。"""
+    limit = max(1, min(int(limit or 200), 500))
+    if q.strip():
+        rows = await asyncio.to_thread(_kb_search, q.strip(), 30)
+        if folder == "-":
+            rows = [r for r in rows if not r.get("folder")]
+        elif folder:
+            rows = [r for r in rows if r.get("folder") == folder]
+        return JSONResponse({"docs": rows, "searched": True, "total": len(rows)}, headers={"Cache-Control": "no-store"})
+    rows = _kb_list(folder, limit)
+    for r in rows:
+        r["date"] = time.strftime("%Y-%m-%d", time.localtime(float(r.get("ts") or 0)))
+    return JSONResponse({"docs": rows, "searched": False, "total": len(rows)}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/kb/folders")
+async def kb_folders():
+    return JSONResponse({"folders": _kb_folders()}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/kb/docs")
+async def kb_add_doc(req: Request):
+    """粘贴文本入库：{title, text, folder?}。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    text = str(body.get("text") or "")
+    if not text.strip():
+        return JSONResponse({"ok": False, "error": "内容是空的"}, status_code=400)
+    doc_id = _kb_add(str(body.get("title") or ""), text, str(body.get("folder") or ""), "paste")
+    doc = _kb_get(doc_id) or {}
+    return JSONResponse({"ok": True, "id": doc_id, "chars": doc.get("chars"), "truncated": bool(doc.get("truncated"))})
+
+
+@app.post("/api/kb/upload")
+async def kb_upload(file: UploadFile = File(...), folder: str = Form("")):
+    """上传文件入库：解析（pdf/docx/xlsx/文本）→ 存进资料库。上传和解析都发生在电脑上。"""
+    data = await file.read()
+    if not data:
+        return JSONResponse({"ok": False, "error": "文件为空"}, status_code=400)
+    if len(data) > 25 * 1024 * 1024:
+        return JSONResponse({"ok": False, "error": "文件超过 25MB"}, status_code=400)
+    name = (file.filename or "file").strip()
+    r = await asyncio.to_thread(_extract_upload_text, name, data, KB_MAX_CHARS)
+    if r["err"]:
+        return JSONResponse({"ok": False, "error": f"{name}：{r['err']}"}, status_code=200)
+    doc_id = _kb_add(name, r["text"], folder, "upload:" + (r["ext"] or "file"))
+    return JSONResponse({"ok": True, "id": doc_id, "title": name[:120], "chars": r["chars"], "truncated": r["truncated"]})
+
+
+@app.get("/api/kb/docs/{doc_id}")
+async def kb_get_doc(doc_id: int):
+    doc = _kb_get(doc_id)
+    if doc is None:
+        return JSONResponse({"ok": False, "error": "没有这篇资料"}, status_code=404)
+    doc["date"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(doc.get("ts") or 0)))
+    return JSONResponse({"ok": True, "doc": doc})
+
+
+@app.delete("/api/kb/docs/{doc_id}")
+async def kb_del_doc(doc_id: int):
+    if not _kb_del(doc_id):
+        return JSONResponse({"ok": False, "error": "没有这篇资料"}, status_code=404)
+    return JSONResponse({"ok": True})
+
+
+# ---------------------------------------------------------------- 文件访问码：扫码访问电脑文件夹
+# 电脑端把某个文件夹生成一个二维码（链接里带随机分享码），手机扫码后用浏览器直接
+# 浏览/预览/下载该文件夹里的文件，并可一键"存入资料库"。分享码即唯一凭据，
+# 删除分享立即失效；访问范围严格限制在该文件夹内部（resolve 后越界一律拒绝）。
+FS_MAX_LIST = 500
+FS_MAX_FILE = 200 * 1024 * 1024  # 单文件下载上限
+FS_TEXT_EXTS = (".txt", ".md", ".csv", ".json", ".log", ".xml", ".html", ".htm", ".py", ".js", ".ts", ".css", ".yml", ".yaml", ".ini", ".bat", ".ps1")
+FS_IMG_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg")
+
+
+def _fs_init() -> None:
+    with _kb_lock:
+        conn = sqlite3.connect(KB_PATH)
+        conn.execute("CREATE TABLE IF NOT EXISTS file_shares(id TEXT PRIMARY KEY, path TEXT, note TEXT, ts REAL)")
+        conn.commit()
+        conn.close()
+
+
+def _fs_get(sid: str) -> dict[str, Any] | None:
+    with _kb_lock:
+        conn = sqlite3.connect(KB_PATH)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM file_shares WHERE id=?", (sid,)).fetchone()
+        conn.close()
+    return dict(row) if row else None
+
+
+def _fs_root(sid: str) -> Path | None:
+    share = _fs_get(sid)
+    if share is None:
+        return None
+    try:
+        p = Path(str(share["path"]))
+    except Exception:
+        return None
+    return p if p.is_dir() else None
+
+
+def _fs_safe(root: Path, rel: str) -> Path | None:
+    """把客户端传来的相对路径限制在分享根目录内（防 ../、绝对路径、符号链接逃逸）。"""
+    try:
+        clean = str(rel or "").replace("\\", "/").lstrip("/")
+        target = (root / clean).resolve()
+        root_r = root.resolve()
+    except Exception:
+        return None
+    if target == root_r or root_r in target.parents:
+        return target
+    return None
+
+
+def _fs_list_dir(root: Path, rel: str) -> tuple[list[dict[str, Any]], str]:
+    """列目录：子文件夹在前，名称排序；返回 (entries, 相对路径)。"""
+    target = _fs_safe(root, rel)
+    if target is None or not target.is_dir():
+        return [], ""
+    entries: list[dict[str, Any]] = []
+    try:
+        children = list(target.iterdir())[:FS_MAX_LIST]
+    except Exception as exc:  # noqa: BLE001
+        print(f"[files_share] 列目录失败 {target}: {exc}", flush=True)
+        return [], ""
+    for child in children:
+        try:
+            rel_child = child.relative_to(root.resolve()).as_posix()
+            stat = child.stat()
+            entries.append({
+                "name": child.name,
+                "dir": child.is_dir(),
+                "path": rel_child,
+                "size": 0 if child.is_dir() else stat.st_size,
+                "mtime": int(stat.st_mtime),
+            })
+        except Exception:
+            continue
+    entries.sort(key=lambda e: (not e["dir"], e["name"].lower()))
+    rel_out = target.relative_to(root.resolve()).as_posix()
+    return entries, "" if rel_out == "." else rel_out
+
+
+def _fs_dl_headers(name: str, download: bool) -> dict[str, str]:
+    from urllib.parse import quote as _q
+    kind = "attachment" if download else "inline"
+    return {"Content-Disposition": f"{kind}; filename=\"{name.encode('ascii', 'ignore').decode() or 'file'}\"; filename*=UTF-8''{_q(name)}"}
+
+
+@app.get("/api/files_shares")
+async def files_shares_list():
+    """电脑端管理：已开放的文件夹清单（顺带标记文件夹是否还存在）。"""
+    with _kb_lock:
+        conn = sqlite3.connect(KB_PATH)
+        conn.row_factory = sqlite3.Row
+        rows = [dict(r) for r in conn.execute("SELECT id, path, note, ts FROM file_shares ORDER BY ts DESC")]
+        conn.close()
+    for r in rows:
+        r["date"] = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(r.get("ts") or 0)))
+        r["exists"] = Path(str(r.get("path") or "")).is_dir()
+    return JSONResponse({"shares": rows}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/files_shares")
+async def files_shares_add(req: Request):
+    """开放一个文件夹：{path, note?}。整盘根目录拒绝开放。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    raw = str(body.get("path") or "").strip().strip('"')
+    if not raw:
+        return JSONResponse({"ok": False, "error": "请填写文件夹路径"}, status_code=400)
+    try:
+        p = Path(raw).expanduser()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "路径不合法"}, status_code=400)
+    if not p.is_absolute():
+        return JSONResponse({"ok": False, "error": "请填完整路径（如 C:\\Users\\你\\Desktop\\资料）"}, status_code=400)
+    try:
+        p = p.resolve()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "路径不合法"}, status_code=400)
+    if p.parent == p:
+        return JSONResponse({"ok": False, "error": "整盘根目录（如 C:\\）不允许开放，请选一个具体文件夹"}, status_code=400)
+    if not p.is_dir():
+        return JSONResponse({"ok": False, "error": f"这个路径不是文件夹或不存在：{p}"}, status_code=400)
+    sid = uuid.uuid4().hex[:12]
+    note = str(body.get("note") or "").strip()[:60]
+    with _kb_lock:
+        conn = sqlite3.connect(KB_PATH)
+        conn.execute("INSERT INTO file_shares(id, path, note, ts) VALUES (?,?,?,?)", (sid, str(p), note, time.time()))
+        conn.commit()
+        conn.close()
+    return JSONResponse({"ok": True, "id": sid, "path": str(p)})
+
+
+@app.delete("/api/files_shares/{sid}")
+async def files_shares_del(sid: str):
+    with _kb_lock:
+        conn = sqlite3.connect(KB_PATH)
+        cur = conn.execute("DELETE FROM file_shares WHERE id=?", (sid,))
+        conn.commit()
+        conn.close()
+    if cur.rowcount == 0:
+        return JSONResponse({"ok": False, "error": "没有这个分享"}, status_code=404)
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/server_info")
+async def server_info():
+    """给前端拼二维码链接用：局域网地址 + 公网隧道 + HTTPS 监听状态。"""
+    try:
+        ips = local_ipv4()
+    except Exception:
+        ips = []
+    cfg = load_config()
+    hs_port = int(cfg.get("https_port") or 0)
+    tn_port = int(cfg.get("tunnel_port") or 0)
+    # 局域网纯 HTTP 地址优先用固定回源端口（手机在同一 Wi-Fi 时直接连它）；
+    # 没开隧道监听时退回主端口（Electron 随机端口的场景下这个地址不可稳定使用）
+    lan_port = tn_port or SERVER_PORT
+    return JSONResponse({
+        "lan": [f"http://{ip}:{lan_port}" for ip in ips],
+        "lan_https": [f"https://{ip}:{hs_port}" for ip in ips] if hs_port else [],
+        "public_url": (cfg.get("public_url") or "").strip(),
+        "https_port": hs_port,
+        "tunnel_port": tn_port,
+        "tunnel_active": bool(_tunnel_state.get("running")),
+        "https_active": bool(_https_state.get("running")),
+        "pairing_enabled": bool(cfg.get("pairing_enabled", True)),
+        "port": SERVER_PORT,
+    }, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/qr")
+async def qr_svg(text: str = "", box: int = 8):
+    """生成二维码 SVG（纯本地生成，不经过任何第三方服务）。"""
+    text = (text or "").strip()[:600]
+    if not text:
+        return JSONResponse({"ok": False, "error": "缺少 text"}, status_code=400)
+    try:
+        import io as _io
+
+        import qrcode
+        import qrcode.image.svg
+    except Exception:
+        if not _ensure_pkg(("qrcode",), "qrcode"):
+            return JSONResponse({"ok": False, "error": "二维码库安装失败，请手动执行 pip install qrcode"}, status_code=200)
+        try:
+            import io as _io
+
+            import qrcode
+            import qrcode.image.svg
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse({"ok": False, "error": f"二维码库导入失败：{exc}"[:160]}, status_code=200)
+    try:
+        img = qrcode.make(text, image_factory=qrcode.image.svg.SvgPathImage, box_size=max(2, min(int(box or 8), 16)))
+        buf = _io.BytesIO()
+        img.save(buf)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": f"生成失败：{exc}"[:160]}, status_code=200)
+    return Response(content=buf.getvalue(), media_type="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+
+# ---------------- 设备配对（手机扫码关联电脑端） ----------------
+# 电脑端「手机连接」面板出二维码，手机扫码打开后向这里登记/心跳；
+# 电脑端轮询 /api/pair/list 显示哪些设备在线。内存表即可：服务重启清零无妨。
+_pair_lock = threading.Lock()
+_pair_devices: dict[str, dict[str, Any]] = {}  # device_id -> {name, platform, last}
+
+
+@app.post("/api/pair")
+async def pair_register(request: Request):
+    """手机端配对登记/心跳：打开页面后立即发一次，之后每 25s 一次。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    dev = str(body.get("device_id") or "").strip()[:64]
+    if not dev:
+        return JSONResponse({"ok": False, "error": "缺少 device_id"}, status_code=400)
+    name = (str(body.get("name") or "").strip()[:40]) or "手机"
+    platform = str(body.get("platform") or "").strip()[:40]
+    with _pair_lock:
+        _pair_devices[dev] = {"name": name, "platform": platform, "last": time.time()}
+    return JSONResponse({"ok": True, "now": int(time.time() * 1000)}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/pair/list")
+async def pair_list():
+    """电脑端轮询：返回最近 5 分钟登记过的设备；90 秒内有心跳算在线。"""
+    now = time.time()
+    out = []
+    with _pair_lock:
+        for dev in [k for k, v in _pair_devices.items() if now - v["last"] > 300]:
+            _pair_devices.pop(dev, None)
+        for v in _pair_devices.values():
+            out.append(
+                {
+                    "name": v["name"],
+                    "platform": v["platform"],
+                    "online": now - v["last"] <= 90,
+                    "last": int(v["last"] * 1000),
+                }
+            )
+    out.sort(key=lambda x: x["last"], reverse=True)
+    return JSONResponse({"ok": True, "devices": out}, headers={"Cache-Control": "no-store"})
+
+
+# ---------------- 扫码配对 v2：加入码 + 确认码 + 设备信任 ----------------
+# 电脑端 POST /api/pair/code 领一次性加入码 → 二维码链接带 ?join=码 →
+# 手机打开后 POST /api/pair/join（屏幕显示 4 位确认码）→ 电脑端核对确认码点「允许」
+# → 服务端签发设备令牌，手机 poll 拿到令牌存本地；此后设备令牌就是钥匙，电脑端可随时吊销。
+# 二维码里不再带主口令：拍到二维码的人没有电脑端点「允许」也进不来。
+_JOIN_TTL = 600  # 加入码有效期（秒）
+_REQ_TTL = 300   # 待确认请求有效期（秒）
+_join_lock = threading.Lock()
+_join_codes: dict[str, dict[str, Any]] = {}  # code -> {expires, attempts, req_id}
+_pair_reqs: dict[str, dict[str, Any]] = {}   # req_id -> {code,name,platform,confirm,expires,state,token,dev_id}
+_https_state: dict[str, Any] = {"running": False, "port": 0}
+
+
+def _tunnel_host_of(url: str) -> str:
+    """从公网隧道地址里取主机名（给证书 SAN 用）。"""
+    url = (url or "").strip()
+    if not url:
+        return ""
+    if not re.match(r"^https?://", url):
+        url = "https://" + url
+    return urllib.parse.urlparse(url).hostname or ""
+
+
+def https_enabled() -> bool:
+    return int(load_config().get("https_port") or 0) > 0
+
+
+async def https_listener_loop(main_srv: Any = None) -> None:
+    """本地 HTTPS 监听 worker（默认 8443）：隧道回源目标 + 局域网加密访问。
+
+    main_srv 传 uvicorn.Server 时随主服务一起退；传 None（desktop.py 线程模式）
+    则作为 daemon 线程随进程退出。证书 SAN 覆盖局域网 IP 与隧道域名；
+    public_url / https_port 运行中改动后几秒内热更新（重签证书 + 重启监听）。
+    """
+    import uvicorn as _uv
+
+    class _NoSig(_uv.Server):
+        """监听不装自己的信号处理器：Ctrl+C 只由主服务接。"""
+
+        @contextlib.contextmanager
+        def capture_signals(self):
+            yield
+
+    def _hosts() -> list[str]:
+        hosts: list[str] = []
+        try:
+            hosts += local_ipv4()
+        except Exception:
+            pass
+        host = _tunnel_host_of(load_config().get("public_url") or "")
+        if host:
+            hosts.append(host)
+        return [h for h in dict.fromkeys(hosts) if h]
+
+    warn_bind = False
+    while main_srv is None or not main_srv.should_exit:
+        port = int(load_config().get("https_port") or 0)
+        if port <= 0:
+            _https_state["running"] = False
+            await asyncio.sleep(2)
+            continue
+        hosts = _hosts()
+        mytag = ",".join(sorted(hosts))
+        try:
+            cert_file, key_file = ensure_cert(hosts)
+        except Exception as exc:  # noqa: BLE001
+            _https_state["running"] = False
+            print(f"[HTTPS] 证书生成失败（{exc}），30 秒后重试", flush=True)
+            await asyncio.sleep(30)
+            continue
+        conf = _uv.Config(
+            app,
+            host="0.0.0.0",
+            port=port,
+            ssl_certfile=str(cert_file),
+            ssl_keyfile=str(key_file),
+            lifespan="off",
+            log_level="warning",
+            access_log=False,
+        )
+        srv = _NoSig(conf)
+
+        async def _serve_safe() -> None:
+            # uvicorn bind 失败会 sys.exit(3)：SystemExit 属于 BaseException，
+            # 会炸穿 event loop 杀死 worker（Python 3.14 实测）。包一层吞掉，
+            # 让下方的 started 检查按普通“启动失败”处理并重试。
+            try:
+                await srv.serve()
+            except BaseException:  # noqa: BLE001, S110
+                pass
+
+        task = asyncio.create_task(_serve_safe())
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            if getattr(srv, "started", False) or task.done():
+                break
+        if task.done() or not getattr(srv, "started", False):
+            _https_state["running"] = False
+            if not warn_bind:
+                print(f"[HTTPS] 端口 {port} 监听失败（可能被占用），先用 HTTP，30 秒后重试", flush=True)
+                warn_bind = True
+            if not task.done():
+                task.cancel()
+            await asyncio.sleep(30)
+            continue
+        _https_state["running"] = True
+        warn_bind = False
+        print(f"[HTTPS] 监听 {port}（证书覆盖：{mytag}）", flush=True)
+        while not srv.should_exit and (main_srv is None or not main_srv.should_exit):
+            await asyncio.sleep(2)
+            if ",".join(sorted(_hosts())) != mytag or int(load_config().get("https_port") or 0) != port:
+                print("[HTTPS] 隧道/证书配置变化，热更新监听……", flush=True)
+                break
+        srv.should_exit = True
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
+        except Exception:  # noqa: BLE001
+            task.cancel()
+        _https_state["running"] = False
+        if main_srv is not None and main_srv.should_exit:
+            return
+        await asyncio.sleep(1)
+
+
+def start_https_listener() -> None:
+    """给 desktop.py 等宿主用：在独立线程里跑 HTTPS 监听（EXE 不走 main.__main__）。"""
+    threading.Thread(target=lambda: asyncio.run(https_listener_loop()), name="aivoice-https", daemon=True).start()
+
+
+_tunnel_state: dict[str, Any] = {"running": False, "port": 0}
+
+
+async def tunnel_listener_loop(main_srv: Any = None) -> None:
+    """本地隧道回源监听（默认 8443，纯 HTTP）。
+
+    Sakura TCP 隧道开着「自动 HTTPS」时，节点用自己的真证书把手机那端的 TLS 终结掉，
+    再用纯 HTTP 回源到本地——所以这个端口必须是 HTTP，手机才能直接打开、无需装证书。
+    跟 HTTPS 监听同一套套路：端口被占用就 30 秒重试，配置热更新。
+    """
+    import uvicorn as _uv
+
+    class _NoSig(_uv.Server):
+        @contextlib.contextmanager
+        def capture_signals(self):
+            yield
+
+    warn_bind = False
+    while main_srv is None or not main_srv.should_exit:
+        port = int(load_config().get("tunnel_port") or 0)
+        if port <= 0:
+            _tunnel_state["running"] = False
+            await asyncio.sleep(2)
+            continue
+        conf = _uv.Config(
+            app,
+            host="0.0.0.0",
+            port=port,
+            lifespan="off",
+            log_level="warning",
+            access_log=False,
+        )
+        srv = _NoSig(conf)
+
+        async def _serve_safe() -> None:
+            try:
+                await srv.serve()
+            except BaseException:  # noqa: BLE001, S110
+                pass
+
+        task = asyncio.create_task(_serve_safe())
+        for _ in range(50):
+            await asyncio.sleep(0.1)
+            if getattr(srv, "started", False) or task.done():
+                break
+        if task.done() or not getattr(srv, "started", False):
+            _tunnel_state["running"] = False
+            if not warn_bind:
+                print(f"[隧道] 端口 {port} 监听失败（可能被另一个实例占用），30 秒后重试", flush=True)
+                warn_bind = True
+            if not task.done():
+                task.cancel()
+            await asyncio.sleep(30)
+            continue
+        _tunnel_state["running"] = True
+        _tunnel_state["port"] = port
+        warn_bind = False
+        print(f"[隧道] 回源监听 http://0.0.0.0:{port}（Sakura 隧道「自动 HTTPS」的回源目标）", flush=True)
+        while not srv.should_exit and (main_srv is None or not main_srv.should_exit):
+            await asyncio.sleep(2)
+            if int(load_config().get("tunnel_port") or 0) != port:
+                print("[隧道] 配置变化，热更新监听……", flush=True)
+                break
+        srv.should_exit = True
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=5)
+        except Exception:  # noqa: BLE001
+            task.cancel()
+        _tunnel_state["running"] = False
+        if main_srv is not None and main_srv.should_exit:
+            return
+        await asyncio.sleep(1)
+
+
+def start_tunnel_listener() -> None:
+    """给 desktop.py 等宿主用：在独立线程里跑隧道回源监听（纯 HTTP）。"""
+    threading.Thread(target=lambda: asyncio.run(tunnel_listener_loop()), name="aivoice-tunnel", daemon=True).start()
+
+
+def tunnel_enabled() -> bool:
+    return int(load_config().get("tunnel_port") or 0) > 0
+
+
+def _join_code() -> str:
+    alphabet = "234679ACDEFHJKLMNPRTUVWXY"  # 去掉 0/O/1/I/5/S/B/8 这类易混字符
+    return "".join(secrets.choice(alphabet) for _ in range(6))
+
+
+def _purge_pair(now: float) -> None:
+    for c in [c for c, v in _join_codes.items() if v["expires"] <= now]:
+        _join_codes.pop(c, None)
+    for r in [r for r, v in _pair_reqs.items() if v["state"] == "pending" and v["expires"] <= now]:
+        _pair_reqs.pop(r, None)
+
+
+@app.post("/api/pair/code")
+async def pair_new_code(request: Request):
+    """电脑端领一次性加入码（10 分钟有效，批准后即焚）。"""
+    deny = _master_required(request)
+    if deny:
+        return deny
+    now = time.time()
+    with _join_lock:
+        _purge_pair(now)
+        code = _join_code()
+        while code in _join_codes:
+            code = _join_code()
+        _join_codes[code] = {"expires": now + _JOIN_TTL, "attempts": 0, "req_id": ""}
+    return JSONResponse({"ok": True, "code": code, "expires_in": _JOIN_TTL}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/pair/join")
+async def pair_join(request: Request):
+    """手机扫码后登记待确认请求，返回 4 位确认码（电脑端核对后点允许）。"""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    code = str(body.get("code") or "").strip().upper()[:16]
+    if not code:
+        return JSONResponse({"ok": False, "error": "缺少加入码"}, status_code=400)
+    if not load_config().get("pairing_enabled", True):
+        return JSONResponse({"ok": False, "error": "电脑端已关闭「允许新手机配对」"}, status_code=403)
+    now = time.time()
+    with _join_lock:
+        _purge_pair(now)
+        rec = _join_codes.get(code)
+        if not rec:
+            return JSONResponse({"ok": False, "error": "加入码无效或已过期，请在电脑端重新生成"}, status_code=403)
+        if rec["req_id"] and rec["req_id"] in _pair_reqs and _pair_reqs[rec["req_id"]]["state"] == "pending":
+            # 同一个码重复提交（手机刷新页面）：返回同一张待确认单，不产生新请求
+            r = _pair_reqs[rec["req_id"]]
+            return JSONResponse(
+                {"ok": True, "req_id": rec["req_id"], "confirm": r["confirm"], "expires_in": max(1, int(r["expires"] - now))},
+                headers={"Cache-Control": "no-store"},
+            )
+        rec["attempts"] += 1
+        if rec["attempts"] > 8:
+            _join_codes.pop(code, None)
+            return JSONResponse({"ok": False, "error": "请求次数过多，加入码已作废，请重新扫码"}, status_code=429)
+        req_id = secrets.token_urlsafe(12)
+        confirm = f"{secrets.randbelow(10000):04d}"
+        name = (str(body.get("name") or "").strip()[:40]) or "手机"
+        platform = str(body.get("platform") or "").strip()[:40]
+        _pair_reqs[req_id] = {
+            "code": code, "name": name, "platform": platform, "confirm": confirm,
+            "expires": now + _REQ_TTL, "state": "pending", "token": "", "dev_id": "",
+        }
+        rec["req_id"] = req_id
+    return JSONResponse(
+        {"ok": True, "req_id": req_id, "confirm": confirm, "expires_in": _REQ_TTL},
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/api/pair/poll")
+async def pair_poll(request: Request):
+    """手机轮询确认结果；批准后返回一次性签发的设备令牌。"""
+    req_id = request.query_params.get("req_id", "").strip()
+    code = request.query_params.get("code", "").strip().upper()
+    now = time.time()
+    with _join_lock:
+        _purge_pair(now)
+        r = _pair_reqs.get(req_id)
+        if not r or r["code"] != code:
+            return JSONResponse({"ok": False, "status": "expired", "error": "配对请求不存在或已过期"}, status_code=404)
+        out: dict[str, Any] = {"ok": True, "status": r["state"]}
+        if r["state"] == "approved":
+            out["token"] = r["token"]
+            out["device_id"] = r["dev_id"]
+        return JSONResponse(out, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/pair/requests")
+async def pair_requests(request: Request):
+    """电脑端轮询：待确认的手机（含 4 位确认码，供人工核对）。"""
+    deny = _master_required(request)
+    if deny:
+        return deny
+    now = time.time()
+    with _join_lock:
+        _purge_pair(now)
+        rows = [
+            {
+                "req_id": k,
+                "name": v["name"],
+                "platform": v["platform"],
+                "confirm": v["confirm"],
+                "code": v["code"],
+                "expires_in": max(0, int(v["expires"] - now)),
+            }
+            for k, v in _pair_reqs.items()
+            if v["state"] == "pending"
+        ]
+    return JSONResponse({"ok": True, "requests": rows}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/pair/approve")
+async def pair_approve(request: Request):
+    """电脑端点允许：签发设备令牌并持久化（config.pair_devices，只存哈希）。"""
+    deny = _master_required(request)
+    if deny:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    req_id = str(body.get("req_id") or "").strip()
+    now = time.time()
+    with _join_lock:
+        r = _pair_reqs.get(req_id)
+        if not r or r["state"] != "pending":
+            return JSONResponse({"ok": False, "error": "没有这个待确认请求"}, status_code=404)
+        if r["expires"] <= now:
+            return JSONResponse({"ok": False, "error": "请求已超时，让手机重新扫码"}, status_code=410)
+        token = secrets.token_urlsafe(24)
+        dev_id = "d" + secrets.token_hex(6)
+        r["state"] = "approved"
+        r["token"] = token
+        r["dev_id"] = dev_id
+        _join_codes.pop(r["code"], None)  # 加入码用完即焚
+        name, platform = r["name"], r["platform"]
+    cfg = load_config()
+    devs = [d for d in (cfg.get("pair_devices") or []) if isinstance(d, dict)]
+    devs.append({"id": dev_id, "name": name, "platform": platform, "token_sha": _sha256_hex(token), "added": int(now), "last": int(now)})
+    while len(devs) > 20:  # 最多记 20 台，挤掉最早的
+        devs.pop(0)
+    cfg["pair_devices"] = devs
+    save_config(cfg)
+    # 「手机连接了才开通道」：批准即视为手机接入，远程通道没开就顺手在后台拉起
+    try:
+        if not _frpc_running():
+            threading.Thread(target=_tunnel_start, name="aivoice-tunnel-start", daemon=True).start()
+    except Exception:
+        pass
+    return JSONResponse({"ok": True, "device_id": dev_id}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/pair/deny")
+async def pair_deny(request: Request):
+    deny = _master_required(request)
+    if deny:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    req_id = str(body.get("req_id") or "").strip()
+    with _join_lock:
+        r = _pair_reqs.get(req_id)
+        if not r:
+            return JSONResponse({"ok": False, "error": "没有这个请求"}, status_code=404)
+        r["state"] = "denied"
+        _join_codes.pop(r["code"], None)
+    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/pair/revoke")
+async def pair_revoke(request: Request):
+    """电脑端移除已信任设备：它的令牌立即失效。"""
+    deny = _master_required(request)
+    if deny:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    dev_id = str(body.get("id") or "").strip()
+    cfg = load_config()
+    before = cfg.get("pair_devices") or []
+    devs = [d for d in before if isinstance(d, dict) and d.get("id") != dev_id]
+    if len(devs) == len(before):
+        return JSONResponse({"ok": False, "error": "没有这个设备"}, status_code=404)
+    cfg["pair_devices"] = devs
+    save_config(cfg)
+    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/pair/rename")
+async def pair_rename(request: Request):
+    """电脑端重命名已信任设备（「远程控制」页直接改设备名）。"""
+    deny = _master_required(request)
+    if deny:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    dev_id = str(body.get("id") or "").strip()
+    name = str(body.get("name") or "").strip()[:40]
+    if not dev_id or not name:
+        return JSONResponse({"ok": False, "error": "缺少 id 或 name"}, status_code=400)
+    cfg = load_config()
+    devs = [d for d in (cfg.get("pair_devices") or []) if isinstance(d, dict)]
+    hit = next((d for d in devs if d.get("id") == dev_id), None)
+    if not hit:
+        return JSONResponse({"ok": False, "error": "没有这个设备"}, status_code=404)
+    hit["name"] = name
+    cfg["pair_devices"] = devs
+    save_config(cfg)
+    return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/pair/devices")
+async def pair_devices_v2(request: Request):
+    """电脑端：已信任设备 + 在线状态（手机心跳按 device_id 上报，90 秒内有心跳算在线）。"""
+    deny = _master_required(request)
+    if deny:
+        return deny
+    cfg = load_config()
+    now = time.time()
+    out = []
+    with _pair_lock:
+        for dev in cfg.get("pair_devices") or []:
+            if not isinstance(dev, dict):
+                continue
+            hb = _pair_devices.get(str(dev.get("id") or ""))
+            last = float((hb or {}).get("last") or dev.get("last") or 0)
+            out.append({
+                "id": dev.get("id") or "",
+                "name": dev.get("name") or "手机",
+                "platform": dev.get("platform") or "",
+                "added": int(dev.get("added") or 0),
+                "last": int(last * 1000),
+                "online": bool(hb) and now - hb["last"] <= 90,
+            })
+    out.sort(key=lambda x: x["last"], reverse=True)
+    return JSONResponse({"ok": True, "devices": out}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/pair/toggle")
+async def pair_toggle(request: Request):
+    """电脑端开关「允许新手机配对」。"""
+    deny = _master_required(request)
+    if deny:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    cfg = load_config()
+    cfg["pairing_enabled"] = bool(body.get("enabled", True))
+    save_config(cfg)
+    return JSONResponse({"ok": True, "pairing_enabled": cfg["pairing_enabled"]}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/pair/public_url")
+async def pair_public_url(request: Request):
+    """保存公网隧道地址（Sakura TCP 隧道 → 本地 HTTPS 端口）。
+
+    HTTPS 监听每 2 秒检查一次配置，地址一存就会自动重签含隧道域名的证书
+    并热重启监听，不用重启服务。
+    """
+    deny = _master_required(request)
+    if deny:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    url = str(body.get("url") or "").strip()
+    if url:
+        if not re.match(r"^https?://[^\s/]+(:\d+)?/?$", url):
+            return JSONResponse({"ok": False, "error": "地址格式应为 https://节点域名:端口"}, status_code=400)
+        if not _tunnel_host_of(url):
+            return JSONResponse({"ok": False, "error": "无法从地址解析主机名"}, status_code=400)
+    cfg = load_config()
+    cfg["public_url"] = url
+    save_config(cfg)
+    return JSONResponse({"ok": True, "public_url": url, "host": _tunnel_host_of(url)}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/ca.crt")
+async def ca_crt():
+    """本地根证书（DER）。手机装它并信任后，HTTPS 的自签警告消失。"""
+    f = CERT_DIR / "local-ca.crt"
+    if not f.exists():
+        try:
+            ensure_cert(local_ipv4() or ["127.0.0.1"])
+        except Exception:
+            return JSONResponse({"ok": False, "error": "证书还没生成"}, status_code=404)
+    return Response(f.read_bytes(), media_type="application/x-x509-ca-cert", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/ios.mobileconfig")
+async def ios_ca_profile():
+    """iOS 一键安装描述文件：下载安装后到 设置→通用→关于本机→证书信任设置 打开完全信任。"""
+    f = CERT_DIR / "local-ca.crt"
+    if not f.exists():
+        try:
+            ensure_cert(local_ipv4() or ["127.0.0.1"])
+        except Exception:
+            return JSONResponse({"ok": False, "error": "证书还没生成"}, status_code=404)
+    b64 = base64.b64encode(f.read_bytes()).decode("ascii")
+    p_uuid = uuid.uuid5(uuid.NAMESPACE_URL, "aivoice-localca-payload-v1")
+    s_uuid = uuid.uuid5(uuid.NAMESPACE_URL, "aivoice-localca-profile-v1")
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>PayloadContent</key>
+  <array>
+    <dict>
+      <key>CertificateData</key>
+      <data>{b64}</data>
+      <key>PayloadCertificateFileName</key>
+      <string>aivoice-local-ca.cer</string>
+      <key>PayloadDescription</key>
+      <string>AI语音助手本地根证书。安装后需到 设置 → 通用 → 关于本机 → 证书信任设置 打开完全信任。</string>
+      <key>PayloadDisplayName</key>
+      <string>AI语音助手 根证书</string>
+      <key>PayloadIdentifier</key>
+      <string>com.aivoice.localca</string>
+      <key>PayloadOrganization</key>
+      <string>AI Voice Chat</string>
+      <key>PayloadType</key>
+      <string>com.apple.security.root</string>
+      <key>PayloadUUID</key>
+      <string>{p_uuid}</string>
+      <key>PayloadVersion</key>
+      <integer>1</integer>
+    </dict>
+  </array>
+  <key>PayloadDescription</key>
+  <string>信任本地 HTTPS 根证书（AI语音助手）</string>
+  <key>PayloadDisplayName</key>
+  <string>AI语音助手 根证书</string>
+  <key>PayloadIdentifier</key>
+  <string>com.aivoice.localca.profile</string>
+  <key>PayloadOrganization</key>
+  <string>AI Voice Chat</string>
+  <key>PayloadType</key>
+  <string>Configuration</string>
+  <key>PayloadUUID</key>
+  <string>{s_uuid}</string>
+  <key>PayloadVersion</key>
+  <integer>1</integer>
+</dict>
+</plist>"""
+    return Response(
+        xml.encode("utf-8"),
+        media_type="application/x-apple-aspen-config",
+        headers={"Content-Disposition": 'attachment; filename="aivoice-ca.mobileconfig"', "Cache-Control": "no-store"},
+    )
+
+
+# ---------------- 远程通道（Sakura frpc）开关 ----------------
+# 手机要用流量/外网访问时才需要它。开 = 拉起 SakuraFrp 启动器服务（它自己带配置启动 frpc）；
+# 关 = 先停启动器再杀 frpc（frpc 有 --watch 守护，只杀 frpc 会被启动器重拉）。
+SAKURA_SVC = Path(r"C:\Program Files\SakuraFrpLauncher\SakuraFrpService.exe")
+
+
+def _frpc_running() -> bool:
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq frpc.exe"],
+            capture_output=True,
+            text=True,
+            errors="ignore",
+            creationflags=_nowindow(),
+        ).stdout or ""
+        return "frpc.exe" in out
+    except Exception:
+        return False
+
+
+def _tunnel_start() -> str:
+    if _frpc_running():
+        return "通道已在运行"
+    if not SAKURA_SVC.exists():
+        return "没找到 SakuraFrp 启动器（C:\\Program Files\\SakuraFrpLauncher）"
+    try:
+        subprocess.Popen(
+            [str(SAKURA_SVC)],
+            cwd=str(SAKURA_SVC.parent),
+            creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return f"启动失败：{exc}"
+    for _ in range(16):
+        time.sleep(0.5)
+        if _frpc_running():
+            return "已启动"
+    return "启动器已拉起，frpc 还没就绪（去 Sakura 启动器看隧道状态）"
+
+
+def _tunnel_stop() -> str:
+    subprocess.run(["taskkill", "/IM", "SakuraFrpService.exe", "/F"], capture_output=True, creationflags=_nowindow())
+    subprocess.run(["taskkill", "/IM", "frpc.exe", "/F"], capture_output=True, creationflags=_nowindow())
+    time.sleep(0.6)
+    return "已停止" if not _frpc_running() else "frpc 没有退干净（可能有守护进程，稍后重试）"
+
+
+def maybe_autostart_tunnel() -> None:
+    """按 tunnel_on 的期望状态拉起远程通道；绝不主动关（关只由用户在面板上操作）。"""
+
+    def _go():
+        try:
+            if load_config().get("tunnel_on", True) and not _frpc_running():
+                _tunnel_start()
+        except Exception:
+            pass
+
+    threading.Thread(target=_go, name="aivoice-tunnel-auto", daemon=True).start()
+
+
+@app.get("/api/tunnel")
+async def tunnel_status():
+    cfg = load_config()
+    return JSONResponse(
+        {
+            "ok": True,
+            "running": _frpc_running(),
+            "on": bool(cfg.get("tunnel_on", True)),
+            "public_url": (cfg.get("public_url") or "").strip(),
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/tunnel/toggle")
+async def tunnel_toggle(request: Request):
+    deny = _master_required(request)
+    if deny:
+        return deny
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    on = bool(body.get("on"))
+    cfg = load_config()
+    cfg["tunnel_on"] = on
+    save_config(cfg)
+    msg = _tunnel_start() if on else _tunnel_stop()
+    return JSONResponse({"ok": True, "on": on, "running": _frpc_running(), "msg": msg}, headers={"Cache-Control": "no-store"})
+
+
+_FS_PAGE = r"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="theme-color" content="#0d0f14">
+<title>__TITLE__</title>
+<style>
+:root{
+  --bg:#0d0f14;--surface:#161b23;--surface2:#1d2530;--line:#273040;
+  --txt:#ececf1;--dim:#a4adb8;--faint:#697382;
+  --accent:#10a37f;--accent-deep:#0d8a6a;--accent-soft:rgba(16,163,127,.14);
+  --warn:#e5a53c;--danger:#e05a5a;
+  color-scheme:dark;
+}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+html,body{height:100%}
+body{background:var(--bg);color:var(--txt);font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;font-size:15px;line-height:1.5;overscroll-behavior-y:none}
+button{font-family:inherit;border:0;background:none;color:inherit;cursor:pointer}
+input{font-family:inherit}
+
+/* ---------- 顶栏 ---------- */
+header{position:sticky;top:0;z-index:20;background:rgba(13,15,20,.88);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);border-bottom:1px solid var(--line);padding-top:env(safe-area-inset-top)}
+.hd{display:flex;align-items:center;gap:6px;padding:10px 12px 8px}
+.hbtn{flex:none;width:34px;height:34px;border-radius:11px;background:var(--surface2);display:flex;align-items:center;justify-content:center;color:var(--txt);transition:transform .12s,opacity .2s}
+.hbtn:active{transform:scale(.9)}
+.hbtn[disabled]{opacity:.3;pointer-events:none}
+.ht{flex:1;min-width:0;padding:0 2px}
+.ht b{display:block;font-size:15.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ht small{display:block;font-size:11px;color:var(--faint);margin-top:1px}
+.crumbs{display:flex;align-items:center;gap:2px;padding:0 12px 10px;overflow-x:auto;scrollbar-width:none;white-space:nowrap}
+.crumbs::-webkit-scrollbar{display:none}
+.crumb{flex:none;font-size:12.5px;color:var(--dim);padding:4px 8px;border-radius:8px;max-width:140px;overflow:hidden;text-overflow:ellipsis;transition:background .15s,color .15s}
+.crumb.on{color:var(--txt);background:var(--surface2);font-weight:600}
+.crumb:active{background:var(--surface2)}
+.crumbs .sep{flex:none;color:var(--faint);font-size:11px}
+
+/* ---------- 工具行 ---------- */
+.tools{display:flex;align-items:center;gap:10px;padding:12px 14px 4px}
+#count{flex:none;font-size:11.5px;color:var(--faint)}
+#filter{flex:1;min-width:0;height:36px;padding:0 12px;border-radius:11px;border:1px solid var(--line);background:var(--surface);color:var(--txt);font-size:13.5px;outline:none;transition:border-color .15s}
+#filter:focus{border-color:var(--accent)}
+#filter::placeholder{color:var(--faint)}
+
+/* ---------- 列表 ---------- */
+main{padding:8px 12px calc(34px + env(safe-area-inset-bottom))}
+.list-anim{animation:slideIn .24s cubic-bezier(.32,.72,0,1) both}
+.list-anim.back{animation:slideBack .24s cubic-bezier(.32,.72,0,1) both}
+@keyframes slideIn{from{opacity:0;transform:translateX(14px)}to{opacity:1;transform:none}}
+@keyframes slideBack{from{opacity:0;transform:translateX(-14px)}to{opacity:1;transform:none}}
+.row{display:flex;align-items:center;gap:12px;padding:11px 12px;border-radius:14px;background:var(--surface);border:1px solid var(--line);margin-bottom:8px;min-width:0;cursor:pointer;transition:transform .12s,background .15s}
+.row:active{transform:scale(.985);background:var(--surface2)}
+.row .ic{flex:none;width:38px;height:38px;border-radius:12px;display:flex;align-items:center;justify-content:center}
+.row .ic svg{width:20px;height:20px}
+.row .t{flex:1;min-width:0}
+.row .t b{display:block;font-size:14.5px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .t small{display:block;font-size:11.5px;color:var(--faint);margin-top:2px}
+.row .chev{flex:none;color:var(--faint)}
+.ic-dir{background:rgba(58,160,255,.16);color:#5db3ff}
+.ic-code{background:rgba(143,123,255,.16);color:#a693ff}
+.ic-doc{background:rgba(77,163,255,.14);color:#6cb0ff}
+.ic-img{background:rgba(224,102,154,.16);color:#ef86b2}
+.ic-pdf{background:rgba(224,90,90,.16);color:#ef7d7d}
+.ic-zip{background:rgba(217,161,60,.16);color:#e6b95f}
+.ic-other{background:rgba(164,173,184,.14);color:#9aa5b1}
+
+/* ---------- 状态 ---------- */
+.empty{text-align:center;padding:52px 20px;color:var(--faint)}
+.empty svg{width:44px;height:44px;color:var(--faint);opacity:.6;margin-bottom:12px}
+.empty p{font-size:13.5px}
+.skel{height:60px;border-radius:14px;background:var(--surface);border:1px solid var(--line);margin-bottom:8px;opacity:.6;animation:pulse 1.1s ease-in-out infinite}
+@keyframes pulse{50%{opacity:.3}}
+.errbox{text-align:center;padding:40px 20px;color:var(--dim)}
+.errbox button{margin-top:14px;padding:9px 22px;border-radius:12px;background:var(--accent);color:#fff;font-size:14px;font-weight:600}
+
+footer{padding:0 16px calc(16px + env(safe-area-inset-bottom));color:var(--faint);font-size:11px;line-height:1.7;text-align:center}
+
+/* ---------- 底部操作抽屉 ---------- */
+#sheet{position:fixed;inset:0;z-index:40;display:none}
+#sheet.on{display:block}
+#sheet .bd{position:absolute;inset:0;background:rgba(0,0,0,.55);opacity:0;transition:opacity .22s}
+#sheet.show .bd{opacity:1}
+#sheet .card{position:absolute;left:10px;right:10px;bottom:env(safe-area-inset-bottom);background:var(--surface);border:1px solid var(--line);border-radius:20px 20px 0 0;padding:14px 14px 14px;transform:translateY(101%);transition:transform .3s cubic-bezier(.32,.72,0,1)}
+#sheet.show .card{transform:none}
+#sheet .shn{display:flex;align-items:baseline;gap:8px;padding:2px 4px 10px}
+#sheet .shn b{font-size:15px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#sheet .shn small{flex:none;font-size:11.5px;color:var(--faint)}
+.op{width:100%;display:flex;align-items:center;gap:12px;padding:13px 10px;border-radius:13px;font-size:15px;text-align:left;transition:background .15s}
+.op:active{background:var(--surface2)}
+.op svg{width:19px;height:19px;flex:none;color:var(--dim)}
+.op.primary{color:var(--accent);font-weight:600}
+.op.primary svg{color:var(--accent)}
+.op.cancel{justify-content:center;color:var(--dim);margin-top:4px}
+#sheet a.op{text-decoration:none;color:var(--txt)}
+
+/* ---------- 预览 ---------- */
+#pv{position:fixed;inset:0;z-index:50;background:var(--bg);display:none;flex-direction:column}
+#pv.on{display:flex}
+#pv .bar{display:flex;align-items:center;gap:10px;padding:calc(10px + env(safe-area-inset-top)) 14px 10px;background:rgba(13,15,20,.92);border-bottom:1px solid var(--line)}
+#pv .bar b{flex:1;min-width:0;font-size:14.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#pv .bar .dl{flex:none;display:flex;align-items:center;gap:6px;color:var(--accent);font-size:13.5px;font-weight:600;text-decoration:none;padding:7px 12px;border-radius:11px;background:var(--accent-soft)}
+#pv pre{flex:1;overflow:auto;padding:14px;font-size:12.5px;line-height:1.6;white-space:pre-wrap;word-break:break-all;color:#d7dde5;font-family:ui-monospace,SFMono-Regular,Consolas,Menlo,monospace;background:transparent}
+#pv .imgwrap{flex:1;min-height:0;display:flex;align-items:center;justify-content:center;background:#000;padding:10px}
+#pv img{max-width:100%;max-height:100%;object-fit:contain}
+#pv .tail{padding:8px 14px calc(10px + env(safe-area-inset-bottom));font-size:11px;color:var(--faint);text-align:center;border-top:1px solid var(--line)}
+
+/* ---------- 存资料库弹窗 ---------- */
+#kbm{position:fixed;inset:0;z-index:60;display:none;align-items:center;justify-content:center;padding:24px;background:rgba(0,0,0,.6)}
+#kbm.on{display:flex}
+#kbm .card{width:min(340px,100%);background:var(--surface);border:1px solid var(--line);border-radius:18px;padding:18px;box-shadow:0 18px 48px rgba(0,0,0,.4);animation:pop .24s cubic-bezier(.32,.72,0,1) both}
+@keyframes pop{from{opacity:0;transform:scale(.94) translateY(10px)}to{opacity:1;transform:none}}
+#kbm h3{font-size:16px;margin-bottom:4px}
+#kbm .sub{font-size:12px;color:var(--faint);margin-bottom:14px;word-break:break-all}
+#kbm label{display:block;font-size:12.5px;color:var(--dim);margin:10px 0 6px}
+#kbm input{width:100%;height:42px;padding:0 12px;border-radius:12px;border:1px solid var(--line);background:var(--surface2);color:var(--txt);font-size:14.5px;outline:none}
+#kbm input:focus{border-color:var(--accent)}
+#kbm .ops{display:flex;gap:10px;margin-top:16px}
+#kbm .ops button{flex:1;height:42px;border-radius:12px;font-size:14.5px;font-weight:600}
+#kbm .ops .no{background:var(--surface2);color:var(--dim)}
+#kbm .ops .yes{background:var(--accent);color:#fff}
+#kbm .kerr{color:var(--danger);font-size:12px;margin-top:8px;min-height:0}
+
+/* ---------- 轻提示 ---------- */
+#toast{position:fixed;left:50%;bottom:calc(30px + env(safe-area-inset-bottom));transform:translate(-50%,14px);z-index:70;background:#252d38;color:var(--txt);font-size:13px;padding:10px 16px;border-radius:12px;box-shadow:0 8px 26px rgba(0,0,0,.4);opacity:0;pointer-events:none;transition:opacity .25s,transform .25s;max-width:82vw;text-align:center}
+#toast.on{opacity:1;transform:translate(-50%,0)}
+</style></head>
+<body>
+<header>
+  <div class="hd">
+    <button id="back" class="hbtn" aria-label="返回"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 5l-7 7 7 7"/></svg></button>
+    <div class="ht"><b id="title">__TITLE__</b><small id="sub">共享文件夹 · 只读浏览</small></div>
+    <button id="home" class="hbtn" aria-label="回到顶层" disabled><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 10v10h14V10"/></svg></button>
+  </div>
+  <nav id="crumb" class="crumbs"></nav>
+</header>
+<div class="tools">
+  <span id="count"></span>
+  <input id="filter" type="text" placeholder="筛选当前文件夹" autocapitalize="off" spellcheck="false" style="display:none">
+</div>
+<main><div id="list"></div></main>
+<footer>此页面只能访问上面这一个文件夹 · 由电脑端生成，可随时在「工具 → 文件访问」里关闭分享</footer>
+
+<div id="sheet"><div class="bd" onclick="hideSheet()"></div><div class="card" id="shCard"></div></div>
+<div id="pv">
+  <div class="bar">
+    <button class="hbtn" onclick="closePv()" aria-label="关闭预览"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <b id="pvT"></b>
+    <a class="dl" id="pvDl" download><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M6 11l6 6 6-6"/><path d="M4 21h16"/></svg>下载</a>
+  </div>
+  <pre id="pvC" hidden></pre>
+  <div class="imgwrap" id="pvW" hidden><img id="pvI" alt=""></div>
+  <div class="tail" id="pvN"></div>
+</div>
+<div id="kbm">
+  <div class="card">
+    <h3>存入资料库</h3>
+    <div class="sub" id="kbName"></div>
+    <label>分区（可留空）</label>
+    <input id="kbFolder" type="text" placeholder="如：项目资料" autocapitalize="off" spellcheck="false">
+    <div id="tokWrap"><label>访问口令</label><input id="kbToken" type="password" placeholder="和助手网页里那个口令相同" autocapitalize="off" spellcheck="false"></div>
+    <div class="kerr" id="kbErr"></div>
+    <div class="ops"><button class="no" onclick="kbClose()">取消</button><button class="yes" id="kbGo">存入</button></div>
+  </div>
+</div>
+<div id="toast"></div>
+
+<script>
+const SID="__SID__";
+const $=id=>document.getElementById(id);
+const TEXT=["txt","md","csv","json","log","xml","html","htm","ini","yml","yaml","toml","sql"];
+const CODE=["py","js","ts","css","scss","vue","jsx","tsx","java","kt","c","h","cpp","hpp","cs","go","rs","rb","php","sh","bat","ps1","lua","swift","dart","gradle"];
+const IMG=["png","jpg","jpeg","gif","webp","bmp","svg","ico"];
+const PDF=["pdf"];
+const ZIP=["zip","rar","7z","tar","gz"];
+const DOCX=["doc","docx","xls","xlsx","ppt","pptx"];
+let cur="",entries=[],filterVal="",animDir="";
+const ICO={
+ dir:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h4l2 2.5h7A2.5 2.5 0 0 1 21 10v7.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/></svg>',
+ code:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="m10 12-2 2.5 2 2.5M14 12l2 2.5-2 2.5"/></svg>',
+ doc:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></svg>',
+ img:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9" r="1.6"/><path d="m4 17 5-4.5 4 3.5 3-2.5 4 3.5"/></svg>',
+ pdf:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M8.5 16c2-1 4.5-3.5 5-5.5.4-1.6-1-2.4-1.8-.9-1 1.8-.6 6 1.6 6.9"/></svg>',
+ zip:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M12 11v2m0 2v2m-1.5-8h3l-.5 2h-2z"/></svg>',
+ other:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>',
+ empty:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h4l2 2.5h7A2.5 2.5 0 0 1 21 10v7.5a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 17.5z"/><path d="M3 11h18" opacity=".5"/></svg>',
+ chev:'<svg class="chev" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="m9 5 7 7-7 7"/></svg>',
+ eye:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></svg>',
+ kb:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V4H6.5A2.5 2.5 0 0 0 4 6.5z"/><path d="M8 7.5h8M8 11.5h6"/></svg>',
+ dl:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12M6 11l6 6 6-6"/><path d="M4 21h16"/></svg>'
+};
+function ext(n){return (n.split(".").pop()||"").toLowerCase()}
+function kindOf(n){const k=ext(n);if(CODE.includes(k))return"code";if(IMG.includes(k))return"img";if(PDF.includes(k))return"pdf";if(ZIP.includes(k))return"zip";if(DOCX.includes(k))return"doc";if(TEXT.includes(k))return"doc";return"other"}
+function viewable(n){const k=ext(n);return IMG.includes(k)||TEXT.includes(k)||CODE.includes(k)}
+function fmt(n){return n>=1048576?(n/1048576).toFixed(1)+" MB":n>=1024?(n/1024).toFixed(1)+" KB":n+" B"}
+function fmtDate(t){if(!t)return"";const d=new Date(t*1000),p=x=>(x<10?"0":"")+x;return (d.getMonth()+1)+"-"+p(d.getDate())+" "+p(d.getHours())+":"+p(d.getMinutes())}
+function baseName(p){const a=p.split("/");return a[a.length-1]||"根目录"}
+function toast(t){const el=$("toast");el.textContent=t;el.classList.add("on");clearTimeout(el._t);el._t=setTimeout(()=>el.classList.remove("on"),2200)}
+
+async function load(p,dir){
+  animDir=dir||"";
+  cur=p||"";
+  $("filter").value="";filterVal="";$("filter").style.display="none";
+  renderCrumb();
+  $("home").disabled=!cur;
+  const list=$("list");
+  list.innerHTML='<div class="skel"></div><div class="skel"></div><div class="skel"></div>';
+  try{
+    const r=await fetch(`/f/${SID}/list?path=${encodeURIComponent(cur)}`);
+    const j=await r.json();
+    if(!j.ok){renderError(j.error||"读取失败");return}
+    entries=j.entries||[];
+    document.title=(cur?baseName(cur)+" · ":"")+(j.note||"文件访问");
+    $("sub").textContent="共享文件夹 · 只读浏览";
+    render();
+  }catch(e){renderError("网络错误："+e)}
+}
+function renderError(msg){
+  $("count").textContent="";
+  const list=$("list");list.className="";list.innerHTML="";
+  const box=document.createElement("div");box.className="errbox";
+  box.textContent=msg;
+  const b=document.createElement("button");b.textContent="重试";b.onclick=()=>load(cur);
+  box.appendChild(b);list.appendChild(box);
+}
+function renderCrumb(){
+  const nav=$("crumb");nav.innerHTML="";
+  const segs=cur?cur.split("/"):[];
+  function chip(label,path,last){
+    const b=document.createElement("button");b.className="crumb"+(last?" on":"");b.textContent=label;
+    b.onclick=()=>{if(!last)load(path,"back")};
+    nav.appendChild(b);
+  }
+  chip("__TITLE__","",segs.length===0);
+  segs.forEach((s,i)=>{const sep=document.createElement("span");sep.className="sep";sep.textContent="›";nav.appendChild(sep);chip(s,segs.slice(0,i+1).join("/"),i===segs.length-1)});
+}
+function render(){
+  const list=$("list");
+  list.className="list-anim"+(animDir==="back"?" back":"");
+  list.innerHTML="";
+  let es=entries;
+  if(filterVal){const v=filterVal.toLowerCase();es=es.filter(e=>e.name.toLowerCase().includes(v))}
+  $("count").textContent=entries.length+" 项"+(filterVal?" · 匹配 "+es.length:"");
+  $("filter").style.display=entries.length>8?"":"none";
+  if(!es.length){
+    const d=document.createElement("div");d.className="empty";
+    d.innerHTML=ICO.empty+"<p>"+(entries.length?"没有匹配的文件":"这个文件夹是空的")+"</p>";
+    list.appendChild(d);return;
+  }
+  const dirs=es.filter(e=>e.dir).sort((a,b)=>a.name.localeCompare(b.name,"zh"));
+  const files=es.filter(e=>!e.dir).sort((a,b)=>a.name.localeCompare(b.name,"zh"));
+  for(const e of dirs.concat(files)){
+    const kind=e.dir?"dir":kindOf(e.name);
+    const cls={dir:"ic-dir",code:"ic-code",img:"ic-img",pdf:"ic-pdf",zip:"ic-zip",doc:"ic-doc",other:"ic-other"}[kind];
+    const d=document.createElement("div");d.className="row";
+    const ic=document.createElement("span");ic.className="ic "+cls;
+    ic.innerHTML=ICO[kind==="dir"?"dir":(kind==="img"?"img":kind==="pdf"?"pdf":kind==="zip"?"zip":kind==="code"?"code":"doc")]||ICO.other;
+    const t=document.createElement("span");t.className="t";
+    const b=document.createElement("b");b.textContent=e.name;
+    const sm=document.createElement("small");sm.textContent=e.dir?"文件夹":(fmt(e.size)+" · "+fmtDate(e.mtime));
+    t.appendChild(b);t.appendChild(sm);
+    d.appendChild(ic);d.appendChild(t);d.insertAdjacentHTML("beforeend",ICO.chev);
+    d.onclick=()=>{if(e.dir)load(e.path,"fwd");else openSheet(e)};
+    list.appendChild(d);
+  }
+}
+$("filter").addEventListener("input",ev=>{filterVal=ev.target.value.trim();render()});
+
+/* ---------- 底部操作抽屉 ---------- */
+let sheetFile=null;
+function openSheet(e){
+  sheetFile=e;
+  const card=$("shCard");card.innerHTML="";
+  const hn=document.createElement("div");hn.className="shn";
+  const b=document.createElement("b");b.textContent=e.name;
+  const s=document.createElement("small");s.textContent=fmt(e.size);
+  hn.appendChild(b);hn.appendChild(s);card.appendChild(hn);
+  if(viewable(e.name)){
+    const v=opBtn(ICO.eye,"预览","");v.onclick=()=>{hideSheet();preview(e)};card.appendChild(v);
+  }
+  const kb=opBtn(ICO.kb,"存入资料库","primary");kb.onclick=()=>{hideSheet();kbOpen(e)};card.appendChild(kb);
+  const dl=document.createElement("a");dl.className="op";dl.href=`/f/${SID}/file?path=${encodeURIComponent(e.path)}&dl=1`;dl.setAttribute("download",e.name);
+  dl.innerHTML=ICO.dl+"<span>下载到手机</span>";card.appendChild(dl);
+  const c=document.createElement("button");c.className="op cancel";c.textContent="取消";c.onclick=hideSheet;card.appendChild(c);
+  $("sheet").classList.add("on");
+  requestAnimationFrame(()=>$("sheet").classList.add("show"));
+}
+function opBtn(icon,label,cls){const btn=document.createElement("button");btn.className="op "+(cls||"");btn.innerHTML=icon+"<span>"+label+"</span>";return btn}
+function hideSheet(){$("sheet").classList.remove("show");setTimeout(()=>$("sheet").classList.remove("on"),280)}
+
+/* ---------- 预览 ---------- */
+function closePv(){$("pv").classList.remove("on");$("pvC").hidden=true;$("pvW").hidden=true;$("pvI").src="";$("pvN").textContent=""}
+async function preview(e){
+  $("pvT").textContent=e.name;
+  $("pvDl").href=`/f/${SID}/file?path=${encodeURIComponent(e.path)}`;
+  $("pvDl").setAttribute("download",e.name);
+  $("pvN").textContent="";
+  $("pv").classList.add("on");
+  const k=ext(e.name);
+  if(IMG.includes(k)){
+    $("pvC").hidden=true;const w=$("pvW");w.hidden=false;const im=$("pvI");
+    im.onload=()=>{$("pvN").textContent=im.naturalWidth+" × "+im.naturalHeight+" px"};
+    im.src=`/f/${SID}/file?path=${encodeURIComponent(e.path)}`;
+    return;
+  }
+  $("pvW").hidden=true;const pre=$("pvC");pre.hidden=false;pre.textContent="读取中…";
+  try{
+    const r=await fetch(`/f/${SID}/file?path=${encodeURIComponent(e.path)}`);
+    if(!r.ok){pre.textContent="读取失败（HTTP "+r.status+"）";return}
+    const t=await r.text();
+    pre.textContent=t.slice(0,300000)+(t.length>300000?"\n\n…（太长只显示前 30 万字，可点右上角下载）":"");
+    $("pvN").textContent="共 "+t.length.toLocaleString()+" 字 · 点击右上角下载原文件";
+  }catch(err){pre.textContent="读取失败："+err}
+}
+
+/* ---------- 存资料库 ---------- */
+let kbFile=null;
+function kbOpen(e){
+  kbFile=e;
+  $("kbName").textContent=e.name+"（解析成文字存入电脑上的第二大脑）";
+  $("kbFolder").value=localStorage.getItem("aivoice.kbFolder")||"";
+  $("kbErr").textContent="";
+  const saved=localStorage.getItem("aivoice.token");
+  $("tokWrap").style.display=saved?"none":"";
+  $("kbToken").value="";
+  $("kbm").classList.add("on");
+  setTimeout(()=>{ (saved?$("kbFolder"):$("kbToken")).focus() },180);
+}
+function kbClose(){$("kbm").classList.remove("on");kbFile=null}
+$("kbm").addEventListener("click",ev=>{if(ev.target===$("kbm"))kbClose()});
+$("kbGo").addEventListener("click",async()=>{
+  if(!kbFile)return;
+  const tok=$("kbToken").value.trim()||localStorage.getItem("aivoice.token")||"";
+  if(!tok){$("kbErr").textContent="请输入访问口令";return}
+  const folder=$("kbFolder").value.trim();
+  const go=$("kbGo");go.textContent="存入中…";go.disabled=true;$("kbErr").textContent="";
+  try{
+    const r=await fetch(`/f/${SID}/kb`,{method:"POST",headers:{"Content-Type":"application/json","X-Access-Token":tok},body:JSON.stringify({path:kbFile.path,folder:folder})});
+    const j=await r.json();
+    if(j.ok){
+      localStorage.setItem("aivoice.token",tok);localStorage.setItem("aivoice.kbFolder",folder);
+      kbClose();toast("已存入资料库："+kbFile.name+"（"+(j.chars||"?")+" 字）");
+    }else{
+      if(r.status===401){$("kbErr").textContent="口令不对，再试一次"}
+      else{$("kbErr").textContent="存入失败："+(j.error||"未知原因")}
+    }
+  }catch(err){$("kbErr").textContent="请求失败："+err}
+  finally{go.textContent="存入";go.disabled=false}
+});
+
+/* ---------- 返回 / 顶层 ---------- */
+$("back").addEventListener("click",()=>{
+  if(!cur){history.back();return}
+  const segs=cur.split("/");segs.pop();
+  load(segs.join("/"),"back");
+});
+$("home").addEventListener("click",()=>{if(cur)load("","back")});
+document.addEventListener("keydown",ev=>{
+  if(ev.key==="Escape"){if($("pv").classList.contains("on"))closePv();else if($("kbm").classList.contains("on"))kbClose();else if($("sheet").classList.contains("on"))hideSheet()}
+});
+load("");
+</script>
+</body></html>
+"""
+
+
+@app.get("/f/{sid}")
+async def file_share_page(sid: str):
+    """手机扫码落地页（免主口令；分享码即凭据）。"""
+    share = _fs_get(sid)
+    if share is None:
+        return Response(
+            content="<!DOCTYPE html><html lang='zh-CN'><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'><body style='background:#111315;color:#f3f5f7;font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh'><div style='text-align:center'><div style='font-size:44px'>🔒</div><p>这个分享不存在或已被删除</p><p style='color:#8a919b;font-size:12px'>请在电脑上重新生成二维码</p></div></body></html>",
+            media_type="text/html",
+        )
+    root = Path(str(share["path"]))
+    title = (share.get("note") or "").strip() or root.name or "文件访问"
+    return Response(
+        content=_FS_PAGE.replace("__SID__", sid).replace("__TITLE__", title),
+        media_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.get("/f/{sid}/list")
+async def file_share_list(sid: str, path: str = ""):
+    root = _fs_root(sid)
+    if root is None:
+        return JSONResponse({"ok": False, "error": "分享不存在或文件夹已不在"}, status_code=404)
+    entries, rel = _fs_list_dir(root, path)
+    share = _fs_get(sid) or {}
+    return JSONResponse({
+        "ok": True,
+        "path": rel,
+        "note": (share.get("note") or "").strip(),
+        "root": root.name,
+        "entries": entries,
+    }, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/f/{sid}/file")
+async def file_share_file(sid: str, path: str = "", dl: int = 0):
+    root = _fs_root(sid)
+    if root is None:
+        return JSONResponse({"ok": False, "error": "分享不存在或文件夹已不在"}, status_code=404)
+    target = _fs_safe(root, path)
+    if target is None or not target.is_file():
+        return JSONResponse({"ok": False, "error": "文件不存在（或越界）"}, status_code=404)
+    size = target.stat().st_size
+    if size > FS_MAX_FILE:
+        return JSONResponse({"ok": False, "error": "文件超过 200MB，暂不支持下载"}, status_code=400)
+    import mimetypes
+
+    ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+    return FileResponse(target, media_type=ctype, headers=_fs_dl_headers(target.name, bool(dl)))
+
+
+@app.post("/f/{sid}/kb")
+async def file_share_to_kb(sid: str, req: Request):
+    """把分享文件夹里的一个文件存进第二大脑资料库。需要访问口令（分享码只管浏览）。"""
+    token = (req.headers.get("x-access-token") or "").strip()
+    if not token:
+        token = (req.query_params.get("token") or "").strip()
+    if not token or token != _ensure_access_token():
+        return JSONResponse({"ok": False, "error": "需要访问口令"}, status_code=401)
+    root = _fs_root(sid)
+    if root is None:
+        return JSONResponse({"ok": False, "error": "分享不存在或文件夹已不在"}, status_code=404)
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    target = _fs_safe(root, str(body.get("path") or ""))
+    if target is None or not target.is_file():
+        return JSONResponse({"ok": False, "error": "文件不存在（或越界）"}, status_code=404)
+    if target.stat().st_size > 25 * 1024 * 1024:
+        return JSONResponse({"ok": False, "error": "文件超过 25MB，资料库暂不支持"}, status_code=400)
+    name = target.name
+
+    def _read_parse() -> dict[str, Any]:
+        return _extract_upload_text(name, target.read_bytes(), max_chars=KB_MAX_CHARS)
+
+    r = await asyncio.to_thread(_read_parse)
+    if r["err"]:
+        return JSONResponse({"ok": False, "error": r["err"]}, status_code=200)
+    doc_id = _kb_add(name, r["text"], str(body.get("folder") or ""), "scan:" + sid[:6])
+    return JSONResponse({"ok": True, "id": doc_id, "chars": r["chars"], "truncated": r["truncated"]})
+
+
+# ---------------- 工作区：登记 / 列表 / 删除 ----------------
+@app.get("/api/ws")
+async def ws_list():
+    out = []
+    with _db_lock:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        try:
+            for r in conn.execute("SELECT * FROM workspaces ORDER BY ts DESC").fetchall():
+                try:
+                    n = conn.execute("SELECT COUNT(*) AS n FROM convs WHERE ws_id=?", (r["id"],)).fetchone()["n"]
+                except Exception:
+                    n = 0
+                try:
+                    grp = str(r["grp"] or "")
+                except (IndexError, KeyError):
+                    grp = ""
+                out.append({"id": r["id"], "name": r["name"], "path": r["path"], "ts": r["ts"], "n": n, "exists": Path(str(r["path"])).is_dir(), "perm": _ws_perm(r), "grp": grp})
+        finally:
+            conn.close()
+    return JSONResponse({"ok": True, "workspaces": out})
+
+
+@app.post("/api/ws")
+async def ws_create(req: Request):
+    """登记一个已开放的文件夹为工作区（AI 可读写的范围边界）；带 wsid 则只更新写入权限。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    perm = str(body.get("perm") or "").strip()
+    if perm and perm not in _WS_PERMS:
+        return JSONResponse({"ok": False, "error": "perm 只允许 ask / auto / full"}, status_code=400)
+    wsid_in = str(body.get("wsid") or "").strip()
+    grp_in = str(body.get("grp") or "").strip()[:20]
+    if wsid_in:
+        # 只改写入权限档位 / 分组，不动登记本身
+        if not perm and not grp_in:
+            return JSONResponse({"ok": False, "error": "缺少 perm 或 grp"}, status_code=400)
+        with _db_lock:
+            conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+            try:
+                if perm and grp_in:
+                    cur = conn.execute("UPDATE workspaces SET perm=?, grp=? WHERE id=?", (perm, grp_in, wsid_in))
+                elif perm:
+                    cur = conn.execute("UPDATE workspaces SET perm=? WHERE id=?", (perm, wsid_in))
+                else:
+                    cur = conn.execute("UPDATE workspaces SET grp=? WHERE id=?", (grp_in, wsid_in))
+                conn.commit()
+            finally:
+                conn.close()
+        if cur.rowcount == 0:
+            return JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+        return JSONResponse({"ok": True, "id": wsid_in, "perm": perm, "grp": grp_in})
+    path = str(body.get("path") or "").strip()
+    if not path:
+        return JSONResponse({"ok": False, "error": "缺少文件夹路径"}, status_code=400)
+    p = Path(path)
+    if not p.is_dir():
+        return JSONResponse({"ok": False, "error": "文件夹不存在：" + path}, status_code=400)
+    if p.parent == p:
+        return JSONResponse({"ok": False, "error": "整盘根目录不能作为工作区"}, status_code=400)
+    name = (str(body.get("name") or "").strip() or p.name)[:40]
+    with _db_lock:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        try:
+            row = conn.execute("SELECT id, name, perm FROM workspaces WHERE path=?", (str(p),)).fetchone()
+            if row:
+                # 同一路径只登记一次：复用已有工作区（避免重复卡片/权限分叉），需要时更新权限档
+                wsid, name, out_perm = str(row[0]), str(row[1] or p.name)[:40], str(row[2] or "ask")
+                if perm and perm != out_perm:
+                    conn.execute("UPDATE workspaces SET perm=? WHERE id=?", (perm, wsid))
+                    out_perm = perm
+                if grp_in:
+                    conn.execute("UPDATE workspaces SET grp=? WHERE id=?", (grp_in, wsid))
+            else:
+                wsid = uuid.uuid4().hex[:10]
+                out_perm = perm or "ask"
+                conn.execute(
+                    "INSERT INTO workspaces(id, path, name, ts, perm, grp) VALUES(?,?,?,?,?,?)",
+                    (wsid, str(p), name, time.time(), out_perm, grp_in or None),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+    return JSONResponse({"ok": True, "id": wsid, "name": name, "path": str(p), "perm": out_perm, "grp": grp_in})
+
+
+@app.delete("/api/ws/{wsid}")
+async def ws_delete(wsid: str):
+    """只解除登记，不动磁盘上的文件。"""
+    with _db_lock:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        try:
+            conn.execute("DELETE FROM workspaces WHERE id=?", (wsid,))
+            conn.commit()
+        finally:
+            conn.close()
+    return JSONResponse({"ok": True})
+
+
+# ---------------- 文件夹浏览 / 工作区文件树（手机上选文件夹、点开读代码） ----------------
+# 建工作区时在手机上浏览电脑文件夹：这些目录作为浏览入口（真实存在的目录才显示）
+FS_ROOTS = (
+    ("桌面", "~/Desktop"),
+    ("此电脑", ""),
+    ("用户目录", "~"),
+)
+
+
+def _fs_drives() -> list[str]:
+    """枚举 Windows 盘符：存在的才是真的，别把不存在的 X: 列出来误导人。"""
+    out = []
+    for c in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+        p = Path(f"{c}:\\")
+        try:
+            if p.is_dir():
+                out.append(str(p))
+        except OSError:
+            pass
+    return out
+
+
+@app.get("/api/fs/list")
+async def fs_list(path: str = ""):
+    """浏览电脑文件夹（建工作区时选目录用）。path 为空返回入口列表；只列目录供进入，文件仅展示。"""
+    if not path.strip():
+        roots = []
+        for label, raw in FS_ROOTS:
+            if not raw:
+                roots.extend({"path": d, "name": d, "dir": True} for d in _fs_drives())
+            else:
+                p = Path(os.path.expanduser(raw))
+                if p.is_dir():
+                    roots.append({"path": str(p), "name": label, "dir": True})
+        return JSONResponse({"ok": True, "path": "", "up": None, "entries": roots})
+    p = Path(os.path.expanduser(path.strip()))
+    if not p.is_dir():
+        return JSONResponse({"ok": False, "error": "文件夹不存在：" + path}, status_code=404)
+    try:
+        entries_raw = list(os.scandir(p))
+    except OSError as exc:
+        return JSONResponse({"ok": False, "error": f"读取失败：{exc}"}, status_code=400)
+    dirs, files = [], []
+    for e in entries_raw[:400]:
+        name = e.name
+        try:
+            if e.is_dir(follow_symlinks=False):
+                dirs.append({"path": str(Path(e.path)), "name": name, "dir": True})
+            elif e.is_file():
+                files.append({"path": str(Path(e.path)), "name": name, "dir": False, "size": e.stat().st_size})
+        except OSError:
+            continue
+    dirs.sort(key=lambda x: x["name"].lower())
+    files.sort(key=lambda x: x["name"].lower())
+    parent = str(p.parent) if p.parent != p else None
+    return JSONResponse({"ok": True, "path": str(p), "up": parent, "entries": dirs + files[:80]})
+
+
+# 文件树里跳过的目录：依赖包/版本库/编译产物，几万个文件只会淹没手机屏幕
+TREE_SKIP_DIRS = {
+    "node_modules", ".git", "__pycache__", ".venv", "venv", "env", ".idea", ".vscode",
+    "dist", "build", "out", "output", "target", "obj", "bin", "Debug", "Release",
+    "x64", "x86", ".gradle", ".cache", "site-packages", "vendor", "DerivedData",
+}
+TREE_MAX_ENTRIES = 600
+TREE_MAX_DEPTH = 8
+
+
+def _ws_walk(base: Path, rel: str, out: list[dict[str, Any]]) -> None:
+    """深度优先收工作区文件树，先目录后文件；超过 TREE_MAX_ENTRIES 就停。"""
+    cur = base / rel if rel else base
+    try:
+        entries = sorted(cur.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+    except OSError:
+        return
+    for p in entries:
+        if len(out) >= TREE_MAX_ENTRIES:
+            out.append({"p": "…（已截断）", "d": False, "cut": True})
+            return
+        r = f"{rel}/{p.name}" if rel else p.name
+        if p.is_dir():
+            if p.name.startswith(".") or p.name in TREE_SKIP_DIRS:
+                continue
+            out.append({"p": r, "d": True, "n": p.name})
+            if r.count("/") + 1 < TREE_MAX_DEPTH:
+                _ws_walk(base, r, out)
+        else:
+            try:
+                size = p.stat().st_size
+            except OSError:
+                size = 0
+            out.append({"p": r, "d": False, "n": p.name, "s": size})
+
+
+@app.get("/api/ws/{wsid}/tree")
+async def ws_tree(wsid: str, path: str = ""):
+    wsrow = _ws_get(wsid)
+    if not wsrow:
+        return JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+    target, err = _ws_resolve(wsrow, path)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    if not target.is_dir():
+        return JSONResponse({"ok": False, "error": "不是文件夹"}, status_code=400)
+    out: list[dict[str, Any]] = []
+    _ws_walk(target, "", out)
+    return JSONResponse({"ok": True, "root": str(target), "entries": out})
+
+
+WS_FILE_MAX = 300_000  # 手机阅读用的单文件上限（字节），超出截断
+
+
+@app.get("/api/ws/{wsid}/file")
+async def ws_file(wsid: str, path: str = Query(...)):
+    """读工作区里一个文本/代码文件给前端阅读（只读，与模型工具 ws_read_file 无关）。"""
+    wsrow = _ws_get(wsid)
+    if not wsrow:
+        return JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+    rel = path.strip()
+    target, err = _ws_resolve(wsrow, rel)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    if not target.is_file():
+        return JSONResponse({"ok": False, "error": "文件不存在：" + rel}, status_code=404)
+    try:
+        raw = target.read_bytes()
+    except OSError as exc:
+        return JSONResponse({"ok": False, "error": f"读取失败：{exc}"}, status_code=400)
+    if b"\x00" in raw[:8192]:
+        return JSONResponse({"ok": False, "error": "二进制文件，无法以文本预览"}, status_code=415)
+    truncated = len(raw) > WS_FILE_MAX
+    raw = raw[:WS_FILE_MAX]
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("gbk", errors="replace")
+    return JSONResponse({
+        "ok": True,
+        "path": rel,
+        "name": target.name,
+        "size": len(raw),
+        "truncated": truncated,
+        "text": text,
+    })
+
+
+@app.post("/api/tool_confirm")
+async def tool_confirm(req: Request):
+    """前端对写操作确认卡的应答：批准/拒绝。超时（300s）视为拒绝。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    cid = str(body.get("id") or "")[:24]
+    pending = _PENDING_CONFIRMS.pop(cid, None)
+    if not pending:
+        return JSONResponse({"ok": False, "error": "确认已过期或不存在"})
+    pending["ok"] = bool(body.get("ok"))
+    pending["ev"].set()
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/health")
+async def health():
+    cfg = load_config()
+    return JSONResponse({"ok": True, "model": cfg.get("model"), "time": int(time.time())})
+
+
+# ------------------------------------------------- 旧版“固件编译控制台”接口（保留）
+tasks: dict[str, dict[str, Any]] = {}
+
+
+@app.post("/api/submit_task")
+async def submit_task(prompt: str = Form(...)):
+    tid = str(uuid.uuid4())
+    tasks[tid] = {"id": tid, "prompt": prompt, "status": "running", "log": "开始编译任务...\n"}
+
+    def run_task(task_id: str) -> None:
+        item = tasks[task_id]
+        time.sleep(2)
+        item["log"] += "正在读取固件工程...\n"
+        time.sleep(3)
+        item["log"] += "make 编译成功！bin文件输出完成\n"
+        item["status"] = "done"
+
+    import threading
+
+    threading.Thread(target=run_task, args=(tid,), daemon=True).start()
+    return JSONResponse({"task_id": tid})
+
+
+@app.get("/api/tasks")
+async def get_tasks():
+    return JSONResponse([v for v in tasks.values()])
+
+
+@app.get("/api/task/{tid}/log")
+async def get_log(tid: str):
+    task = tasks.get(tid)
+    if not task:
+        return JSONResponse({"log": "任务不存在"})
+    return JSONResponse({"log": task["log"]})
+
+
+# ---------------------------------------------------------------- ACME 证书验证
+# 申请 Let's Encrypt 证书时，CA 会访问
+# http://你的域名/.well-known/acme-challenge/<token>，这里把它转给本地目录
+ACME_DIR = DATA_DIR / ".well-known" / "acme-challenge"
+
+
+@app.get("/.well-known/acme-challenge/{token}")
+async def acme_challenge(token: str):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", token):
+        return Response("bad token", status_code=400, media_type="text/plain")
+    target = ACME_DIR / token
+    if not target.is_file():
+        return Response("not found", status_code=404, media_type="text/plain")
+    return Response(target.read_text(encoding="utf-8").strip(), media_type="text/plain")
+
+
+# ---------------------------------------------------------------- 静态资源
+@app.get("/api/search_test")
+async def search_test(q: str = "", news: int = 0):
+    """自检：浏览器直接打开 /api/search_test?q=今天科技新闻 就能确认联网是否可用。"""
+    if not q:
+        return JSONResponse({"ok": False, "error": "缺少 q 参数"})
+    try:
+        found = await websearch.build_context(q, want_news=bool(news) or websearch.wants_news(q))
+        return JSONResponse(
+            {
+                "ok": bool(found["sources"]),
+                "query": found["query"],
+                "elapsed": found.get("elapsed"),
+                "cached": found.get("cached", False),
+                "sources": found["sources"],
+                "context_len": len(found["context"]),
+                "context_head": found["context"][:300],
+            }
+        )
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+
+@app.get("/")
+async def index_page():
+    return FileResponse(
+        WEB_DIR / "index.html",
+        headers={"Cache-Control": "no-store, must-revalidate", "Pragma": "no-cache"},
+    )
+
+
+@app.get("/desktop/{full_path:path}")
+async def desktop_app(full_path: str):
+    """桌面端独立工程：desktop/dist 托管在 /desktop/ 下（pywebview 窗口加载这个地址）。
+
+    注意必须注册在通配 SPA 路由之前，否则会被手机端的回退路由吃掉。
+    """
+    if not (DESKTOP_DIR / "index.html").exists():
+        return JSONResponse(
+            {"ok": False, "error": "桌面端未构建：在 desktop/ 目录执行 npm install && npm run build 后重启服务"},
+            status_code=404,
+        )
+    if not full_path:
+        return FileResponse(DESKTOP_DIR / "index.html", headers={"Cache-Control": "no-store, must-revalidate"})
+    root = DESKTOP_DIR.resolve()
+    target = (root / full_path).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "bad path"}, status_code=400)
+    if target.is_file():
+        return FileResponse(target)
+    return FileResponse(root / "index.html", headers={"Cache-Control": "no-store, must-revalidate"})
+
+
+@app.get("/api/warm")
+async def warm():
+    """预热：语音面板打开时先建好到上游的 TCP/TLS 连接，第一次合成能省 ~1s。"""
+    cfg = load_config()
+    try:
+        root = api_root(cfg)
+        res = await http_client().get(f"{root}/models", headers=auth_headers(cfg))
+        return JSONResponse({"ok": res.status_code < 500})
+    except Exception:
+        return JSONResponse({"ok": False})
+
+
+@app.get("/local-ca.crt")
+async def download_local_ca():
+    """手机直接访问这个地址就能下载根证书，iOS 打开会弹出安装。"""
+    path = CERT_DIR / "local-ca.crt"
+    if not path.exists():
+        return JSONResponse({"ok": False, "error": "证书还没生成，先用 --https 启动一次"}, status_code=404)
+    return FileResponse(path, media_type="application/x-x509-ca-cert", filename="local-ca.crt")
+
+
+@app.get("/local-ca.mobileconfig")
+async def local_ca_profile():
+    """iOS 专用：.mobileconfig 会稳定弹出“安装描述文件”，裸 .crt 常常只下载不提示。"""
+    der_path = CERT_DIR / "local-ca.crt"
+    if not der_path.exists():
+        return JSONResponse({"ok": False, "error": "证书还没生成，先用 --https 启动一次"}, status_code=404)
+    import base64
+    import uuid as _uuid
+
+    payload = base64.b64encode(der_path.read_bytes()).decode()
+    uid_cert, uid_profile = str(_uuid.uuid4()).upper(), str(_uuid.uuid4()).upper()
+    body = f"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>PayloadContent</key>
+    <array>
+        <dict>
+            <key>PayloadCertificateFileName</key><string>local-ca.crt</string>
+            <key>PayloadContent</key><data>{payload}</data>
+            <key>PayloadDescription</key><string>安装后可在「证书信任设置」里开启完全信任</string>
+            <key>PayloadDisplayName</key><string>AI Voice Chat Local CA</string>
+            <key>PayloadIdentifier</key><string>local.aivoice.ca</string>
+            <key>PayloadType</key><string>com.apple.security.root</string>
+            <key>PayloadUUID</key><string>{uid_cert}</string>
+            <key>PayloadVersion</key><integer>1</integer>
+        </dict>
+    </array>
+    <key>PayloadDisplayName</key><string>AI Voice Chat 本地根证书</string>
+    <key>PayloadIdentifier</key><string>local.aivoice.profile</string>
+    <key>PayloadRemovalDisallowed</key><false/>
+    <key>PayloadType</key><string>Configuration</string>
+    <key>PayloadUUID</key><string>{uid_profile}</string>
+    <key>PayloadVersion</key><integer>1</integer>
+</dict>
+</plist>
+"""
+    return Response(
+        body,
+        media_type="application/x-apple-aspen-config",
+        headers={"Content-Disposition": 'attachment; filename="local-ca.mobileconfig"'},
+    )
+
+
+@app.get("/{full_path:path}")
+async def spa_fallback(full_path: str):
+    """静态资源直出，其余路径回退到 index.html（前端路由/刷新都能用）。"""
+    if full_path.startswith("api/"):
+        return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+
+    root = WEB_DIR.resolve()
+    target = (root / full_path).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        return JSONResponse({"ok": False, "error": "bad path"}, status_code=400)
+
+    if full_path and target.is_file():
+        # 构建产物带 hash，可以放心长缓存；否则每次进页面都要重下 150KB
+        headers = {}
+        if full_path.startswith("assets/"):
+            headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return FileResponse(target, headers=headers)
+    return FileResponse(
+        root / "index.html",
+        headers={"Cache-Control": "no-store, must-revalidate", "Pragma": "no-cache"},
+    )
+
+
+SERVER_PORT = int(os.environ.get("PORT", "8080"))
+
+
+def kill_port(port: int) -> None:
+    """启动前终止占用指定端口的进程，避免端口被上一次运行占用。"""
+    try:
+        import subprocess
+
+        result = subprocess.run(
+            ["netstat", "-ano"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            creationflags=_nowindow(),
+        )
+        pids: set[str] = set()
+        for line in result.stdout.splitlines():
+            if f":{port}" in line and "LISTENING" in line.upper():
+                parts = line.split()
+                if parts and parts[-1].isdigit():
+                    pids.add(parts[-1])
+        for pid in pids:
+            subprocess.run(["taskkill", "/F", "/PID", pid], capture_output=True, creationflags=_nowindow())
+    except Exception:
+        pass
+
+
+def local_ipv4() -> list[str]:
+    """本机局域网 IPv4 列表（用来提示手机该访问哪个地址）。"""
+    import socket
+
+    ips: list[str] = []
+    try:  # 拿默认出口网卡地址，最接近手机能连上的那个
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect(("8.8.8.8", 80))
+        ips.append(sock.getsockname()[0])
+        sock.close()
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = str(info[4][0])
+            if ip not in ips:
+                ips.append(ip)
+    except Exception:
+        pass
+    return [ip for ip in ips if not ip.startswith(("127.", "169.254."))]
+
+
+def public_ipv4() -> str:
+    """探测本机公网 IPv4（外网端口映射时，手机填的就是这个地址）。"""
+    ua = {"User-Agent": "Mozilla/5.0"}
+    for url, pattern in (
+        ("https://myip.ipip.net", r"(\d{1,3}(?:\.\d{1,3}){3})"),
+        ("https://ifconfig.me/ip", r"(\d{1,3}(?:\.\d{1,3}){3})"),
+        ("https://api.ipify.org", r"(\d{1,3}(?:\.\d{1,3}){3})"),
+    ):
+        try:
+            res = httpx.get(url, timeout=5.0, headers=ua, follow_redirects=True)
+            match = re.search(pattern, res.text or "")
+            if res.status_code == 200 and match:
+                return match.group(1)
+        except Exception:
+            continue
+    return ""
+
+
+CERT_DIR = DATA_DIR / "certs"
+
+
+def ensure_cert(hosts: list[str]) -> tuple[Path, Path]:
+    """生成/复用自签证书，SAN 覆盖所有会被填进地址栏的 IP 或域名。
+
+    自签证书要当根证书装到手机上，所以 BasicConstraints 必须 ca=True，
+    否则 iOS 的“证书信任设置”里不会出现它。
+    """
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+    except ImportError:
+        print("[HTTPS] 需要 cryptography，正在安装……", flush=True)
+        for index in MIRRORS:
+            args = ["install", "cryptography"] + (["-i", index] if index else [])
+            if _pip(args):
+                break
+        try:
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import rsa
+            from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+        except ImportError:
+            raise SystemExit(
+                "[HTTPS] cryptography 安装失败，请手动执行："
+                + sys.executable + " -m pip install cryptography"
+            )
+
+    import ipaddress
+    from datetime import datetime as _dt
+    from datetime import timedelta, timezone
+
+    CERT_DIR.mkdir(parents=True, exist_ok=True)
+    ca_cert_path = CERT_DIR / "ca.pem"
+    ca_key_path = CERT_DIR / "ca.key"
+    cert_path = CERT_DIR / "cert.pem"
+    key_path = CERT_DIR / "key.pem"
+    der_path = CERT_DIR / "local-ca.crt"  # 给手机安装的根证书（DER）
+    tag_path = CERT_DIR / "sans.txt"
+
+    hosts = [h for h in dict.fromkeys(h.strip() for h in hosts) if h]
+    tag = "v2:" + ",".join(sorted(hosts))
+    if (
+        cert_path.exists()
+        and key_path.exists()
+        and der_path.exists()
+        and ca_cert_path.exists()
+        and ca_key_path.exists()
+        and tag_path.exists()
+        and tag_path.read_text(encoding="utf-8").strip() == tag
+    ):
+        return cert_path, key_path
+
+    now = _dt.now(timezone.utc)
+
+    # 1) 本地根证书：只有 CA 证书才会出现在 iOS 的「证书信任设置」里，
+    #    之前那种自签叶子证书装上去是找不到开关的。
+    if ca_cert_path.exists() and ca_key_path.exists():
+        ca_key = serialization.load_pem_private_key(ca_key_path.read_bytes(), password=None)
+        ca_cert = x509.load_pem_x509_certificate(ca_cert_path.read_bytes())
+    else:
+        print("[HTTPS] 生成本地根证书（装到手机上用于消除警告）……", flush=True)
+        ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        ca_name = x509.Name([
+            x509.NameAttribute(NameOID.COMMON_NAME, "AI Voice Chat Local CA"),
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Local Dev"),
+        ])
+        ca_cert = (
+            x509.CertificateBuilder()
+            .subject_name(ca_name)
+            .issuer_name(ca_name)
+            .public_key(ca_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .sign(ca_key, hashes.SHA256())
+        )
+        ca_key_path.write_bytes(
+            ca_key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.NoEncryption(),
+            )
+        )
+        ca_cert_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+
+    # 2) 站点证书：由上面的根证书签发，SAN 覆盖所有会填进地址栏的主机
+    alts: list[Any] = [x509.DNSName("localhost"), x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]
+    for host in hosts:
+        try:
+            alts.append(x509.IPAddress(ipaddress.ip_address(host)))
+        except ValueError:
+            alts.append(x509.DNSName(host))
+
+    print(f"[HTTPS] 生成站点证书，覆盖：127.0.0.1, localhost, {tag}", flush=True)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, hosts[0] if hosts else "localhost")]))
+        .issuer_name(ca_cert.subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(days=1))
+        .not_valid_after(now + timedelta(days=800))  # iOS 对站点证书时长上限 825 天
+        .add_extension(x509.SubjectAlternativeName(alts), critical=False)
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=True,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=False,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.TraditionalOpenSSL,
+            serialization.NoEncryption(),
+        )
+    )
+    cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    der_path.write_bytes(ca_cert.public_bytes(serialization.Encoding.DER))
+    tag_path.write_text(tag, encoding="utf-8")
+    return cert_path, key_path
+
+
+def parse_https_args(argv: list[str]) -> tuple[bool, list[str]]:
+    """解析 --https / --cert-host <域名或IP>，其余参数忽略。"""
+    use_https = "--https" in argv or os.environ.get("HTTPS") == "1"
+    hosts: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--cert-host" and i + 1 < len(argv):
+            hosts.append(argv[i + 1])
+            i += 2
+            continue
+        if arg.startswith("--cert-host="):
+            hosts.append(arg.split("=", 1)[1])
+        i += 1
+    return use_https, hosts
+
+
+def warn_tunnel_conflict() -> None:
+    """本地跑 frp 类 HTTP 隧道时开 HTTPS，会让隧道回源失败（Sakura 上表现为 503 #73）。"""
+    try:
+        out = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq frpc.exe"],
+            capture_output=True,
+            text=True,
+            errors="ignore",
+            creationflags=_nowindow(),
+        ).stdout or ""
+    except Exception:
+        return
+    if "frpc.exe" in out:
+        print(
+            "[提示] 检测到 frpc（内网穿透）在运行。HTTP 类型的隧道是用明文回源到你本地端口的，"
+            "现在本地改成了 HTTPS，隧道会回源失败并在网页上显示 503。\n"
+            "       要么把隧道类型改成 HTTPS，要么去掉 --https 用 http 启动。",
+            flush=True,
+        )
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    # 新电脑首次启动先在控制台把口令定下来，随后横幅会再打印一遍实际生效的口令
+    bootstrap_first_run()
+
+    use_https, extra_hosts = parse_https_args(sys.argv[1:])
+    scheme = "https" if use_https else "http"
+
+    lan_ips = local_ipv4()
+    pub_ip = public_ipv4() if use_https else ""
+    if extra_hosts:
+        # 指定了域名/DDNS 就只签它：公网 IP 变了也不会触发重新签证书，
+        # 免得手机上已安装的证书失效要重装。
+        cert_hosts = list(extra_hosts)
+    else:
+        cert_hosts = lan_ips + ([pub_ip] if pub_ip and pub_ip not in lan_ips else [])
+
+    print(f"本机访问：{scheme}://127.0.0.1:{SERVER_PORT}", flush=True)
+    for _ip in lan_ips:
+        print(f"局域网：{scheme}://{_ip}:{SERVER_PORT}", flush=True)
+    if pub_ip:
+        print(f"外网：{scheme}://{pub_ip}:{SERVER_PORT}", flush=True)
+    # 访问口令固定存在 config.json（access_token 字段），每次启动都打印一遍方便复制
+    print(f"[鉴权] 访问口令：{_ensure_access_token()}", flush=True)
+    _cfg0 = load_config()
+    _https_port0 = int(_cfg0.get("https_port") or 0)
+    _tunnel_port0 = int(_cfg0.get("tunnel_port") or 0)
+    _pub_url0 = (_cfg0.get("public_url") or "").strip()
+    if _tunnel_port0 > 0:
+        print(f"隧道回源：http://0.0.0.0:{_tunnel_port0}（Sakura TCP 隧道本地端口填它，「自动 HTTPS」选自动）", flush=True)
+    if _https_port0 > 0:
+        print(
+            f"局域网加密：https://{(lan_ips[0] if lan_ips else '127.0.0.1')}:{_https_port0}"
+            "（手机首次使用需装本地证书：浏览器打开 /ios.mobileconfig）",
+            flush=True,
+        )
+    if _pub_url0:
+        print(f"公网隧道：{_pub_url0}（Sakura 节点用真证书终结 TLS，手机无需装证书即可打开）", flush=True)
+    elif _tunnel_port0 > 0:
+        print(
+            "提示：还没配公网隧道。Sakura 面板建一条 TCP 隧道（本地端口 8443，自动 HTTPS 选「自动」），"
+            "把 https://节点域名:远程端口 填到电脑端「远程连接」页即可",
+            flush=True,
+        )
+
+    ssl_args: dict[str, Any] = {}
+    if use_https:
+        warn_tunnel_conflict()
+        cert_file, key_file = ensure_cert(cert_hosts)
+        ssl_args = {"ssl_certfile": str(cert_file), "ssl_keyfile": str(key_file)}
+        print(f"[HTTPS] 证书：{cert_file}", flush=True)
+        print(
+            f"[HTTPS] 手机首次打开会提示“不安全”：把 {CERT_DIR / 'local-ca.crt'} 传到手机装成受信任证书"
+            "（iOS 装完还要去“证书信任设置”打开开关），之后地址栏正常、麦克风可用。",
+            flush=True,
+        )
+
+    kill_port(SERVER_PORT)
+
+    async def _serve() -> None:
+        main_srv = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=SERVER_PORT, **ssl_args))
+        tasks = [asyncio.create_task(main_srv.serve())]
+        if _https_port0 > 0:
+            tasks.append(asyncio.create_task(https_listener_loop(main_srv)))
+        if _tunnel_port0 > 0:
+            tasks.append(asyncio.create_task(tunnel_listener_loop(main_srv)))
+        await asyncio.gather(*tasks)
+
+    asyncio.run(_serve())

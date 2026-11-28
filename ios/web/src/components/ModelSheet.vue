@@ -1,0 +1,490 @@
+<script setup lang="ts">
+import { computed, reactive, ref, watch } from 'vue'
+import { state, ui, toast } from '../lib/state'
+import {
+  closeModelSheet,
+  openSettings,
+  loadProviders,
+  providerHost,
+  selectModel,
+  refreshProvider,
+  saveProvider,
+  deleteProvider,
+  updateProviderModels,
+  saveModelMeta,
+} from '../lib/api'
+import { useSheetDrag } from '../lib/sheetDrag'
+import { CAP_INFO, CAP_KEYS, CAP_LEGEND, THINK_INFO, THINK_LEVELS, fmtCtx, modelMeta } from '../lib/models'
+
+const filter = ref('')
+const showForm = ref(false)
+const addBoxFor = ref<string | null>(null)
+const addModelName = ref('')
+const refreshing = ref<string | null>(null)
+const saving = ref(false)
+const keyVisible = ref(false)
+// 正在展开“能力与参数”的模型（providerId|model）
+const metaFor = ref<string | null>(null)
+const ctxDraft = ref('')
+
+const form = reactive({
+  name: '',
+  base_url: '',
+  api_key: '',
+  initialModel: '',
+})
+
+const presets = [
+  { name: 'OpenAI', url: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+  { name: 'DeepSeek', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+  { name: '阶跃星辰', url: 'https://api.stepfun.com/v1', model: 'step-5-preview' },
+  { name: '阿里云百炼', url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+]
+
+const totalModels = computed(() => state.providers.reduce((n, p) => n + (p.models || []).length, 0))
+const activePid = computed(() => (state.cfg.active && state.cfg.active.provider) || '')
+const currentModel = computed(() => state.cfg.model || '')
+
+const visible = computed(() => {
+  const f = filter.value.trim().toLowerCase()
+  return state.providers
+    .map((prov) => {
+      const all = prov.models || []
+      const nameHit = (prov.name || '').toLowerCase().includes(f)
+      const models = !f || nameHit ? all : all.filter((m) => m.toLowerCase().includes(f))
+      return { prov, models, nameHit }
+    })
+    .filter((x) => !filter.value || x.models.length || x.nameHit)
+})
+
+watch(
+  () => ui.modelSheet,
+  (open) => {
+    if (open) {
+      showForm.value = false
+      filter.value = ''
+      loadProviders()
+    }
+  },
+)
+
+function isOpen(id: string) {
+  return !!filter.value || state.openGroups.has(id)
+}
+
+function toggleGroup(id: string) {
+  if (state.openGroups.has(id)) state.openGroups.delete(id)
+  else state.openGroups.add(id)
+}
+
+function startAdd() {
+  state.editingProvider = null
+  form.name = ''
+  form.base_url = ''
+  form.api_key = ''
+  form.initialModel = ''
+  keyVisible.value = false
+  showForm.value = true
+}
+
+function startEdit(prov: any) {
+  state.editingProvider = prov.id
+  form.name = prov.name || ''
+  form.base_url = prov.base_url || ''
+  form.api_key = ''
+  form.initialModel = ''
+  keyVisible.value = false
+  showForm.value = true
+}
+
+function applyPreset(p: (typeof presets)[number]) {
+  form.name = p.name
+  form.base_url = p.url
+  form.initialModel = p.model
+}
+
+async function doRefresh(prov: any, btn?: HTMLElement) {
+  refreshing.value = prov.id
+  await refreshProvider(prov.id, false)
+  refreshing.value = null
+  if (btn) btn.textContent = '获取列表'
+}
+
+async function doDelete(prov: any) {
+  if (!window.confirm(`删除运营商「${prov.name}」及其模型配置？`)) return
+  const ok = await deleteProvider(prov.id)
+  if (ok) toast('运营商已删除')
+}
+
+function openAddBox(id: string) {
+  addBoxFor.value = addBoxFor.value === id ? null : id
+  addModelName.value = ''
+}
+
+async function submitAddModel(prov: any) {
+  const name = addModelName.value.trim()
+  if (!name) {
+    toast('请输入模型 ID')
+    return
+  }
+  if ((prov.models || []).includes(name)) {
+    toast('这个模型已经在列表里')
+    return
+  }
+  try {
+    await updateProviderModels(prov.id, [...(prov.models || []), name])
+    toast('已添加 ' + name)
+    addModelName.value = ''
+    addBoxFor.value = null
+  } catch (e: any) {
+    toast(e.message || '添加失败')
+  }
+}
+
+async function removeModel(prov: any, m: string) {
+  if (prov.id === activePid.value && m === currentModel.value) {
+    toast('当前模型正在使用，请先切换到其他模型')
+    return
+  }
+  if (!window.confirm(`从「${prov.name}」中移除模型 ${m}？`)) return
+  try {
+    await updateProviderModels(
+      prov.id,
+      (prov.models || []).filter((x: string) => x !== m),
+    )
+    toast('已移除 ' + m)
+  } catch (e: any) {
+    toast(e.message || '移除失败')
+  }
+}
+
+/* ---------------- 模型能力 / 上下文 / 思考强度 ---------------- */
+function metaKey(prov: any, m: string) {
+  return prov.id + '|' + m
+}
+
+function metaOf(prov: any, m: string) {
+  return modelMeta(prov.id, m)
+}
+
+function toggleMeta(prov: any, m: string) {
+  const k = metaKey(prov, m)
+  if (metaFor.value === k) {
+    metaFor.value = null
+    return
+  }
+  metaFor.value = k
+  ctxDraft.value = String(Math.round(metaOf(prov, m).ctx / 1000))
+}
+
+async function patchMeta(prov: any, m: string, patch: Record<string, any>) {
+  try {
+    await saveModelMeta(prov.id, m, patch)
+  } catch (e: any) {
+    toast(e.message || '保存失败')
+  }
+}
+
+async function toggleCap(prov: any, m: string, cap: string) {
+  const caps = [...metaOf(prov, m).caps]
+  const i = caps.indexOf(cap)
+  if (i >= 0) caps.splice(i, 1)
+  else caps.push(cap)
+  await patchMeta(prov, m, { caps })
+}
+
+async function commitCtx(prov: any, m: string) {
+  const k = Math.round(Number(ctxDraft.value))
+  if (!k || k <= 0) {
+    ctxDraft.value = String(Math.round(metaOf(prov, m).ctx / 1000))
+    return
+  }
+  await patchMeta(prov, m, { ctx: k * 1000 })
+}
+
+async function setThinking(prov: any, m: string, level: string) {
+  await patchMeta(prov, m, { thinking: level })
+}
+
+async function resetMeta(prov: any, m: string) {
+  await patchMeta(prov, m, { caps: null, ctx: null, thinking: 'auto' })
+  ctxDraft.value = String(Math.round(metaOf(prov, m).ctx / 1000))
+  toast('已恢复自动识别')
+}
+
+async function pick(prov: any, m: string) {
+  await selectModel(prov.id, m)
+}
+
+async function submitForm() {
+  const name = form.name.trim()
+  const baseUrl = form.base_url.trim()
+  const key = form.api_key.trim()
+  const editingId = state.editingProvider
+  if (!name) {
+    toast('请填写运营商名称')
+    return
+  }
+  if (!baseUrl) {
+    toast('请填写 API 地址')
+    return
+  }
+  if (!editingId && !key) {
+    toast('请填写 API Key')
+    return
+  }
+
+  const current = editingId ? state.providers.find((p) => p.id === editingId) : null
+  const models = [...((current && current.models) || [])]
+  if (form.initialModel && !models.includes(form.initialModel)) models.push(form.initialModel)
+
+  saving.value = true
+  try {
+    const j = await saveProvider({
+      id: editingId || undefined,
+      name,
+      base_url: baseUrl,
+      api_key: key && key.indexOf('•') < 0 ? key : '',
+      models,
+    })
+    const pid = j.provider && j.provider.id
+    if (pid) state.openGroups.add(pid)
+    showForm.value = false
+    await loadProviders()
+    if (!editingId && pid) {
+      const result = await refreshProvider(pid, true)
+      if (result && result.ok && (result.models || []).length) toast(`已保存，并获取 ${result.models.length} 个模型`)
+      else toast('运营商已保存，可手动添加模型')
+    } else {
+      toast('运营商设置已保存')
+    }
+  } catch (e: any) {
+    toast('保存失败：' + e.message, 3200)
+  } finally {
+    saving.value = false
+  }
+}
+
+function backToList() {
+  showForm.value = false
+  state.editingProvider = null
+}
+
+function sheetEl() {
+  return document.getElementById('modelSheet')
+}
+const { down: onHeadDown } = useSheetDrag(sheetEl, closeModelSheet)
+</script>
+
+<template>
+  <div id="modelSheet" class="sheet" :class="{ open: ui.modelSheet }" :inert="!ui.modelSheet">
+    <div class="sheet-head" @pointerdown="onHeadDown">
+      <button class="icon-btn" aria-label="关闭" @click="closeModelSheet">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
+      </button>
+      <h2>选择模型</h2>
+      <button class="icon-btn" aria-label="设置" @click="closeModelSheet(); openSettings(false)">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2 2 2 0 1 1-4 0 1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.7 1.7 0 0 0 3 15a2 2 0 1 1 0-4 1.7 1.7 0 0 0 1.4-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.7 1.7 0 0 0 10 4a2 2 0 1 1 4 0 1.7 1.7 0 0 0 2.9 1.4l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.7 1.7 0 0 0 21 11a2 2 0 1 1 0 4z" /></svg>
+      </button>
+    </div>
+
+    <div class="sheet-body model-sheet-body">
+      <section v-show="!showForm" id="modelBrowser">
+        <div class="model-search">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7" /><path d="M20 20l-4-4" /></svg>
+          <input v-model="filter" type="text" placeholder="搜索运营商或模型" autocapitalize="off" autocorrect="off" spellcheck="false" />
+          <button v-show="!!filter" type="button" aria-label="清空搜索" @click="filter = ''">×</button>
+        </div>
+        <div class="model-list-caption">
+          <span>运营商与模型</span>
+          <span>{{ state.providers.length ? `${state.providers.length} 个运营商 · ${totalModels} 个模型` : '' }}</span>
+        </div>
+
+        <div class="cap-legend">
+          <span v-for="c in CAP_LEGEND" :key="c" class="lg-item">
+            <i class="lg-dot" :class="'cap-' + c"></i>
+            <b>{{ CAP_INFO[c].short }}</b>
+            <em>{{ CAP_INFO[c].hint }}</em>
+          </span>
+          <span class="lg-item lg-none">
+            <i class="lg-dot"></i>
+            <b>无标记</b>
+            <em>纯文本对话，不能看图也不能画图</em>
+          </span>
+        </div>
+
+        <div v-if="!state.providers.length" class="model-empty">还没有运营商<br />点击下方「添加运营商」开始接入</div>
+        <div v-else-if="!visible.length" class="model-empty">没有找到匹配的运营商或模型</div>
+
+        <div
+          v-for="{ prov, models } in visible"
+          :key="prov.id"
+          class="prov-group"
+          :class="{ open: isOpen(prov.id), 'active-provider': prov.id === activePid }"
+        >
+          <div class="prov-head">
+            <button type="button" class="prov-toggle" :aria-expanded="isOpen(prov.id)" @click="toggleGroup(prov.id)">
+              <svg class="chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6" /></svg>
+              <span class="prov-logo">{{ (prov.name || 'AI').trim().charAt(0) || 'AI' }}</span>
+              <span class="prov-name-wrap">
+                <span class="prov-name">{{ prov.name || prov.base_url || prov.id }}</span>
+                <span class="prov-host">{{ providerHost(prov.base_url) }}</span>
+              </span>
+              <span v-if="prov.id === activePid" class="prov-badge">当前</span>
+              <span class="prov-count">{{ (prov.models || []).length }}</span>
+            </button>
+          </div>
+
+          <div class="prov-body">
+            <div class="prov-actions">
+              <button type="button" class="prov-act" @click="openAddBox(prov.id)">＋ 添加模型</button>
+              <button type="button" class="prov-act" :disabled="refreshing === prov.id" @click="doRefresh(prov)">
+                {{ refreshing === prov.id ? '获取中…' : '获取列表' }}
+              </button>
+              <button type="button" class="prov-act" @click="startEdit(prov)">编辑</button>
+              <button v-if="state.providers.length > 1" type="button" class="prov-act danger" @click="doDelete(prov)">删除</button>
+            </div>
+
+            <div class="prov-models">
+              <template v-for="m in models" :key="m">
+                <div class="model-row" :class="{ cur: prov.id === activePid && m === currentModel, expanded: metaFor === metaKey(prov, m) }">
+                  <button type="button" class="model-select" :title="m" @click="pick(prov, m)">
+                    <span class="n">{{ m }}</span>
+                    <span
+                      v-for="c in metaOf(prov, m).caps.slice(0, 2)"
+                      :key="c"
+                      class="tag"
+                      :class="['cap-' + c, { needs: c === 'image' || c === 'video' }]"
+                      :title="CAP_INFO[c]?.hint"
+                    >{{ CAP_INFO[c]?.short || c }}</span>
+                    <span v-if="metaOf(prov, m).caps.length > 2" class="tag more" :title="metaOf(prov, m).caps.map((c) => CAP_INFO[c]?.short).join('、')">+{{ metaOf(prov, m).caps.length - 2 }}</span>
+                    <span class="ctx-mini">{{ fmtCtx(metaOf(prov, m).ctx) }}</span>
+                    <svg v-if="prov.id === activePid && m === currentModel" class="check" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6" /></svg>
+                  </button>
+                  <button type="button" class="model-more" :class="{ on: metaFor === metaKey(prov, m) }" :aria-label="'设置 ' + m" @click.stop="toggleMeta(prov, m)">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8" /><circle cx="16" cy="7" r="2.2" /><circle cx="10" cy="17" r="2.2" /></svg>
+                  </button>
+                  <button type="button" class="model-del" :aria-label="'移除 ' + m" @click="removeModel(prov, m)">
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
+                  </button>
+                </div>
+
+                <div v-if="metaFor === metaKey(prov, m)" class="meta-panel">
+                  <div class="meta-line">
+                    <span class="meta-label">能力</span>
+                    <div class="cap-chips">
+                      <button
+                        v-for="c in CAP_KEYS"
+                        :key="c"
+                        type="button"
+                        class="cap-chip"
+                        :class="{ on: metaOf(prov, m).caps.includes(c) }"
+                        @click="toggleCap(prov, m, c)"
+                      >{{ CAP_INFO[c].label }}</button>
+                    </div>
+                  </div>
+                  <div class="meta-note">
+                    <span v-if="metaOf(prov, m).custom" class="meta-flag">当前为手动设置</span>
+                    <b>看图</b>＝可以把图片发给他识别；<b>生图 / 视频</b>＝这类模型能出图出片，但要上游提供专用接口，聊天接口做不到；<b>都不勾</b>＝纯文本对话模型。
+                  </div>
+                  <div class="meta-line">
+                    <span class="meta-label">上下文</span>
+                    <div class="ctx-input">
+                      <input v-model="ctxDraft" type="number" inputmode="numeric" min="1" @blur="commitCtx(prov, m)" @keydown.enter.prevent="commitCtx(prov, m)" />
+                      <span>k tokens</span>
+                    </div>
+                  </div>
+                  <div class="meta-line">
+                    <span class="meta-label">思考强度</span>
+                    <div class="cap-chips">
+                      <button
+                        v-for="lv in THINK_LEVELS"
+                        :key="lv"
+                        type="button"
+                        class="cap-chip"
+                        :class="{ on: metaOf(prov, m).thinking === lv }"
+                        :title="THINK_INFO[lv].hint"
+                        @click="setThinking(prov, m, lv)"
+                      >{{ THINK_INFO[lv].label }}</button>
+                    </div>
+                  </div>
+                  <div class="meta-foot">
+                    <button type="button" class="meta-reset" @click="resetMeta(prov, m)">恢复自动识别</button>
+                    <span class="meta-hint">标签只影响界面提示；上下文与思考强度会用于真实请求</span>
+                  </div>
+                </div>
+              </template>
+              <div v-if="!models.length" class="model-empty">
+                {{ filter ? '没有匹配的模型' : '还没有模型，点上方「添加模型」或「获取列表」' }}
+              </div>
+            </div>
+
+            <div v-if="addBoxFor === prov.id" class="add-model-box">
+              <input v-model="addModelName" type="text" placeholder="输入完整模型 ID" autocapitalize="off" autocorrect="off" spellcheck="false" @keydown.enter.prevent="submitAddModel(prov)" />
+              <button type="button" @click="submitAddModel(prov)">添加</button>
+            </div>
+          </div>
+        </div>
+
+        <button type="button" class="add-provider-entry" @click="startAdd">
+          <span class="entry-plus">＋</span>
+          <span class="entry-text"><b>添加运营商</b><small>接入任意 OpenAI 兼容服务</small></span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6" /></svg>
+        </button>
+      </section>
+
+      <section v-show="showForm" id="providerForm" class="provider-editor">
+        <button type="button" class="provider-back" @click="backToList">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6" /></svg>
+          返回模型列表
+        </button>
+        <div class="provider-form-intro">
+          <h3>{{ state.editingProvider ? '编辑运营商' : '添加运营商' }}</h3>
+          <p>填入服务商提供的 OpenAI 兼容接口信息。保存后可自动获取模型，也可以逐个手动添加。</p>
+        </div>
+        <div class="provider-presets">
+          <span>快速填入常用服务</span>
+          <div class="preset-chips">
+            <button v-for="p in presets" :key="p.name" type="button" :class="{ active: form.name === p.name && form.base_url === p.url }" @click="applyPreset(p)">{{ p.name }}</button>
+          </div>
+        </div>
+
+        <div class="form-step">
+          <div class="form-step-title"><span>1</span><div><b>运营商名称</b><small>只用于列表显示，方便你辨认</small></div></div>
+          <div class="field">
+            <input v-model="form.name" type="text" placeholder="例如：DeepSeek、阶跃星辰" autocomplete="off" spellcheck="false" />
+          </div>
+        </div>
+
+        <div class="form-step">
+          <div class="form-step-title"><span>2</span><div><b>连接信息</b><small>在服务商的 API 控制台查看，不是聊天网页地址</small></div></div>
+          <div class="field">
+            <label>API 地址（Base URL）</label>
+            <input v-model="form.base_url" type="text" placeholder="https://api.example.com/v1" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" />
+            <div class="hint">填写兼容接口根地址，通常以 /v1 结尾，无需填 /chat/completions</div>
+          </div>
+          <div class="field">
+            <label>API Key</label>
+            <div class="key-field">
+              <input v-model="form.api_key" :type="keyVisible ? 'text' : 'password'" :placeholder="state.editingProvider ? '已保存，留空则不修改' : '粘贴服务商提供的 Key'" autocapitalize="off" autocorrect="off" spellcheck="false" />
+              <button type="button" @click="keyVisible = !keyVisible">{{ keyVisible ? '隐藏' : '显示' }}</button>
+            </div>
+            <div class="hint">{{ state.editingProvider ? '已保存 Key；留空表示不修改' : '仅保存在这台电脑的 config.json 中' }}</div>
+          </div>
+        </div>
+
+        <div class="form-step">
+          <div class="form-step-title"><span>3</span><div><b>初始模型 <em>可选</em></b><small>不知道模型 ID 就留空，保存后自动获取</small></div></div>
+          <div class="field">
+            <input v-model="form.initialModel" type="text" placeholder="例如：gpt-4o-mini、deepseek-chat" autocapitalize="off" autocorrect="off" spellcheck="false" />
+          </div>
+        </div>
+
+        <button type="button" class="primary-btn" :disabled="saving" @click="submitForm">
+          {{ saving ? '保存中…' : state.editingProvider ? '保存修改' : '保存并获取模型' }}
+        </button>
+        <p class="provider-form-note">接口不支持模型列表时也不影响使用，可返回运营商分组手动添加模型。</p>
+      </section>
+    </div>
+  </div>
+</template>

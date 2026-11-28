@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <title>AI 语音助手</title>
+    <meta name="theme-color" content="#212121" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="AI 语音" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icon-180.png" />
+    <link rel="icon" type="image/png" href="/icon-180.png" />
+    <script>
+      // 主题必须在样式生效前定好，否则深色用户会先看到一帧刺眼的白屏
+      ;(function () {
+        try {
+          var m = localStorage.getItem('aivoice.theme') || 'system'
+          var light = m === 'light' || (m === 'system' && matchMedia('(prefers-color-scheme: light)').matches)
+          document.documentElement.dataset.theme = light ? 'light' : 'dark'
+        } catch (e) {}
+      })()
+    </script>
+    <style>
+      html, body { margin: 0; height: 100%; }
+      html { background: #212121; color: #ececec; }
+      html[data-theme='light'] { background: #fff; color: #1f1f1f; }
+      body { background: inherit; overflow: hidden; }
+
+      /* 首屏骨架：先把界面的骨架画出来（顶栏 / 消息占位 / 输入框），
+         JS 一到就被 Vue 顶替。中间那段「空白期」于是变成
+         「框架已经在、内容正在补」，不再是白屏。 */
+      #sk {
+        flex: 1 1 auto; min-height: 0;
+        display: flex; flex-direction: column;
+        pointer-events: none;
+      }
+      .sk-top {
+        flex: none; display: flex; align-items: center; justify-content: space-between;
+        height: calc(52px + env(safe-area-inset-top, 0px));
+        padding: env(safe-area-inset-top, 0px) 12px 0;
+      }
+      .sk-top i {
+        width: 38px; height: 38px; border-radius: 50%;
+        background: rgba(128, 128, 128, .13);
+      }
+      .sk-top b {
+        width: 84px; height: 13px; border-radius: 7px;
+        background: rgba(128, 128, 128, .16);
+      }
+      .sk-mid { flex: 1 1 auto; min-height: 0; overflow: hidden; }
+
+      /* 有历史对话时才显示消息占位（由下面那行脚本判断） */
+      .sk-msgs {
+        display: none; flex-direction: column; gap: 26px;
+        padding: 20px 20px 0; max-width: 768px; margin: 0 auto;
+      }
+      #sk.has-msg .sk-msgs { display: flex; }
+      .sk-row { display: flex; }
+      .sk-row.user { justify-content: flex-end; }
+      .sk-row.user i {
+        width: 52%; height: 42px; border-radius: 22px;
+        background: rgba(128, 128, 128, .13);
+      }
+      .sk-row.user i.short { width: 34%; }
+      .sk-row.ai { flex-direction: column; gap: 9px; }
+      .sk-row.ai b {
+        display: block; height: 13px; border-radius: 7px;
+        background: rgba(128, 128, 128, .11);
+      }
+      .sk-row.ai b.w60 { width: 60%; }
+      .sk-row.ai b.w70 { width: 72%; }
+
+      .sk-bot {
+        flex: none;
+        padding: 6px 14px calc(8px + env(safe-area-inset-bottom, 0px));
+      }
+      .sk-chip {
+        width: 92px; height: 24px; border-radius: 12px;
+        background: rgba(128, 128, 128, .12); margin: 0 4px 5px;
+      }
+      .sk-input {
+        height: 52px; border-radius: 26px;
+        background: rgba(128, 128, 128, .10);
+        border: 1px solid rgba(128, 128, 128, .10);
+      }
+      /* 浅色主题下骨架要再深一点，否则白底上几乎看不见，又成了「白屏」 */
+      html[data-theme='light'] .sk-top i,
+      html[data-theme='light'] .sk-top b,
+      html[data-theme='light'] .sk-row.user i,
+      html[data-theme='light'] .sk-row.ai b { background: rgba(0, 0, 0, .09); }
+      html[data-theme='light'] .sk-chip { background: rgba(0, 0, 0, .07); }
+      html[data-theme='light'] .sk-input {
+        background: rgba(0, 0, 0, .05);
+        border-color: rgba(0, 0, 0, .07);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="app">
+      <div id="sk" aria-hidden="true">
+        <div class="sk-top"><i></i><b></b><i></i></div>
+        <div class="sk-mid">
+          <div class="sk-msgs">
+            <div class="sk-row user"><i></i></div>
+            <div class="sk-row ai"><b></b><b></b><b></b><b class="w60"></b></div>
+            <div class="sk-row user"><i class="short"></i></div>
+            <div class="sk-row ai"><b></b><b></b><b class="w70"></b></div>
+          </div>
+        </div>
+        <div class="sk-bot">
+          <div class="sk-chip"></div>
+          <div class="sk-input"></div>
+        </div>
+      </div>
+    </div>
+    <script>
+      // 有历史对话就先把消息占位摆上，加载完再被真实内容替换；
+      // 全新对话则不摆，免得闪一下又变成空状态。
+      ;(function () {
+        try {
+          var list = JSON.parse(localStorage.getItem('aivoice.convs.v1') || '[]')
+          if (!list || !list.length) return
+          var id = localStorage.getItem('aivoice.active.v1') || ''
+          var cur = null
+          for (var i = 0; i < list.length; i++) if (list[i].id === id) { cur = list[i]; break }
+          if (!cur) cur = list[0]
+          if (cur && cur.messages && cur.messages.length) {
+            var sk = document.getElementById('sk')
+            if (sk) sk.className = 'has-msg'
+          }
+        } catch (e) {}
+      })()
+    </script>
+    <script>
+      // 记录 Vite 的 HMR WebSocket 是否真的连上（隧道下通常连不上）。
+      // 轮询兜底据此决定要不要自动刷新，避免 HMR 正常时重复刷页面。
+      window.__viteHmrAlive = false
+      ;(function () {
+        var Native = window.WebSocket
+        window.WebSocket = class extends Native {
+          constructor(url, protocols) {
+            super(url, protocols)
+            if (String(protocols || '').indexOf('vite-hmr') >= 0) {
+              this.addEventListener('open', function () { window.__viteHmrAlive = true })
+              this.addEventListener('close', function () { window.__viteHmrAlive = false })
+              this.addEventListener('error', function () { window.__viteHmrAlive = false })
+            }
+          }
+        }
+      })()
+    </script>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
