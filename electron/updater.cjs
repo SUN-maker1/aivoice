@@ -109,13 +109,55 @@ async function probeSource(url) {
   }
 }
 
-/** 拉最新 release 元数据：Gitee 优先（国内快），GitHub API 兜底 */
+/** 版本号比较：a > b 返回 1，等 0，小 -1 */
+function cmpVer(a, b) {
+  const pa = String(a || '0').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '0').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 4; i++) {
+    if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0) ? 1 : -1;
+  }
+  return 0;
+}
+
+/**
+ * 拉最新 release 元数据：多源并发探测，取版本号最新的一份。
+ * 源优先级：
+ *   1. 指针文件 update/latest.json（仓库 raw 文件，走 CDN 不受 API 限流；release.ps1 每次发版更新）
+ *   2. Gitee API（未鉴权有限流，高峰可能 403）
+ *   3. GitHub API（兜底；只发 Gitee 的版本在这里看不到，属正常）
+ * 全挂才抛错。
+ */
 async function fetchLatestMeta() {
+  // 指针文件：仓库里的静态 JSON（release.ps1 每次发版同步更新），raw 直链走 CDN 无 API 限流
+  const LATEST_POINTER = `https://gitee.com/${CFG.giteeOwner}/${CFG.giteeRepo}/raw/master/update/latest.json`;
+  const cands = [];
+  const errs = [];
+
+  // 源 1：指针文件（raw，无限流）
+  try {
+    const j = JSON.parse(await httpText(LATEST_POINTER, 12000));
+    const tag = String(j.tag || j.tag_name || '').replace(/^v/, '');
+    const ver = String(j.version || tag).replace(/^v/, '');
+    if (ver) {
+      const exeName = `AIVoice-Setup-${ver}.exe`;
+      cands.push({
+        from: 'pointer',
+        tag: ver,
+        assets: [
+          { name: exeName, size: 0, url: `${GITEE_DL_BASE}/v${ver}/${exeName}` },
+          { name: 'latest.yml', size: 0, url: `${GITEE_DL_BASE}/v${ver}/latest.yml` },
+        ],
+      });
+    }
+  } catch (e) {
+    errs.push(`pointer: ${(e && e.message) || e}`);
+  }
+
+  // 源 2/3：Gitee API + GitHub API
   const tries = [
     { name: 'gitee', urls: [GITEE_LATEST_API, `${GITEE_LIST_API}?per_page=1&direction=desc`] },
     { name: 'github', urls: [GH_LATEST_API] },
   ];
-  const errs = [];
   for (const src of tries) {
     for (const u of src.urls) {
       try {
@@ -126,13 +168,18 @@ async function fetchLatestMeta() {
         const assets = ((rel && rel.assets) || [])
           .filter((a) => a && a.name && a.browser_download_url)
           .map((a) => ({ name: a.name, size: a.size || 0, url: a.browser_download_url }));
-        return { from: src.name, tag, assets };
+        cands.push({ from: src.name, tag, assets });
+        break; // 该源拿到一个就够了
       } catch (e) {
         errs.push(`${src.name}: ${(e && e.message) || e}`);
       }
     }
   }
-  throw new Error('Gitee / GitHub 都拿不到版本信息（' + errs.join('；') + '）');
+
+  if (!cands.length) throw new Error('所有源都拿不到版本信息（' + errs.join('；') + '）');
+  // 多源可能各报各的（比如 Gitee 限流只剩 GitHub 旧版）：取版本号最新的一份
+  cands.sort((a, b) => -cmpVer(a.tag, b.tag));
+  return cands[0];
 }
 
 /**

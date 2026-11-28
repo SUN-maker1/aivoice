@@ -176,6 +176,38 @@ if (-not $gTok) {
         Remove-Item "$dist\gitee-upload-resp.json" -ErrorAction SilentlyContinue
         Remove-Item (Join-Path $dist "AIVoice-Setup-$Ver.exe.part*") -ErrorAction SilentlyContinue
 
+        # 版本指针：仓库里的 update/latest.json（客户端检查更新优先读它——raw 直链走 CDN，
+        # 不受 Gitee 未鉴权 API 的限流影响；客户端旧版仍会走 API 兜底）
+        try {
+            $ptrContent = @{ version = "$Ver"; tag = "v$Ver"; updated = (Get-Date -AsUtc).ToString("yyyy-MM-ddTHH:mm:ssZ") } | ConvertTo-Json -Compress
+            $ptrBytes = [System.Text.Encoding]::UTF8.GetBytes($ptrContent)
+            $ptrB64 = [Convert]::ToBase64String($ptrBytes)
+            $ptrPath = "update/latest.json"
+            $ptrApi = "$gApi/contents/$ptrPath"
+            $ptrSha = $null
+            # 查旧文件 sha（存在则 PUT 更新，不存在则 POST 新建）
+            try {
+                $oldResp = curl.exe -sS --ssl-revoke-best-effort -m 30 "$ptrApi?access_token=$gTok&ref=master" 2>$null | ConvertFrom-Json
+                if ($oldResp.sha) { $ptrSha = $oldResp.sha }
+            } catch {}
+            $bodyBytes = if ($ptrSha) {
+                [System.Text.Encoding]::UTF8.GetBytes((@{ access_token = $gTok; branch = 'master'; content = $ptrB64; sha = $ptrSha; message = "update: 版本指针 v$Ver" } | ConvertTo-Json -Compress))
+            } else {
+                [System.Text.Encoding]::UTF8.GetBytes((@{ access_token = $gTok; branch = 'master'; content = $ptrB64; message = "update: 版本指针 v$Ver" } | ConvertTo-Json -Compress))
+            }
+            $ptrMethod = if ($ptrSha) { 'PUT' } else { 'POST' }
+            & curl.exe -sS --ssl-revoke-best-effort -m 60 -X $ptrMethod -H "Content-Type: application/json" `
+                --data-binary $bodyBytes `
+                "$ptrApi" | Out-Null
+            if ($LASTEXITCODE -eq 0 -or $ptrSha) {
+                Write-Host "  ✓ 版本指针已更新（update/latest.json → v$Ver）"
+            } else {
+                Write-Host '  [!] 版本指针更新失败（不影响本次发布，客户端会走 API 兜底）' -ForegroundColor Yellow
+            }
+        } catch {
+            Write-Host '  [!] 版本指针更新失败（忽略）：' $_.Exception.Message -ForegroundColor Yellow
+        }
+
         # 清理旧 release：免费版附件总量 1GB，只留最近 3 个版本（含本次）
         try {
             $gAll = Invoke-RestMethod -Method Get -Uri "$gApi/releases?per_page=100&direction=desc&access_token=$gTok" -TimeoutSec 60
