@@ -5,8 +5,8 @@
    ===================================================================== */
 
 :root {
-  --font-ui: "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI",
-    system-ui, -apple-system, sans-serif;
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", "MiSans", "HarmonyOS Sans SC",
+    "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
   --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, "SF Mono", Menlo, monospace;
   --sb-w: 264px;
   --panel-w: 372px;
@@ -143,10 +143,9 @@ kbd {
 #messages {
   width: 100%;
   flex: 0 0 auto;
-  /* 对话栏左停靠（WorkBuddy / ZCode 式）：紧贴侧栏，空白只留在右侧；
-     空会话的欢迎页仍居中（见下方 .center.is-empty） */
+  /* 对话内容整体水平居中（ZCode 式排版），空会话的欢迎页同样居中 */
   max-width: 880px;
-  margin: 0;
+  margin: 0 auto;
   padding: 20px 40px 16px;
   overflow-x: hidden;
 }
@@ -157,7 +156,7 @@ kbd {
 /* ---------------- 消息流：桌面密度 ---------------- */
 .msg {
   display: flex;
-  margin-bottom: 28px;
+  margin-bottom: 24px;
   position: relative;
   animation: fade 0.2s ease both;
 }
@@ -169,7 +168,7 @@ kbd {
   border-radius: 16px;
   border-bottom-right-radius: 6px;
   padding: 9px 14px;
-  max-width: 72%;
+  max-width: 66%;
   white-space: pre-wrap;
   word-break: break-word;
   font-size: 14.5px;
@@ -178,7 +177,7 @@ kbd {
 .assistant-body {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 14.5px;
+  font-size: 15px;
   line-height: 1.75;
 }
 .md {
@@ -188,7 +187,7 @@ kbd {
   min-width: 0;
 }
 .md p {
-  margin: 0 0 0.7em;
+  margin: 0 0 0.78em;
 }
 .md .h1,
 .md .h2,
@@ -198,13 +197,13 @@ kbd {
   margin: 1em 0 0.45em;
 }
 .md .h1 {
-  font-size: 20px;
+  font-size: 21px;
 }
 .md .h2 {
-  font-size: 17px;
+  font-size: 18px;
 }
 .md .h3 {
-  font-size: 15.5px;
+  font-size: 16px;
 }
 .md ul,
 .md ol {
@@ -292,6 +291,10 @@ kbd {
 .md th,
 .md td {
   padding: 6px 10px;
+}
+.md th {
+  background: rgba(var(--w-rgb), 0.06);
+  font-weight: 600;
 }
 
 /* 操作条：桌面 hover 才出现，不抢阅读重心 */

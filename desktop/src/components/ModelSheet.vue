@@ -428,7 +428,7 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeModelSheet)
 
         <button type="button" class="add-provider-entry" @click="startAdd">
           <span class="entry-plus">＋</span>
-          <span class="entry-text"><b>添加运营商</b><small>接入任意 OpenAI 兼容服务</small></span>
+          <span class="entry-text"><b>添加运营商</b></span>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6" /></svg>
         </button>
       </section>
@@ -440,8 +440,7 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeModelSheet)
         </button>
         <div class="provider-form-intro">
           <h3>{{ state.editingProvider ? '编辑运营商' : '添加运营商' }}</h3>
-          <p>填入服务商提供的 OpenAI 兼容接口信息。保存后可自动获取模型，也可以逐个手动添加。</p>
-        </div>
+                  </div>
         <div class="provider-presets">
           <span>快速填入常用服务</span>
           <div class="preset-chips">
@@ -450,31 +449,29 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeModelSheet)
         </div>
 
         <div class="form-step">
-          <div class="form-step-title"><span>1</span><div><b>运营商名称</b><small>只用于列表显示，方便你辨认</small></div></div>
+          <div class="form-step-title"><span>1</span><div><b>运营商名称</b></div></div>
           <div class="field">
             <input v-model="form.name" type="text" placeholder="例如：DeepSeek、阶跃星辰" autocomplete="off" spellcheck="false" />
           </div>
         </div>
 
         <div class="form-step">
-          <div class="form-step-title"><span>2</span><div><b>连接信息</b><small>在服务商的 API 控制台查看，不是聊天网页地址</small></div></div>
+          <div class="form-step-title"><span>2</span><div><b>连接信息</b></div></div>
           <div class="field">
             <label>API 地址（Base URL）</label>
             <input v-model="form.base_url" type="text" placeholder="https://api.example.com/v1" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" />
-            <div class="hint">填写兼容接口根地址，通常以 /v1 结尾，无需填 /chat/completions</div>
-          </div>
+                      </div>
           <div class="field">
             <label>API Key</label>
             <div class="key-field">
               <input v-model="form.api_key" :type="keyVisible ? 'text' : 'password'" :placeholder="state.editingProvider ? '已保存，留空则不修改' : '粘贴服务商提供的 Key'" autocapitalize="off" autocorrect="off" spellcheck="false" />
               <button type="button" @click="keyVisible = !keyVisible">{{ keyVisible ? '隐藏' : '显示' }}</button>
             </div>
-            <div class="hint">{{ state.editingProvider ? '已保存 Key；留空表示不修改' : '仅保存在这台电脑的 config.json 中' }}</div>
-          </div>
+                      </div>
         </div>
 
         <div class="form-step">
-          <div class="form-step-title"><span>3</span><div><b>初始模型 <em>可选</em></b><small>不知道模型 ID 就留空，保存后自动获取</small></div></div>
+          <div class="form-step-title"><span>3</span><div><b>初始模型 <em>可选</em></b></div></div>
           <div class="field">
             <input v-model="form.initialModel" type="text" placeholder="例如：gpt-4o-mini、deepseek-chat" autocapitalize="off" autocorrect="off" spellcheck="false" />
           </div>

@@ -14,6 +14,7 @@ import asyncio
 import base64
 import contextlib
 import copy
+import difflib
 import hashlib
 import importlib.util
 import json
@@ -170,6 +171,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "jobs": [],
     "mcp_servers": [],
     "skills": [],  # 技能插件（插件中心）：{id, name, desc, content, enabled}，启用的会注入 system prompt
+    "market_url": "https://gitee.com/SUM11123/aimyapp/raw/master/market/index.json",  # 技能/MCP 市场索引（Gitee 仓库可随时编辑）
     "prices": {},  # 用户自填 / 从站点拉取的单价：{模型: {in, cached_in, out, source}}（元/百万 tokens）
     "pairing_enabled": True,  # 「允许新手机配对」总开关（电脑端手机连接页可关）
     "pair_devices": [],  # 已信任手机：{id, name, platform, token_sha, added, last}；只存设备令牌的哈希
@@ -899,6 +901,31 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "todo_write",
+            "description": "维护当前任务的步骤清单，界面会实时显示给用户。接到需要 3 步以上的多步骤任务时，动手前先用它列出完整计划；每完成一步就调用一次把对应项的 done 改成 true；全部完成后再调用一次确认收尾。简单问题（一问一答就能解决）不要用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "description": "完整的清单内容（每次全量提交）。已完成步骤保留原位置并把 done 设为 true。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": {"type": "string", "description": "步骤描述，一句话，如：下载 v1.2.2 安装包并校验"},
+                                "done": {"type": "boolean", "description": "该步骤是否已完成"},
+                            },
+                            "required": ["text", "done"],
+                        },
+                    },
+                },
+                "required": ["items"],
+            },
+        },
+    },
 ]
 
 
@@ -1202,6 +1229,29 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
         if imgs:
             out["images"] = imgs[:2]
         return out
+    if name == "todo_write":
+        # 任务清单：模型维护当前任务的步骤列表，chat_events 会把结果转成 {todo} 事件推给前端
+        items = args.get("items")
+        if not isinstance(items, list):
+            return {"summary": "参数不对", "for_model": "todo_write 需要 items 数组（[{text, done}]）。"}
+        norm: list[dict[str, Any]] = []
+        for it in items[:20]:
+            if not isinstance(it, dict):
+                continue
+            t = str(it.get("text") or "").strip()
+            if not t:
+                continue
+            norm.append({"text": t[:120], "done": bool(it.get("done"))})
+        if not norm:
+            return {"summary": "任务清单为空", "for_model": "items 里没有有效条目（每项需要 text 字段）。请重新提交。"}
+        done_n = sum(1 for x in norm if x["done"])
+        return {
+            "summary": f"任务清单已更新（{done_n}/{len(norm)} 完成）",
+            "for_model": f"任务清单已同步给用户（{done_n}/{len(norm)} 完成）：\n"
+            + "\n".join(f"{'[x]' if x['done'] else '[ ]'} {x['text']}" for x in norm)
+            + "\n继续推进时记得随时用本工具同步完成状态。",
+            "todo": norm,
+        }
     # ---------------- 工作区文件工具（AI 直接读写电脑代码） ----------------
     if name == "ws_list_dir":
         wsrow = _ws_get(str(body.get("ws_id") or ""))
@@ -1273,15 +1323,39 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
         target, err = _ws_resolve(wsrow, rel)
         if err:
             return {"summary": "路径无效", "for_model": err}
+        # 旧文件行数快照：给前端算「+新增 / -删除」行数（读不了就当全新文件）
+        old_lines: list[str] = []
+        existed = target.is_file()
+        if existed:
+            try:
+                old_raw = target.read_bytes()
+                try:
+                    old_lines = old_raw.decode("utf-8").splitlines()
+                except UnicodeDecodeError:
+                    old_lines = old_raw.decode("gbk", errors="replace").splitlines()
+            except Exception:
+                old_lines = []
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
         except Exception as exc:  # noqa: BLE001
             return {"summary": "写入失败", "for_model": f"写入文件失败：{exc}。请告诉用户写入没有生效。"}
+        new_lines = content.splitlines()
+        added = removed = 0
+        if existed:
+            sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+            for tag, i1, i2, j1, j2 in sm.get_opcodes():
+                if tag in ("replace", "delete"):
+                    removed += i2 - i1
+                if tag in ("replace", "insert"):
+                    added += j2 - j1
+        else:
+            added = len(new_lines)
         return {
             "summary": f"已写入 {rel}（{len(content)} 字）",
             "for_model": f"文件已写入成功：{rel}（相对工作区 {wsrow['name']}），共 {len(content)} 字。请向用户简要汇报改了什么。",
             "label": "工作区 › 写入 " + rel,
+            "diff": {"added": added, "removed": removed},
         }
     if name == "search_knowledge":
         query = str(args.get("query") or args.get("q") or args.get("keyword") or "").strip()
@@ -2305,16 +2379,19 @@ async def chat_events(body: dict[str, Any]):
                             "content": (result.get("for_model") or result.get("summary") or "ok")[:6000],
                         }
                     )
-                    yield {
-                        "tool": {
-                            "name": name,
-                            "label": mcp_label or result.get("label", ""),
-                            "status": "done",
-                            "summary": result.get("summary", ""),
-                            "images": result.get("images"),
-                            "sources": result.get("sources"),
-                        }
+                    done_ev: dict[str, Any] = {
+                        "name": name,
+                        "label": mcp_label or result.get("label", ""),
+                        "status": "done",
+                        "summary": result.get("summary", ""),
+                        "images": result.get("images"),
+                        "sources": result.get("sources"),
                     }
+                    if result.get("diff"):
+                        done_ev["diff"] = result["diff"]
+                    yield {"tool": done_ev}
+                    if result.get("todo"):
+                        yield {"todo": result["todo"]}
                 if tool_rounds < 4:
                     continue
                 if not forced_final:
@@ -3003,37 +3080,7 @@ async def mcp_import_servers(req: Request):
         return JSONResponse({"ok": False, "error": f"没认出这段配置：{str(exc)[:160]}"}, status_code=400)
     if not entries:
         return JSONResponse({"ok": False, "error": "这段配置里没有可导入的服务器"}, status_code=400)
-    cfg = load_config()
-    servers = [s for s in (cfg.get("mcp_servers") or []) if isinstance(s, dict)]
-    existing = {str(s.get("name")) for s in servers}
-    results: list[dict[str, Any]] = []
-    added: list[str] = []
-    for e in entries:
-        name = str(e.get("name") or "")
-        if not re.match(r"^[A-Za-z0-9_-]{1,32}$", name):
-            results.append({"name": name or "（未命名）", "ok": False, "error": "名字不合法（只能字母/数字/-/_）"})
-        elif name in existing:
-            results.append({"name": name, "ok": False, "error": "已有同名服务器，未覆盖"})
-        else:
-            existing.add(name)
-            added.append(name)
-            servers.append({**e, "enabled": True})
-    if added:
-        cfg["mcp_servers"] = servers
-        save_config(cfg)
-        _mcp.configure(cfg)
-
-    async def _connect(n: str) -> dict[str, Any]:
-        err = ""
-        try:
-            await _mcp.ensure(n)
-        except Exception as exc:  # noqa: BLE001
-            err = str(exc)[:300]
-        s = _mcp.get(n)
-        return {"name": n, "ok": bool(s and s.status == "running"), "error": err, "tools": len(s.tools) if s else 0}
-
-    results += await asyncio.gather(*(_connect(n) for n in added))
-    return JSONResponse({"ok": any(r["ok"] for r in results), "results": results})
+    return JSONResponse(await _mcp_import_entries(entries))
 
 
 @app.post("/api/mcp/servers/{name}/toggle")
@@ -3086,6 +3133,210 @@ async def mcp_del_server(name: str):
     save_config(cfg)
     _mcp.configure(cfg)  # configure 会顺手停掉被删服务器的进程
     return JSONResponse({"ok": True})
+
+
+# ---------------------------------------------------------------- 市场与导入（SKILL.md / MCP 链接 / 市场索引）
+
+
+def _skill_urls(u: str) -> list[str]:
+    """技能链接的候选直链：已指向 .md 文件的直接用；仓库根/目录链接自动补常见分支下的 SKILL.md。"""
+    u = (u or "").strip().rstrip("/")
+    if re.search(r"\.(md|markdown)$", u.split("?")[0]) or "/blob/" in u or "/raw/" in u:
+        return [u]
+    out: list[str] = []
+    m = re.match(r"^(https://github\.com/[^/]+/[^/]+)", u)
+    if m:
+        out += [f"{m.group(1)}/blob/main/SKILL.md", f"{m.group(1)}/blob/master/SKILL.md"]
+    m = re.match(r"^(https://gitee\.com/[^/]+/[^/]+)", u)
+    if m:
+        out += [f"{m.group(1)}/blob/main/SKILL.md", f"{m.group(1)}/blob/master/SKILL.md"]
+    return out or [u]
+
+
+def _parse_skill_md(text: str) -> dict[str, str]:
+    """解析 SKILL.md：frontmatter 的 name/description + 正文；无 frontmatter 回退首个 # 标题。"""
+    raw = str(text or "").replace("\r\n", "\n").strip()
+    if not raw:
+        raise ValueError("内容为空")
+    name = ""
+    desc = ""
+    body = raw
+    m = re.match(r"^---\s*\n(.*?)\n---\s*\n?", raw, re.S)
+    if m:
+        for line in m.group(1).split("\n"):
+            t = line.strip()
+            km = re.match(r"^name\s*:\s*(.+)$", t)
+            if km and not name:
+                name = km.group(1).strip().strip("\"'")
+            dm = re.match(r"^description\s*:\s*(.+)$", t)
+            if dm and not desc:
+                desc = dm.group(1).strip().strip("\"'")
+        body = raw[m.end() :].strip()
+    if not name:
+        h1 = re.search(r"^#\s+(.+)$", body, re.M)
+        if h1:
+            name = h1.group(1).strip()
+    name = name.strip()[:40]
+    if not name:
+        raise ValueError("没认出技能名（需要 frontmatter 的 name 字段或正文首个 # 标题）")
+    content = body.strip()
+    if not content:
+        raise ValueError("技能正文为空")
+    if len(content) > 20000:
+        raise ValueError(f"技能正文超过 20000 字（当前 {len(content)}），请精简后导入")
+    return {"name": name, "desc": desc[:120], "content": content}
+
+
+async def _fetch_url_text(url: str) -> str:
+    """拉取一个 URL 的文本。GitHub blob 自动转 raw；raw.githubusercontent 直连失败换 gh-proxy 镜像。"""
+    u = str(url or "").strip()
+    if not re.match(r"^https?://", u):
+        raise ValueError("链接必须是 http(s) 地址")
+    m = re.match(r"^https://github\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$", u)
+    if m:
+        u = f"https://raw.githubusercontent.com/{m.group(1)}/{m.group(2)}/{m.group(3)}/{m.group(4)}"
+    m = re.match(r"^https://gitee\.com/([^/]+)/([^/]+)/blob/([^/]+)/(.+)$", u)
+    if m:
+        u = f"https://gitee.com/{m.group(1)}/{m.group(2)}/raw/{m.group(3)}/{m.group(4)}"
+    candidates = [u]
+    if "raw.githubusercontent.com" in u:
+        candidates.append("https://gh-proxy.com/" + u)
+    last_err = ""
+    for cu in candidates:
+        try:
+            # follow_redirects：Gitee raw 会 302 到带签名的 CDN 地址，必须跟着走
+            r = await http_client().get(cu, headers={"User-Agent": "aivoice-import"}, timeout=15.0, follow_redirects=True)
+            if r.status_code == 200 and r.text.strip():
+                return r.text
+            last_err = f"HTTP {r.status_code}"
+        except Exception as exc:  # noqa: BLE001
+            last_err = str(exc)[:200]
+    raise ValueError(f"拉取失败（{last_err}）")
+
+
+async def _mcp_import_entries(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """把解析出的 MCP 服务器条目批量落库并连接（粘贴导入与链接导入共用）。"""
+    cfg = load_config()
+    servers = [s for s in (cfg.get("mcp_servers") or []) if isinstance(s, dict)]
+    existing = {str(s.get("name")) for s in servers}
+    results: list[dict[str, Any]] = []
+    added: list[str] = []
+    for e in entries:
+        name = str(e.get("name") or "")
+        if not re.match(r"^[A-Za-z0-9_-]{1,32}$", name):
+            results.append({"name": name or "（未命名）", "ok": False, "error": "名字不合法（只能字母/数字/-/_）"})
+        elif name in existing:
+            results.append({"name": name, "ok": False, "error": "已有同名服务器，未覆盖"})
+        else:
+            existing.add(name)
+            added.append(name)
+            servers.append({**e, "enabled": True})
+    if added:
+        cfg["mcp_servers"] = servers
+        save_config(cfg)
+        _mcp.configure(cfg)
+
+    async def _connect(n: str) -> dict[str, Any]:
+        err = ""
+        try:
+            await _mcp.ensure(n)
+        except Exception as exc:  # noqa: BLE001
+            err = str(exc)[:300]
+        s = _mcp.get(n)
+        return {"name": n, "ok": bool(s and s.status == "running"), "error": err, "tools": len(s.tools) if s else 0}
+
+    results += await asyncio.gather(*(_connect(n) for n in added))
+    return {"ok": any(r["ok"] for r in results), "results": results}
+
+
+@app.post("/api/skills/import")
+async def skills_import(req: Request):
+    """导入技能：body {text}（SKILL.md 全文）或 {url}（指向 SKILL.md / 技能仓库的链接）。同名技能直接更新。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    text = str(body.get("text") or "").strip()
+    url = str(body.get("url") or "").strip()
+    try:
+        if not text:
+            if not url:
+                return JSONResponse({"ok": False, "error": "text / url 至少给一个"}, status_code=400)
+            errs: list[str] = []
+            text = ""
+            for cu in _skill_urls(url):
+                try:
+                    t = await _fetch_url_text(cu)
+                    _parse_skill_md(t)  # 能解析才算命中
+                    text = t
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    errs.append(f"{cu}: {str(exc)[:100]}")
+            if not text:
+                return JSONResponse({"ok": False, "error": "拉取/解析失败：" + "；".join(errs[:3])}, status_code=400)
+        parsed = _parse_skill_md(text)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    cfg = load_config()
+    skills = _skills_norm(cfg)
+    target = next((s for s in skills if str(s.get("name")) == parsed["name"]), None)
+    if target is None:
+        sid = "sk" + secrets.token_urlsafe(6).replace("-", "_").replace("=", "")[:10]
+        skills.append(
+            {"id": sid, "name": parsed["name"], "desc": parsed["desc"], "content": parsed["content"], "enabled": True, "ts": int(time.time())}
+        )
+        updated = False
+    else:
+        sid = str(target.get("id"))
+        target["desc"] = parsed["desc"]
+        target["content"] = parsed["content"]
+        target["ts"] = int(time.time())
+        updated = True
+    cfg["skills"] = skills
+    save_config(cfg)
+    return JSONResponse({"ok": True, "id": sid, "name": parsed["name"], "updated": updated})
+
+
+@app.post("/api/mcp/servers/import-url")
+async def mcp_import_url(req: Request):
+    """从链接导入 MCP 服务器：拉取 JSON（Claude Desktop / VS Code / 单服务器 / 本助手格式）后批量导入并连接。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    url = str(body.get("url") or "").strip()
+    if not url:
+        return JSONResponse({"ok": False, "error": "缺少 url"}, status_code=400)
+    try:
+        text = await _fetch_url_text(url)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    try:
+        entries = _mcp_parse_config_json(text)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": f"没认出这段配置：{str(exc)[:160]}"}, status_code=400)
+    if not entries:
+        return JSONResponse({"ok": False, "error": "这段配置里没有可导入的服务器"}, status_code=400)
+    return JSONResponse(await _mcp_import_entries(entries))
+
+
+@app.get("/api/market")
+async def market_list():
+    """拉取市场索引（market_url 指向的 JSON，默认是作者 Gitee 仓库里可随时编辑的清单）。"""
+    cfg = load_config()
+    url = str(cfg.get("market_url") or "").strip()
+    if not url:
+        return JSONResponse({"ok": False, "error": "未配置 market_url"}, status_code=400)
+    try:
+        text = await _fetch_url_text(url)
+        j = json.loads(text)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "error": f"市场暂不可达：{str(exc)[:160]}"}, status_code=502)
+    except Exception:
+        return JSONResponse({"ok": False, "error": "市场索引不是合法 JSON"}, status_code=502)
+    skills = [s for s in (j.get("skills") or []) if isinstance(s, dict) and s.get("title") and s.get("url")]
+    mcp = [s for s in (j.get("mcp") or []) if isinstance(s, dict) and s.get("title") and isinstance(s.get("config"), dict)]
+    return JSONResponse({"ok": True, "skills": skills[:100], "mcp": mcp[:100]})
 
 
 # ---------------------------------------------------------------- 技能插件（插件中心）

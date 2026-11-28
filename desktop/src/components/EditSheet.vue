@@ -55,8 +55,7 @@ function submit() {
       <button class="save" @click="submit">重新发送</button>
     </div>
     <div class="sheet-body">
-      <div class="hint">修改后会从这条消息重新生成，之后的回答会被覆盖。</div>
-      <textarea ref="ta" v-model="text" rows="3" @input="autoResize"></textarea>
+            <textarea ref="ta" v-model="text" rows="3" @input="autoResize"></textarea>
     </div>
   </div>
 </template>

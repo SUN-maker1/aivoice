@@ -4,6 +4,7 @@ import {
   live,
   ui,
   toast,
+  sendQueue,
   saveStore,
   activeConv,
   newConv,
@@ -57,6 +58,12 @@ export function scrollToBottom(force?: boolean, smooth = false) {
   scrollRaf = requestAnimationFrame(() => {
     scrollRaf = null
     sc.scrollTo({ top: sc.scrollHeight, behavior: animated ? 'smooth' : 'auto' })
+    // 兜底校验：DOM 增长和滚动之间有时间差，一次没贴到底（差 >60px）就再补一刀。
+    // 否则下一次 onScroll 会把 stick 翻成 false，之后整个流式过程都不再跟随（视图停在顶部）。
+    requestAnimationFrame(() => {
+      const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight
+      if (ui.stick && gap > 60) sc.scrollTop = sc.scrollHeight
+    })
   })
 }
 
@@ -224,6 +231,11 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   live.note = ''
   live.thinking = true
   live.streaming = true
+  live.reasoningStart = null
+  live.reasoningDur = null
+  live.reasoningSec = 0
+  live.todo = null
+  live.activity = []
 
   state.streaming = true
   if (ui.voiceOpen) ui.phase = 'thinking'
@@ -233,6 +245,10 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   live.elapsedSec = 0
   const secTimer = setInterval(() => {
     live.elapsedSec = Math.round((Date.now() - t0) / 1000)
+    // 思考的实时秒数：开始思考后跳动，正文一出由 reveal() 定格成 reasoningDur
+    if (live.reasoningStart && live.reasoningDur === null) {
+      live.reasoningSec = Math.max(1, Math.round((Date.now() - live.reasoningStart) / 1000))
+    }
   }, 1000)
 
   const ctrl = new AbortController()
@@ -245,7 +261,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   let errored: string | null = null
   let sources: Source[] | null = null
   let toolImages: string[] | null = null
-  let wsFiles: { path: string; written?: boolean }[] | null = null
+  let wsFiles: { path: string; written?: boolean; added?: number; removed?: number }[] | null = null
   let usageInfo: Usage | null = null
   let raf: number | null = null
   let lastFrame = 0
@@ -259,6 +275,10 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     live.text = shown
     live.thinking = false
     live.note = ''
+    // 正文开始 = 思考结束：把思考耗时定格（首个正文片段时算一次）
+    if (live.reasoningStart && live.reasoningDur === null) {
+      live.reasoningDur = Math.max(1, Math.round((Date.now() - live.reasoningStart) / 1000))
+    }
     if (ui.voiceOpen && !(state.speakOn && state.cfg.tts_model)) {
       ui.voiceDim = false
       ui.voiceText = shown.length > 180 ? '…' + shown.slice(-180) : shown
@@ -443,6 +463,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             reasoningFull += obj.reasoning
             live.reasoning = reasoningFull
             live.thinking = false
+            if (!live.reasoningStart) live.reasoningStart = Date.now()
             if (!full) live.note = '正在思考…'
             scrollToBottom(false)
             continue
@@ -461,7 +482,8 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           }
           if (obj.status === 'reasoning') {
             live.thinking = false
-            live.note = '正在组织答案…'
+            live.note = '正在思考…'
+            if (!live.reasoningStart) live.reasoningStart = Date.now()
             scrollToBottom(false)
             continue
           }
@@ -494,6 +516,15 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             continue
           }
 
+          // AI 维护的任务清单（todo_write 工具结果）
+          if (Array.isArray(obj.todo)) {
+            live.todo = obj.todo
+              .map((x: any) => ({ text: String(x?.text || ''), done: !!x?.done }))
+              .filter((x: any) => x.text)
+            scrollToBottom(false)
+            continue
+          }
+
           // 工具调用：模型自己决定联网/生图，服务端执行后把结果回投
           if (obj.tool) {
             const t = obj.tool
@@ -512,6 +543,8 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                         ? '正在处理提醒…'
                         : `正在调用 ${t.name}…`
             } else {
+              // 活动历史：完成的每次工具调用追加一行（不覆盖），渲染成 ✓ 列表
+              live.activity.push({ kind: actKind(t.name, t.label || t.name), label: t.summary || t.label || t.name, ok: true })
               if (t.name === 'generate_image' && Array.isArray(t.images) && t.images.length) {
                 toolImages = t.images
               }
@@ -523,6 +556,14 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                   const ex = wsFiles.find((f) => f.path === m[2])
                   if (ex) ex.written = ex.written || m[1] === '写入'
                   else wsFiles.push({ path: m[2], written: m[1] === '写入' })
+                  // 写入携带行数统计（+新增 / -删除）
+                  if (m[1] === '写入' && t.diff && typeof t.diff.added === 'number') {
+                    const f2 = wsFiles.find((f) => f.path === m[2])
+                    if (f2) {
+                      f2.added = t.diff.added
+                      f2.removed = t.diff.removed || 0
+                    }
+                  }
                 }
               }
               if (Array.isArray(t.sources) && t.sources.length) {
@@ -562,7 +603,12 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       if (sources) am.sources = sources
       if (toolImages && toolImages.length) am.images = toolImages
       if (wsFiles && wsFiles.length) am.wsFiles = wsFiles
-      if (reasoningFull.trim()) am.reasoning = reasoningFull
+      if (reasoningFull.trim()) {
+        am.reasoning = reasoningFull
+        if (live.reasoningDur != null) am.reasoningDur = live.reasoningDur
+      }
+      if (live.todo && live.todo.length) am.todo = live.todo.map((x) => ({ ...x }))
+      if (live.activity.length) am.activity = live.activity.map((x) => ({ ...x }))
       if (usageInfo) am.usage = usageInfo
       conv.messages.push(am)
       registerBranch(conv, am)
@@ -587,7 +633,12 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
         if (sources) am.sources = sources
         if (toolImages && toolImages.length) am.images = toolImages
         if (wsFiles && wsFiles.length) am.wsFiles = wsFiles
-        if (reasoningFull.trim()) am.reasoning = reasoningFull
+        if (reasoningFull.trim()) {
+          am.reasoning = reasoningFull
+          if (live.reasoningDur != null) am.reasoningDur = live.reasoningDur
+        }
+        if (live.todo && live.todo.length) am.todo = live.todo.map((x) => ({ ...x }))
+        if (live.activity.length) am.activity = live.activity.map((x) => ({ ...x }))
         conv.messages.push(am)
         registerBranch(conv, am)
       }
@@ -604,6 +655,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     if (raf !== null) cancelAnimationFrame(raf)
     clearInterval(secTimer)
     live.elapsedSec = 0
+    live.reasoningSec = 0
     drainResolve = null
     state.streaming = false
     state.abort = null
@@ -629,11 +681,31 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     live.active = false
     live.streaming = false
     opts.then?.()
+
+    // 排队队列：当前回答结束（且没有断线续传挂着）就自动发出下一条
+    if (!state.resumeTask && sendQueue.length && !state.streaming) {
+      const q = sendQueue.shift()!
+      setTimeout(() => {
+        void sendMessage(q.text, { images: q.images, files: q.files })
+      }, 150)
+    }
   }
 }
 
 export function renderMarkdown(text: string) {
   return mdToHtml(text)
+}
+
+/** 工具活动分类（聚合摘要「查阅 N · 修改 N · 工具 N」用） */
+function actKind(name: string, label: string): string {
+  const n = name || ''
+  if (n === 'web_search' || n === 'read_url' || n === 'search_knowledge' || n === 'ws_read_file' || n === 'ws_list_dir') return '查阅'
+  if (n === 'ws_write_file') return '修改'
+  if (n === 'generate_image') return '生成'
+  if (n === 'todo_write') return '清单'
+  if (n.startsWith('mcp__')) return 'MCP'
+  void label
+  return '执行'
 }
 
 /** 重新生成/编辑重发后的分支登记：新回答挂到前一条用户消息的 branches 上 */

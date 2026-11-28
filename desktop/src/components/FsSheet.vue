@@ -281,8 +281,7 @@ function stopScan() {
           <button class="mini-btn" @click="imageInput?.click()">从相册识别</button>
           <input ref="imageInput" type="file" accept="image/*" style="display: none" @change="scanImage" />
         </div>
-        <div class="hint">对着电脑屏幕上的二维码扫，识别后直接打开那个文件夹的页面。相机需要在 https（隧道地址）下才可用；局域网 http 打开时，请用「从相册识别」或系统相机扫码。</div>
-      </div>
+              </div>
 
       <div class="section-title">开放文件夹（电脑上操作）</div>
       <div class="field">
@@ -310,10 +309,9 @@ function stopScan() {
             <div class="row">
               <button class="mini-btn" @click="copyUrl">{{ copied ? '已复制' : '复制链接' }}</button>
             </div>
-            <div class="hint">手机和电脑在同一 Wi-Fi：扫「局域网」码。在外面：填好公网地址（隧道域名）再扫。链接里带随机分享码，点「关闭」后立即失效。</div>
-          </div>
+                      </div>
         </div>
-        <div v-if="!shares.length && !loading" class="hint">还没有开放的文件夹。填一个完整路径（如 C:\Users\你\Desktop\资料），生成二维码给手机扫。手机上能看到文件列表、预览、下载，还能一键存进第二大脑资料库。</div>
+        <div v-if="!shares.length && !loading" class="hint">还没有开放的文件夹。</div>
         <div class="stack">
           <input v-model="addForm.path" type="text" placeholder="文件夹完整路径，如 C:\Users\你\Desktop\资料" autocapitalize="off" spellcheck="false" />
           <input v-model="addForm.note" type="text" placeholder="备注（可选），如：给手机看的资料" autocapitalize="off" spellcheck="false" />

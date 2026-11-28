@@ -223,8 +223,7 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeKbSheet)
           <input v-model="q" type="text" placeholder="搜资料内容，如：预算 / 体检 / 老李" autocapitalize="off" spellcheck="false" @keydown.enter="doSearch" />
           <button class="mini-btn" :disabled="loading" @click="doSearch">{{ loading ? '…' : '搜索' }}</button>
         </div>
-        <div class="hint">你的私人资料都存在这台电脑上（kb.db），不上传任何云端。检索走本地全文索引，中文关键词 3-8 个字最准。</div>
-      </div>
+              </div>
 
       <div class="field">
         <div class="kb-chips">
@@ -247,8 +246,7 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeKbSheet)
           <button class="mini-btn" @click="addOpen = !addOpen">{{ addOpen ? '收起' : '粘贴文本入库' }}</button>
           <input ref="fileInput" type="file" multiple accept=".pdf,.docx,.xlsx,.xls,.txt,.md,.csv,.json,.log,.py,.js,.ts,.html,.css,.xml,text/*,application/pdf" style="display: none" @change="onFiles" />
         </div>
-        <div class="hint">支持 pdf / word / 表格 / txt / md / csv 等，单个 ≤ 25MB；文件上传到你的电脑上解析入库，手机只是发指令。</div>
-        <div v-if="addOpen" class="kb-add stack">
+                <div v-if="addOpen" class="kb-add stack">
           <input v-model="addForm.title" type="text" placeholder="标题（可留空，自动用日期）" autocapitalize="off" spellcheck="false" />
           <input v-model="addForm.folder" type="text" list="kbFolderList" placeholder="分区（可选）" autocapitalize="off" spellcheck="false" />
           <datalist id="kbFolderList">
@@ -276,10 +274,9 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeKbSheet)
           </div>
         </div>
         <div v-if="!docs.length && !loading" class="hint">
-          {{ searching ? '没搜到。换更短的关键词（3 个字左右）再试，或检查是否在别的分区里。' : '还没有资料。点上面的「上传文件入库」或「粘贴文本入库」，把你的笔记、文档、聊天记录喂进来——这就是你的第二大脑。' }}
+          {{ searching ? '没搜到。换更短的关键词再试。' : '还没有资料。' }}
         </div>
-        <div class="hint">用法：资料攒起来后，在聊天里打开「工具」开关，直接问“我资料里关于×××说了什么”。</div>
-      </div>
+              </div>
     </div>
   </div>
 </template>

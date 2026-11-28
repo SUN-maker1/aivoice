@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { state, ui, activeConv, toast, WS_PERM_OPTS, type WsPerm } from '../lib/state'
+import { state, ui, activeConv, toast, sendQueue, WS_PERM_OPTS, type WsPerm } from '../lib/state'
 import { sendMessage, scrollToBottom } from '../lib/chat'
 import { openToolSheet, openModelSheet, openWsSheet, saveModelMeta, setWsPerm } from '../lib/api'
 import { openVoice, startVoiceTurn } from '../lib/recorder'
@@ -142,9 +142,8 @@ function autoResize() {
 }
 watch(text, () => nextTick(autoResize))
 
-/* ---------------- 发送 / 停止 ---------------- */
+/* ---------------- 发送 / 停止 / 排队 ---------------- */
 function doSend() {
-  if (state.streaming) return
   const t = text.value.trim()
   const images = state.pendingImages.slice()
   const files = state.pendingFiles.slice()
@@ -154,6 +153,12 @@ function doSend() {
   state.pendingFiles = []
   if (state.activeId) delete state.drafts[state.activeId]
   nextTick(autoResize)
+  if (state.streaming) {
+    // 流式中：排队不覆盖，当前回答一结束自动发出
+    sendQueue.push({ text: t, images, files })
+    toast(`已排队（第 ${sendQueue.length} 条），答完自动发送`)
+    return
+  }
   sendMessage(t, { images, files })
 }
 function stop() {
@@ -161,6 +166,7 @@ function stop() {
   stopSpeaking()
 }
 function onSendClick() {
+  // 发送按钮在流式中显示为「停止」：点击=打断；Enter 则排队不打断
   if (state.streaming) stop()
   else doSend()
 }
@@ -171,7 +177,7 @@ function onFocus() {
 function onEnter(e: KeyboardEvent) {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault()
-    onSendClick()
+    doSend()
   }
 }
 function removeImage(i: number) {
@@ -316,6 +322,27 @@ function closePops() {
           <button v-if="state.realtimeMode" class="cp-chip on" title="实时语音已开（在 + 菜单里关）" @click="openToolSheet">
             <Icon name="mic" :size="13" /><span>实时</span>
           </button>
+          <button
+            class="cp-chip"
+            :class="{ on: !!wsName }"
+            :title="wsName ? `工作区：${wsName}（点击更换）` : '绑定工作区后，AI 可读写这个文件夹'"
+            @click="openWsSheet"
+          >
+            <Icon name="folder" :size="14" />
+            <span>{{ wsName || '工作区' }}</span>
+          </button>
+          <button
+            v-if="wsName"
+            ref="permPill"
+            class="cp-chip perm"
+            :class="`p-${wsPerm}`"
+            :title="`写入权限：${permInfo?.d || ''}（跟随工作区，点击更换）`"
+            @pointerdown.stop
+            @click="togglePerm"
+          >
+            <Icon name="shield" :size="13" />
+            <span>{{ permInfo?.n || '默认权限' }}</span>
+          </button>
         </div>
 
         <div class="cp-right">
@@ -366,35 +393,17 @@ function closePops() {
       </div>
     </div>
 
-    <!-- 卡片下方：左侧工作区 / 写入权限（WorkBuddy 式），右侧生成状态 -->
-    <div class="cp-under">
-      <div class="cp-ws" @pointerdown="closePops">
-        <button
-          class="cp-ws-pill"
-          :class="{ set: !!wsName }"
-          :title="wsName ? '当前对话绑定的工作区，点击更换' : '绑定工作区后，AI 可读写这个文件夹'"
-          @click="openWsSheet"
-        >
-          <Icon name="folder" :size="14" />
-          <span>{{ wsName || '选择工作区' }}</span>
-          <Icon name="chevron-down" :size="11" class="chev" />
-        </button>
-        <button
-          v-if="wsName"
-          ref="permPill"
-          class="cp-ws-pill perm"
-          :class="`p-${wsPerm}`"
-          :title="`写入权限：${permInfo?.d || ''}（跟随工作区，对所有绑它的对话生效）`"
-          @pointerdown.stop
-          @click="togglePerm"
-        >
-          <Icon name="shield" :size="13" />
-          <span>{{ permInfo?.n || '默认权限' }}</span>
-          <Icon name="chevron-down" :size="11" class="chev" />
-        </button>
+    <!-- 卡片下方：排队指示 / 生成状态（排队时不占额外高度，仅显示） -->
+    <div class="cp-under" v-if="state.streaming || sendQueue.length">
+      <div class="cp-queue" v-if="sendQueue.length">
+        <span class="q-label">已排队 {{ sendQueue.length }} 条 · 答完自动发</span>
+        <span v-for="(q, i) in sendQueue" :key="i" class="q-item">
+          {{ q.text || (q.images?.length ? '📷 图片' : '📄 文件') }}
+          <button class="q-x" title="取消这条" @click="sendQueue.splice(i, 1)">✕</button>
+        </span>
       </div>
-      <div class="cp-hint">
-        <span v-if="state.streaming" class="cp-gen"><i></i><i></i><i></i>正在生成回答…</span>
+      <div class="cp-hint" v-else>
+        <span class="cp-gen"><i></i><i></i><i></i>正在生成回答…</span>
       </div>
     </div>
 
@@ -544,9 +553,9 @@ function closePops() {
 .cp-input {
   display: block;
   width: 100%;
-  min-height: 46px;
+  min-height: 24px;
   max-height: 220px;
-  padding: 12px 14px 4px;
+  padding: 10px 14px 2px;
   resize: none;
   font-size: 14.5px;
   line-height: 1.55;
@@ -567,8 +576,8 @@ function closePops() {
   align-items: center;
   justify-content: space-between;
   gap: 4px 8px;
-  padding: 6px 8px 8px 10px;
-  min-height: 42px;
+  padding: 5px 8px 7px 10px;
+  min-height: 38px;
   flex-wrap: nowrap;
 }
 .cp-left,
@@ -1039,7 +1048,6 @@ function closePops() {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  min-height: 26px;
   padding: 0 4px;
 }
 .cp-ws {
@@ -1082,13 +1090,16 @@ function closePops() {
 .cp-ws-pill.perm {
   color: var(--txt-dim);
 }
-.cp-ws-pill.perm.p-auto {
+.cp-ws-pill.perm.p-auto,
+.cp-chip.perm.p-auto {
   color: var(--accent-text);
 }
-.cp-ws-pill.perm.p-full {
+.cp-ws-pill.perm.p-full,
+.cp-chip.perm.p-full {
   color: var(--danger);
 }
-.cp-ws-pill.perm.p-full:hover {
+.cp-ws-pill.perm.p-full:hover,
+.cp-chip.perm.p-full:hover {
   background: rgba(var(--danger-rgb), 0.08);
   color: var(--danger);
 }
@@ -1100,6 +1111,49 @@ function closePops() {
   font-size: 11.5px;
   color: var(--txt-faint);
   text-align: right;
+}
+
+/* 排队队列指示：答完自动逐条发出，可单条取消 */
+.cp-queue {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 11.5px;
+  color: var(--txt-faint);
+}
+.cp-queue .q-label {
+  flex: none;
+  color: var(--accent);
+}
+.cp-queue .q-item {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 200px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 2px 8px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+.cp-queue .q-x {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  font-size: 9px;
+  line-height: 13px;
+  color: var(--txt-faint);
+  background: transparent;
+}
+.cp-queue .q-x:hover {
+  background: rgba(var(--danger-rgb), 0.14);
+  color: var(--danger);
 }
 .cp-gen {
   display: inline-flex;

@@ -865,6 +865,32 @@ export async function delSkill(id: string) {
   if (!res.ok || !body?.ok) throw new Error(body?.error || '删除失败')
 }
 
+/** 导入技能（SKILL.md）：{text}=贴全文 或 {url}=指向 SKILL.md / 技能仓库的链接；同名直接更新 */
+export async function importSkill(payload: { text?: string; url?: string }) {
+  return postJson<{ ok: boolean; id: string; name: string; updated: boolean; error?: string }>(
+    '/api/skills/import',
+    payload,
+  )
+}
+
+/* ---------------- 市场（技能 / MCP 索引，来自 market_url） ---------------- */
+export interface MarketSkillEntry {
+  title: string
+  desc?: string
+  url: string
+}
+export interface MarketMcpEntry {
+  title: string
+  desc?: string
+  config: Record<string, unknown>
+}
+
+export async function loadMarket() {
+  const { res, body } = await jsonFetch('/api/market')
+  if (!res.ok || !body?.ok) throw new Error(body?.error || 'HTTP ' + res.status)
+  return body as { ok: boolean; skills: MarketSkillEntry[]; mcp: MarketMcpEntry[] }
+}
+
 export async function loadMcp(): Promise<McpServer[]> {
   try {
     const { body } = await jsonFetch('/api/mcp')
@@ -895,6 +921,14 @@ export async function importMcpServers(text: string) {
   return postJson<{ ok: boolean; results: { name: string; ok: boolean; error: string; tools: number }[] }>(
     '/api/mcp/servers/import',
     { text },
+  )
+}
+
+/** 从链接导入 MCP 服务器（链接指向 mcpServers 风格的 JSON） */
+export async function importMcpFromUrl(url: string) {
+  return postJson<{ ok: boolean; results: { name: string; ok: boolean; error: string; tools: number }[] }>(
+    '/api/mcp/servers/import-url',
+    { url },
   )
 }
 

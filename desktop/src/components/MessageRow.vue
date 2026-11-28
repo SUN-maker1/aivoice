@@ -13,12 +13,20 @@ const props = withDefaults(
   images?: string[]
   files?: { name: string; chars: number; truncated?: boolean; text?: string }[]
   sources?: Source[] | null
-  wsFiles?: { path: string; written?: boolean }[]
+  wsFiles?: { path: string; written?: boolean; added?: number; removed?: number }[]
   error?: string
   streaming?: boolean
   thinking?: boolean
   note?: string
   reasoning?: string
+  /** 思考耗时（秒，正文开始时定格） */
+  reasoningDur?: number | null
+  /** 流式中思考的实时秒数 */
+  reasoningSec?: number
+  /** AI 干活时维护的任务清单 */
+  todo?: { text: string; done: boolean }[] | null
+  /** 工具活动历史（已完成的一次调用一条） */
+  activity?: { kind: string; label: string; ok: boolean }[]
   actions?: boolean
   index?: number
   /** 多版本回答分支：数量/当前指针/各版本预览文本 */
@@ -38,6 +46,8 @@ const props = withDefaults(
   branchActive: -1,
   branchPreviews: () => [],
   canRegen: false,
+  reasoningDur: null,
+  reasoningSec: 0,
 })
 
 const emit = defineEmits<{
@@ -51,8 +61,54 @@ const html = computed(() =>
   props.content ? (props.streaming ? renderStream(props.content) : mdToHtml(props.content)) : '',
 )
 const hasText = computed(() => !!props.content.trim())
-/** 只有“还在思考、还没开始回答”时自动展开，正文一出就收起来，不挤占版面 */
-const reasoningOpen = computed(() => !!props.streaming && !hasText.value)
+/** 思考块展开状态：流式出现思考内容时自动展开一次，正文一出自动收起，之后用户手动说了算 */
+const reasoningOpen = ref(false)
+let reasoningAutoDone = false
+watch(
+  () => [props.streaming, props.reasoning, props.content] as const,
+  ([st, r, c]) => {
+    if (st && r && !c && !reasoningAutoDone) {
+      reasoningOpen.value = true
+      reasoningAutoDone = true
+    }
+    if (c && reasoningAutoDone) {
+      reasoningOpen.value = false
+      reasoningAutoDone = false
+    }
+  },
+)
+
+const reasoningLabel = computed(() => {
+  if (props.streaming && !hasText.value) {
+    return props.reasoningSec ? `思考中 · ${props.reasoningSec}s` : '思考中…'
+  }
+  return props.reasoningDur != null ? `思考 · 持续了 ${props.reasoningDur}s` : '思考过程'
+})
+
+const doneCount = computed(() => (props.todo || []).filter((t) => t.done).length)
+
+/** 工具活动聚合摘要：「查阅 2 · 修改 1 · MCP 3」 */
+const actSummary = computed(() => {
+  const acts = props.activity || []
+  if (!acts.length) return ''
+  const c: Record<string, number> = {}
+  for (const a of acts) c[a.kind] = (c[a.kind] || 0) + 1
+  const order = ['查阅', '修改', '生成', 'MCP', '清单', '执行']
+  return order.filter((k) => c[k]).map((k) => `${k} ${c[k]}`).join(' · ')
+})
+
+const recentActs = computed(() => (props.activity || []).slice(-3))
+
+/** 文件变更统计（有写入才有）：N 个文件 +A -B */
+const wsStats = computed(() => {
+  const written = (props.wsFiles || []).filter((f) => f.written)
+  if (!written.length) return null
+  return {
+    n: written.length,
+    added: written.reduce((s, f) => s + (f.added || 0), 0),
+    removed: written.reduce((s, f) => s + (f.removed || 0), 0),
+  }
+})
 const menu = ref(false)
 const pressing = ref(false)
 let holdTimer: ReturnType<typeof setTimeout> | null = null
@@ -300,13 +356,37 @@ const usageTitle = computed(() => {
     @contextmenu.prevent="openMenu"
   >
     <div class="assistant-body">
+      <!-- AI 维护的任务清单：summary 常驻显示进度，展开看每步打勾 -->
+      <details v-if="todo && todo.length" class="todo-box" :open="streaming && doneCount < todo.length">
+        <summary>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4" /><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" /></svg>
+          <span>任务清单</span>
+          <span class="td-count">{{ doneCount }}/{{ todo.length }} 完成</span>
+        </summary>
+        <div class="td-list">
+          <div v-for="(t, i) in todo" :key="i" class="td-row" :class="{ done: t.done }">
+            <span class="td-check" :class="{ on: t.done }">{{ t.done ? '✓' : '' }}</span>
+            <span class="td-text">{{ t.text }}</span>
+          </div>
+        </div>
+      </details>
+
       <div v-if="note" class="search-line"><i class="spin"></i>{{ note }}<span v-if="liveSec" class="note-sec"> · {{ liveSec }}s</span></div>
-      <div v-else-if="liveSec && streaming" class="search-line"><i class="spin"></i>处理中 · {{ liveSec }}s</div>
+      <div v-else-if="liveSec && streaming" class="search-line"><i class="spin"></i>工作中 · {{ liveSec }}s</div>
       <div v-if="thinking" class="dots"><i></i><i></i><i></i></div>
+
+      <!-- 流式中的工具活动：最近 3 行 ✓，更早的折叠进最终摘要 -->
+      <div v-if="streaming && recentActs.length" class="act-list">
+        <div v-for="(a, i) in recentActs" :key="i" class="act-row">
+          <span class="act-ok">✓</span>
+          <span class="act-txt">{{ a.label }}</span>
+        </div>
+      </div>
+
       <details v-if="reasoning" class="reasoning" :open="reasoningOpen">
         <summary>
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0-3.6 10.8c.5.4.8 1 .8 1.6V17h5.6v-1.6c0-.6.3-1.2.8-1.6A6 6 0 0 0 12 3z" /><path d="M10 20h4" /></svg>
-          <span>{{ streaming && !hasText ? '正在思考…' : '思考过程' }}</span>
+          <span>{{ reasoningLabel }}</span>
           <span class="r-count">{{ reasoning.length }} 字</span>
         </summary>
         <div class="r-body">{{ reasoning }}</div>
@@ -318,13 +398,36 @@ const usageTitle = computed(() => {
         <img v-for="(u, i) in images" :key="i" :src="u" alt="生成的图片" />
       </div>
 
+      <!-- 最终消息：工具活动折叠成一行聚合摘要 -->
+      <details v-if="!streaming && activity && activity.length" class="act-box">
+        <summary>
+          <span class="act-sum">{{ actSummary }}</span>
+          <span class="r-count">{{ activity.length }} 步</span>
+        </summary>
+        <div class="act-detail">
+          <div v-for="(a, i) in activity" :key="i" class="act-row">
+            <span class="act-ok">✓</span>
+            <span class="act-txt">{{ a.label }}</span>
+          </div>
+        </div>
+      </details>
+
       <!-- AI 读/写过的工作区文件：点一行进代码阅读器 -->
       <div v-if="wsFiles && wsFiles.length" class="ws-files">
         <button v-for="f in wsFiles" :key="f.path" class="ws-file" @click="openWsFile(f.path)">
           <span class="wf-badge" :class="{ w: f.written }">{{ f.written ? '改' : '读' }}</span>
           <span class="wf-path">{{ f.path }}</span>
+          <span v-if="f.written && (f.added != null || f.removed != null)" class="wf-diff">
+            <i class="d-add">+{{ f.added || 0 }}</i><i class="d-rem">-{{ f.removed || 0 }}</i>
+          </span>
           <span class="wf-go">查看</span>
         </button>
+      </div>
+
+      <div v-if="wsStats && !streaming" class="ws-stats">
+        {{ wsStats.n }} 个文件变更
+        <i class="d-add">+{{ wsStats.added }}</i>
+        <i class="d-rem">-{{ wsStats.removed }}</i>
       </div>
 
       <div v-if="actions && hasText" class="msg-actions">
@@ -378,8 +481,7 @@ const usageTitle = computed(() => {
                 <span class="bp-txt">重新生成回答</span>
               </button>
             </div>
-            <div class="bp-hint">点箭头快速切换 · 点数字看全部版本</div>
-          </div>
+                      </div>
         </Transition>
       </div>
     </div>
@@ -569,6 +671,148 @@ const usageTitle = computed(() => {
   flex: none;
   font-size: 11px;
   color: var(--txt-faint);
+}
+
+/* 行数统计徽章：+新增（绿） / -删除（红） */
+.wf-diff {
+  flex: none;
+  display: inline-flex;
+  gap: 4px;
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 11px;
+}
+.wf-diff .d-add,
+.ws-stats .d-add,
+.d-add {
+  color: #7ec699;
+  font-style: normal;
+}
+.wf-diff .d-rem,
+.ws-stats .d-rem,
+.d-rem {
+  color: #e06c75;
+  font-style: normal;
+}
+
+/* 文件变更统计胶囊 */
+.ws-stats {
+  margin: 6px 0 4px;
+  font-size: 12px;
+  color: var(--txt-faint);
+}
+
+/* 任务清单：summary 常驻进度条，展开后逐步打勾 */
+.todo-box {
+  margin: 2px 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+.todo-box summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 12px;
+  font-size: 12.5px;
+  color: var(--txt-dim);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.todo-box summary::-webkit-details-marker {
+  display: none;
+}
+.todo-box .td-count {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--accent);
+}
+.todo-box .td-list {
+  padding: 2px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.todo-box .td-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--txt);
+}
+.todo-box .td-row.done {
+  color: var(--txt-faint);
+  text-decoration: line-through;
+}
+.todo-box .td-check {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  border-radius: 50%;
+  border: 1px solid var(--line);
+  font-size: 10px;
+  line-height: 15px;
+  text-align: center;
+  color: #fff;
+}
+.todo-box .td-check.on {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+/* 工具活动列表：流式中显示最近几步，最终折叠成聚合摘要 */
+.act-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 6px 0;
+}
+.act-row {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--txt-dim);
+}
+.act-ok {
+  flex: none;
+  color: var(--accent);
+  font-size: 11px;
+}
+.act-txt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.act-box {
+  margin: 8px 0 4px;
+}
+.act-box summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--txt-faint);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.act-box summary::-webkit-details-marker {
+  display: none;
+}
+.act-box .act-sum {
+  color: var(--accent);
+}
+.act-box .act-detail {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .pv-open {

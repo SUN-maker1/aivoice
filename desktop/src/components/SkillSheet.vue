@@ -9,7 +9,10 @@ import {
   delSkill,
   openSettings,
   loadMcp,
+  importSkill,
+  loadMarket,
   type Skill,
+  type MarketSkillEntry,
 } from '../lib/api'
 import { useSheetDrag } from '../lib/sheetDrag'
 import Icon from './Icon.vue'
@@ -142,6 +145,77 @@ function useTpl(t: { name: string; desc: string; content: string }) {
   tplOpen.value = false
 }
 
+/* ---- 导入：粘贴 SKILL.md 全文 / 链接 / 市场 ---- */
+const imp = reactive({ open: false, mode: 'text' as 'text' | 'url' | 'market', text: '', url: '', busy: false })
+const mkt = reactive({ loading: false, err: '', skills: [] as MarketSkillEntry[] })
+
+function openImport() {
+  imp.open = true
+  imp.mode = 'text'
+  tplOpen.value = false
+  form.open = false
+}
+
+async function doImport() {
+  const text = imp.text.trim()
+  const url = imp.url.trim()
+  if (imp.mode === 'text' && !text) {
+    toast('先粘贴 SKILL.md 内容')
+    return
+  }
+  if (imp.mode === 'url' && !url) {
+    toast('先填链接')
+    return
+  }
+  imp.busy = true
+  try {
+    const r = await importSkill(imp.mode === 'text' ? { text } : { url })
+    toast(r.updated ? `已更新「${r.name}」` : `已导入「${r.name}」`)
+    imp.open = false
+    imp.text = ''
+    imp.url = ''
+    await refresh()
+  } catch (e: any) {
+    toast(e.message || '导入失败', 4600)
+  } finally {
+    imp.busy = false
+  }
+}
+
+async function ensureMarket() {
+  if (mkt.skills.length || mkt.loading) return
+  mkt.loading = true
+  mkt.err = ''
+  try {
+    const r = await loadMarket()
+    mkt.skills = r.skills || []
+  } catch (e: any) {
+    mkt.err = e.message || '市场暂时不可用'
+  } finally {
+    mkt.loading = false
+  }
+}
+
+async function installMkt(e: MarketSkillEntry) {
+  imp.busy = true
+  try {
+    const r = await importSkill({ url: e.url })
+    toast(r.updated ? `已更新「${r.name}」` : `已安装「${r.name}」`)
+    await refresh()
+  } catch (err: any) {
+    toast(err.message || '安装失败', 4600)
+  } finally {
+    imp.busy = false
+  }
+}
+
+watch(
+  () => imp.mode,
+  (m) => {
+    if (m === 'market') void ensureMarket()
+  },
+)
+
 function editSkill(s: Skill) {
   form.open = true
   form.editing = s.id
@@ -233,9 +307,9 @@ onUnmounted(() => {
     <!-- 技能 -->
     <div v-if="tab === 'skills'" class="ss-body">
       <div v-if="!form.open" class="ss-toolbar">
-        <span class="ss-hint">启用的技能会注入每轮对话，让 AI 长期按某种规范 / 风格 / 流程行事。</span>
-        <div class="ss-ops">
+        <div class="ss-ops" style="margin-left: auto">
           <button class="ss-add ghost" @click="tplOpen = !tplOpen">📚 模板库</button>
+          <button class="ss-add ghost" @click="openImport">📥 导入</button>
           <button class="ss-add" @click="newSkill"><Icon name="plus" :size="14" />新建技能</button>
         </div>
       </div>
@@ -245,7 +319,51 @@ onUnmounted(() => {
           <b>{{ t.name }}</b>
           <span>{{ t.desc }}</span>
         </button>
-        <div class="tpl-note">点卡片套用模板 → 表单里改细节 → 保存。所有模板都能改成你自己的版本。</div>
+      </div>
+
+      <div v-if="imp.open && !form.open" class="ss-form">
+        <div class="imp-seg">
+          <button :class="{ on: imp.mode === 'text' }" @click="imp.mode = 'text'">粘贴文本</button>
+          <button :class="{ on: imp.mode === 'url' }" @click="imp.mode = 'url'">链接</button>
+          <button :class="{ on: imp.mode === 'market' }" @click="imp.mode = 'market'">市场</button>
+        </div>
+        <textarea
+          v-if="imp.mode === 'text'"
+          v-model="imp.text"
+          class="ss-area"
+          rows="9"
+          placeholder="粘贴 SKILL.md 全文（带不带 frontmatter 都行）……"
+        ></textarea>
+        <input
+          v-else-if="imp.mode === 'url'"
+          v-model="imp.url"
+          class="ss-input"
+          placeholder="GitHub / Gitee 链接：SKILL.md 文件或技能仓库地址"
+        />
+        <template v-else>
+          <div v-if="mkt.loading" class="ss-note">读取市场…</div>
+          <div v-else-if="mkt.err" class="ss-note">
+            {{ mkt.err }}
+            <button class="ss-btn ghost" @click="mkt.skills = []; ensureMarket()">重试</button>
+          </div>
+          <div v-else-if="!mkt.skills.length" class="ss-note">市场还没有上架技能。</div>
+          <template v-else>
+            <div v-for="e in mkt.skills" :key="e.url" class="ss-item">
+              <div class="ss-item-main">
+                <b>{{ e.title }}</b>
+                <span v-if="e.desc" class="ss-desc">{{ e.desc }}</span>
+              </div>
+              <button class="ss-btn" :disabled="imp.busy" @click="installMkt(e)">安装</button>
+            </div>
+          </template>
+        </template>
+        <div v-if="imp.mode !== 'market'" class="ss-form-act">
+          <button class="ss-btn" :disabled="imp.busy" @click="doImport">{{ imp.busy ? '导入中…' : '导入' }}</button>
+          <button class="ss-btn ghost" @click="imp.open = false">取消</button>
+        </div>
+        <div v-else class="ss-form-act">
+          <button class="ss-btn ghost" @click="imp.open = false">收起</button>
+        </div>
       </div>
 
       <div v-if="form.open" class="ss-form">
@@ -287,14 +405,10 @@ onUnmounted(() => {
 
     <!-- 连接器（MCP） -->
     <div v-else class="ss-body">
-      <p class="ss-hint">
-        MCP 连接器让助手接入外部工具（本地文件、地图、GitHub、数据库……）。支持一键预设、手动添加，以及粘贴
-        Claude Desktop / Cursor / VS Code 的配置 JSON 批量导入。管理界面在设置页的「扩展」标签。
-      </p>
       <div class="ss-mcp-stat">
         当前已启用并在线：<b>{{ mcpCount }}</b> 个连接器
       </div>
-      <button class="ss-btn" @click="openMcp">打开 MCP 管理（设置 → 扩展）</button>
+      <button class="ss-btn" @click="openMcp">打开 MCP 管理</button>
     </div>
   </div>
 </template>
@@ -333,6 +447,29 @@ onUnmounted(() => {
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 12px;
+}
+.imp-seg {
+  display: flex;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  margin-bottom: 12px;
+}
+.imp-seg button {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  border-radius: 9px;
+  font-size: 13.5px;
+  color: var(--txt-dim);
+  transition: background 0.18s, color 0.18s;
+}
+.imp-seg button.on {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
 }
 .ss-hint {
   font-size: 12px;

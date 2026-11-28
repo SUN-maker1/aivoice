@@ -232,6 +232,7 @@ function releaseSpace() {
 
 /* ---------------- 生命周期 ---------------- */
 let composerRO: ResizeObserver | null = null
+let messagesRO: ResizeObserver | null = null
 
 onMounted(async () => {
   loadStore()
@@ -273,6 +274,16 @@ onMounted(async () => {
     })
     composerRO.observe(composerEl)
   }
+
+  // 消息区内容增高时贴底钉住：流式输出/思考链/任务清单的增长不触发 scroll 事件，
+  // 只靠 scrollToBottom 的调用点会漏，内容一长 stick 就被甩出 90px 阈值而失效。
+  const messagesEl = document.getElementById('messages')
+  if (messagesEl && typeof ResizeObserver !== 'undefined') {
+    messagesRO = new ResizeObserver(() => {
+      if (state.streaming && ui.stick) scrollToBottom(false)
+    })
+    messagesRO.observe(messagesEl)
+  }
 })
 
 onUnmounted(() => {
@@ -286,6 +297,8 @@ onUnmounted(() => {
   window.removeEventListener('blur', releaseSpace)
   composerRO?.disconnect()
   composerRO = null
+  messagesRO?.disconnect()
+  messagesRO = null
 })
 </script>
 
@@ -314,6 +327,9 @@ onUnmounted(() => {
           :ws-files="m.wsFiles"
           :error="m.error"
           :reasoning="m.reasoning"
+          :reasoning-dur="m.reasoningDur"
+          :todo="m.todo"
+          :activity="m.activity"
           :usage="m.usage"
           :elapsed="m.elapsed"
           :actions="m.role === 'assistant' && !!m.content"
@@ -333,6 +349,10 @@ onUnmounted(() => {
           :sources="live.sources"
           :error="live.error"
           :reasoning="live.reasoning"
+          :reasoning-dur="live.reasoningDur"
+          :reasoning-sec="live.reasoningSec"
+          :todo="live.todo"
+          :activity="live.activity"
           :note="live.note"
           :thinking="live.thinking"
           :usage="live.streaming ? null : live.usage"
@@ -399,8 +419,7 @@ onUnmounted(() => {
         <i>{{ state.pendingConfirm.exists ? `覆盖已有文件（原 ${state.pendingConfirm.old_size} 字节）` : '新建文件' }} · {{ state.pendingConfirm.chars }} 字</i>
       </div>
       <CodeBlock :text="state.pendingConfirm.preview" :path="state.pendingConfirm.path" :max-h="220" />
-      <p class="cf-hint">批准后内容会写入电脑上这个文件；拒绝则 AI 会换方式跟你确认。</p>
-      <div class="cf-btns">
+            <div class="cf-btns">
         <button class="cf-deny" @click="denyConfirm">拒绝</button>
         <button class="cf-ok" @click="approveConfirm">批准写入</button>
       </div>

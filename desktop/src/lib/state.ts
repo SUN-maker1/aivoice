@@ -33,13 +33,22 @@ export interface Msg {
   sources?: Source[]
   error?: string
   /** 本轮回答里 AI 读/写过的工作区文件（点开进代码阅读器） */
-  wsFiles?: { path: string; written?: boolean }[]
+  wsFiles?: { path: string; written?: boolean; added?: number; removed?: number }[]
   /** 思考模型的推理过程（可折叠展示） */
   reasoning?: string
+  /** 思考耗时（秒，首个 reasoning 事件到正文开始） */
+  reasoningDur?: number
+  /** AI 干活时维护的任务清单（todo_write 工具同步） */
+  todo?: { text: string; done: boolean }[]
+  /** 工具活动历史（聚合摘要用） */
+  activity?: { kind: string; label: string; ok: boolean }[]
   usage?: Usage
   /** 本轮回答总耗时（毫秒，前端从发送计到落库） */
   elapsed?: number
 }
+
+/** 工具活动的分类（聚合摘要「查阅 N 项 · 修改 N 文件 · 工具 N 次」用） */
+export type ActivityKind = '查阅' | '修改' | '执行' | '搜索'
 
 export interface Conv {
   id: string
@@ -266,7 +275,22 @@ export const live = reactive({
   usage: null as Usage | null,
   /** 流式进行中的秒数（每秒跳动，回答结束后归零） */
   elapsedSec: 0,
+  /** 思考开始的时间戳（首个 reasoning 事件）；null = 还没开始思考 */
+  reasoningStart: null as number | null,
+  /** 思考耗时秒数（正文开始时定格） */
+  reasoningDur: null as number | null,
+  /** 流式中思考的实时秒数（每秒跳动） */
+  reasoningSec: 0,
+  /** AI 干活时维护的任务清单 */
+  todo: null as { text: string; done: boolean }[] | null,
+  /** 工具活动历史（不覆盖，逐条追加） */
+  activity: [] as { kind: string; label: string; ok: boolean }[],
 })
+
+/** 流式中的排队消息：答完当前回答后自动逐条发出（ZCode 式插队队列） */
+export const sendQueue = reactive<
+  { text: string; images?: string[]; files?: { name: string; chars: number; truncated?: boolean; text: string }[] }[]
+>([])
 
 /** 跨模块回调，避免循环依赖 */
 export const hooks = {

@@ -3,12 +3,13 @@ import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { state, ui, toast, theme, setTheme, type ThemeMode } from '../lib/state'
 import {
   postConfig, closeSettings, withToken, apiHeaders, loadProviders, saveToken, openModelSheet,
-  loadMcp, loadMcpPresets, saveMcpServer, importMcpServers, toggleMcpServer, reconnectMcpServer, delMcpServer,
-  callMcpTool, loadBalance, loadBillingUsage, loadPrices, setPrice, clearPrice, refreshPrices,
-  type McpServer, type McpPreset, type McpServerPayload, type BalanceRow, type BillingUsage, type PriceRow,
+  loadMcp, loadMcpPresets, saveMcpServer, importMcpServers, importMcpFromUrl, toggleMcpServer, reconnectMcpServer, delMcpServer,
+  callMcpTool, loadBalance, loadBillingUsage, loadPrices, setPrice, clearPrice, refreshPrices, loadMarket,
+  type McpServer, type McpPreset, type McpServerPayload, type BalanceRow, type BillingUsage, type PriceRow, type MarketMcpEntry,
 } from '../lib/api'
 import { enablePush, disablePush, pushReady } from '../lib/push'
 import { stopSpeaking } from '../lib/tts'
+import { SOUND_STYLES, soundStyle, setSoundStyle, soundVol, setSoundVol, playDoneSound, type SoundStyle } from '../lib/sound'
 import { upd } from '../lib/updater'
 
 const form = reactive({
@@ -43,7 +44,7 @@ const activeLabel = computed(() => NAV.flatMap((g) => g.items).find((i) => i.id 
 const appVer = ref('')
 const verBusy = ref(false)
 const verLatest = ref('')
-const verNote = ref('点击「检查更新」检测是否有新版本')
+const verNote = ref('')
 const liteInfo = ref<{ latestTag: string; overlayVer: string; hasZip: boolean } | null>(null)
 const liteBusy = ref(false)
 const liteTag = computed(() => liteInfo.value?.latestTag || '')
@@ -53,12 +54,12 @@ const liteAvail = computed(
 const fmtSpeed = (b: number) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB/s` : `${Math.round(b / 1024)} KB/s`)
 const verStatusLine = computed(() => {
   if (verNote.value.startsWith('检查失败') || verNote.value.startsWith('检查超时')) return verNote.value
-  if (upd.status === 'available') return `发现完整更新 v${upd.version}（含后端改动）：点「完整更新」下载（约 100MB）`
+  if (upd.status === 'available') return `发现完整更新 v${upd.version}：点「完整更新」下载`
   if (upd.status === 'downloading')
     return `完整更新包下载中… ${upd.percent}%${upd.speed ? ` · ${fmtSpeed(upd.speed)}` : ''}`
-  if (upd.status === 'ready') return `完整更新已就绪：点「重启并安装」立即生效（退出应用也会自动装）`
+  if (upd.status === 'ready') return `完整更新已就绪：点「重启并安装」`
   if (liteBusy.value) return '正在更新界面…'
-  if (liteAvail.value) return `有界面更新 v${liteTag.value}：点绿色按钮，几 MB 秒级完成（不动后端）`
+  if (liteAvail.value) return `有界面更新 v${liteTag.value}`
   if (liteInfo.value && liteTag.value && !liteAvail.value) return '界面已是最新 ✓'
   return verNote.value
 })
@@ -91,9 +92,7 @@ async function checkNow() {
     if (!r || r.error) {
       verLatest.value = ''
       const reason = (r && r.error) || '网络不可达'
-      verNote.value =
-        `检查失败：${reason}。已自动重试 3 次；若你开了代理/VPN 请切换节点，` +
-        '或直接点「打开下载页」手动下载'
+      verNote.value = `检查失败：${reason}`
     } else if (verNewer(r.version) || liteAvail.value) {
       verLatest.value = r.version
       verNote.value = ''
@@ -204,6 +203,18 @@ function toggleSound() {
   localStorage.setItem('aivoice.sound', state.soundOn ? '1' : '0')
 }
 
+/* ---- 完成音效风格与音量（点风格名试听） ---- */
+const sndStyle = ref<SoundStyle>(soundStyle())
+const sndVol = ref(Math.round(soundVol() * 100))
+function pickSoundStyle(s: { id: SoundStyle; name: string }) {
+  sndStyle.value = s.id
+  setSoundStyle(s.id)
+  if (state.soundOn) playDoneSound(s.id) // 试听
+}
+function onSndVol() {
+  setSoundVol(sndVol.value / 100)
+}
+
 async function save() {
   saving.value = true
   try {
@@ -290,8 +301,9 @@ async function onImportFile(ev: Event) {
 /* ---------------- MCP 扩展工具 ---------------- */
 const mcpServers = ref<McpServer[]>([])
 const mcpPresets = ref<McpPreset[]>([])
-const mcpAddMode = ref<'preset' | 'json' | 'manual'>('preset')
+const mcpAddMode = ref<'preset' | 'json' | 'manual' | 'market'>('preset')
 const mcpJson = ref('')
+const mcpUrl = ref('')
 const mcpImporting = ref(false)
 const mcpSavingName = ref('')
 const confirmDel = ref('')
@@ -481,6 +493,68 @@ async function importMcp() {
   }
 }
 
+/* ---- 市场导入：market_url 指向的在线索引（作者 Gitee 仓库，可随时编辑上架） ---- */
+const mcpMkt = reactive({ loading: false, err: '', items: [] as MarketMcpEntry[] })
+
+async function ensureMcpMarket() {
+  if (mcpMkt.items.length || mcpMkt.loading) return
+  mcpMkt.loading = true
+  mcpMkt.err = ''
+  try {
+    const r = await loadMarket()
+    mcpMkt.items = r.mcp || []
+  } catch (e: any) {
+    mcpMkt.err = e.message || '市场暂时不可用'
+  } finally {
+    mcpMkt.loading = false
+  }
+}
+
+async function installMcpMkt(e: MarketMcpEntry) {
+  mcpImporting.value = true
+  try {
+    const j = await importMcpServers(JSON.stringify(e.config))
+    const ok = j.results.filter((r) => r.ok)
+    const bad = j.results.filter((r) => !r.ok)
+    if (ok.length) toast(`已接入：${ok.map((r) => `${r.name}（${r.tools} 个工具）`).join('、')}`, 4200)
+    if (bad.length) toast(bad.map((r) => `${r.name}：${r.error || '没连上'}`).join('；'), 6500)
+  } catch (err: any) {
+    toast(err.message || '安装失败', 5600)
+  } finally {
+    mcpImporting.value = false
+    mcpPollLeft = 20
+    await refreshMcp()
+  }
+}
+
+async function importMcpUrl() {
+  if (!mcpUrl.value.trim()) {
+    toast('先填配置文件的链接')
+    return
+  }
+  mcpImporting.value = true
+  try {
+    const j = await importMcpFromUrl(mcpUrl.value.trim())
+    const ok = j.results.filter((r) => r.ok)
+    const bad = j.results.filter((r) => !r.ok)
+    if (ok.length) {
+      toast(`已接入：${ok.map((r) => `${r.name}（${r.tools} 个工具）`).join('、')}`, 4200)
+      mcpUrl.value = ''
+    }
+    if (bad.length) toast(bad.map((r) => `${r.name}：${r.error || '没连上'}`).join('；'), 6500)
+  } catch (e: any) {
+    toast(e.message || '导入失败', 5600)
+  } finally {
+    mcpImporting.value = false
+    mcpPollLeft = 20
+    await refreshMcp()
+  }
+}
+
+watch(mcpAddMode, (m) => {
+  if (m === 'market') void ensureMcpMarket()
+})
+
 async function toggleMcp(s: McpServer) {
   try {
     const j = await toggleMcpServer(s.name)
@@ -565,7 +639,6 @@ const priceFilter = ref('')
 const showAllPrices = ref(false)
 
 const providerList = computed(() => (state.cfg.providers || []) as { id: string; name?: string }[])
-const pricedCount = computed(() => priceRows.value.filter((p) => p.in != null).length)
 /** 默认只列「有单价」或「用过」的模型，免得几十个模型铺满屏；可一键展开全部 */
 const priceShown = computed(() => {
   const used = new Set((billing.value?.by_model || []).map((m) => m.model))
@@ -950,7 +1023,6 @@ async function delMemory(i: number) {
             @click="setTheme(o[0])"
           >{{ o[1] }}</button>
         </div>
-        <div class="hint">浅色主题下语音浮层仍保持深色，方便夜间使用</div>
       </div>
       </div>
 
@@ -960,43 +1032,35 @@ async function delMemory(i: number) {
         <button class="mini-btn" @click="openModelSheet">打开管理</button>
       </div>
       <div class="field">
-        <div class="hint">加运营商、换模型、看上下文窗口、调思考强度都在「模型与运营商管理」里。当前模型：{{ state.cfg.model || '未设置' }}</div>
       </div>
       <div class="section-title">回答风格</div>
       <div class="field">
         <label>系统提示词</label>
         <textarea v-model="form.system_prompt" placeholder="你是一个简洁、友好的语音助手…"></textarea>
-        <div class="hint">给它定人设和要求，比如“回答尽量简短，先给结论”</div>
       </div>
       <div class="field">
         <label>温度 <span style="color: var(--txt)">{{ Number(form.temperature).toFixed(1) }}</span></label>
         <div class="range-row">
           <input v-model.number="form.temperature" type="range" min="0" max="2" step="0.1" />
         </div>
-        <div class="hint">低 = 稳定少发挥，高 = 更有创意</div>
       </div>
       <div class="field">
         <label>最大输出 tokens</label>
         <input v-model.number="form.max_tokens" type="text" placeholder="0" inputmode="numeric" />
-        <div class="hint">0 = 不限制，用服务商默认值。如果回答总在固定长度处断掉，可填 4096 或 8192</div>
       </div>
       <div class="section-title">看图</div>
       <div class="field">
         <label>视觉模型（发图片时自动切换）</label>
         <input v-model="form.vision_model" type="text" placeholder="step-1o-turbo-vision" autocapitalize="off" autocorrect="off" spellcheck="false" />
-        <div class="hint">需要支持图片输入的模型，如 step-1o-turbo-vision</div>
       </div>
-      <div class="section-title">语音</div>
       <div class="section-title">语音</div>
       <div class="field">
         <label>语音识别模型（/audio/transcriptions）</label>
         <input v-model="form.asr_model" type="text" placeholder="whisper-1" autocapitalize="off" autocorrect="off" spellcheck="false" />
-        <div class="hint">接口需支持 /audio/transcriptions，例如 whisper-1、gpt-4o-mini-transcribe</div>
       </div>
       <div class="field">
         <label>语音合成模型（/audio/speech）</label>
         <input v-model="form.tts_model" type="text" placeholder="tts-1" autocapitalize="off" autocorrect="off" spellcheck="false" />
-        <div class="hint">接口不支持时自动回退到手机系统语音朗读</div>
       </div>
       <div class="field">
         <label>音色 ID</label>
@@ -1014,28 +1078,41 @@ async function delMemory(i: number) {
           <option value="shimmer">shimmer（OpenAI）</option>
           <option value="echo">echo（OpenAI）</option>
         </datalist>
-        <div class="hint">音色要填服务商支持的 voice_id，填错会合成失败并回退系统朗读</div>
       </div>
       <div class="field">
         <div class="switch-row">
           <span>语音模式自动播报</span>
           <div class="switch" :class="{ on: state.speakOn }" @click="toggleTts"><i></i></div>
         </div>
-        <div class="hint">只在全屏语音对话里自动朗读；文字聊天点回答下方的喇叭图标朗读</div>
       </div>
       <div class="field">
         <div class="switch-row">
           <span>免提连续对话</span>
           <div class="switch" :class="{ on: state.handsFree }" @click="state.handsFree = !state.handsFree"><i></i></div>
         </div>
-        <div class="hint">开启后，每段回答播报完自动继续听你说话（实时语音模式下不需要它）</div>
       </div>
       <div class="field">
         <div class="switch-row">
           <span>回答完成音效</span>
           <div class="switch" :class="{ on: state.soundOn }" @click="toggleSound"><i></i></div>
         </div>
-        <div class="hint">AI 回答顺利完成时播放一声轻快的气泡音；手动停止或报错的回答不会响</div>
+        <template v-if="state.soundOn">
+          <div class="snd-styles">
+            <button
+              v-for="s in SOUND_STYLES"
+              :key="s.id"
+              :class="{ on: sndStyle === s.id }"
+              @click="pickSoundStyle(s)"
+            >
+              {{ s.name }}
+            </button>
+          </div>
+          <div class="snd-vol">
+            <span class="snd-vol-label">音量</span>
+            <input type="range" min="5" max="100" :value="sndVol" @input="onSndVol" />
+            <span class="snd-vol-num">{{ sndVol }}%</span>
+          </div>
+        </template>
       </div>
       </div>
 
@@ -1053,7 +1130,6 @@ async function delMemory(i: number) {
           <div v-if="r.detail || r.text" class="hint">{{ r.detail || r.text }}</div>
         </div>
         <div v-if="!balanceRows.length" class="hint">{{ balanceLoading ? '正在向运营商查询…' : '还没有配置运营商' }}</div>
-        <div class="hint">点「刷新」才会向各运营商实时查询，结果不保存。查不到的会写明原因（多数是要登录它的控制台）。</div>
       </div>
 
       <div class="section-title with-ops">
@@ -1143,7 +1219,6 @@ async function delMemory(i: number) {
             @click="pullPrices(p.id, p.name || '')"
           >{{ priceBusy === 'pull:' + p.id ? '拉取中…' : '拉取 ' + (p.name || '站点') + ' 价目' }}</button>
         </div>
-        <div class="hint">「拉取价目」读取运营商站点公开的价格表（支持 NewAPI 系聚合站，例如 easydata）；阶跃模型的官方价已内置。其余的可以手动填，留空的模型不计费。目前已收录 {{ pricedCount }} / {{ priceRows.length }} 个模型。</div>
       </div>
       <div class="field">
         <input v-model="priceFilter" type="text" placeholder="搜模型名，如 step-5" autocapitalize="off" spellcheck="false" />
@@ -1171,7 +1246,7 @@ async function delMemory(i: number) {
       <div v-show="tab === 'mcp'">
       <div class="section-title">已接入的 MCP 服务器</div>
       <div class="field">
-        <div v-if="!mcpServers.length" class="hint">还没有接入。MCP 是 AI 连接外部工具的开放标准——接上以后，在打开「工具调用」的对话里，助手就能直接用这些工具。</div>
+        <div v-if="!mcpServers.length" class="hint">还没有接入。</div>
         <div v-for="s in mcpServers" :key="s.name" class="mcp-card" :class="{ off: !s.enabled }">
           <div class="mcp-head">
             <i class="mcp-dot" :class="s.enabled ? (s.status === 'running' ? 'on' : s.status === 'error' ? 'bad' : 'wait') : 'off'"></i>
@@ -1208,13 +1283,13 @@ async function delMemory(i: number) {
           </div>
           <pre v-if="openLogs[s.name]" class="mcp-log">{{ mcpLog(s) }}</pre>
         </div>
-        <div class="hint">开着开关的服务器，会在聊天打开「工具调用」后由模型自动选用；关掉开关会立刻收掉它的进程。点工具名可以单独试运行。</div>
       </div>
 
       <div class="section-title">添加服务器</div>
       <div class="field">
         <div class="seg">
           <button :class="{ on: mcpAddMode === 'preset' }" @click="mcpAddMode = 'preset'">推荐</button>
+          <button :class="{ on: mcpAddMode === 'market' }" @click="mcpAddMode = 'market'">市场</button>
           <button :class="{ on: mcpAddMode === 'json' }" @click="mcpAddMode = 'json'">粘贴 JSON</button>
           <button :class="{ on: mcpAddMode === 'manual' }" @click="startManual()">手动填写</button>
         </div>
@@ -1231,7 +1306,24 @@ async function delMemory(i: number) {
             {{ hasServer(p.name) ? '已接入' : mcpSavingName === p.name ? '连接中…' : p.needs_key ? '去填写' : '添加' }}
           </button>
         </div>
-        <div class="hint">推荐的都是官方或大厂发布的开源 MCP 服务器。标「需要 Key」的会先把参数填好，你补上自己的 Key 再保存。</div>
+      </div>
+
+      <div v-if="mcpAddMode === 'market'" class="field">
+        <div v-if="mcpMkt.loading" class="hint">读取市场…</div>
+        <div v-else-if="mcpMkt.err" class="hint">
+          {{ mcpMkt.err }}
+          <button class="mini-btn" @click="mcpMkt.items = []; ensureMcpMarket()">重试</button>
+        </div>
+        <div v-else-if="!mcpMkt.items.length" class="hint">市场还没有上架服务器。</div>
+        <div v-for="e in mcpMkt.items" :key="e.title" class="preset-row">
+          <div class="preset-txt">
+            <b>{{ e.title }}</b>
+            <small>{{ e.desc }}</small>
+          </div>
+          <button class="mini-btn" :disabled="mcpImporting" @click="installMcpMkt(e)">
+            {{ mcpImporting ? '连接中…' : '安装' }}
+          </button>
+        </div>
       </div>
 
       <div v-if="mcpAddMode === 'json'" class="field stack">
@@ -1240,7 +1332,10 @@ async function delMemory(i: number) {
         <div class="row">
           <button class="mini-btn" :disabled="mcpImporting" @click="importMcp">{{ mcpImporting ? '连接中…' : '导入并连接' }}</button>
         </div>
-        <div class="hint">网上教程给的配置基本都能直接粘：Claude Desktop 的 mcpServers 写法、VS Code 的 servers 写法、单个服务器或一段数组都认。已存在同名服务器的不覆盖。</div>
+        <div class="row" style="align-items: center; gap: 8px">
+          <input v-model="mcpUrl" type="text" placeholder="或贴配置文件的链接（GitHub / Gitee 的 JSON 地址）" autocapitalize="off" spellcheck="false" style="flex: 1; min-width: 0" />
+          <button class="mini-btn" :disabled="mcpImporting" @click="importMcpUrl">{{ mcpImporting ? '连接中…' : '链接导入' }}</button>
+        </div>
       </div>
 
       <div v-if="mcpAddMode === 'manual'" class="field stack">
@@ -1263,7 +1358,6 @@ async function delMemory(i: number) {
           <button class="mini-btn" :disabled="!!mcpSavingName" @click="submitMcp">{{ mcpSavingName ? '连接中…' : mcpForm.editing ? '保存修改' : '添加并连接' }}</button>
           <button v-if="mcpForm.editing" class="mini-btn" @click="resetMcpForm">取消</button>
         </div>
-        <div class="hint">用 npx 写的包如果工程里已经装好，会直接用本地的，不联网。编辑时已有的密钥不回显，留空表示不改。</div>
       </div>
       </div>
 
@@ -1275,7 +1369,6 @@ async function delMemory(i: number) {
           <input :value="state.cfg.access_token || ''" readonly />
           <button class="mini-btn" @click="copyToken">复制</button>
         </div>
-        <div class="hint">所有 /api 接口都需要它（手机首次打开填一次）。想更换就改 config.json 里的 access_token 字段后重启。</div>
       </div>
 
       <div class="section-title">配置迁移（换电脑用）</div>
@@ -1285,7 +1378,6 @@ async function delMemory(i: number) {
           <button class="mini-btn" @click="importInput?.click()">导入配置</button>
           <input ref="importInput" type="file" accept=".json,application/json" style="display: none" @change="onImportFile" />
         </div>
-        <div class="hint">导出：把运营商密钥、模型、口令打包成一个文件带走。导入：在新电脑上选这个文件，一键恢复全部配置（推送订阅等设备数据保留本机的）。</div>
       </div>
 
       <div class="section-title">长期记忆</div>
@@ -1295,7 +1387,7 @@ async function delMemory(i: number) {
           <span class="job-txt">{{ n }}</span>
           <button class="mini-btn" @click="delMemory(i)">删除</button>
         </div>
-        <div v-if="!memoryNotes.length" class="hint">还没有记忆。聊天里开启「工具调用」，说“记住我喜欢简洁回答”即可添加。</div>
+        <div v-if="!memoryNotes.length" class="hint">还没有记忆。</div>
       </div>
       </div>
 
@@ -1309,7 +1401,6 @@ async function delMemory(i: number) {
         <div class="row" style="margin-top: 8px">
           <button class="mini-btn" :disabled="pushTesting || !pushEnabled" @click="testPush">发送测试通知</button>
         </div>
-        <div class="hint">通知由你的助手应用直接发出，不装任何第三方 App。iOS 要求：先用 Safari「分享 → 添加到主屏幕」装成应用，从主屏幕图标打开本页，再开启这个开关；手机访问地址需走 HTTPS（隧道域名满足）。电脑关机时任务不触发。</div>
       </div>
 
       <div class="section-title">自动化任务</div>
@@ -1332,7 +1423,6 @@ async function delMemory(i: number) {
           <span>AI 播报（到点让 AI 围绕内容生成一段播报再推）</span>
           <div class="switch" :class="{ on: jobForm.ai }" @click="jobForm.ai = !jobForm.ai"><i></i></div>
         </div>
-        <div class="hint">也可以在聊天里开启「工具调用」直接说“每天早上八点半提醒我喝水”。</div>
       </div>
       <div v-if="jobs.length" class="field">
         <label>已有任务（{{ jobs.length }}）</label>
@@ -1362,12 +1452,11 @@ async function delMemory(i: number) {
         <div class="ver-bar" v-if="upd.status === 'downloading'"><i :style="{ width: upd.percent + '%' }"></i></div>
         <div class="row">
           <button class="ver-btn" :disabled="verBusy" @click="checkNow">{{ verBusy ? '检查中…' : '检查更新' }}</button>
-          <button v-if="liteAvail" class="ver-btn primary" :disabled="liteBusy" @click="liteNow">更新界面 v{{ liteTag }}（几 MB · 秒级）</button>
-          <button v-if="upd.status === 'available'" class="ver-btn" @click="downloadNow">完整更新 v{{ upd.version }}（含后端 · 约119MB）</button>
+          <button v-if="liteAvail" class="ver-btn primary" :disabled="liteBusy" @click="liteNow">更新界面 v{{ liteTag }}</button>
+          <button v-if="upd.status === 'available'" class="ver-btn" @click="downloadNow">完整更新 v{{ upd.version }}</button>
           <button v-if="upd.status === 'ready'" class="ver-btn primary" @click="installNow">重启并安装 v{{ upd.version }}</button>
           <button class="ver-btn" @click="openReleases">打开下载页</button>
         </div>
-        <div class="hint">界面更新：只换前端，几 MB 秒级完成（日常改动的绝大多数）。完整更新：重装整个应用含后端（约 119MB），仅发版说明提到后端改动时才需要。两者都由你决定何时执行。</div>
       </div>
       </div>
     </div>
@@ -1953,6 +2042,51 @@ async function delMemory(i: number) {
   margin-top: 8px;
   font-size: 10.5px;
   color: var(--txt-faint);
+}
+
+/* ---- 完成音效：风格选择 + 音量 ---- */
+.snd-styles {
+  display: flex;
+  gap: 6px;
+  margin-top: 10px;
+}
+.snd-styles button {
+  flex: 1;
+  height: 30px;
+  border-radius: 9px;
+  font-size: 12px;
+  color: var(--txt-dim);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  transition: background 0.15s, color 0.15s;
+}
+.snd-styles button.on {
+  background: var(--accent);
+  color: #fff;
+  border-color: var(--accent);
+  font-weight: 600;
+}
+.snd-vol {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+}
+.snd-vol-label {
+  font-size: 12px;
+  color: var(--txt-dim);
+}
+.snd-vol input[type='range'] {
+  flex: 1;
+  accent-color: var(--accent);
+}
+.snd-vol-num {
+  flex: none;
+  width: 40px;
+  text-align: right;
+  font-size: 11.5px;
+  color: var(--txt-faint);
+  font-variant-numeric: tabular-nums;
 }
 </style>
 
