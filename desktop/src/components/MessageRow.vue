@@ -451,6 +451,21 @@ const usageTitle = computed(() => {
       </div>
 
       <div v-if="sourcesHtml" class="src-holder" v-html="sourcesHtml"></div>
+
+      <!-- 流式中的状态 pills（ZCode 式）：任务进度 / 已完成步数 / 文件变更，钉在消息底部 -->
+      <div v-if="streaming && (todo?.length || activity?.length || wsStats)" class="status-pills">
+        <span v-if="todo && todo.length" class="pill">
+          <i class="pi-spin"></i>处理中 {{ doneCount }}/{{ todo.length }}
+        </span>
+        <span v-if="activity && activity.length" class="pill">
+          <i class="pi-ok">✓</i>已完成 {{ activity.length }}
+        </span>
+        <span v-if="wsStats" class="pill">
+          <i class="pi-file"></i>{{ wsStats.n }} 个文件变更
+          <i class="d-add">+{{ wsStats.added }}</i><i class="d-rem">-{{ wsStats.removed }}</i>
+        </span>
+      </div>
+
       <div v-if="error" class="err-note">{{ error }}</div>
 
       <div v-if="branchCount > 1" class="ver-wrap">
@@ -769,6 +784,42 @@ const usageTitle = computed(() => {
   flex-direction: column;
   gap: 4px;
   margin: 6px 0;
+}
+
+/* 流式状态 pills：任务进度 / 已完成 / 文件变更，钉在消息底部（ZCode 式） */
+.status-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 10px 0 4px;
+}
+.status-pills .pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  font-size: 11.5px;
+  color: var(--txt-dim);
+}
+.status-pills .pi-spin {
+  width: 10px;
+  height: 10px;
+  border: 1.6px solid var(--accent);
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin2 0.8s linear infinite;
+}
+.status-pills .pi-ok {
+  color: var(--accent);
+  font-style: normal;
+  font-size: 10px;
+}
+.status-pills .pi-file {
+  font-style: normal;
+  opacity: 0.75;
 }
 .act-row {
   display: flex;

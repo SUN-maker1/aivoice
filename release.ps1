@@ -179,7 +179,7 @@ if (-not $gTok) {
         # 版本指针：仓库里的 update/latest.json（客户端检查更新优先读它——raw 直链走 CDN，
         # 不受 Gitee 未鉴权 API 的限流影响；客户端旧版仍会走 API 兜底）
         try {
-            $ptrContent = @{ version = "$Ver"; tag = "v$Ver"; updated = (Get-Date -AsUtc).ToString("yyyy-MM-ddTHH:mm:ssZ") } | ConvertTo-Json -Compress
+            $ptrContent = @{ version = "$Ver"; tag = "v$Ver"; updated = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") } | ConvertTo-Json -Compress
             $ptrBytes = [System.Text.Encoding]::UTF8.GetBytes($ptrContent)
             $ptrB64 = [Convert]::ToBase64String($ptrBytes)
             $ptrPath = "update/latest.json"
