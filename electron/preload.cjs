@@ -1,4 +1,4 @@
-// 桥接：主题跟随 + 自动更新事件（主进程 autoUpdater → 页面 toast 提示）
+// 桥接：主题跟随 + 自动更新事件（主进程 updater.cjs → 页面 toast 提示）
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('aivoiceShell', {

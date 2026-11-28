@@ -13,12 +13,13 @@ export const upd = reactive({
   status: 'idle' as 'idle' | 'available' | 'downloading' | 'ready',
   version: '',
   percent: 0,
+  speed: 0, // 字节/秒（下载中显示「xx.x MB/s」用）
 })
 
 export function initUpdaterBridge() {
   const api = (window as any).aivoiceShell
   if (!api?.onUpdate) return
-  api.onUpdate((info: { status: string; version?: string; percent?: number }) => {
+  api.onUpdate((info: { status: string; version?: string; percent?: number; speed?: number }) => {
     if (info.status === 'available') {
       upd.status = 'available'
       upd.version = info.version || ''
@@ -26,6 +27,7 @@ export function initUpdaterBridge() {
     } else if (info.status === 'progress') {
       upd.status = 'downloading'
       upd.percent = Math.max(0, Math.min(100, Math.round(info.percent || 0)))
+      upd.speed = info.speed || 0
     } else if (info.status === 'ready') {
       upd.status = 'ready'
       upd.version = info.version || ''
@@ -37,12 +39,8 @@ export function initUpdaterBridge() {
       toast(`欢迎使用 AI 语音助手 v${info.version}`)
     } else if (info.status === 'ui-restarting') {
       toast(`正在重启服务加载新界面 v${info.version}…`, 4000)
-    } else if (info.status === 'mirror') {
-      toast('直连较慢/失败，已切换加速镜像重试…', 2500)
-    } else if (info.status === 'mirror-fail') {
-      /* 回退链内部尝试，不逐个打扰 */
     } else if (info.status === 'error') {
-      toast('自动更新失败（可能无法访问 GitHub），可在 设置 → 版本更新 里手动检查或去下载页', 4200)
+      toast('自动更新失败（网络问题），可在 设置 → 版本更新 里手动检查或去下载页', 4200)
     }
   })
 }

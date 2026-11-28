@@ -1,5 +1,6 @@
 ﻿# AI 语音助手 - 一键发版
-# 版本号自动 +1 → 电脑端前端构建 → Electron 打包（NSIS）→ git 提交推送 → GitHub Release 上传
+# 版本号自动 +1 → 电脑端前端构建 → Electron 打包（NSIS）→ git 提交推送
+# → GitHub Release 上传 → Gitee Release 双发（国内主下载源，令牌放 gitee-token.txt）
 # 注意：只改了 ios/ 后端代码时，先喊 AI 跑 build_exe.py 更新 dist-exe，再跑本脚本
 param([string]$Ver = "", [switch]$DevPack)
 $ErrorActionPreference = 'Stop'
@@ -108,7 +109,96 @@ foreach ($f in @("AIVoice-Setup-$Ver.exe", "AIVoice-Setup-$Ver.exe.blockmap", 'l
     Write-Host "  ✓ $f"
 }
 
+# ---- 6. Gitee Release 双发（国内主下载源：免费，实测附件 2-4MB/s，比 GitHub 快几十倍） ----
+# 需要：1) Gitee 上有 <giteeOwner>/<giteeRepo> 公开仓库（electron/release-config.json 里配置）
+#       2) 私人令牌放项目根 gitee-token.txt（或环境变量 GITEE_TOKEN），.gitignore 已排除
+# 说明：Gitee 附件 CDN 不支持 Range，客户端按「分卷并行」提速——安装包切成 8MB/卷独立
+#       附件上传（client 端并行下载再拼回，见 electron/updater.cjs partsDownload），
+#       每卷也远低于 Gitee 免费版 100MB 单附件上限；整包只传 GitHub。
+#       Gitee 免费版附件总量 1GB → 本脚本只留最近 3 个版本，旧的自动清。
+Write-Host '[5/5] 发布 Gitee Release（国内主下载源）……'
+$gCfg = Get-Content (Join-Path $root 'electron\release-config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$gTok = $env:GITEE_TOKEN
+if (-not $gTok -and (Test-Path (Join-Path $root 'gitee-token.txt'))) {
+    $gTok = (Get-Content (Join-Path $root 'gitee-token.txt') -Raw).Trim()
+}
+if (-not $gTok) {
+    Write-Host '[!] 没有 Gitee 令牌（gitee-token.txt 或环境变量 GITEE_TOKEN），跳过 Gitee 发布。' -ForegroundColor Yellow
+    Write-Host '    没有国内主源时，用户更新只能走 GitHub 慢速兜底。令牌申请：https://gitee.com/profile/personal_access_tokens（勾选 projects）'
+} else {
+    try {
+        $gApi = "https://gitee.com/api/v5/repos/$($gCfg.giteeOwner)/$($gCfg.giteeRepo)"
+        # 建 release（Gitee 必须带 target_commitish=默认分支，空仓库会 400）；tag 已存在（重复发版）就复用已有 release
+        $gDefBr = 'master'
+        try { $gDefBr = (Invoke-RestMethod -Method Get -Uri "$gApi?access_token=$gTok" -TimeoutSec 60).default_branch } catch {}
+        if (-not $gDefBr) { $gDefBr = 'master' }
+        $gBody = @{ access_token = $gTok; tag_name = "v$Ver"; target_commitish = $gDefBr; name = "AI语音助手 v$Ver"; body = $body; prerelease = $false } | ConvertTo-Json
+        $gRel = $null
+        try {
+            $gRel = Invoke-RestMethod -Method Post -Uri "$gApi/releases" -ContentType 'application/json' -Body ([System.Text.Encoding]::UTF8.GetBytes($gBody)) -TimeoutSec 60
+        } catch {
+            $gList = Invoke-RestMethod -Method Get -Uri "$gApi/releases?per_page=20&access_token=$gTok" -TimeoutSec 60
+            $gRel = $gList | Where-Object { $_.tag_name -eq "v$Ver" } | Select-Object -First 1
+            if (-not $gRel) { throw "建 release 失败且找不到同名 tag：$($_.Exception.Message)" }
+        }
+        $gRid = $gRel.id
+
+        # 切分卷（8MB/卷，与 updater.cjs PART_SIZE 一致，少一卷都不行）
+        # Gitee 上整包 + 分卷都传：整包给网页手动下载的人（实测 98.4MiB < 上限 100MiB），
+        # 分卷给应用内自动更新的并行快车道；分卷放列表后面，网页下载的人先看到整包
+        Write-Host '  切分安装包为 8MB 分卷……'
+        $exePath = Join-Path $dist "AIVoice-Setup-$Ver.exe"
+        $partSize = 8 * 1024 * 1024
+        $exeBytes = [IO.File]::ReadAllBytes($exePath)
+        $gN = [Math]::Ceiling($exeBytes.Length / $partSize)
+        $gFiles = @("AIVoice-Setup-$Ver.exe", 'latest.yml', 'desktop-dist.zip')
+        for ($i = 0; $i -lt $gN; $i++) {
+            $s = $i * $partSize
+            $len = [Math]::Min($partSize, $exeBytes.Length - $s)
+            $partName = "AIVoice-Setup-$Ver.exe.part{0:d2}" -f $i
+            [IO.File]::WriteAllBytes((Join-Path $dist $partName), [byte[]]$exeBytes[$s..($s + $len - 1)])
+            $gFiles += $partName
+        }
+        Write-Host "  共 $gN 卷（整包+分卷都要传，附件总量注意 1GB 配额，脚本只留最近 3 版）"
+
+        foreach ($f in $gFiles) {
+            Write-Host "  上传 $f 到 Gitee ……"
+            & curl.exe -sS --ssl-revoke-best-effort --fail-with-body -o "$dist\gitee-upload-resp.json" `
+                -F "file=@$(Join-Path $dist $f)" `
+                "$gApi/releases/$gRid/attach_files?access_token=$gTok"
+            if ($LASTEXITCODE -ne 0) {
+                Get-Content "$dist\gitee-upload-resp.json" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    Gitee: $_" }
+                throw "上传 $f 失败"
+            }
+            Write-Host "  ✓ $f"
+        }
+        Remove-Item "$dist\gitee-upload-resp.json" -ErrorAction SilentlyContinue
+        Remove-Item (Join-Path $dist "AIVoice-Setup-$Ver.exe.part*") -ErrorAction SilentlyContinue
+
+        # 清理旧 release：免费版附件总量 1GB，只留最近 3 个版本（含本次）
+        try {
+            $gAll = Invoke-RestMethod -Method Get -Uri "$gApi/releases?per_page=100&direction=desc&access_token=$gTok" -TimeoutSec 60
+            $stale = $gAll | Where-Object { $_.id -ne $gRid } | Select-Object -Skip 2
+            foreach ($old in $stale) {
+                try {
+                    Invoke-RestMethod -Method Delete -Uri "$gApi/releases/$($old.id)?access_token=$gTok" -TimeoutSec 60 | Out-Null
+                    Write-Host "  已清理旧版附件 $($old.tag_name)"
+                } catch {
+                    Write-Host "  清理 $($old.tag_name) 失败（忽略，不影响本次发布）" -ForegroundColor Yellow
+                }
+            }
+        } catch {
+            Write-Host '  清理旧版失败（忽略，不影响本次发布）' -ForegroundColor Yellow
+        }
+        Write-Host "  ✓ Gitee：https://gitee.com/$($gCfg.giteeOwner)/$($gCfg.giteeRepo)/releases/tag/v$Ver"
+    } catch {
+        Write-Host "[!] Gitee 发布失败：$($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host '    GitHub Release 已发布成功，不受影响；用户暂时走 GitHub + 镜像兜底。'
+    }
+}
+
 Write-Host ''
 Write-Host "==================== v$Ver 发布完成 ====================" -ForegroundColor Green
-Write-Host "下载页：https://github.com/SUN-maker1/aivoice-releases/releases/tag/v$Ver"
+Write-Host "GitHub：https://github.com/SUN-maker1/aivoice-releases/releases/tag/v$Ver"
+if ($gTok) { Write-Host "Gitee ：https://gitee.com/$($gCfg.giteeOwner)/$($gCfg.giteeRepo)/releases/tag/v$Ver（国内主下载源）" }
 Write-Host '已装旧版的用户会在下次启动时自动收到这次更新。'

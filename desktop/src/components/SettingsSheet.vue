@@ -50,10 +50,12 @@ const liteTag = computed(() => liteInfo.value?.latestTag || '')
 const liteAvail = computed(
   () => !!liteInfo.value && liteInfo.value.hasZip && liteInfo.value.latestTag !== liteInfo.value.overlayVer,
 )
+const fmtSpeed = (b: number) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB/s` : `${Math.round(b / 1024)} KB/s`)
 const verStatusLine = computed(() => {
   if (verNote.value.startsWith('检查失败') || verNote.value.startsWith('检查超时')) return verNote.value
-  if (upd.status === 'available') return `发现完整更新 v${upd.version}（含后端改动）：点「完整更新」下载，约 119MB`
-  if (upd.status === 'downloading') return `完整更新包下载中… ${upd.percent}%`
+  if (upd.status === 'available') return `发现完整更新 v${upd.version}（含后端改动）：点「完整更新」下载（约 100MB）`
+  if (upd.status === 'downloading')
+    return `完整更新包下载中… ${upd.percent}%${upd.speed ? ` · ${fmtSpeed(upd.speed)}` : ''}`
   if (upd.status === 'ready') return `完整更新已就绪：点「重启并安装」立即生效（退出应用也会自动装）`
   if (liteBusy.value) return '正在更新界面…'
   if (liteAvail.value) return `有界面更新 v${liteTag.value}：点绿色按钮，几 MB 秒级完成（不动后端）`
