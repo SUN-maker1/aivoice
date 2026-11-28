@@ -273,24 +273,11 @@ if (isPackaged) {
         }
         fs.renameSync(tmp, overlayDir);
         fs.writeFileSync(overlayVerFile, info.latestTag);
-        // 后端带新界面目录重启，窗口重载
-        process.env.AIVOICE_DESKTOP_DIR = overlayDir;
-        sendUpdate({ status: 'ui-restarting', version: info.latestTag });
-        killBackend();
-        startBackend(backendPort);
-        const ok = await waitReady(backendPort, 60);
-        try {
-          if (win && !win.isDestroyed()) {
-            const token = readToken();
-            await win.loadURL(`http://127.0.0.1:${backendPort}/desktop/` + (token ? `?token=${encodeURIComponent(token)}` : ''));
-          }
-        } catch {
-          /* 重载失败用户手动刷新即可 */
-        }
+        // 后端 /desktop/ 每次请求动态解析界面目录：写入即热生效，无需重启（前端自行刷新页面）
         try {
           fs.rmSync(winner, { force: true });
         } catch {}
-        return { ok: ok, version: info.latestTag };
+        return { ok: true, version: info.latestTag };
       } catch (e) {
         try {
           fs.rmSync(tmp, { recursive: true, force: true });

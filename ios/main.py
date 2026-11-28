@@ -139,6 +139,15 @@ WEB_DIR = DIST_DIR if (DIST_DIR / "index.html").exists() else STATIC_DIR
 _desktop_env = os.environ.get("AIVOICE_DESKTOP_DIR", "").strip()
 DESKTOP_DIR = Path(_desktop_env) if _desktop_env else (BASE_DIR / "desktop" / "dist")
 
+
+def _current_desktop_dir() -> Path:
+    """界面轻量更新：数据目录里的 desktop-overlay 存在则优先。
+    每次请求动态解析——Electron 轻量更新写入后立刻热生效，无需重启服务。"""
+    overlay = DATA_DIR / "desktop-overlay"
+    if (overlay / "index.html").exists():
+        return overlay
+    return DESKTOP_DIR
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "base_url": "https://api.openai.com/v1",
     "api_key": "",
@@ -6458,14 +6467,14 @@ async def desktop_app(full_path: str):
 
     注意必须注册在通配 SPA 路由之前，否则会被手机端的回退路由吃掉。
     """
-    if not (DESKTOP_DIR / "index.html").exists():
+    if not (_current_desktop_dir() / "index.html").exists():
         return JSONResponse(
             {"ok": False, "error": "桌面端未构建：在 desktop/ 目录执行 npm install && npm run build 后重启服务"},
             status_code=404,
         )
     if not full_path:
-        return FileResponse(DESKTOP_DIR / "index.html", headers={"Cache-Control": "no-store, must-revalidate"})
-    root = DESKTOP_DIR.resolve()
+        return FileResponse(_current_desktop_dir() / "index.html", headers={"Cache-Control": "no-store, must-revalidate"})
+    root = _current_desktop_dir().resolve()
     target = (root / full_path).resolve()
     try:
         target.relative_to(root)
