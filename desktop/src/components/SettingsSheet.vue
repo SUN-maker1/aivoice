@@ -47,7 +47,9 @@ const verLatest = ref('')
 const verNote = ref('')
 const fmtSpeed = (b: number) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB/s` : `${Math.round(b / 1024)} KB/s`)
 const verStatusLine = computed(() => {
+  if (verBusy.value) return '正在检查更新…'
   if (verNote.value.startsWith('检查失败') || verNote.value.startsWith('检查超时')) return verNote.value
+  if (upd.status === 'downloading' && upd.stage) return `${upd.stage}… ${upd.percent}%`
   if (upd.status === 'available') return `发现完整更新 v${upd.version}：点「完整更新」下载`
   if (upd.status === 'downloading')
     return `完整更新包下载中… ${upd.percent}%${upd.speed ? ` · ${fmtSpeed(upd.speed)}` : ''}`
@@ -70,10 +72,12 @@ async function checkNow() {
     return
   }
   verBusy.value = true
+  verNote.value = '正在检查更新…'
   try {
     const [r] = await Promise.all([
       Promise.race([
-        api.checkUpdate(),
+        // force=true：主进程丢弃启动时的缓存快照，真的去请求一次更新源
+        api.checkUpdate(true),
         new Promise((resolve) => setTimeout(() => resolve({ error: '检查超时（15 秒无响应）' }), 15000)),
       ]),
     ])
@@ -84,9 +88,17 @@ async function checkNow() {
     } else if (verNewer(r.version)) {
       verLatest.value = r.version
       verNote.value = ''
+      // 关键：手动检查也必须把状态机推进到 available，否则「完整更新」按钮不出现，
+      // 用户看到的就是「点了检查更新没反应」。
+      upd.version = r.version
+      if (upd.status !== 'downloading' && upd.status !== 'ready') upd.status = 'available'
     } else {
       verLatest.value = r.version
       verNote.value = '已是最新版本 ✓'
+      if (upd.status === 'available' && upd.version !== r.version) {
+        upd.status = 'idle'
+        upd.version = ''
+      }
     }
   } catch {
     verNote.value = '检查失败'
@@ -100,6 +112,7 @@ async function downloadNow() {
   // 立即切到下载态：隐藏「重启并安装」，防止下载中误点安装（旧包引用已作废）
   upd.status = 'downloading'
   upd.percent = 0
+  upd.stage = '正在连接更新源'
   const r = await api.downloadUpdate().catch(() => ({ ok: false, error: '下载失败' }))
   if (r && r.ok === false) {
     // 全部下载源都失败：退回「可下载」状态，按钮重新出现

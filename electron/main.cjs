@@ -70,8 +70,10 @@ if (isPackaged) {
     const cacheDir = path.join(dataDir, 'update-cache');
     fs.mkdirSync(cacheDir, { recursive: true });
     const ulog = (s) => console.warn('[updater]', s);
-    const getMeta = async () => {
-      if (!checked) {
+    // force=true 用于用户手动点「检查更新」：绝不拿进程启动时的旧快照糊弄，
+    // 否则就会出现「点了没反应、重启/等一会儿才检测得到」。
+    const getMeta = async ({ force = false } = {}) => {
+      if (!checked || force) {
         checked = await upd.checkUpdate({ log: ulog });
         // 启动救援：缓存里有下载完成、校验通过、且正好是最新版的安装包
         //（上次装失败/没装成）→ 直接当作待安装，不用重新下载
@@ -144,7 +146,8 @@ if (isPackaged) {
       let lastErr = '';
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
-          return { version: (await getMeta()).version };
+          // 手动检查强制刷新：后台快照再新也不能代替用户这一次点击
+          return { version: (await getMeta({ force: true })).version };
         } catch (e) {
           lastErr = (e && e.message) || String(e);
           console.warn('[updater] check 失败，第', attempt + 1, '次：', lastErr);
@@ -158,11 +161,14 @@ if (isPackaged) {
     ipcMain.handle('aivoice:download-update', async () => {
       downloading = true;
       pendingSetup = ''; // 开新下载即作废旧包引用（防止退出时把重下中的文件装进去）
+      // 立刻给界面一个 0% 的确定反馈：探测源、分卷预热期间原本要几秒才有第一个进度，
+      // 用户看到的就是「点完一直 0% 没反应」。
+      sendUpdate({ status: 'progress', percent: 0, speed: 0, stage: '正在连接更新源' });
       try {
-        const meta = await getMeta();
+        const meta = await getMeta({ force: true });
         const r = await upd.downloadUpdate({
           cacheDir,
-          onProgress: (p) => sendUpdate({ status: 'progress', percent: p.percent, speed: p.speed }),
+          onProgress: (p) => sendUpdate({ status: 'progress', percent: p.percent, speed: p.speed, stage: '正在下载安装包' }),
           log: ulog,
         });
         pendingSetup = r.dest;
@@ -188,7 +194,8 @@ function scheduleUpdateChecks() {
       const meta = await upd.checkUpdate({ log: () => {} });
       checked = meta;
       // 用户决定制：发现新版只推送提醒（后台不自动下载）
-      if (upd.isNewer(meta.version, app.getVersion())) {
+      // 下载中/已就绪时不要再推 available，否则界面状态机被回退，按钮闪来闪去
+      if (!downloading && !pendingSetup && upd.isNewer(meta.version, app.getVersion())) {
         sendUpdate({ status: 'available', version: meta.version });
       }
     } catch {

@@ -14,13 +14,16 @@ export const upd = reactive({
   version: '',
   percent: 0,
   speed: 0, // 字节/秒（下载中显示「xx.x MB/s」用）
+  stage: '', // 连接源 / 下载中，避免 0% 时看起来像卡死
 })
 
 export function initUpdaterBridge() {
   const api = (window as any).aivoiceShell
   if (!api?.onUpdate) return
-  api.onUpdate((info: { status: string; version?: string; percent?: number; speed?: number }) => {
+  api.onUpdate((info: { status: string; version?: string; percent?: number; speed?: number; stage?: string }) => {
     if (info.status === 'available') {
+      // 下载中/已就绪时后台再推可用版本，不能把状态机打回去
+      if (upd.status === 'downloading' || upd.status === 'ready') return
       upd.status = 'available'
       upd.version = info.version || ''
       toast(`发现新版本 v${info.version}，可在 设置 → 版本更新 里选择安装`, 4200)
@@ -28,6 +31,7 @@ export function initUpdaterBridge() {
       upd.status = 'downloading'
       upd.percent = Math.max(0, Math.min(100, Math.round(info.percent || 0)))
       upd.speed = info.speed || 0
+      upd.stage = info.stage || ''
     } else if (info.status === 'ready') {
       upd.status = 'ready'
       upd.version = info.version || ''
