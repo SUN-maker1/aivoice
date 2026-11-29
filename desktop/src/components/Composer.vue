@@ -161,6 +161,21 @@ function doSend() {
   }
   sendMessage(t, { images, files })
 }
+function jumpQueue(i: number) {
+  // 插队：把这条挪到队首，当前回答一结束它就是下一条
+  if (i <= 0) return
+  const [q] = sendQueue.splice(i, 1)
+  sendQueue.unshift(q)
+  toast('已插到队首，答完当前就发它')
+}
+function editQueue(i: number) {
+  // 编辑：放回输入框（连同图片/附件），从队列移除
+  const q = sendQueue.splice(i, 1)[0]
+  text.value = q.text
+  state.pendingImages = q.images ? [...q.images] : []
+  state.pendingFiles = q.files ? [...q.files] : []
+  nextTick(autoResize)
+}
 function stop() {
   state.abort?.abort()
   stopSpeaking()
@@ -394,16 +409,19 @@ function closePops() {
     </div>
 
     <!-- 卡片下方：排队指示 / 生成状态（排队时不占额外高度，仅显示） -->
-    <div class="cp-under" v-if="state.streaming || sendQueue.length">
+    <div class="cp-under" v-if="sendQueue.length">
       <div class="cp-queue" v-if="sendQueue.length">
         <span class="q-label">已排队 {{ sendQueue.length }} 条 · 答完自动发</span>
-        <span v-for="(q, i) in sendQueue" :key="i" class="q-item">
+        <span v-for="(q, i) in sendQueue" :key="i" class="q-item" :class="{ head: i === 0 }">
           {{ q.text || (q.images?.length ? '📷 图片' : '📄 文件') }}
+          <button class="q-btn" :class="{ bolt: i > 0 }" title="插队：下一条就发这条" :disabled="i === 0" @click="jumpQueue(i)">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z" /></svg>
+          </button>
+          <button class="q-btn" title="放回输入框编辑" @click="editQueue(i)">
+            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" /></svg>
+          </button>
           <button class="q-x" title="取消这条" @click="sendQueue.splice(i, 1)">✕</button>
         </span>
-      </div>
-      <div class="cp-hint" v-else>
-        <span class="cp-gen"><i></i><i></i><i></i>正在生成回答…</span>
       </div>
     </div>
 
@@ -1140,6 +1158,29 @@ function closePops() {
   border-radius: 8px;
   background: var(--surface-2);
   border: 1px solid var(--line);
+}
+.cp-queue .q-btn {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--txt-faint);
+  background: transparent;
+  transition: background 0.15s, color 0.15s;
+}
+.cp-queue .q-btn:hover {
+  background: rgba(var(--accent-rgb), 0.14);
+  color: var(--accent);
+}
+.cp-queue .q-btn.bolt:hover {
+  background: rgba(250, 179, 8, 0.16);
+  color: #fab387;
+}
+.cp-queue .q-item.head {
+  border-color: rgba(var(--accent-rgb), 0.4);
 }
 .cp-queue .q-x {
   flex: none;

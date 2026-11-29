@@ -190,16 +190,22 @@ if (-not $gTok) {
                 $oldResp = curl.exe -sS --ssl-revoke-best-effort -m 30 "$ptrApi?access_token=$gTok&ref=master" 2>$null | ConvertFrom-Json
                 if ($oldResp.sha) { $ptrSha = $oldResp.sha }
             } catch {}
-            $bodyBytes = if ($ptrSha) {
-                [System.Text.Encoding]::UTF8.GetBytes((@{ access_token = $gTok; branch = 'master'; content = $ptrB64; sha = $ptrSha; message = "update: 版本指针 v$Ver" } | ConvertTo-Json -Compress))
+            # 请求体写临时文件再 --data-binary @file：PS5.1 直接传 byte[]/JSON 字符串会被拆成几百个参数
+            $ptrFile = Join-Path $dist 'ptr-body.json'
+            # 无 BOM 写入（PS5.1 的 Out-File utf8 带 BOM，Gitee 会拒收 JSON）
+            if ($ptrSha) {
+                $ptrJson = @{ access_token = $gTok; branch = 'master'; content = $ptrB64; sha = $ptrSha; message = "update: 版本指针 v$Ver" } | ConvertTo-Json -Compress
             } else {
-                [System.Text.Encoding]::UTF8.GetBytes((@{ access_token = $gTok; branch = 'master'; content = $ptrB64; message = "update: 版本指针 v$Ver" } | ConvertTo-Json -Compress))
+                $ptrJson = @{ access_token = $gTok; branch = 'master'; content = $ptrB64; message = "update: 版本指针 v$Ver" } | ConvertTo-Json -Compress
             }
+            [System.IO.File]::WriteAllText($ptrFile, $ptrJson, (New-Object System.Text.UTF8Encoding($false)))
             $ptrMethod = if ($ptrSha) { 'PUT' } else { 'POST' }
             & curl.exe -sS --ssl-revoke-best-effort -m 60 -X $ptrMethod -H "Content-Type: application/json" `
-                --data-binary $bodyBytes `
-                "$ptrApi" | Out-Null
-            if ($LASTEXITCODE -eq 0 -or $ptrSha) {
+                --data-binary "@$ptrFile" `
+                "$ptrApi"
+            $ptrOk = ($LASTEXITCODE -eq 0)
+            Remove-Item $ptrFile -ErrorAction SilentlyContinue
+            if ($ptrOk) {
                 Write-Host "  ✓ 版本指针已更新（update/latest.json → v$Ver）"
             } else {
                 Write-Host '  [!] 版本指针更新失败（不影响本次发布，客户端会走 API 兜底）' -ForegroundColor Yellow

@@ -120,6 +120,8 @@ kbd {
   scrollbar-width: thin;
   scrollbar-color: rgba(var(--w-rgb), 0.18) transparent;
   padding-bottom: 0;
+
+  overflow-anchor: none; /* 禁用浏览器滚动锚定：它会跟钉底逻辑打架，把视角拽回顶部 */
 }
 #scroller::-webkit-scrollbar {
   display: block;

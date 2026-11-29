@@ -898,31 +898,6 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             },
         },
     },
-    {
-        "type": "function",
-        "function": {
-            "name": "todo_write",
-            "description": "维护当前任务的步骤清单，界面会实时显示给用户。接到需要 3 步以上的多步骤任务时，动手前先用它列出完整计划；每完成一步就调用一次把对应项的 done 改成 true；全部完成后再调用一次确认收尾。简单问题（一问一答就能解决）不要用。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "items": {
-                        "type": "array",
-                        "description": "完整的清单内容（每次全量提交）。已完成步骤保留原位置并把 done 设为 true。",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "text": {"type": "string", "description": "步骤描述，一句话，如：下载 v1.2.2 安装包并校验"},
-                                "done": {"type": "boolean", "description": "该步骤是否已完成"},
-                            },
-                            "required": ["text", "done"],
-                        },
-                    },
-                },
-                "required": ["items"],
-            },
-        },
-    },
 ]
 
 
@@ -986,6 +961,36 @@ _WS_TOOLS: list[dict[str, Any]] = [
                     "command": {"type": "string", "description": "要执行的命令，如 python --version 或 Get-ChildItem src"},
                 },
                 "required": ["kind", "command"],
+            },
+        },
+    },
+]
+
+# 常驻界面工具：只要本轮注入了任何工具就带上（不受「工具」开关控制）。
+# todo_write 是给界面画任务清单的进度工具，模型随时该能用。
+_UI_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "todo_write",
+            "description": "维护当前任务的步骤清单，界面会实时显示给用户。接到需要 3 步以上的多步骤任务时，动手前先用它列出完整计划；每完成一步就调用一次把对应项的 done 改成 true；全部完成后再调用一次确认收尾。简单问题（一问一答就能解决）不要用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "description": "完整的清单内容（每次全量提交）。已完成步骤保留原位置并把 done 设为 true。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "text": {"type": "string", "description": "步骤描述，一句话，如：下载 v1.2.2 安装包并校验"},
+                                "done": {"type": "boolean", "description": "该步骤是否已完成"},
+                            },
+                            "required": ["text", "done"],
+                        },
+                    },
+                },
+                "required": ["items"],
             },
         },
     },
@@ -2080,7 +2085,7 @@ async def chat_events(body: dict[str, Any]):
     payload.update(think_params)
     # 工具调用模式：把工具清单交给模型，让它自己决定要不要搜/生图
     if body.get("tools") or body.get("ws_id"):
-        spec = TOOLS_SPEC if body.get("tools") else []
+        spec = (TOOLS_SPEC if body.get("tools") else []) + _UI_TOOLS
         if body.get("ws_id"):
             spec = spec + _WS_TOOLS
         mcp_tools = _mcp.chat_tools()

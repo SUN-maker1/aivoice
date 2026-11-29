@@ -58,10 +58,20 @@ async function submitToken() {
   }
 }
 
+let lastScrollTop = 0
 function onScroll(e: Event) {
   const sc = e.target as HTMLElement
-  ui.stick = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 90
+  const near = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 90
+  const goingUp = sc.scrollTop < lastScrollTop - 2 && !near
+  // 只有「用户往上滚」才解除跟随；程序钉底产生的滚动事件（向下）绝不误关
+  if (goingUp) ui.stick = false
+  else if (near) ui.stick = true
+  lastScrollTop = sc.scrollTop
   updateJumpLatest()
+}
+function onWheel(e: WheelEvent) {
+  // 滚轮向上 = 用户明确想离开底部
+  if (e.deltaY < 0) ui.stick = false
 }
 
 watch(
@@ -277,6 +287,9 @@ onMounted(async () => {
 
   // 消息区内容增高时贴底钉住：流式输出/思考链/任务清单的增长不触发 scroll 事件，
   // 只靠 scrollToBottom 的调用点会漏，内容一长 stick 就被甩出 90px 阈值而失效。
+  const scrollerEl = document.getElementById('scroller')
+  if (scrollerEl) scrollerEl.addEventListener('wheel', onWheel, { passive: true })
+
   const messagesEl = document.getElementById('messages')
   if (messagesEl && typeof ResizeObserver !== 'undefined') {
     messagesRO = new ResizeObserver(() => {
@@ -295,6 +308,8 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onKeydown)
   window.removeEventListener('keyup', onKeyup)
   window.removeEventListener('blur', releaseSpace)
+  const scrollerEl0 = document.getElementById('scroller')
+  if (scrollerEl0) scrollerEl0.removeEventListener('wheel', onWheel)
   composerRO?.disconnect()
   composerRO = null
   messagesRO?.disconnect()

@@ -373,7 +373,6 @@ const usageTitle = computed(() => {
 
       <div v-if="note" class="search-line"><i class="spin"></i>{{ note }}<span v-if="liveSec" class="note-sec"> · {{ liveSec }}s</span></div>
       <div v-else-if="liveSec && streaming" class="search-line"><i class="spin"></i>工作中 · {{ liveSec }}s</div>
-      <div v-if="thinking" class="dots"><i></i><i></i><i></i></div>
 
       <!-- 流式中的工具活动：最近 3 行 ✓，更早的折叠进最终摘要 -->
       <div v-if="streaming && recentActs.length" class="act-list">
