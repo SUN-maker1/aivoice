@@ -182,6 +182,12 @@ if (-not $gTok) {
                 "$gApi/releases/$gRid/attach_files?access_token=$gTok"
             if ($LASTEXITCODE -ne 0) {
                 Get-Content "$dist\gitee-upload-resp.json" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    Gitee: $_" }
+                # 整包偶尔会略超 Gitee 100MiB 单附件上限；更新器主路径是 8MB 分卷，
+                # 整包只给网页手动下载用，传不上去也不能中断本次发版。
+                if ($f -eq "AIVoice-Setup-$Ver.exe") {
+                    Write-Host '  [!] 整包超过 Gitee 上限，跳过（分卷照常上传，不影响应用内更新）' -ForegroundColor Yellow
+                    continue
+                }
                 throw "上传 $f 失败"
             }
             Write-Host "  ✓ $f"
