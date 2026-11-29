@@ -46,23 +46,37 @@ export function splitSentences(buf: string, force: boolean) {
 }
 
 let scrollRaf: number | null = null
+let scrollForce = false
+let scrollSmooth = false
 
+/**
+ * 贴底钉住。关键点：同一帧里可能同时来了正文 / 思考链 / 任务清单 / ResizeObserver，
+ * 不能因为「已经排了一帧」就把后面的强制请求丢掉——否则 force 调用被吞，stick 虽然
+ * 还是 true，但视图会停在上一个位置，看起来就是「只显示最开始的输出内容」。
+ */
 export function scrollToBottom(force?: boolean, smooth = false) {
   const sc = document.querySelector<HTMLElement>('#scroller')
   if (!sc) return
   if (!force && !ui.stick) return
-  if (force) ui.stick = true
-  ui.jumpLatest = !ui.stick
+  if (force) {
+    ui.stick = true
+    scrollForce = true
+    scrollSmooth = false // 强制请求要立刻钉到底，不能继续慢动作
+  }
+  if (smooth && !scrollForce) scrollSmooth = true
+  ui.jumpLatest = false
   if (scrollRaf !== null) return
-  const animated = smooth && !matchMedia('(prefers-reduced-motion: reduce)').matches
   scrollRaf = requestAnimationFrame(() => {
     scrollRaf = null
+    const animated = scrollSmooth && !matchMedia('(prefers-reduced-motion: reduce)').matches
+    scrollForce = false
+    scrollSmooth = false
     sc.scrollTo({ top: sc.scrollHeight, behavior: animated ? 'smooth' : 'auto' })
-    // 兜底校验：DOM 增长和滚动之间有时间差，一次没贴到底（差 >60px）就再补一刀。
-    // 否则下一次 onScroll 会把 stick 翻成 false，之后整个流式过程都不再跟随（视图停在顶部）。
+    // DOM 增长与滚动之间有时间差；补一刀确保真的贴到底，避免 onScroll 误判用户上滑。
     requestAnimationFrame(() => {
+      if (!ui.stick) return
       const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight
-      if (ui.stick && gap > 60) sc.scrollTop = sc.scrollHeight
+      if (gap > (animated ? 4 : 1)) sc.scrollTop = sc.scrollHeight
     })
   })
 }

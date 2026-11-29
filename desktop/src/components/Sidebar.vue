@@ -296,7 +296,7 @@ function onPhone() {
   flex-direction: column;
   min-height: 0;
   background: var(--bg-soft);
-  border-right: 1px solid var(--line);
+  border-right: 1px solid var(--line-strong);
 }
 
 /* 顶栏 */
@@ -326,9 +326,9 @@ function onPhone() {
   box-shadow: 0 0 0 1px rgba(var(--w-rgb), 0.08) inset;
 }
 .brand-name {
-  font-size: 14px;
-  font-weight: 650;
-  letter-spacing: -0.1px;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.2px;
   color: var(--txt);
   white-space: nowrap;
 }
@@ -345,11 +345,12 @@ function onPhone() {
   display: flex;
   align-items: center;
   gap: 10px;
-  height: 32px;
+  height: 34px;
   padding: 0 8px;
   border-radius: var(--radius-s);
   color: var(--txt);
-  font-size: 13px;
+  font-size: 13.5px;
+  font-weight: 500;
   text-align: left;
   transition: background 0.15s;
 }
@@ -378,8 +379,8 @@ function onPhone() {
 .sb-divider {
   flex: none;
   height: 1px;
-  margin: 10px 12px 2px;
-  background: var(--line);
+  margin: 12px 12px 2px;
+  background: var(--line-strong);
 }
 
 /* 滚动区 */
@@ -404,17 +405,22 @@ function onPhone() {
 .sb-sec {
   margin-top: 10px;
 }
+.sb-sec + .sb-sec {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-strong);
+}
 .sb-sec-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   height: 26px;
   padding: 0 6px 0 8px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
   text-transform: uppercase;
-  color: var(--txt-faint);
+  color: var(--txt-dim);
   user-select: none;
 }
 .sb-sec-act {
@@ -451,8 +457,9 @@ function onPhone() {
 }
 .sb-group {
   padding: 8px 8px 2px;
-  font-size: 11px;
-  color: var(--txt-faint);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--txt-dim);
   user-select: none;
 }
 
@@ -491,8 +498,8 @@ function onPhone() {
 .sb-ws .t {
   flex: 1;
   min-width: 0;
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 13.5px;
+  font-weight: 650;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -512,11 +519,12 @@ function onPhone() {
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 28px;
+  height: 30px;
   padding: 0 6px 0 8px;
   border-radius: var(--radius-s);
   color: var(--txt-dim);
-  font-size: 13px;
+  font-size: 13.5px;
+  font-weight: 450;
   cursor: pointer;
   user-select: none;
   position: relative;
@@ -529,8 +537,9 @@ function onPhone() {
   color: var(--txt);
 }
 .sb-item.act {
-  background: rgba(var(--w-rgb), 0.09);
+  background: rgba(var(--w-rgb), 0.11);
   color: var(--txt);
+  font-weight: 600;
 }
 .sb-item .t {
   flex: 1;
@@ -637,17 +646,18 @@ function onPhone() {
   flex-direction: column;
   gap: 1px;
   padding: 8px;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--line-strong);
 }
 .sb-foot-item {
   display: flex;
   align-items: center;
   gap: 9px;
-  height: 32px;
+  height: 34px;
   padding: 0 8px;
   border-radius: var(--radius-s);
   color: var(--txt-dim);
-  font-size: 13px;
+  font-size: 13.5px;
+  font-weight: 500;
   text-align: left;
 }
 .sb-foot-item:hover,

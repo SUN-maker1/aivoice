@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { state, ui, activeConv, toast, sendQueue, WS_PERM_OPTS, type WsPerm } from '../lib/state'
+import { state, live, ui, activeConv, toast, sendQueue, WS_PERM_OPTS, type WsPerm } from '../lib/state'
 import { sendMessage, scrollToBottom } from '../lib/chat'
 import { openToolSheet, openModelSheet, openWsSheet, saveModelMeta, setWsPerm } from '../lib/api'
 import { openVoice, startVoiceTurn } from '../lib/recorder'
@@ -154,9 +154,8 @@ function doSend() {
   if (state.activeId) delete state.drafts[state.activeId]
   nextTick(autoResize)
   if (state.streaming) {
-    // 流式中：排队不覆盖，当前回答一结束自动发出
+    // 流式中：排队不覆盖，当前回答一结束自动发出；队列本身有提示，不再弹 toast
     sendQueue.push({ text: t, images, files })
-    toast(`已排队（第 ${sendQueue.length} 条），答完自动发送`)
     return
   }
   sendMessage(t, { images, files })
@@ -166,7 +165,6 @@ function jumpQueue(i: number) {
   if (i <= 0) return
   const [q] = sendQueue.splice(i, 1)
   sendQueue.unshift(q)
-  toast('已插到队首，答完当前就发它')
 }
 function editQueue(i: number) {
   // 编辑：放回输入框（连同图片/附件），从队列移除
@@ -176,6 +174,43 @@ function editQueue(i: number) {
   state.pendingFiles = q.files ? [...q.files] : []
   nextTick(autoResize)
 }
+/* ---------------- 任务清单：输入栏上方的紧凑进度胶囊 ---------------- */
+type TaskItem = { text: string; done: boolean }
+const lastTodo = computed<TaskItem[] | null>(() => {
+  const c = activeConv()
+  if (!c) return null
+  for (let i = c.messages.length - 1; i >= 0; i--) {
+    const t = c.messages[i].todo
+    if (t?.length) return t
+  }
+  return null
+})
+/** 流式中只显示本轮的实时清单；结束后保留最后一轮的清单，直到下一条消息发出 */
+const taskTodo = computed<TaskItem[] | null>(() => {
+  if (state.streaming) return live.todo?.length ? live.todo : null
+  return lastTodo.value
+})
+const taskDone = computed(() => (taskTodo.value || []).filter((t) => t.done).length)
+const taskAllDone = computed(() => !!taskTodo.value && taskDone.value === taskTodo.value.length)
+const taskOpen = ref(false)
+watch(
+  () => taskTodo.value?.length || 0,
+  (n) => {
+    if (n > 0) taskOpen.value = true
+    else taskOpen.value = false
+  },
+  { immediate: true },
+)
+watch(taskAllDone, (done) => {
+  if (!done) return
+  setTimeout(() => {
+    if (taskAllDone.value) taskOpen.value = false
+  }, 1100)
+})
+function toggleTask() {
+  taskOpen.value = !taskOpen.value
+}
+
 function stop() {
   state.abort?.abort()
   stopSpeaking()
@@ -277,6 +312,37 @@ function closePops() {
       <Icon name="arrow-up" :size="14" />
       <span>回到最新</span>
     </button>
+
+    <!-- 任务清单：输入栏上方，参考 ZCode 的紧凑进度胶囊 -->
+    <div v-if="taskTodo && taskTodo.length" class="task-strip">
+      <div class="task-wrap">
+        <button
+          class="task-pill"
+          :class="{ done: taskAllDone }"
+          :aria-expanded="taskOpen"
+          @click="toggleTask"
+        >
+          <span class="tp-check">
+            <svg v-if="taskAllDone" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
+            <svg v-else width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14" /></svg>
+          </span>
+          <span class="tp-label">{{ taskAllDone ? '已完成' : '任务清单' }}</span>
+          <span class="tp-count">{{ taskDone }}/{{ taskTodo.length }}</span>
+          <svg class="tp-chev" :class="{ open: taskOpen }" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+        </button>
+        <Transition name="task">
+          <div v-if="taskOpen" class="task-list">
+            <div v-for="(t, i) in taskTodo" :key="i" class="task-row" :class="{ done: t.done, current: !t.done && i === taskDone }">
+              <span class="tr-mark">
+                <svg v-if="t.done" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
+                <i v-else></i>
+              </span>
+              <span class="tr-text">{{ t.text }}</span>
+            </div>
+          </div>
+        </Transition>
+      </div>
+    </div>
 
     <div class="cp-card" @pointerdown="closePops">
       <!-- 附件条 -->
@@ -410,18 +476,29 @@ function closePops() {
 
     <!-- 卡片下方：排队指示 / 生成状态（排队时不占额外高度，仅显示） -->
     <div class="cp-under" v-if="sendQueue.length">
-      <div class="cp-queue" v-if="sendQueue.length">
-        <span class="q-label">已排队 {{ sendQueue.length }} 条 · 答完自动发</span>
-        <span v-for="(q, i) in sendQueue" :key="i" class="q-item" :class="{ head: i === 0 }">
-          {{ q.text || (q.images?.length ? '📷 图片' : '📄 文件') }}
-          <button class="q-btn" :class="{ bolt: i > 0 }" title="插队：下一条就发这条" :disabled="i === 0" @click="jumpQueue(i)">
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z" /></svg>
-          </button>
-          <button class="q-btn" title="放回输入框编辑" @click="editQueue(i)">
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" /></svg>
-          </button>
-          <button class="q-x" title="取消这条" @click="sendQueue.splice(i, 1)">✕</button>
-        </span>
+      <div class="cp-queue">
+        <span class="q-label">排队 {{ sendQueue.length }} · 答完自动发</span>
+        <div class="q-items">
+          <span v-for="(q, i) in sendQueue" :key="i" class="q-item" :class="{ head: i === 0 }">
+            <span class="q-text">{{ q.text || (q.images?.length ? '图片' : '文件') }}</span>
+            <span class="q-acts">
+              <button
+                class="q-act bolt"
+                :disabled="i === 0"
+                :title="i === 0 ? '下一条就发它' : '插队：挪到队首，答完当前就发'"
+                @click="jumpQueue(i)"
+              >
+                <Icon name="bolt" :size="12" /><span>插队</span>
+              </button>
+              <button class="q-act edit" title="放回输入框编辑" @click="editQueue(i)">
+                <Icon name="edit" :size="12" /><span>编辑</span>
+              </button>
+              <button class="q-x" title="取消这条" @click="sendQueue.splice(i, 1)">
+                <Icon name="close" :size="11" />
+              </button>
+            </span>
+          </span>
+        </div>
       </div>
     </div>
 
@@ -1131,100 +1208,223 @@ function closePops() {
   text-align: right;
 }
 
-/* 排队队列指示：答完自动逐条发出，可单条取消 */
+/* ---------------- 任务清单：输入栏上方的紧凑进度胶囊 ---------------- */
+.task-strip {
+  display: flex;
+  justify-content: center;
+  margin: 0 0 9px;
+}
+.task-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.task-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 29px;
+  padding: 0 12px 0 8px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--txt-dim);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  transition: background 0.16s, border-color 0.16s, color 0.16s;
+}
+.task-pill:hover {
+  background: var(--surface-3);
+  color: var(--txt);
+}
+.task-pill .tp-check {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(var(--accent-rgb), 0.14);
+  color: var(--accent);
+}
+.task-pill.done .tp-check {
+  background: var(--accent);
+  color: #fff;
+}
+.task-pill.done {
+  border-color: rgba(var(--accent-rgb), 0.32);
+  color: var(--txt);
+}
+.task-pill .tp-count {
+  color: var(--accent);
+  font-weight: 600;
+}
+.task-pill .tp-chev {
+  color: var(--txt-faint);
+  transition: transform 0.18s var(--ease);
+}
+.task-pill .tp-chev.open {
+  transform: rotate(180deg);
+}
+.task-list {
+  position: absolute;
+  top: calc(100% + 6px);
+  z-index: 30;
+  width: min(340px, 88vw);
+  padding: 7px 10px;
+  border-radius: 13px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.task-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 25px;
+  font-size: 12px;
+  color: var(--txt-dim);
+}
+.task-row .tr-mark {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid var(--line);
+  color: var(--accent);
+}
+.task-row.done .tr-mark {
+  background: rgba(var(--accent-rgb), 0.14);
+  border-color: rgba(var(--accent-rgb), 0.3);
+}
+.task-row .tr-mark i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--txt-faint);
+}
+.task-row.current .tr-mark {
+  border-color: var(--accent);
+}
+.task-row.current .tr-mark i {
+  background: var(--accent);
+}
+.task-row.done .tr-text {
+  color: var(--txt-faint);
+  text-decoration: line-through;
+  text-decoration-color: var(--line);
+}
+.task-row.current .tr-text {
+  color: var(--txt);
+  font-weight: 500;
+}
+.task-row .tr-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.task-enter-active,
+.task-leave-active {
+  transition: opacity 0.16s ease, transform 0.16s var(--ease);
+}
+.task-enter-from,
+.task-leave-to {
+  opacity: 0;
+  transform: translateY(-5px);
+}
+
+/* 排队队列：每条明确给出「插队 / 编辑」两个操作，图标跟随主题 currentColor */
 .cp-queue {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
-  overflow: hidden;
   font-size: 11.5px;
   color: var(--txt-faint);
 }
 .cp-queue .q-label {
   flex: none;
-  color: var(--accent);
+  color: var(--accent-text);
+}
+.q-items {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.q-items::-webkit-scrollbar {
+  display: none;
 }
 .cp-queue .q-item {
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  max-width: 200px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 2px 8px;
-  border-radius: 8px;
+  gap: 2px;
+  max-width: 300px;
+  padding: 3px 4px 3px 9px;
+  border-radius: 10px;
   background: var(--surface-2);
   border: 1px solid var(--line);
 }
-.cp-queue .q-btn {
+.cp-queue .q-item.head {
+  border-color: rgba(var(--accent-rgb), 0.35);
+}
+.cp-queue .q-text {
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--txt-dim);
+}
+.q-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+.cp-queue .q-act {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 7px;
+  color: var(--txt-faint);
+  font-size: 11px;
+  transition: background 0.14s, color 0.14s;
+}
+.cp-queue .q-act.bolt {
+  color: var(--accent-text);
+}
+.cp-queue .q-act:hover:not(:disabled) {
+  background: rgba(var(--accent-rgb), 0.12);
+  color: var(--accent);
+}
+.cp-queue .q-act:disabled {
+  opacity: 0.4;
+}
+.cp-queue .q-x {
   flex: none;
-  width: 16px;
-  height: 16px;
-  border-radius: 5px;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   color: var(--txt-faint);
-  background: transparent;
-  transition: background 0.15s, color 0.15s;
-}
-.cp-queue .q-btn:hover {
-  background: rgba(var(--accent-rgb), 0.14);
-  color: var(--accent);
-}
-.cp-queue .q-btn.bolt:hover {
-  background: rgba(250, 179, 8, 0.16);
-  color: #fab387;
-}
-.cp-queue .q-item.head {
-  border-color: rgba(var(--accent-rgb), 0.4);
-}
-.cp-queue .q-x {
-  flex: none;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  font-size: 9px;
-  line-height: 13px;
-  color: var(--txt-faint);
-  background: transparent;
 }
 .cp-queue .q-x:hover {
-  background: rgba(var(--danger-rgb), 0.14);
+  background: rgba(var(--danger-rgb), 0.12);
   color: var(--danger);
-}
-.cp-gen {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--txt-dim);
-}
-.cp-gen i {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--accent);
-  animation: genbounce 1.1s infinite;
-}
-.cp-gen i:nth-child(2) {
-  animation-delay: 0.15s;
-}
-.cp-gen i:nth-child(3) {
-  animation-delay: 0.3s;
-}
-@keyframes genbounce {
-  0%,
-  60%,
-  100% {
-    opacity: 0.3;
-    transform: translateY(0);
-  }
-  30% {
-    opacity: 1;
-    transform: translateY(-3px);
-  }
 }
 </style>

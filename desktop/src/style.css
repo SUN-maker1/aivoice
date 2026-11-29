@@ -4,6 +4,7 @@
   --bg-soft:#171717;
   --bubble:#2f2f2f;
   --line:rgba(var(--w-rgb),.10);
+  --line-strong:rgba(var(--w-rgb),.18);
   --txt:#ececec;
   --txt-dim:#b3b3b3;
   --txt-faint:#8a8a8a;
@@ -56,6 +57,7 @@
   --bg-soft:#f7f7f7;
   --bubble:#f4f4f4;
   --line:rgba(0,0,0,.12);
+  --line-strong:rgba(0,0,0,.18);
   --txt:#1f1f1f;
   --txt-dim:#5f6368;
   --txt-faint:#8a8a8a;
@@ -101,7 +103,7 @@ html{background:var(--bg);overflow:hidden}
 body{position:fixed;inset:0;width:100%}
 body{
   background:var(--bg);color:var(--txt);
-  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue",Arial,sans-serif;
+  font-family:"Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI","Microsoft YaHei","PingFang SC",-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;
   font-size:16px;line-height:1.62;overflow:hidden;
   -webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;
 }

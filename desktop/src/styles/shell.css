@@ -5,8 +5,9 @@
    ===================================================================== */
 
 :root {
-  --font-ui: "Segoe UI Variable Text", "Segoe UI", "MiSans", "HarmonyOS Sans SC",
-    "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --font-ui: "Segoe UI Variable Text", "Segoe UI Variable Display", "Segoe UI",
+    "Microsoft YaHei UI", "Microsoft YaHei", "MiSans", "HarmonyOS Sans SC",
+    "PingFang SC", system-ui, -apple-system, sans-serif;
   --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, "SF Mono", Menlo, monospace;
   --sb-w: 264px;
   --panel-w: 372px;
@@ -179,8 +180,9 @@ kbd {
 .assistant-body {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 15px;
-  line-height: 1.75;
+  font-size: 14.5px;
+  line-height: 1.68;
+  letter-spacing: 0.005em;
 }
 .md {
   word-break: break-word;
@@ -395,7 +397,7 @@ kbd {
   min-height: 0;
   /* 关键：不让代码内容的 min-content 撑破 flex 布局（否则面板会被撑成全窗宽） */
   min-width: 0;
-  border-left: 1px solid var(--line);
+  border-left: 1px solid var(--line-strong);
   background: var(--bg-soft);
 }
 

@@ -25,9 +25,15 @@ if ($DevPack) {
 Write-Host ''
 Write-Host '[1/4] 构建电脑端前端（desktop/）……'
 Push-Location (Join-Path $root 'desktop')
-& cmd /c "npm.cmd run build 2>&1" | Select-Object -Last 2 | ForEach-Object { Write-Host "  $_" }
+# npm/vite 会往 stderr 写无害的 chunk 警告；$ErrorActionPreference=Stop 会把它们当异常
+# 并掐断管道，导致构建明明成功却被判失败。这里临时放开，读完真实退出码再恢复。
+$_eap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+& npm.cmd run build 2>&1 | Select-Object -Last 2 | ForEach-Object { Write-Host "  $_" }
+$_buildCode = $LASTEXITCODE
+$ErrorActionPreference = $_eap
 Pop-Location
-if ($LASTEXITCODE -ne 0) { Write-Host '[x] 前端构建失败。' -ForegroundColor Red; exit 1 }
+if ($_buildCode -ne 0) { Write-Host '[x] 前端构建失败。' -ForegroundColor Red; exit 1 }
 
 # ---- 3. Electron 打包（NSIS 安装包 + latest.yml + blockmap）----
 # ---- 2.4 后端产物同步：dist-exe 比 bundle 里的新（=跑过 build_exe.py）→ 整体刷新 ----
@@ -56,10 +62,17 @@ Copy-Item -Recurse -Force (Join-Path $root 'desktop\dist') $innerDist
 Write-Host '  已把最新 desktop/dist 同步进 backend-bundle'
 
 Write-Host '[2/4] 打包 Electron 安装包（几分钟）……'
+# 每次发版用全新输出目录：老 win-unpacked 里的 app.asar 常被系统/杀软锁住，
+# electron-builder 清理它时会失败；新目录不会碰旧文件。
+$outDir = "dist-electron-v$Ver"
 Push-Location (Join-Path $root 'electron')
-& cmd /c "npx.cmd electron-builder --win 2>&1" | Select-Object -Last 3 | ForEach-Object { Write-Host "  $_" }
+$_eap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+& npx.cmd electron-builder --win "--config.directories.output=../$outDir" 2>&1 | Select-Object -Last 3 | ForEach-Object { Write-Host "  $_" }
+$_packCode = $LASTEXITCODE
+$ErrorActionPreference = $_eap
 Pop-Location
-if ($LASTEXITCODE -ne 0) { Write-Host '[x] 打包失败。' -ForegroundColor Red; exit 1 }
+if ($_packCode -ne 0) { Write-Host '[x] 打包失败。' -ForegroundColor Red; exit 1 }
 
 if ($DevPack) {
     Write-Host ''
@@ -79,7 +92,7 @@ if ($LASTEXITCODE -ne 0) {
 
 # ---- 5. 发布 Release：默认只发 Gitee（国内快源）；-AlsoGitHub 可选同步 GitHub ----
 # 说明：latest.yml 由 electron-builder 打包时生成（yml/blockmap 依赖 electron-builder.yml 的 publish 配置，保留不动）
-$dist = Join-Path $root 'dist-electron'
+$dist = Join-Path $root $outDir
 
 $body = @"
 ## AI 语音助手 v$Ver（Windows 安装版）
@@ -185,11 +198,15 @@ if (-not $gTok) {
             $ptrPath = "update/latest.json"
             $ptrApi = "$gApi/contents/$ptrPath"
             $ptrSha = $null
-            # 查旧文件 sha（存在则 PUT 更新，不存在则 POST 新建）
-            try {
-                $oldResp = curl.exe -sS --ssl-revoke-best-effort -m 30 "$ptrApi?access_token=$gTok&ref=master" 2>$null | ConvertFrom-Json
-                if ($oldResp.sha) { $ptrSha = $oldResp.sha }
-            } catch {}
+            # 查旧文件 sha：限流/抖动时重试 3 次（Gitee 未鉴权 API 偶发 403）
+            for ($shaTry = 1; $shaTry -le 3; $shaTry++) {
+                try {
+                    $rawResp = & curl.exe -sS --ssl-revoke-best-effort -m 30 "$ptrApi?access_token=$gTok&ref=master"
+                    $oldResp = $rawResp -join "" | ConvertFrom-Json
+                    if ($oldResp.sha) { $ptrSha = $oldResp.sha; break }
+                } catch {}
+                Start-Sleep -Seconds 3
+            }
             # 请求体写临时文件再 --data-binary @file：PS5.1 直接传 byte[]/JSON 字符串会被拆成几百个参数
             $ptrFile = Join-Path $dist 'ptr-body.json'
             # 无 BOM 写入（PS5.1 的 Out-File utf8 带 BOM，Gitee 会拒收 JSON）
@@ -208,7 +225,7 @@ if (-not $gTok) {
             if ($ptrOk) {
                 Write-Host "  ✓ 版本指针已更新（update/latest.json → v$Ver）"
             } else {
-                Write-Host '  [!] 版本指针更新失败（不影响本次发布，客户端会走 API 兜底）' -ForegroundColor Yellow
+                Write-Host '  [!] 版本指针更新失败（不影响本次发布；下次发版会自动重试，或到仓库网页手动改 update/latest.json）' -ForegroundColor Yellow
             }
         } catch {
             Write-Host '  [!] 版本指针更新失败（忽略）：' $_.Exception.Message -ForegroundColor Yellow
@@ -233,6 +250,15 @@ if (-not $gTok) {
     } catch {
         Write-Host "[!] Gitee 发布失败：$($_.Exception.Message)" -ForegroundColor Yellow
         Write-Host '    GitHub Release 已发布成功，不受影响；用户暂时走 GitHub + 镜像兜底。'
+    }
+}
+
+# 安装包也回拷一份到固定目录，方便本地直接找最新版本
+$legacyDist = Join-Path $root 'dist-electron'
+if (-not (Test-Path $legacyDist)) { New-Item -ItemType Directory -Path $legacyDist | Out-Null }
+foreach ($f in @("AIVoice-Setup-$Ver.exe", "AIVoice-Setup-$Ver.exe.blockmap", 'latest.yml')) {
+    if (Test-Path (Join-Path $dist $f)) {
+        Copy-Item -Force (Join-Path $dist $f) (Join-Path $legacyDist $f) -ErrorAction SilentlyContinue
     }
 }
 

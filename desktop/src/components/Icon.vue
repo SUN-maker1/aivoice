@@ -52,6 +52,7 @@ const P: Record<string, string> = {
   translate: 'M4 5h10M9 3v2M12 5c-1 5-4 8-7 9M6 8c1.5 3.5 4.5 5.5 8 6M13 21l4-10 4 10M14.5 17h5',
   back: 'M19 12H5M12 19l-7-7 7-7',
   wrap: 'M3 6h18M3 12h15a3 3 0 1 1 0 6h-4M16 16l4-4M3 18h7',
+  bolt: 'M13 2L4 14h7l-1 8 9-12h-7z',
 }
 
 /* 实心图标：描边改为填充 */

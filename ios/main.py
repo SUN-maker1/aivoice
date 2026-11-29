@@ -966,7 +966,7 @@ _WS_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-# 常驻界面工具：只要本轮注入了任何工具就带上（不受「工具」开关控制）。
+# 常驻界面工具：每轮都带上（不受「工具」开关控制）。
 # todo_write 是给界面画任务清单的进度工具，模型随时该能用。
 _UI_TOOLS: list[dict[str, Any]] = [
     {
@@ -2008,13 +2008,13 @@ async def chat_events(body: dict[str, Any]):
             + "\n注意：只有当前会话真的注入了某个 MCP 工具时你才能调用它；没注入就如实说"
             "「这个会话用不了」，并提示用户在输入框的 ＋ 菜单里打开「工具」开关。"
         )
-    # 协作规范：本轮真的注入了工具时才加（纯聊天不需要）。让多步骤任务 reliably 出任务清单
-    tools_injected = bool(body.get("tools") or body.get("ws_id"))
-    if tools_injected and messages and messages[0]["role"] == "system":
+    # 协作规范：todo_write 常驻注入，所以多步骤任务（哪怕纯聊天）也能稳定出任务清单。
+    # 简单问答不要用它，避免把一句问候也拆成清单。
+    if messages and messages[0]["role"] == "system":
         messages[0]["content"] += (
             "\n\n【协作规范】接到需要 3 步以上的多步骤任务时：动手前先用 todo_write 工具把计划列成清单"
             "（界面会实时显示给用户），每完成一步立即调用一次把对应项的 done 改为 true，全部完成后再提交一次收尾；"
-            "执行中出现新的必要步骤也随时补进清单。改文件前必须先读原文件；跑命令验证结果优先于凭空推断。"
+            "执行中出现新的必要步骤也随时补进清单。简单问答不要列清单。改文件前必须先读原文件；跑命令验证结果优先于凭空推断。"
         )
 
     try:
@@ -2083,9 +2083,10 @@ async def chat_events(body: dict[str, Any]):
     think_level = resolve_thinking(cfg, model_name, body.get("thinking"))
     think_params = thinking_params(model_name, think_level)
     payload.update(think_params)
-    # 工具调用模式：把工具清单交给模型，让它自己决定要不要搜/生图
+    # 工具清单：todo_write 常驻注入，纯聊天也能画任务清单；其他工具按开关加
+    spec = list(_UI_TOOLS)
     if body.get("tools") or body.get("ws_id"):
-        spec = (TOOLS_SPEC if body.get("tools") else []) + _UI_TOOLS
+        spec = (TOOLS_SPEC if body.get("tools") else []) + spec
         if body.get("ws_id"):
             spec = spec + _WS_TOOLS
         mcp_tools = _mcp.chat_tools()
@@ -2098,11 +2099,12 @@ async def chat_events(body: dict[str, Any]):
                     if not (str((t.get("function") or {}).get("name") or "").startswith("mcp__")
                             and str(t["function"]["name"]).split("__")[1] in fs_names)
                 ]
-        payload["tools"] = spec + mcp_tools
+        spec = spec + mcp_tools
         # 还没连上的 MCP 服务器顺手在后台补连（不阻塞本轮），下轮对话就能用
         for _s in _mcp.servers.values():
             if _s.enabled() and _s.status != "running":
                 _kick_mcp(_s.name)
+    payload["tools"] = spec
     # 有些上游不认思考字段/工具字段会直接 400：逐个去掉再试，别让整条消息失败
     attempts = [payload]
     if think_params:

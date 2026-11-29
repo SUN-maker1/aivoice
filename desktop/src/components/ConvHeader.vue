@@ -273,7 +273,7 @@ onUnmounted(() => {
   align-items: center;
   gap: 6px;
   padding: 0 12px;
-  border-bottom: 1px solid var(--line);
+  border-bottom: 1px solid var(--line-strong);
   background: var(--bg);
   position: relative;
   z-index: 30;
