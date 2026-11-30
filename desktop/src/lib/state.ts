@@ -41,7 +41,9 @@ export interface Msg {
   /** AI 干活时维护的任务清单（todo_write 工具同步） */
   todo?: { text: string; done: boolean }[]
   /** 工具活动历史（聚合摘要用） */
-  activity?: { kind: string; label: string; ok: boolean }[]
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number }[]
+  /** 思考分段（两次工具调用之间的思考各一段） */
+  thinkSegs?: { sec: number; at: number }[]
   usage?: Usage
   /** 本轮回答总耗时（毫秒，前端从发送计到落库） */
   elapsed?: number
@@ -295,8 +297,10 @@ export const live = reactive({
   reasoningSec: 0,
   /** AI 干活时维护的任务清单 */
   todo: null as { text: string; done: boolean }[] | null,
-  /** 工具活动历史（不覆盖，逐条追加） */
-  activity: [] as { kind: string; label: string; ok: boolean }[],
+  /** 工具活动历史（不覆盖，逐条追加；ts=发生时间，命令类带 cmd/out/exit 供时间线展开） */
+  activity: [] as { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number }[],
+  /** 思考分段：两次工具调用之间的思考各算一段（时间线里的「思考过程 · Ns」行） */
+  thinkSegs: [] as { sec: number; at: number }[],
   /** 有 bash 命令正在执行（后台 Bash 芯片的「运行中」态） */
   bashRunning: false,
   /** 有文件正在被 AI 编辑（消息区「编辑中…」行 + 蓝点） */

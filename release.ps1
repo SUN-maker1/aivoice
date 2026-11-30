@@ -283,52 +283,35 @@ try {
             $ptrPath = "update/latest.json"
             $ptrApi = "$gApi/contents/$ptrPath"
             $ptrSha = $null
-            # 查旧文件 sha：限流/抖动时重试 3 次（Gitee 未鉴权 API 偶发 403）
-            for ($shaTry = 1; $shaTry -le 3; $shaTry++) {
+            # 全流程改用 Invoke-RestMethod：这台机器上 curl.exe 在 PowerShell 里会偶发
+            # 「Bad hostname」导致 sha 查不到、写入又报错——已经害得两次发版指针没更新。
+            # IRM 走 .NET 网络栈，没有这个问题；失败重试 3 次 + 重查 sha 防 409。
+            $ptrHeaders = @{ Authorization = "token $gTok" }
+            function Get-PtrSha {
                 try {
-                    $rawResp = & curl.exe -sS --ssl-revoke-best-effort -m 30 "$ptrApi?access_token=$gTok&ref=master"
-                    $oldResp = $rawResp -join "" | ConvertFrom-Json
-                    if ($oldResp.sha) { $ptrSha = $oldResp.sha; break }
-                } catch {}
-                Start-Sleep -Seconds 3
+                    $r = Invoke-RestMethod -Method Get -Uri "$ptrApi`?ref=master" -Headers $ptrHeaders -TimeoutSec 30
+                    return $r.sha
+                } catch { return $null }
             }
-            # 请求体写临时文件再 --data-binary @file：PS5.1 直接传 byte[]/JSON 字符串会被拆成几百个参数
-            $ptrFile = Join-Path $dist 'ptr-body.json'
-            # 无 BOM 写入（PS5.1 的 Out-File utf8 带 BOM，Gitee 会拒收 JSON）
-            if ($ptrSha) {
-                $ptrJson = @{ access_token = $gTok; branch = 'master'; content = $ptrB64; sha = $ptrSha; message = "update: 版本指针 v$Ver" } | ConvertTo-Json -Compress
-            } else {
-                $ptrJson = @{ access_token = $gTok; branch = 'master'; content = $ptrB64; message = "update: 版本指针 v$Ver" } | ConvertTo-Json -Compress
-            }
-            [System.IO.File]::WriteAllText($ptrFile, $ptrJson, (New-Object System.Text.UTF8Encoding($false)))
-            $ptrMethod = if ($ptrSha) { 'PUT' } else { 'POST' }
-            # --fail-with-body：Gitee 对限流/冲突等情况返回 HTTP 4xx + JSON 错误体，
-            # 不加 --fail 时 curl 退出码为 0，会把失败误报成「✓ 已更新」。
-            # 再套 3 次重试：Gitee contents API 高峰期 429/5xx 是常态，单次失败不代表这次发不上
+            $ptrSha = Get-PtrSha
+            if (-not $ptrSha) { Start-Sleep -Seconds 3; $ptrSha = Get-PtrSha }
             $ptrOk = $false
             $ptrErr = ''
             for ($ptrTry = 1; $ptrTry -le 3 -and -not $ptrOk; $ptrTry++) {
-                $ptrResp = & curl.exe -sS --ssl-revoke-best-effort -m 60 --fail-with-body -X $ptrMethod -H "Content-Type: application/json" `
-                    --data-binary "@$ptrFile" `
-                    "$ptrApi" 2>&1
-                $ptrOk = ($LASTEXITCODE -eq 0)
-                if (-not $ptrOk) {
-                    $ptrErr = ($ptrResp -join ' ').Trim()
+                try {
+                    $body = @{ branch = 'master'; content = $ptrB64; message = "update: 版本指针 v$Ver" }
+                    if ($ptrSha) { $body.sha = $ptrSha }
+                    $m = if ($ptrSha) { 'PUT' } else { 'POST' }
+                    Invoke-RestMethod -Method $m -Uri $ptrApi -Headers $ptrHeaders -ContentType 'application/json; charset=utf-8' -TimeoutSec 60 -Body ($body | ConvertTo-Json -Compress) | Out-Null
+                    $ptrOk = $true
+                } catch {
+                    $ptrErr = $_.Exception.Message
                     Write-Host "  [!] 指针写入第 $ptrTry 次失败：$ptrErr" -ForegroundColor Yellow
                     Start-Sleep -Seconds 5
-                    # sha 可能因上次半成功写入而变旧：重查一次，避免 409 冲突循环
-                    try {
-                        $rawResp2 = & curl.exe -sS --ssl-revoke-best-effort -m 30 "$ptrApi?access_token=$gTok&ref=master"
-                        $newSha = ($rawResp2 -join "" | ConvertFrom-Json).sha
-                        if ($newSha -and $newSha -ne $ptrSha) {
-                            $ptrSha = $newSha
-                            $ptrJson = @{ access_token = $gTok; branch = 'master'; content = $ptrB64; sha = $ptrSha; message = "update: 版本指针 v$Ver" } | ConvertTo-Json -Compress
-                            [System.IO.File]::WriteAllText($ptrFile, $ptrJson, (New-Object System.Text.UTF8Encoding($false)))
-                        }
-                    } catch {}
+                    $fresh = Get-PtrSha
+                    if ($fresh -and $fresh -ne $ptrSha) { $ptrSha = $fresh }
                 }
-            }
-            Remove-Item $ptrFile -ErrorAction SilentlyContinue
+            }            Remove-Item $ptrFile -ErrorAction SilentlyContinue
             if ($ptrOk) {
                 Write-Host "  ✓ 版本指针已更新（update/latest.json → v$Ver）"
             } else {

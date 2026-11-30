@@ -268,6 +268,8 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   live.reasoningSec = 0
   live.todo = null
   live.activity = []
+  live.thinkSegs = []
+  let segStartAt = Date.now()
   live.bashRunning = false
   live.editRunning = false
   ;(ui as any).bashLogs = []
@@ -553,6 +555,10 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             live.thinking = false
             if (t.name === 'ws_run_command') live.bashRunning = t.status === 'running'
             if (t.name === 'ws_write_file') live.editRunning = t.status === 'running'
+            if (t.status === 'running' && reasoningFull && Date.now() - lastReasoningAt < 5000 && Date.now() - segStartAt > 1500) {
+              live.thinkSegs.push({ sec: Math.max(1, Math.round((Date.now() - segStartAt) / 1000)), at: segStartAt })
+              segStartAt = Date.now()
+            }
             if (t.name === 'ws_run_command' && t.status !== 'running' && t.cmd !== undefined) {
               const logs = (ui as any).bashLogs as { label: string; cmd?: string; out?: string; exit?: number; ts: number }[]
               logs.push({ label: t.summary || t.cmd, cmd: t.cmd, out: t.output || '', exit: t.exit, ts: Date.now() })
@@ -573,7 +579,15 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                         : `正在调用 ${t.name}…`
             } else {
               // 活动历史：完成的每次工具调用追加一行（不覆盖），渲染成 ✓ 列表
-              live.activity.push({ kind: actKind(t.name, t.label || t.name), label: t.summary || t.label || t.name, ok: true })
+              live.activity.push({
+                kind: actKind(t.name, t.label || t.name),
+                label: t.summary || t.label || t.name,
+                ok: true,
+                ts: Date.now(),
+                cmd: t.name === 'ws_run_command' ? t.cmd : undefined,
+                out: t.name === 'ws_run_command' ? t.output : undefined,
+                exit: t.name === 'ws_run_command' ? t.exit : undefined,
+              })
               if (t.name === 'generate_image' && Array.isArray(t.images) && t.images.length) {
                 toolImages = t.images
               }
@@ -637,6 +651,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       }
     }
 
+    if (reasoningFull && lastReasoningAt > segStartAt) {
+      live.thinkSegs.push({ sec: Math.max(1, Math.round((lastReasoningAt - segStartAt) / 1000)), at: segStartAt })
+    }
     // 流结束：思考链若一直没静默（如 reasoning 和正文粘连到达），攒住的正文在此放出
     if (heldText) {
       full += heldText
@@ -660,6 +677,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       }
       if (live.todo && live.todo.length) am.todo = live.todo.map((x) => ({ ...x }))
       if (live.activity.length) am.activity = live.activity.map((x) => ({ ...x }))
+      if (live.thinkSegs.length) am.thinkSegs = live.thinkSegs.map((x) => ({ ...x }))
       if (usageInfo) am.usage = usageInfo
       conv.messages.push(am)
       registerBranch(conv, am)
