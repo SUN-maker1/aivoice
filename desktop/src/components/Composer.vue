@@ -211,6 +211,33 @@ function toggleTask() {
   taskOpen.value = !taskOpen.value
 }
 
+/* ---------------- 后台 Bash：Kimi Code 式芯片 + 命令列表面板 ---------------- */
+type BashAct = { label: string; ok: boolean }
+const lastBash = computed<BashAct[]>(() => {
+  const c = activeConv()
+  if (!c) return []
+  for (let i = c.messages.length - 1; i >= 0; i--) {
+    const acts = (c.messages[i].activity || []).filter((a) => a.kind === '命令')
+    if (acts.length) return acts.map((a) => ({ label: a.label, ok: a.ok }))
+  }
+  return []
+})
+/** 流式中显示本轮实时命令；结束后保留最后一轮的，跟任务清单同一策略 */
+const bashActs = computed<BashAct[]>(() => {
+  if (state.streaming) return live.activity.filter((a) => a.kind === '命令').map((a) => ({ label: a.label, ok: a.ok }))
+  return lastBash.value
+})
+const bashOpen = ref(false)
+watch(
+  () => bashActs.value.length,
+  (n) => {
+    if (n === 0) bashOpen.value = false
+  },
+)
+function toggleBash() {
+  bashOpen.value = !bashOpen.value
+}
+
 function stop() {
   state.abort?.abort()
   stopSpeaking()
@@ -313,34 +340,61 @@ function closePops() {
       <span>回到最新</span>
     </button>
 
-    <!-- 任务清单：输入栏上方，参考 ZCode 的紧凑进度胶囊 -->
-    <div v-if="taskTodo && taskTodo.length" class="task-strip">
+    <!-- 任务清单 + 后台 Bash：输入栏上方的状态条（参考 Kimi Code 的进度胶囊） -->
+    <div v-if="(taskTodo && taskTodo.length) || bashActs.length" class="task-strip">
       <div class="task-wrap">
-        <button
-          class="task-pill"
-          :class="{ done: taskAllDone }"
-          :aria-expanded="taskOpen"
-          @click="toggleTask"
-        >
-          <span class="tp-check">
-            <svg v-if="taskAllDone" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
-            <svg v-else width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14" /></svg>
-          </span>
-          <span class="tp-label">{{ taskAllDone ? '已完成' : '任务清单' }}</span>
-          <span class="tp-count">{{ taskDone }}/{{ taskTodo.length }}</span>
-          <svg class="tp-chev" :class="{ open: taskOpen }" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
-        </button>
-        <Transition name="task">
-          <div v-if="taskOpen" class="task-list">
-            <div v-for="(t, i) in taskTodo" :key="i" class="task-row" :class="{ done: t.done, current: !t.done && i === taskDone }">
-              <span class="tr-mark">
-                <svg v-if="t.done" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
-                <i v-else></i>
+        <div class="strip-row">
+          <!-- 后台 Bash 芯片：命令执行期间亮「运行中」脉冲 -->
+          <div v-if="bashActs.length" class="bash-wrap">
+            <button class="task-pill bash" :class="{ running: live.bashRunning }" :aria-expanded="bashOpen" @click="toggleBash">
+              <span class="tp-check bash-ico">
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 9l4 4-4 4" /><path d="M11 15h6" /><rect x="2" y="4" width="20" height="16" rx="3" /></svg>
               </span>
-              <span class="tr-text">{{ t.text }}</span>
-            </div>
+              <span class="tp-label">后台 Bash</span>
+              <span v-if="live.bashRunning" class="bash-run"><i class="pulse"></i>运行中</span>
+              <span v-else class="tp-count">{{ bashActs.length }}</span>
+              <svg class="tp-chev" :class="{ open: bashOpen }" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+            </button>
+            <Transition name="task">
+              <div v-if="bashOpen" class="task-list bash-list">
+                <div v-for="(b, i) in bashActs" :key="i" class="task-row done">
+                  <span class="tr-mark">
+                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
+                  </span>
+                  <span class="tr-text mono">{{ b.label }}</span>
+                </div>
+              </div>
+            </Transition>
           </div>
-        </Transition>
+          <!-- 任务进度胶囊：Kimi Code 式「当前进度 n/m」，面板向上展开不盖输入框 -->
+          <div v-if="taskTodo && taskTodo.length" class="pill-wrap">
+            <button
+              class="task-pill"
+              :class="{ done: taskAllDone }"
+              :aria-expanded="taskOpen"
+              @click="toggleTask"
+            >
+              <span class="tp-check">
+                <svg v-if="taskAllDone" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
+                <svg v-else width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14" /></svg>
+              </span>
+              <span class="tp-label">{{ taskAllDone ? '已完成' : '当前进度' }}</span>
+              <span class="tp-count">{{ taskDone }}/{{ taskTodo.length }}</span>
+              <svg class="tp-chev" :class="{ open: taskOpen }" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+            </button>
+            <Transition name="task">
+              <div v-if="taskOpen" class="task-list">
+                <div v-for="(t, i) in taskTodo" :key="i" class="task-row" :class="{ done: t.done, current: !t.done && i === taskDone }">
+                  <span class="tr-mark">
+                    <svg v-if="t.done" width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
+                    <i v-else></i>
+                  </span>
+                  <span class="tr-text">{{ t.text }}</span>
+                </div>
+              </div>
+            </Transition>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -1220,6 +1274,18 @@ function closePops() {
   flex-direction: column;
   align-items: center;
 }
+.strip-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.pill-wrap,
+.bash-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
 .task-pill {
   display: inline-flex;
   align-items: center;
@@ -1270,7 +1336,10 @@ function closePops() {
 }
 .task-list {
   position: absolute;
-  top: calc(100% + 6px);
+  /* 向上展开（Kimi Code 式）：面板出现在胶囊上方，不再盖住输入框 */
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
   z-index: 30;
   width: min(340px, 88vw);
   padding: 7px 10px;
@@ -1281,6 +1350,56 @@ function closePops() {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+/* 命令列表更宽一点，等宽字体展示命令原文 */
+.bash-list {
+  width: min(420px, 92vw);
+}
+.bash-list .tr-text.mono {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+/* 后台 Bash 芯片：运行中亮绿色脉冲点（Kimi Code 的 ⏻ 质感） */
+.task-pill.bash {
+  background: var(--surface-2);
+  font-variant-numeric: tabular-nums;
+}
+.task-pill.bash.running {
+  border-color: rgba(126, 198, 153, 0.4);
+  color: var(--txt);
+}
+.task-pill.bash .bash-ico {
+  background: rgba(var(--w-rgb), 0.1);
+  color: var(--txt-dim);
+}
+.task-pill.bash.running .bash-ico {
+  background: rgba(126, 198, 153, 0.16);
+  color: #7ec699;
+}
+.bash-run {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  color: #7ec699;
+}
+.bash-run .pulse {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #7ec699;
+  animation: bashpulse 1.1s ease-in-out infinite;
+}
+@keyframes bashpulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.35;
+    transform: scale(0.78);
+  }
 }
 .task-row {
   display: flex;
@@ -1334,12 +1453,11 @@ function closePops() {
 }
 .task-enter-active,
 .task-leave-active {
-  transition: opacity 0.16s ease, transform 0.16s var(--ease);
+  transition: opacity 0.16s ease;
 }
 .task-enter-from,
 .task-leave-to {
   opacity: 0;
-  transform: translateY(-5px);
 }
 
 /* 排队队列：每条明确给出「插队 / 编辑」两个操作，图标跟随主题 currentColor */

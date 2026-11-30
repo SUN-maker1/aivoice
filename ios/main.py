@@ -1974,6 +1974,16 @@ async def chat_events(body: dict[str, Any]):
     system_prompt = (cfg.get("system_prompt") or "").strip()
     if system_prompt:
         messages.append({"role": "system", "content": system_prompt})
+    # 输出格式硬约束（追加在系统提示末尾，用户配置无需改动即生效）：
+    # 裸代码平铺会被渲染成一段段散文本，界面完全没法看
+    fmt_rule = (
+        "\n\n【输出格式】输出多行代码（含 HTML/JS/TS/CSS/Python 等）时必须使用 ``` 围栏代码块并标注语言，"
+        "不要用纯文本平铺代码；行内短代码用反引号。写文件的场景说明放在代码块外的正文里。"
+    )
+    if messages and messages[0]["role"] == "system":
+        messages[0]["content"] += fmt_rule
+    else:
+        messages.insert(0, {"role": "system", "content": fmt_rule.strip()})
     messages.extend(kept)
     # 长期记忆：用户让记住的偏好/事实，注入 system prompt
     mem_notes = cfg.get("memory_notes") or []

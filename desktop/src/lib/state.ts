@@ -287,6 +287,8 @@ export const live = reactive({
   todo: null as { text: string; done: boolean }[] | null,
   /** 工具活动历史（不覆盖，逐条追加） */
   activity: [] as { kind: string; label: string; ok: boolean }[],
+  /** 有 bash 命令正在执行（后台 Bash 芯片的「运行中」态） */
+  bashRunning: false,
 })
 
 /** 流式中的排队消息：答完当前回答后自动逐条发出（ZCode 式插队队列） */

@@ -250,6 +250,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   live.reasoningSec = 0
   live.todo = null
   live.activity = []
+  live.bashRunning = false
 
   state.streaming = true
   if (ui.voiceOpen) ui.phase = 'thinking'
@@ -278,9 +279,6 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   let wsFiles: { path: string; written?: boolean; added?: number; removed?: number }[] | null = null
   let usageInfo: Usage | null = null
   let raf: number | null = null
-  let lastFrame = 0
-  let revealCredit = 0
-  let speed = 240
   let drainResolve: (() => void) | null = null
 
   const reveal = (piece: string) => {
@@ -306,60 +304,42 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     scrollToBottom(false)
   }
 
+  /* 网络 chunk 直接渲染：每帧最多刷一次，把「攒够字数才吐」的逐字机打节奏去掉了
+     （一顿一顿、结尾还要「 draining 」一截的怪感就是 pacing 造成的）。
+     文字随网络到达即时出现；md.ts 的稳定增量渲染保证长文不重排、不掉帧。
+     切后台时 rAF 停摆，直接同步吐出，TTS 队列不饿着。 */
   const paint = () => {
-    if (raf !== null) return
-    raf = requestAnimationFrame(step)
-  }
-
-  const step = (now: number) => {
-    raf = null
-    const frameMs = 1000 / 60
-    if (lastFrame && now - lastFrame < frameMs - 1) {
-      paint()
+    if (shown.length >= full.length) {
+      if (drainResolve) {
+        const done = drainResolve
+        drainResolve = null
+        done()
+      }
       return
     }
-    const dt = lastFrame ? Math.min(now - lastFrame, 80) : frameMs
-    lastFrame = now
     if (document.hidden || reduceMotion) {
-      revealCredit = 0
       reveal(full.slice(shown.length))
-    } else if (shown.length < full.length) {
-      const pending = full.length - shown.length
-      // 关键在「步子要小」：每帧最多吐 24 字，60fps 下约 1440 字/秒，
-      // 已经快过绝大多数模型；一次吐一大块（之前 160 字/帧）看着就是一顿一顿的。
-      const target = Math.min(1500, 240 + pending * 6)
-      speed += (target - speed) * Math.min(1, dt / 140) // 速度平滑过渡，避免忽快忽慢
-      revealCredit = Math.min(revealCredit + (speed * dt) / 1000, 24)
-      const count = Math.min(24, Math.floor(revealCredit))
-      if (count > 0) {
-        revealCredit -= count
-        let end = shown.length
-        let taken = 0
-        while (end < full.length && taken < count) {
-          end += full.codePointAt(end)! > 0xffff ? 2 : 1
-          taken++
-        }
-        reveal(full.slice(shown.length, end))
+      return
+    }
+    if (raf !== null) return
+    raf = requestAnimationFrame(() => {
+      raf = null
+      if (shown.length < full.length) {
+        reveal(full.slice(shown.length))
+        paint()
+      } else if (drainResolve) {
+        const done = drainResolve
+        drainResolve = null
+        done()
       }
-    }
-    if (shown.length < full.length) paint()
-    else if (drainResolve) {
-      const done = drainResolve
-      drainResolve = null
-      done()
-    }
+    })
   }
 
-  /** 网络收完后把剩下的一小截顺滑吐完再结束，避免最后「啪」地跳一大段 */
+  /** 网络收完后等渲染追平再结束（rAF 停走时有 3s 兜底直接吐完） */
   const drainText = () => {
     if (shown.length >= full.length) return Promise.resolve()
-    if (document.hidden || reduceMotion) {
-      reveal(full.slice(shown.length))
-      return Promise.resolve()
-    }
     return new Promise<void>((resolve) => {
       drainResolve = resolve
-      // 兜底：切后台时 rAF 会停，不能一直挂着
       setTimeout(() => {
         if (!drainResolve) return
         reveal(full.slice(shown.length))
@@ -543,6 +523,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           if (obj.tool) {
             const t = obj.tool
             live.thinking = false
+            if (t.name === 'ws_run_command') live.bashRunning = t.status === 'running'
             if (t.status === 'running') {
               live.note =
                 t.label
@@ -584,7 +565,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                 sources = t.sources
                 live.sources = sources
               }
-              live.note = t.summary || ''
+              live.note = t.name === 'todo_write' ? '' : t.summary || ''
             }
             scrollToBottom(false)
             continue
@@ -670,6 +651,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     clearInterval(secTimer)
     live.elapsedSec = 0
     live.reasoningSec = 0
+    live.bashRunning = false
     drainResolve = null
     state.streaming = false
     state.abort = null

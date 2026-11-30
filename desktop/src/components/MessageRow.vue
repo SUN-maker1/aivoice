@@ -107,17 +107,18 @@ const reasoningLabel = computed(() => {
 /** 状态文案去掉结尾省略号，避免流式界面到处都是「…」 */
 const cleanNote = computed(() => (props.note || '').replace(/[…]+$/, '').trim())
 
-/** 工具活动聚合摘要：「查阅 2 · 修改 1 · MCP 3」 */
+/** 工具活动聚合摘要：「查阅 2 · 修改 1 · MCP 3」。
+ *  「清单」类（todo_write）不进摘要——任务进度有输入栏上方的清单胶囊，再写一遍就是重复信息 */
 const actSummary = computed(() => {
-  const acts = props.activity || []
+  const acts = (props.activity || []).filter((a) => a.kind !== '清单')
   if (!acts.length) return ''
   const c: Record<string, number> = {}
   for (const a of acts) c[a.kind] = (c[a.kind] || 0) + 1
-  const order = ['查阅', '命令', '修改', '生成', 'MCP', '清单', '执行']
+  const order = ['查阅', '命令', '修改', '生成', 'MCP', '执行']
   return order.filter((k) => c[k]).map((k) => `${k} ${c[k]}`).join(' · ')
 })
 
-const recentActs = computed(() => (props.activity || []).slice(-3))
+const recentActs = computed(() => (props.activity || []).filter((a) => a.kind !== '清单').slice(-3))
 
 /** 工具活动拆成「动作 + 目标 + 尾部说明」，目标用链接蓝等宽字，贴近参考图的执行日志 */
 const ACT_PREFIXES = [
@@ -440,14 +441,14 @@ const usageTitle = computed(() => {
         <img v-for="(u, i) in images" :key="i" :src="u" alt="生成的图片" />
       </div>
 
-      <!-- 最终消息：工具活动折叠成一行聚合摘要 -->
-      <details v-if="!streaming && activity && activity.length" class="act-box">
+      <!-- 最终消息：工具活动折叠成一行聚合摘要（任务清单除外，它有专属胶囊） -->
+      <details v-if="!streaming && activity && activity.filter(a => a.kind !== '清单').length" class="act-box">
         <summary>
           <span class="act-sum">{{ actSummary }}</span>
-          <span class="r-count">{{ activity.length }} 步</span>
+          <span class="r-count">{{ activity.filter(a => a.kind !== '清单').length }} 步</span>
         </summary>
         <div class="act-detail">
-          <div v-for="(a, i) in activity" :key="i" class="act-row">
+          <div v-for="(a, i) in activity.filter(x => x.kind !== '清单')" :key="i" class="act-row">
             <span class="act-dot"></span>
             <template v-if="actParts(a.label).verb">
               <span class="act-verb">{{ actParts(a.label).verb }}</span>
@@ -589,14 +590,15 @@ const usageTitle = computed(() => {
     opacity: 0.86;
   }
 }
-/* 用量与费用：回答下方的一行小字（↑输入 ↓输出 · 估算费用） */
+/* 用量与费用：回答下方的一行小字（↑输入 ↓输出 · 费用 · 耗时），与参考图同款排布 */
 .usage-line {
   display: flex;
-  gap: 10px;
-  margin-top: 2px;
-  font-size: 11px;
+  gap: 14px;
+  margin-top: 6px;
+  font-size: 11.5px;
   color: var(--txt-faint);
   font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
 }
 .msg :deep(.bubble),
 .msg :deep(.md) {

@@ -8,6 +8,8 @@
 dist-exe/
 dist-electron/
 dist-electron-v*/
+dist-electron-diag/
+dist-electron-*/
 electron/backend-bundle/
 electron/backend-bundle.bak-*/
 build-exe/
@@ -27,6 +29,8 @@ _electron_build.log
 #   certs/、tools/node/、mcp_files/memory.json 等；_数据同步 有反向规则放行）
 ios/certs/
 ios/tools/node/
+# pywebview/Edge WebView2 的用户数据目录（Cookies 等运行时文件，且常被进程锁定）
+ios/webview/
 
 # ---- ios/desktop 是 main.py 直跑时的 dist 拷贝（构建产物副本）----
 # 电脑端.bat 和打包版都走各自的最新 dist，这里不入库避免过期文件误导
