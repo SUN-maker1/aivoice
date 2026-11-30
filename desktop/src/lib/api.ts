@@ -257,7 +257,8 @@ export function closeFsSheet() {
   if (!ui.settings && !ui.toolSheet) ui.scrim = false
 }
 
-export function openWsSheet() {
+export function openWsSheet(quickAdd = false) {
+  ;(ui as any).wsQuickAdd = quickAdd
   ui.wsSheet = true
   ui.scrim = true
   void loadWorkspaces()

@@ -49,6 +49,16 @@ let scrollRaf: number | null = null
 let scrollForce = false
 let scrollSmooth = false
 
+/* 程序化滚动标记：scrollToBottom 造成的滚动事件会让 onScroll 误判成「用户上滑」
+   而解除贴底（流式输出时表现=焦点不跟着输出走）。打了时间戳的滚动事件一律跳过。 */
+let progUntil = 0
+export function markProgrammaticScroll(ms = 160) {
+  progUntil = Date.now() + ms
+}
+export function isProgrammaticScroll() {
+  return Date.now() < progUntil
+}
+
 /**
  * 贴底钉住。关键点：同一帧里可能同时来了正文 / 思考链 / 任务清单 / ResizeObserver，
  * 不能因为「已经排了一帧」就把后面的强制请求丢掉——否则 force 调用被吞，stick 虽然
@@ -57,9 +67,13 @@ let scrollSmooth = false
 export function scrollToBottom(force?: boolean, smooth = false) {
   const sc = document.querySelector<HTMLElement>('#scroller')
   if (!sc) return
-  if (!force && !ui.stick) return
+  // 用户主动上滚后的 2.5s 内暂停跟随（用户在读上面的内容）；之后自动恢复贴底。
+  // 这是兜底：即使某种边缘事件把 stick 误关了，输出也会重新跟着走
+  const paused = Date.now() - (ui.lastUserScrollAt || 0) < 6000
+  if (!force && !ui.stick && paused) return
   if (force) {
     ui.stick = true
+    ui.lastUserScrollAt = 0
     scrollForce = true
     scrollSmooth = false // 强制请求要立刻钉到底，不能继续慢动作
   }
@@ -71,12 +85,16 @@ export function scrollToBottom(force?: boolean, smooth = false) {
     const animated = scrollSmooth && !matchMedia('(prefers-reduced-motion: reduce)').matches
     scrollForce = false
     scrollSmooth = false
+    markProgrammaticScroll()
     sc.scrollTo({ top: sc.scrollHeight, behavior: animated ? 'smooth' : 'auto' })
     // DOM 增长与滚动之间有时间差；补一刀确保真的贴到底，避免 onScroll 误判用户上滑。
     requestAnimationFrame(() => {
       if (!ui.stick) return
       const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight
-      if (gap > (animated ? 4 : 1)) sc.scrollTop = sc.scrollHeight
+      if (gap > (animated ? 4 : 1)) {
+        markProgrammaticScroll()
+        sc.scrollTop = sc.scrollHeight
+      }
     })
   })
 }
@@ -251,6 +269,8 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   live.todo = null
   live.activity = []
   live.bashRunning = false
+  live.editRunning = false
+  ;(ui as any).bashLogs = []
 
   state.streaming = true
   state.streamingConvId = conv.id
@@ -277,7 +297,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   let errored: string | null = null
   let sources: Source[] | null = null
   let toolImages: string[] | null = null
-  let wsFiles: { path: string; written?: boolean; added?: number; removed?: number }[] | null = null
+  let wsFiles: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[] | null = null
   let usageInfo: Usage | null = null
   let raf: number | null = null
   let drainResolve: (() => void) | null = null
@@ -285,6 +305,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
      等思考静默 1.5s（或流结束）再一次性放出——否则正文从思考链中间蹦出来，阅读节奏全乱 */
   let heldText = ''
   let lastReasoningAt = 0
+  let contentStarted = false
 
   const reveal = (piece: string) => {
     if (!piece) return
@@ -531,6 +552,12 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             const t = obj.tool
             live.thinking = false
             if (t.name === 'ws_run_command') live.bashRunning = t.status === 'running'
+            if (t.name === 'ws_write_file') live.editRunning = t.status === 'running'
+            if (t.name === 'ws_run_command' && t.status !== 'running' && t.cmd !== undefined) {
+              const logs = (ui as any).bashLogs as { label: string; cmd?: string; out?: string; exit?: number; ts: number }[]
+              logs.push({ label: t.summary || t.cmd, cmd: t.cmd, out: t.output || '', exit: t.exit, ts: Date.now() })
+              if (logs.length > 50) logs.splice(0, logs.length - 50)
+            }
             if (t.status === 'running') {
               live.note =
                 t.label
@@ -564,6 +591,11 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                     if (f2) {
                       f2.added = t.diff.added
                       f2.removed = t.diff.removed || 0
+                      // 行级 diff（红绿视图数据），后端 ws_write_file 随工具事件下发
+                      if (Array.isArray(t.diff.lines) && t.diff.lines.length) {
+                        f2.diff = t.diff.lines
+                        f2.diffTruncated = !!t.diff.truncated
+                      }
                     }
                   }
                 }
@@ -587,8 +619,10 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           const piece = obj.delta || ''
           if (!piece) continue
 
-          // 思考链未停时正文先攒着；静默 1.5s 后才放出来
-          if (reasoningFull && Date.now() - lastReasoningAt < 1500) {
+          // 思考链优先：只在「正文还没开始」时拦截——思考静默 1.5s 后正文起步，
+          // 之后一律即时放出。否则会卡住攒一大段再一口气 dump（部分模型的
+          // reasoning 是间歇出现的，旧逻辑会把正文拦到思考彻底结束）
+          if (!contentStarted && reasoningFull && Date.now() - lastReasoningAt < 1500) {
             heldText += piece
             continue
           }
@@ -596,6 +630,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             full += heldText
             heldText = ''
           }
+          contentStarted = true
           full += piece
           paint()
         }
@@ -644,6 +679,10 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       live.thinking = false
       errored = null
     } else if (err?.name === 'AbortError') {
+      if (heldText) {
+        full += heldText
+        heldText = ''
+      }
       if (full.trim()) {
         const am: Msg = { role: 'assistant', content: full, ts: Date.now(), elapsed: Date.now() - t0 }
         if (sources) am.sources = sources
@@ -660,6 +699,8 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       }
       live.text = full
       live.note = ''
+      live.thinking = false
+      state.activeTask = null
     } else {
       const msg = err?.message || String(err)
       live.text = full
@@ -673,6 +714,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     live.elapsedSec = 0
     live.reasoningSec = 0
     live.bashRunning = false
+    live.editRunning = false
     drainResolve = null
     state.streaming = false
     state.streamingConvId = ''

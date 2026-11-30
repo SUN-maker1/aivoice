@@ -1,14 +1,13 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed } from 'vue'
 import { activeConv } from '../lib/state'
-import { listTrustedDevices } from '../lib/api'
 import { shell, closePanel, persistShell, setPanelW } from '../lib/shell'
 import Icon from './Icon.vue'
 import PanelFiles from './PanelFiles.vue'
 import PanelChanges from './PanelChanges.vue'
-import PairBox from './PairBox.vue'
+import PanelBash from './PanelBash.vue'
 
-/** 右面板：文件（工作区树 + 预览）/ 变更（本对话 AI 读写过的文件）/ 远程（配对与在线设备） */
+/** 右面板：文件（工作区树 + 预览）/ 变更（本对话 AI 读写过的文件 + 本轮改动 diff 视图） */
 
 const changeCount = computed(() => {
   const c = activeConv()
@@ -18,25 +17,7 @@ const changeCount = computed(() => {
   return set.size
 })
 
-const phoneOnline = ref(0)
-let timer: ReturnType<typeof setInterval> | undefined
-onMounted(() => {
-  void poll()
-  timer = setInterval(() => void poll(), 15000)
-})
-onUnmounted(() => {
-  if (timer) clearInterval(timer)
-})
-async function poll() {
-  try {
-    const list = await listTrustedDevices()
-    phoneOnline.value = list.filter((d) => d.online).length
-  } catch {
-    /* 静默 */
-  }
-}
-
-function setTab(t: 'files' | 'changes' | 'phone') {
+function setTab(t: 'files' | 'changes' | 'terminal') {
   shell.tab = t
   persistShell()
 }
@@ -45,11 +26,24 @@ function setTab(t: 'files' | 'changes' | 'phone') {
 function startResize(e: PointerEvent) {
   const el = e.currentTarget as HTMLElement
   el.setPointerCapture(e.pointerId)
-  const move = (ev: PointerEvent) => setPanelW(window.innerWidth - ev.clientX)
+  // rAF 节流：pointermove 频率高于屏幕刷新率，每帧最多改一次布局；
+  // 拖拽期间不写 localStorage（同步 JSON 落盘是卡顿主因），松手时补一次
+  let rafId = 0
+  let pendingW = 0
+  const flush = () => {
+    rafId = 0
+    setPanelW(pendingW, false)
+  }
+  const move = (ev: PointerEvent) => {
+    pendingW = window.innerWidth - ev.clientX
+    if (!rafId) rafId = requestAnimationFrame(flush)
+  }
   const up = () => {
     el.removeEventListener('pointermove', move)
     el.removeEventListener('pointerup', up)
     el.removeEventListener('pointercancel', up)
+    if (rafId) cancelAnimationFrame(rafId)
+    setPanelW(pendingW) // persist=true：松手落盘
   }
   el.addEventListener('pointermove', move)
   el.addEventListener('pointerup', up)
@@ -72,9 +66,8 @@ function resetW() {
           <Icon name="diff" :size="14" /><span>变更</span>
           <em v-if="changeCount">{{ changeCount }}</em>
         </button>
-        <button :class="{ on: shell.tab === 'phone' }" @click="setTab('phone')">
-          <Icon name="globe" :size="14" /><span>远程</span>
-          <em v-if="phoneOnline">{{ phoneOnline }}</em>
+        <button :class="{ on: shell.tab === 'terminal' }" @click="setTab('terminal')">
+          <Icon name="terminal" :size="14" /><span>终端</span>
         </button>
       </div>
       <button class="icon-btn" title="收起面板  Ctrl+Shift+E" @click="closePanel"><Icon name="close" :size="16" /></button>
@@ -82,7 +75,7 @@ function resetW() {
     <div class="rp-body">
       <PanelFiles v-if="shell.tab === 'files'" />
       <PanelChanges v-else-if="shell.tab === 'changes'" />
-      <div v-else class="rp-scroll"><PairBox /></div>
+      <PanelBash v-else />
     </div>
   </aside>
 </template>
@@ -124,19 +117,23 @@ function resetW() {
 }
 .rp-tabs {
   flex: 1;
+  min-width: 0; /* 面板窄时绝不撑破头部（原生窗口按钮区还要占右侧） */
   display: flex;
   gap: 2px;
+  overflow: hidden;
 }
 .rp-tabs button {
+  flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   height: 30px;
-  padding: 0 10px;
+  padding: 0 8px;
   border-radius: 8px;
   color: var(--txt-dim);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
+  white-space: nowrap;
 }
 .rp-tabs button:hover {
   background: rgba(var(--w-rgb), 0.06);

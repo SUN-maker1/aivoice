@@ -247,7 +247,7 @@ function dotColor(name: string) {
       <Icon name="folder-plus" :size="28" />
       <b>还没有工作区</b>
       <p>添加一个文件夹作为工作区，这里会显示它的文件树，AI 也能读写里面的文件。</p>
-      <button class="pf-btn" @click="openWsSheet">添加工作区</button>
+      <button class="pf-btn" @click="openWsSheet(true)">添加工作区</button>
     </div>
   </div>
 </template>

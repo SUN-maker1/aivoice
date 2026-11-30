@@ -183,10 +183,10 @@ function onPhone() {
       <div class="sb-sec">
         <div class="sb-sec-head">
           <span>工作区</span>
-          <button class="sb-sec-act" title="管理工作区" @click="openWsSheet"><Icon name="folder-plus" :size="14" /></button>
+          <button class="sb-sec-act" title="管理工作区" @click="openWsSheet(true)"><Icon name="folder-plus" :size="14" /></button>
         </div>
         <div v-if="!state.workspaces.length" class="sb-empty">
-          还没有工作区。<button class="lnk" @click="openWsSheet">添加文件夹</button>后，AI 就能读写里面的文件。
+          还没有工作区。<button class="lnk" @click="openWsSheet(true)">添加文件夹</button>后，AI 就能读写里面的文件。
         </div>
         <template v-for="w in state.workspaces" :key="w.id">
           <div
@@ -209,9 +209,9 @@ function onPhone() {
               @click="pick(c.id)"
             >
               <Icon v-if="c.starred" class="star-mini" name="star-filled" :size="11" />
+<span class="t">{{ c.title || '新对话' }}</span>
               <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
-              <span class="t">{{ c.title || '新对话' }}</span>
-              <span class="acts">
+            <span class="acts">
                 <button :title="c.starred ? '取消收藏' : '收藏'" @click="star(c.id, $event)"><Icon :name="c.starred ? 'star-filled' : 'star'" :size="13" /></button>
                 <button class="danger" title="删除" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
               </span>
@@ -232,10 +232,10 @@ function onPhone() {
           @click="pick(c.id)"
         >
           <Icon class="star-mini on" name="star-filled" :size="12" />
-          <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
-          <span class="t">{{ c.title || '新对话' }}</span>
+<span class="t">{{ c.title || '新对话' }}</span>
           <span v-if="c.folder" class="tag">{{ c.folder }}</span>
-          <span class="acts">
+          <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
+            <span class="acts">
             <button title="取消收藏" @click="star(c.id, $event)"><Icon name="star-filled" :size="13" /></button>
             <button class="danger" title="删除" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
           </span>
@@ -268,9 +268,9 @@ function onPhone() {
             @click="pick(c.id)"
           >
             <Icon name="message" :size="13" class="ico-dim" />
-            <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
-            <span class="t">{{ c.title || '新对话' }}</span>
+<span class="t">{{ c.title || '新对话' }}</span>
             <span v-if="c.folder" class="tag">{{ c.folder }}</span>
+            <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
             <span class="acts">
               <button title="收藏" @click="star(c.id, $event)"><Icon name="star" :size="13" /></button>
               <button class="danger" title="删除" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
@@ -342,7 +342,8 @@ function onPhone() {
   align-items: center;
   justify-content: center;
   color: #fff;
-  background: linear-gradient(140deg, #19c39c, #0b7f65);
+  /* 跟主题色走（蓝→紫），换主题/深浅色都适配；不再是写死的绿色 */
+  background: linear-gradient(140deg, var(--accent) 0%, #8b5cf6 100%);
   box-shadow: 0 0 0 1px rgba(var(--w-rgb), 0.08) inset;
 }
 .brand-name {

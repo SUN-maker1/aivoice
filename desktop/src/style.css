@@ -1,8 +1,8 @@
 :root{
   color-scheme:dark;
-  --bg:#212121;
-  --bg-soft:#171717;
-  --bubble:#2f2f2f;
+  --bg:#101012;
+  --bg-soft:#0c0c0e;
+  --bubble:#26262b;
   --line:rgba(var(--w-rgb),.10);
   --line-strong:rgba(var(--w-rgb),.18);
   --txt:#ececec;
@@ -16,12 +16,12 @@
   --header-h:52px;
   --w-rgb:255,255,255;
   --accent-rgb:77,107,254;
-  --surface:#252525;
-  --surface-2:#2f2f2f;
-  --surface-3:#3a3a3a;
-  --panel:#141414;
-  --sheet:#1b1b1b;
-  --code:#141414;
+  --surface:#19191d;
+  --surface-2:#222227;
+  --surface-3:#2c2c32;
+  --panel:#0b0b0d;
+  --sheet:#121215;
+  --code:#0b0b0d;
   --btn-bg:#fff;
   --btn-fg:#000;
   --link:#7cb8ff;
@@ -30,9 +30,9 @@
   --accent-soft:#6d88ff;
   --accent-text:#8ba2ff;
   --danger-soft:#e98b8b;
-  --border-strong:#4a4a4a;
+  --border-strong:#38383f;
   --conv-txt:#cfcfcf;
-  --prov-logo-bg:#303030;
+  --prov-logo-bg:#26262b;
   --prov-logo-txt:#d8d8d8;
   /* 语音层（沉浸式全屏）配色，跟随主题 */
   --voice-bg-1:#123c33;
@@ -188,7 +188,7 @@ body{height:100dvh}
   width:30px;height:30px;border-radius:50%;flex:none;margin-top:1px;
   display:flex;align-items:center;justify-content:center;overflow:hidden;
 }
-.avatar.ai{background:linear-gradient(140deg,#19c39c,#0b7f65);
+.avatar.ai{background:linear-gradient(140deg,var(--accent),#8b5cf6);
   box-shadow:0 0 0 1px rgba(var(--w-rgb),.08) inset}
 .avatar.ai svg{width:17px;height:17px}
 .avatar.me{background:var(--me-bg);color:#fff;font-size:12px;font-weight:600;letter-spacing:.3px}

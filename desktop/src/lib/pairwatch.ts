@@ -24,7 +24,7 @@ export const pairWatch = reactive({
 
 /** 用户已在配对面板里看过内联确认卡时，不再重复弹窗 */
 export function pairPanelVisible(): boolean {
-  return ui.pair || shell.page === 'remote' || (shell.panel && shell.tab === 'phone')
+  return ui.pair || shell.page === 'remote'
 }
 
 let timer: ReturnType<typeof setInterval> | null = null

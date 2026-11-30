@@ -1359,6 +1359,15 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
             return {"summary": "写入失败", "for_model": f"写入文件失败：{exc}。请告诉用户写入没有生效。"}
         new_lines = content.splitlines()
         added = removed = 0
+        # 行级 diff：顺手带给前端渲染红绿 diff 视图（Kimi Code 式），只留必要上下文
+        diff_lines: list[dict] = []
+        diff_cap = 240
+
+        def _push(t: str, lines: list[str]) -> None:
+            for ln in lines:
+                if len(diff_lines) < diff_cap:
+                    diff_lines.append({"t": t, "s": ln[:500]})
+
         if existed:
             sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
             for tag, i1, i2, j1, j2 in sm.get_opcodes():
@@ -1366,13 +1375,24 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
                     removed += i2 - i1
                 if tag in ("replace", "insert"):
                     added += j2 - j1
+                if tag == "equal":
+                    # 上下文最多留 3 行，避免大文件没改动的部分刷屏
+                    for ln in old_lines[i1 : min(i2, i1 + 3)]:
+                        _push(" ", [ln])
+                    if i2 - i1 > 3:
+                        _push(" ", ["…"])
+                else:
+                    _push("-", old_lines[i1:i2])
+                    _push("+", new_lines[j1:j2])
         else:
             added = len(new_lines)
+            _push("+", new_lines)
+        diff_truncated = len(diff_lines) >= diff_cap
         return {
             "summary": f"已写入 {rel}（{len(content)} 字）",
             "for_model": f"文件已写入成功：{rel}（相对工作区 {wsrow['name']}），共 {len(content)} 字。请向用户简要汇报改了什么。",
             "label": "工作区 › 写入 " + rel,
-            "diff": {"added": added, "removed": removed},
+            "diff": {"added": added, "removed": removed, "lines": diff_lines, "truncated": diff_truncated},
         }
     if name == "ws_run_command":
         # 在工作区目录执行命令（cmd / powershell）。权限跟写入一致：chat_events 层先弹确认卡
@@ -1429,6 +1449,10 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
             "summary": f"已执行 {kind}：{command[:36]}（退出码 {proc.returncode}）",
             "for_model": f"命令（{kind}，在工作区 {wsrow['name']} 目录下执行，退出码 {proc.returncode}）：\n{command}\n\n输出：\n{text_out or '（无输出）'}",
             "label": "工作区 › 命令",
+            # 命令原文/输出/退出码随事件下发：前端右视图「终端」点击展开（后台 Bash）
+            "output": text_out,
+            "exit": proc.returncode,
+            "cmd": command,
         }
     if name == "search_knowledge":
         query = str(args.get("query") or args.get("q") or args.get("keyword") or "").strip()
@@ -1979,6 +2003,8 @@ async def chat_events(body: dict[str, Any]):
     fmt_rule = (
         "\n\n【输出格式】输出多行代码（含 HTML/JS/TS/CSS/Python 等）时必须使用 ``` 围栏代码块并标注语言，"
         "不要用纯文本平铺代码；行内短代码用反引号。写文件的场景说明放在代码块外的正文里。"
+        "绝对禁止在正文里输出 <tool_call>、<arg_key>、<arg_value> 之类的伪 XML 工具调用文本——工具调用由 API 通道完成，"
+        "正文出现这些标记是严重错误；要写入文件就使用文件工具，不要在正文里贴 tool_call。"
     )
     if messages and messages[0]["role"] == "system":
         messages[0]["content"] += fmt_rule
@@ -2508,6 +2534,11 @@ async def chat_events(body: dict[str, Any]):
                     }
                     if result.get("diff"):
                         done_ev["diff"] = result["diff"]
+                    # 命令类工具：输出/退出码透传给前端「终端」视图
+                    if result.get("cmd") is not None:
+                        done_ev["cmd"] = result.get("cmd")
+                        done_ev["output"] = result.get("output", "")
+                        done_ev["exit"] = result.get("exit")
                     yield {"tool": done_ev}
                     if result.get("todo"):
                         yield {"todo": result["todo"]}

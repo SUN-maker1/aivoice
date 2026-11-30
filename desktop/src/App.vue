@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { state, live, ui, codeView, loadStore, saveStore, newConv, activeConv, syncToServer, toast } from './lib/state'
 import { loadConfig, closeAll, saveToken, openWsSheet, startPairHeartbeat, openSettings, answerConfirm } from './lib/api'
-import { sendMessage, scrollToBottom, updateJumpLatest } from './lib/chat'
+import { sendMessage, scrollToBottom, updateJumpLatest, isProgrammaticScroll } from './lib/chat'
 import { ensureTtsCtx } from './lib/tts'
 import { openVoice, beginHold, endHold } from './lib/recorder'
 import { palette, closePalette, togglePalette, toggleSidebar, togglePanel, shell } from './lib/shell'
@@ -59,19 +59,41 @@ async function submitToken() {
 }
 
 let lastScrollTop = 0
+let lastScrollHeight = 0
 function onScroll(e: Event) {
   const sc = e.target as HTMLElement
-  const near = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 90
+  const sh = sc.scrollHeight
+  // 两类「假上滑」必须忽略，否则流式输出会被它们解除贴底（焦点不跟输出走）：
+  // 1. 程序自己打的滚动（scrollToBottom 打了时间戳）
+  // 2. 内容回缩——流式 markdown 重排/代码块闭合会让 scrollHeight 变小，
+  //    浏览器把 scrollTop 钳小，数值上跟「用户往上滚」一模一样
+  const shrink = lastScrollHeight > 0 && sh < lastScrollHeight - 1
+  lastScrollHeight = sh
+  if (isProgrammaticScroll() || shrink) {
+    lastScrollTop = sc.scrollTop
+    updateJumpLatest()
+    return
+  }
+  const near = sh - sc.scrollTop - sc.clientHeight < 90
   const goingUp = sc.scrollTop < lastScrollTop - 2 && !near
-  // 只有「用户往上滚」才解除跟随；程序钉底产生的滚动事件（向下）绝不误关
-  if (goingUp) ui.stick = false
-  else if (near) ui.stick = true
+  // 只有「用户往上滚」才解除跟随并留时间戳；程序钉底产生的滚动事件（向下）绝不误关
+  if (goingUp) {
+    ui.stick = false
+    ui.lastUserScrollAt = Date.now()
+  } else if (near) {
+    ui.stick = true
+  }
   lastScrollTop = sc.scrollTop
   updateJumpLatest()
 }
 function onWheel(e: WheelEvent) {
+  // 代码块等内层滚动区里的上滑交给内层容器，别误解除主贴底
+  if ((e.target as HTMLElement | null)?.closest?.('.code-body')) return
   // 滚轮向上 = 用户明确想离开底部
-  if (e.deltaY < 0) ui.stick = false
+  if (e.deltaY < 0) {
+    ui.stick = false
+    ui.lastUserScrollAt = Date.now()
+  }
 }
 
 watch(

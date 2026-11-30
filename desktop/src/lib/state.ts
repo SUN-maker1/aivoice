@@ -33,7 +33,7 @@ export interface Msg {
   sources?: Source[]
   error?: string
   /** 本轮回答里 AI 读/写过的工作区文件（点开进代码阅读器） */
-  wsFiles?: { path: string; written?: boolean; added?: number; removed?: number }[]
+  wsFiles?: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[]
   /** 思考模型的推理过程（可折叠展示） */
   reasoning?: string
   /** 思考耗时（秒，首个 reasoning 事件到正文开始） */
@@ -250,6 +250,14 @@ export const ui = reactive({
   recording: false,
   topbarScrolled: false,
   stick: true,
+  /** 最近一次「用户主动往上滚」的时间戳：贴底跟随的暂停依据（程序滚动不更新） */
+  lastUserScrollAt: 0,
+  /** 侧栏「＋」入口：打开工作区面板时直接进新建表单 */
+  wsQuickAdd: false,
+  /** 右面板「本轮改动」查看器：点文件卡行后展示对应 diff */
+  changeView: null as null | { wsId: string; path: string; diff: { t: string; s: string }[]; added?: number; removed?: number; truncated?: boolean },
+  /** 右视图「终端」：本轮执行过的命令及输出（后台 Bash 芯片点击可查看） */
+  bashLogs: [] as { label: string; cmd?: string; out?: string; exit?: number; ts: number }[],
   jumpLatest: false,
   toastMsg: '',
   toastShow: false,
@@ -291,6 +299,8 @@ export const live = reactive({
   activity: [] as { kind: string; label: string; ok: boolean }[],
   /** 有 bash 命令正在执行（后台 Bash 芯片的「运行中」态） */
   bashRunning: false,
+  /** 有文件正在被 AI 编辑（消息区「编辑中…」行 + 蓝点） */
+  editRunning: false,
 })
 
 /** 流式中的排队消息：答完当前回答后自动逐条发出（ZCode 式插队队列） */

@@ -18,7 +18,7 @@ const commands = computed<Cmd[]>(() => {
     { id: 'new', label: '新建对话', icon: 'plus', kbd: 'Ctrl ⇧ O', run: () => newConv() },
     { id: 'ws', label: '管理工作区（添加 / 删除文件夹）', icon: 'folder', run: () => openWsSheet() },
     { id: 'settings', label: '打开设置', icon: 'settings', kbd: 'Ctrl ,', run: () => openSettings(false) },
-    { id: 'phone', label: '手机连接（二维码 / 在线设备）', icon: 'phone', run: () => togglePanel('phone') },
+    { id: 'terminal', label: '终端（后台命令输出）', icon: 'terminal', run: () => togglePanel('terminal') },
     { id: 'panel', label: shell.panel ? '收起右侧面板' : '展开右侧面板', icon: 'panel-right', kbd: 'Ctrl ⇧ E', run: () => togglePanel() },
     { id: 'sb', label: shell.sidebar ? '收起侧栏' : '展开侧栏', icon: 'sidebar', kbd: 'Ctrl B', run: () => toggleSidebar() },
     {

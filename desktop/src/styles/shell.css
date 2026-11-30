@@ -635,7 +635,8 @@ html.electron .conv-head { -webkit-app-region: drag; padding-right: 136px; }
 html.electron .conv-head button,
 html.electron .conv-head input,
 html.electron .conv-head .ch-title { -webkit-app-region: no-drag; }
-html.electron .rp-head { -webkit-app-region: drag; padding-right: 120px; }
+html.electron .rp-head { -webkit-app-region: drag; padding-right: 136px; }
+html.electron .rp-head .rp-tabs,
 html.electron .rp-head button { -webkit-app-region: no-drag; }
 html.electron .rp-resizer { -webkit-app-region: no-drag; }
 html.electron #voice { padding-top: 36px; }

@@ -101,7 +101,7 @@ function pick(c: Card) {
         已连接工作区 <b>{{ ws.name }}</b>，AI 可以读取并修改里面的文件（写入前会弹确认）。
       </template>
       <template v-else>
-        直接提问即可；<button class="lnk" @click="openWsSheet">添加工作区</button>后，AI 还能读写你电脑上的文件。
+        直接提问即可；<button class="lnk" @click="openWsSheet(true)">添加工作区</button>后，AI 还能读写你电脑上的文件。
       </template>
     </p>
 

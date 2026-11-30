@@ -2,12 +2,14 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { state, live, ui, activeConv, toast, sendQueue, WS_PERM_OPTS, type WsPerm } from '../lib/state'
 import { sendMessage, scrollToBottom } from '../lib/chat'
-import { openToolSheet, openModelSheet, openWsSheet, saveModelMeta, setWsPerm } from '../lib/api'
+import { setPanelTab } from '../lib/shell'
+import { openToolSheet, setWsPerm } from '../lib/api'
 import { openVoice, startVoiceTurn } from '../lib/recorder'
 import { stopSpeaking } from '../lib/tts'
 import { fmtTokens, messagesTokens } from '../lib/context'
-import { activeModelMeta, activeModel, fmtCtx, THINK_INFO, THINK_LEVELS } from '../lib/models'
+import { activeModelMeta, fmtCtx, THINK_INFO } from '../lib/models'
 import Icon from './Icon.vue'
+import ModelPickPop from './ModelPickPop.vue'
 
 /** 桌面输入卡片：附件条 → 输入框 → 工具行（左：附件/联网/思考；右：上下文/模型/语音/发送）；
  *  工作区 / 写入权限在卡片下方一行（WorkBuddy 式），窄窗口也不挤工具行 */
@@ -15,6 +17,7 @@ import Icon from './Icon.vue'
 const text = ref('')
 const ta = ref<HTMLTextAreaElement | null>(null)
 const modelName = computed(() => state.cfg.model || '未配置模型')
+const modelOpen = ref(false)
 
 /* ---------------- 上下文用量 ---------------- */
 const ctxUsed = computed(() => {
@@ -29,77 +32,9 @@ const ctxPct = computed(() => Math.min(1, ctxUsed.value / ctxLimit.value))
 const ctxLeft = computed(() => Math.max(0, ctxLimit.value - ctxUsed.value))
 const ctxOpen = ref(false)
 
-/* ---------------- 思考强度（渐变滑条，改当前模型 meta.thinking） ---------------- */
-const thinkOpen = ref(false)
-const thinkPill = ref<HTMLButtonElement | null>(null)
-const thinkPopStyle = ref<Record<string, string>>({})
-const thinkDragging = ref(false)
-const thinkDraft = ref(0)
-const thinkPend = ref('') // 松手后、保存确认前的乐观档位
-const thinkTrack = ref<HTMLDivElement | null>(null)
-const thinkLevel = computed(() => activeModelMeta().thinking || 'auto')
-const thinkShow = computed(() =>
-  thinkDragging.value ? THINK_LEVELS[thinkDraft.value] || 'auto' : thinkPend.value || thinkLevel.value,
-)
-const thinkShowIdx = computed(() => Math.max(0, (THINK_LEVELS as readonly string[]).indexOf(thinkShow.value)))
+/* ---------------- 思考强度：只读标签（滑条本体在模型弹层 ModelPickPop → ThinkSlider） ---------------- */
+const thinkShow = computed(() => activeModelMeta().thinking || 'auto')
 const thinkShowLabel = computed(() => THINK_INFO[thinkShow.value]?.label || '自动')
-const thinkSuffix = computed(() => (thinkShow.value === 'auto' ? '' : '·' + (THINK_INFO[thinkShow.value]?.label || '')))
-const knobLeft = computed(() => `calc(14px + (100% - 28px) * ${thinkShowIdx.value / (THINK_LEVELS.length - 1)})`)
-
-function toggleThink() {
-  if (!thinkOpen.value) {
-    const el = thinkPill.value
-    if (el) {
-      const r = el.getBoundingClientRect()
-      const left = Math.max(10, Math.min(r.left, window.innerWidth - 264))
-      thinkPopStyle.value = { left: left + 'px', bottom: window.innerHeight - r.top + 8 + 'px' }
-    }
-  }
-  thinkOpen.value = !thinkOpen.value
-}
-function thinkPoint(e: PointerEvent) {
-  const el = thinkTrack.value
-  if (!el) return
-  const rect = el.getBoundingClientRect()
-  const x = Math.min(Math.max(e.clientX - rect.left, 0), rect.width)
-  const i = Math.round((x / rect.width) * (THINK_LEVELS.length - 1))
-  if (thinkDraft.value !== i) thinkDraft.value = i
-}
-function thinkDown(e: PointerEvent) {
-  thinkTrack.value?.setPointerCapture?.(e.pointerId)
-  thinkDraft.value = thinkShowIdx.value
-  thinkDragging.value = true
-  thinkPoint(e)
-}
-function thinkMove(e: PointerEvent) {
-  if (!thinkDragging.value) return
-  thinkPoint(e)
-}
-async function thinkCommit(i: number) {
-  const level = THINK_LEVELS[i] || 'auto'
-  if (level === (thinkPend.value || thinkLevel.value)) return
-  const { provider, model } = activeModel()
-  if (!provider || !model) {
-    toast('先在「模型」里选好模型再设置思考强度')
-    return
-  }
-  thinkPend.value = level
-  try {
-    await saveModelMeta(provider, model, { thinking: level })
-  } catch (e: any) {
-    toast(e?.message || '保存失败，稍后再试')
-  } finally {
-    if (thinkPend.value === level) thinkPend.value = ''
-  }
-}
-async function thinkUp() {
-  if (!thinkDragging.value) return
-  thinkDragging.value = false
-  thinkCommit(thinkDraft.value)
-}
-function thinkTapLevel(i: number) {
-  thinkCommit(i)
-}
 
 /* ---------------- 草稿：切换会话不丢 ---------------- */
 function saveDraft() {
@@ -162,9 +97,13 @@ function doSend() {
 }
 function jumpQueue(i: number) {
   // 插队：把这条挪到队首，当前回答一结束它就是下一条
-  if (i <= 0) return
+  if (i <= 0) {
+    toast('这条已经是下一条，不用插队')
+    return
+  }
   const [q] = sendQueue.splice(i, 1)
   sendQueue.unshift(q)
+  toast('已挪到队首，答完当前就发')
 }
 function editQueue(i: number) {
   // 编辑：放回输入框（连同图片/附件），从队列移除
@@ -193,13 +132,13 @@ const taskTodo = computed<TaskItem[] | null>(() => {
 const taskDone = computed(() => (taskTodo.value || []).filter((t) => t.done).length)
 const taskAllDone = computed(() => !!taskTodo.value && taskDone.value === taskTodo.value.length)
 const taskOpen = ref(false)
+/* 不自动展开：清单到达时只亮出胶囊（tips），点开看详情由用户决定。
+   只在清单消失时收起，避免弹层空挂着 */
 watch(
   () => taskTodo.value?.length || 0,
   (n) => {
-    if (n > 0) taskOpen.value = true
-    else taskOpen.value = false
+    if (n === 0) taskOpen.value = false
   },
-  { immediate: true },
 )
 watch(taskAllDone, (done) => {
   if (!done) return
@@ -234,6 +173,9 @@ watch(
     if (n === 0) bashOpen.value = false
   },
 )
+function openBashPanel() {
+  setPanelTab('terminal')
+}
 function toggleBash() {
   bashOpen.value = !bashOpen.value
 }
@@ -269,11 +211,6 @@ function onMic() {
 }
 
 /* ---------------- 工具行状态 ---------------- */
-function cycleSearch() {
-  const order = ['auto', 'on', 'off'] as const
-  state.searchMode = order[(order.indexOf(state.searchMode) + 1) % 3]
-  localStorage.setItem('aivoice.search', state.searchMode)
-}
 
 /* 工作区：chip 显示当前会话绑定的文件夹 */
 const wsName = computed(() => {
@@ -320,8 +257,8 @@ async function pickPerm(v: WsPerm) {
 
 function closePops() {
   ctxOpen.value = false
-  thinkOpen.value = false
   permOpen.value = false
+  modelOpen.value = false
 }
 </script>
 
@@ -346,15 +283,19 @@ function closePops() {
         <div class="strip-row">
           <!-- 后台 Bash 芯片：命令执行期间亮「运行中」脉冲 -->
           <div v-if="bashActs.length" class="bash-wrap">
-            <button class="task-pill bash" :class="{ running: live.bashRunning }" :aria-expanded="bashOpen" @click="toggleBash">
-              <span class="tp-check bash-ico">
-                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 9l4 4-4 4" /><path d="M11 15h6" /><rect x="2" y="4" width="20" height="16" rx="3" /></svg>
-              </span>
-              <span class="tp-label">后台 Bash</span>
-              <span v-if="live.bashRunning" class="bash-run"><i class="pulse"></i>运行中</span>
-              <span v-else class="tp-count">{{ bashActs.length }}</span>
-              <svg class="tp-chev" :class="{ open: bashOpen }" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
-            </button>
+            <div class="task-pill bash" :class="{ running: live.bashRunning }">
+              <button class="bash-main" title="在右视图「终端」查看命令与输出" @click="openBashPanel">
+                <span class="tp-check bash-ico">
+                  <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 9l4 4-4 4" /><path d="M11 15h6" /><rect x="2" y="4" width="20" height="16" rx="3" /></svg>
+                </span>
+                <span class="tp-label">后台 Bash</span>
+                <span v-if="live.bashRunning" class="bash-run"><i class="pulse"></i>运行中</span>
+                <span v-else class="tp-count">{{ bashActs.length }}</span>
+              </button>
+              <button class="bash-chev" :aria-expanded="bashOpen" title="快捷看命令列表" @click="toggleBash">
+                <svg class="tp-chev" :class="{ open: bashOpen }" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+              </button>
+            </div>
             <Transition name="task">
               <div v-if="bashOpen" class="task-list bash-list">
                 <div v-for="(b, i) in bashActs" :key="i" class="task-row done">
@@ -398,6 +339,34 @@ function closePops() {
       </div>
     </div>
 
+    <!-- 排队指示放在输入卡上方；闪电黄色实心，首条点击给反馈 -->
+    <div class="cp-under" v-if="sendQueue.length">
+      <div class="cp-queue">
+        <span class="q-label">排队 {{ sendQueue.length }} · 答完自动发</span>
+        <div class="q-items">
+          <span v-for="(q, i) in sendQueue" :key="i" class="q-item" :class="{ head: i === 0 }">
+            <span class="q-text">{{ q.text || (q.images?.length ? '图片' : '文件') }}</span>
+            <span class="q-acts">
+              <button
+                class="q-act bolt"
+                :title="i === 0 ? '已经是下一条' : '插队：挪到队首，答完当前就发'"
+                @click="jumpQueue(i)"
+              >
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="#f6c945" aria-hidden="true"><path d="M13 2 4.5 13.5H11L9.8 22l8.7-11.5H12L13 2z" /></svg>
+                <span>插队</span>
+              </button>
+              <button class="q-act edit" title="放回输入框编辑" @click="editQueue(i)">
+                <Icon name="edit" :size="12" /><span>编辑</span>
+              </button>
+              <button class="q-x" title="取消这条" @click="sendQueue.splice(i, 1)">
+                <Icon name="close" :size="11" />
+              </button>
+            </span>
+          </span>
+        </div>
+      </div>
+    </div>
+
     <div class="cp-card" @pointerdown="closePops">
       <!-- 附件条 -->
       <div v-if="state.pendingImages.length" class="cp-attach">
@@ -432,39 +401,11 @@ function closePops() {
         @focus="onFocus"
       ></textarea>
 
-      <!-- 工具行：左 = 附件 / 工作区 / 权限 / 联网 / 思考；右 = 上下文 / 模型 / 语音 / 发送 -->
+      <!-- 工具行（图4 式极简）：左 = ＋ / 写入权限；右 = 上下文圆环 / 模型 / 语音 / 发送。联网/工具/实时在 ＋ 菜单，思考强度在模型弹层 -->
       <div class="cp-bar">
         <div class="cp-left">
           <button id="btnTools" class="cp-icon" :class="{ open: ui.toolSheet }" title="附件 / 工具 / 知识库 / 文件" @click="openToolSheet">
             <Icon name="plus" :size="17" />
-          </button>
-          <button
-            class="cp-chip"
-            :class="{ on: state.searchMode === 'on', dim: state.searchMode === 'off' }"
-            title="联网搜索：自动 / 开 / 关（点击切换）"
-            @click="cycleSearch"
-          >
-            <Icon name="globe" :size="14" />
-            <span>联网</span>
-          </button>
-          <button ref="thinkPill" class="cp-chip" :class="{ on: thinkShow !== 'auto' }" :title="`思考强度：${thinkShowLabel}（点击调整）`" @pointerdown.stop @click="toggleThink">
-            <Icon name="brain" :size="14" />
-            <span>思考{{ thinkSuffix }}</span>
-          </button>
-          <button v-if="state.toolsMode" class="cp-chip on" title="工具调用已开（在 + 菜单里关）" @click="openToolSheet">
-            <Icon name="wrench" :size="13" /><span>工具</span>
-          </button>
-          <button v-if="state.realtimeMode" class="cp-chip on" title="实时语音已开（在 + 菜单里关）" @click="openToolSheet">
-            <Icon name="mic" :size="13" /><span>实时</span>
-          </button>
-          <button
-            class="cp-chip"
-            :class="{ on: !!wsName }"
-            :title="wsName ? `工作区：${wsName}（点击更换）` : '绑定工作区后，AI 可读写这个文件夹'"
-            @click="openWsSheet"
-          >
-            <Icon name="folder" :size="14" />
-            <span>{{ wsName || '工作区' }}</span>
           </button>
           <button
             v-if="wsName"
@@ -482,18 +423,27 @@ function closePops() {
 
         <div class="cp-right">
           <button
-            class="cp-ctx"
+            class="cp-ctxring"
             :class="{ warn: ctxPct >= 0.7 && ctxPct < 0.9, danger: ctxPct >= 0.9 }"
-            :title="`上下文约 ${fmtTokens(ctxUsed)} / ${fmtCtx(ctxLimit)} tokens`"
+            :title="`上下文 ${(ctxUsed / 1e6).toFixed(2)}M / ${(ctxLimit / 1e6).toFixed(1)}M`"
             @pointerdown.stop
-            @click.stop="ctxOpen = !ctxOpen; thinkOpen = false; permOpen = false"
+            @click.stop="ctxOpen = !ctxOpen; permOpen = false; modelOpen = false"
           >
-            <span class="ctx-bar"><i :style="{ width: Math.max(3, ctxPct * 100) + '%' }"></i></span>
-            <span class="ctx-num">{{ fmtTokens(ctxUsed) }}/{{ fmtCtx(ctxLimit) }}</span>
+            <svg viewBox="0 0 24 24" width="22" height="22">
+              <circle cx="12" cy="12" r="9" fill="none" stroke="rgba(var(--w-rgb),0.14)" stroke-width="2.6" />
+              <circle
+                cx="12" cy="12" r="9" fill="none"
+                :stroke="ctxPct >= 0.9 ? '#e06c75' : ctxPct >= 0.7 ? '#e5c07b' : 'var(--accent)'"
+                stroke-width="2.6" stroke-linecap="round"
+                :stroke-dasharray="`${ctxPct * 56.5} 99`"
+                transform="rotate(-90 12 12)"
+              />
+            </svg>
           </button>
-          <button class="cp-chip model" :title="modelName" @click="openModelSheet()">
+          <button class="cp-chip model" :title="modelName" @pointerdown.stop @click.stop="modelOpen = !modelOpen; ctxOpen = false; permOpen = false">
             <Icon name="cpu" :size="13" />
             <span>{{ modelName }}</span>
+            <span v-if="thinkShow !== 'auto'" class="cp-think-lv">{{ thinkShowLabel }}</span>
             <Icon name="chevron-down" :size="11" class="chev" />
           </button>
           <button
@@ -528,62 +478,9 @@ function closePops() {
       </div>
     </div>
 
-    <!-- 卡片下方：排队指示 / 生成状态（排队时不占额外高度，仅显示） -->
-    <div class="cp-under" v-if="sendQueue.length">
-      <div class="cp-queue">
-        <span class="q-label">排队 {{ sendQueue.length }} · 答完自动发</span>
-        <div class="q-items">
-          <span v-for="(q, i) in sendQueue" :key="i" class="q-item" :class="{ head: i === 0 }">
-            <span class="q-text">{{ q.text || (q.images?.length ? '图片' : '文件') }}</span>
-            <span class="q-acts">
-              <button
-                class="q-act bolt"
-                :disabled="i === 0"
-                :title="i === 0 ? '下一条就发它' : '插队：挪到队首，答完当前就发'"
-                @click="jumpQueue(i)"
-              >
-                <Icon name="bolt" :size="12" /><span>插队</span>
-              </button>
-              <button class="q-act edit" title="放回输入框编辑" @click="editQueue(i)">
-                <Icon name="edit" :size="12" /><span>编辑</span>
-              </button>
-              <button class="q-x" title="取消这条" @click="sendQueue.splice(i, 1)">
-                <Icon name="close" :size="11" />
-              </button>
-            </span>
-          </span>
-        </div>
-      </div>
-    </div>
 
-    <!-- 思考强度 / 写入权限：Teleport 到 body 用 fixed 定位，不被卡片裁剪 -->
+    <!-- 写入权限：Teleport 到 body 用 fixed 定位，不被卡片裁剪 -->
     <Teleport to="body">
-      <div v-if="thinkOpen" class="cp-backdrop" @click="thinkOpen = false"></div>
-      <div v-if="thinkOpen" class="cp-pop fixed think" :style="thinkPopStyle">
-        <div class="think-head">
-          <span class="think-t">思考强度</span>
-          <b class="think-cur">{{ thinkShowLabel }}</b>
-        </div>
-        <div
-          ref="thinkTrack"
-          class="think-track"
-          :class="['lv-' + thinkShow, { dragging: thinkDragging }]"
-          @pointerdown="thinkDown"
-          @pointermove="thinkMove"
-          @pointerup="thinkUp"
-          @pointercancel="thinkUp"
-        >
-          <div class="think-fill" :style="{ width: knobLeft }">
-            <i class="sp s1"></i><i class="sp s2"></i><i class="sp s3"></i>
-          </div>
-          <div class="think-knob" :style="{ left: knobLeft }"></div>
-        </div>
-        <div class="think-scale">
-          <span v-for="(lv, i) in THINK_LEVELS" :key="lv" :class="{ on: lv === thinkShow }" @click="thinkTapLevel(i)">{{ THINK_INFO[lv].label }}</span>
-        </div>
-        <p class="cp-pop-p">{{ THINK_INFO[thinkShow]?.hint }} · 拖动圆点或点击档位，对当前模型的所有对话生效</p>
-      </div>
-
       <div v-if="permOpen" class="cp-backdrop" @click="permOpen = false"></div>
       <div v-if="permOpen" class="cp-pop fixed" :style="permPopStyle">
         <div class="cp-pop-title">写入权限 · {{ wsName }}</div>
@@ -594,10 +491,73 @@ function closePops() {
         <p class="cp-pop-p">权限跟随工作区，对绑定它的所有对话生效。</p>
       </div>
     </Teleport>
+    <ModelPickPop v-if="modelOpen" @close="modelOpen = false" />
   </footer>
 </template>
 
 <style scoped>
+/* 后台 Bash 芯片：左半开右视图终端，右半箭头开内联列表 */
+.task-pill.bash {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px 0 8px;
+  cursor: default;
+}
+.task-pill.bash .bash-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 27px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font-size: inherit;
+  cursor: pointer;
+}
+.task-pill.bash .bash-chev {
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  color: var(--txt-faint);
+  cursor: pointer;
+}
+.task-pill.bash .bash-chev:hover {
+  background: rgba(var(--w-rgb), 0.1);
+  color: var(--txt);
+}
+
+/* 上下文圆环：hover 看 M 单位用量，点击弹明细 */
+.cp-ctxring {
+  flex: none;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent);
+}
+.cp-ctxring.warn {
+  color: #e5c07b;
+}
+.cp-ctxring.danger {
+  color: #e06c75;
+}
+.cp-ctxring svg {
+  display: block;
+}
+/* 模型 pill 的思考强度后缀 */
+.cp-chip.model .cp-think-lv {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+
 #composer {
   width: 100%;
 }
@@ -1031,168 +991,10 @@ function closePops() {
   color: var(--accent-text);
   font-weight: 600;
 }
-.think-track {
-  position: relative;
-  height: 30px;
-  border-radius: 15px;
-  touch-action: none;
-  cursor: pointer;
-  user-select: none;
-  background: #0d0f14;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
-}
-.think-fill {
-  position: absolute;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  border-radius: 15px;
-  overflow: hidden;
-  transition: width 0.18s cubic-bezier(0.3, 0.85, 0.3, 1);
-  background-size: 260% 100%;
-  animation: thinkflow 5.5s ease-in-out infinite alternate;
-  box-shadow: inset 0 0 8px rgba(255, 255, 255, 0.22);
-}
-.think-fill::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: 60%;
-  background: linear-gradient(
-    100deg,
-    rgba(255, 255, 255, 0) 0%,
-    rgba(255, 255, 255, 0.3) 45%,
-    rgba(255, 255, 255, 0.5) 50%,
-    rgba(255, 255, 255, 0.3) 55%,
-    rgba(255, 255, 255, 0) 100%
-  );
-  transform: translateX(-170%) skewX(-16deg);
-  animation: thinkshine 2.8s ease-in-out infinite;
-  pointer-events: none;
-}
-.think-track.lv-off .think-fill::after {
-  content: none;
-}
-@keyframes thinkshine {
-  0% {
-    transform: translateX(-170%) skewX(-16deg);
-  }
-  55% {
-    transform: translateX(300%) skewX(-16deg);
-  }
-  100% {
-    transform: translateX(300%) skewX(-16deg);
-  }
-}
-.think-track.lv-off .think-fill {
-  background-image: linear-gradient(90deg, #3d434d, #565e6b);
-}
-.think-track.lv-auto .think-fill {
-  background-image: linear-gradient(90deg, #475569, #64748b);
-}
-.think-track.lv-low .think-fill {
-  background-image: linear-gradient(90deg, #35c26e, #2fd39a);
-}
-.think-track.lv-medium .think-fill {
-  background-image: linear-gradient(90deg, #22c1dc, #3b82f6);
-}
-.think-track.lv-high .think-fill {
-  background-image: linear-gradient(90deg, #8b5cf6, #d946ef);
-}
-@keyframes thinkflow {
-  from {
-    background-position: 0% 50%;
-  }
-  to {
-    background-position: 100% 50%;
-  }
-}
-.think-track .sp {
-  position: absolute;
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.95);
-  animation: thinkspark 2.4s ease-in-out infinite;
-  pointer-events: none;
-}
-.think-track .s1 {
-  left: 20%;
-  top: 28%;
-}
-.think-track .s2 {
-  left: 47%;
-  top: 62%;
-  animation-delay: 0.8s;
-}
-.think-track .s3 {
-  left: 73%;
-  top: 30%;
-  animation-delay: 1.5s;
-}
-@keyframes thinkspark {
-  0%,
-  100% {
-    opacity: 0.12;
-    transform: scale(0.7);
-  }
-  50% {
-    opacity: 1;
-    transform: scale(1.2);
-  }
-}
-.think-knob {
-  position: absolute;
-  top: 50%;
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  transform: translate(-50%, -50%);
-  background: #fff;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.4);
-  transition: left 0.18s cubic-bezier(0.3, 0.85, 0.3, 1);
-  pointer-events: none;
-}
-.think-track.dragging .think-fill,
-.think-track.dragging .think-knob {
-  transition: none;
-}
-.think-scale {
-  display: flex;
-  justify-content: space-between;
-  margin-top: 8px;
-}
-.think-scale span {
-  font-size: 10.5px;
-  color: var(--txt-faint);
-  cursor: pointer;
-  padding: 3px 4px;
-  margin: -3px 0;
-}
-.think-scale span.on {
-  color: var(--txt);
-  font-weight: 700;
-}
-@media (prefers-reduced-motion: reduce) {
-  .think-fill,
-  .think-fill::after {
-    animation: none;
-  }
-  .think-fill::after {
-    content: none;
-  }
-  .think-track .sp {
-    animation: none;
-    opacity: 0.6;
-  }
-}
-
 /* 卡片下方：左 = 工作区 / 写入权限（WorkBuddy 式扁胶囊），右 = 生成状态 */
 .cp-under {
   max-width: 800px;
-  margin: 2px 0 0;
+  margin: 0 0 7px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1522,7 +1324,11 @@ function closePops() {
   transition: background 0.14s, color 0.14s;
 }
 .cp-queue .q-act.bolt {
-  color: var(--accent-text);
+  color: #f6c945;
+}
+.cp-queue .q-act.bolt:hover:not(:disabled) {
+  background: rgba(246, 201, 69, 0.14);
+  color: #ffd95e;
 }
 .cp-queue .q-act:hover:not(:disabled) {
   background: rgba(var(--accent-rgb), 0.12);

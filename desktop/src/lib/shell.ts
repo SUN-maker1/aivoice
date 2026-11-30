@@ -2,7 +2,7 @@ import { reactive } from 'vue'
 
 /** 桌面壳层状态：三栏布局的开合 + 命令面板。与业务 state 分离，只管「界面长什么样」。 */
 
-export type PanelTab = 'files' | 'changes' | 'phone'
+export type PanelTab = 'files' | 'changes' | 'terminal'
 
 /** 中心视图页面：chat = 对话（默认），remote = 远程控制（AutoClaw 式整页） */
 export type CenterPage = 'chat' | 'remote'
@@ -12,12 +12,12 @@ const LS = 'aivoice.shell.v1'
 function load(): { sidebar: boolean; panel: boolean; tab: PanelTab; panelW: number; page: CenterPage } {
   try {
     const j = JSON.parse(localStorage.getItem(LS) || '{}')
-    const tab: PanelTab = j.tab === 'changes' || j.tab === 'phone' ? j.tab : 'files'
+    const tab: PanelTab = j.tab === 'changes' || j.tab === 'terminal' ? j.tab : 'files'
     const panelW = Math.min(760, Math.max(320, Math.round(Number(j.panelW) || 372)))
     const page: CenterPage = j.page === 'remote' ? 'remote' : 'chat'
     const out = { sidebar: j.sidebar !== false, panel: j.panel === true, tab, panelW, page }
     // 深链：#panel=files|changes|phone 直接展开右面板对应页（手机配对链接 / 截图 / 分享都能用）
-    const m = /^#panel=(files|changes|phone)$/.exec(location.hash)
+    const m = /^#panel=(files|changes|terminal)$/.exec(location.hash)
     if (m) {
       out.panel = true
       out.tab = m[1] as PanelTab
@@ -73,12 +73,14 @@ function applyPanelW() {
 applyPanelW()
 window.addEventListener('resize', applyPanelW)
 
-/** 拖拽/复位面板宽度：320–760px，且永远给左侧留出 ≥620px（侧栏 264 + 聊天区最小可读宽度） */
-export function setPanelW(w: number) {
+/** 拖拽/复位面板宽度：320–760px，且永远给左侧留出 ≥620px（侧栏 264 + 聊天区最小可读宽度）。
+ *  persist=false 用于拖拽过程（每帧调用）：只更新布局，落盘等松手时再做，否则同步写
+ *  localStorage 会把拖拽拖到明显卡顿 */
+export function setPanelW(w: number, persist = true) {
   const max = Math.max(320, Math.min(760, window.innerWidth - 620))
   shell.panelW = Math.round(Math.min(Math.max(w, 320), max))
   applyPanelW()
-  persistShell()
+  if (persist) persistShell()
 }
 
 export function toggleSidebar() {

@@ -302,17 +302,38 @@ try {
             }
             [System.IO.File]::WriteAllText($ptrFile, $ptrJson, (New-Object System.Text.UTF8Encoding($false)))
             $ptrMethod = if ($ptrSha) { 'PUT' } else { 'POST' }
-            # --fail-with-body：Gitee 对重复创建等情况返回 HTTP 4xx + JSON 错误体，
-            # 不加 --fail 时 curl 退出码为 0，会把失败误报成「✓ 已更新」
-            & curl.exe -sS --ssl-revoke-best-effort -m 60 --fail-with-body -X $ptrMethod -H "Content-Type: application/json" `
-                --data-binary "@$ptrFile" `
-                "$ptrApi"
-            $ptrOk = ($LASTEXITCODE -eq 0)
+            # --fail-with-body：Gitee 对限流/冲突等情况返回 HTTP 4xx + JSON 错误体，
+            # 不加 --fail 时 curl 退出码为 0，会把失败误报成「✓ 已更新」。
+            # 再套 3 次重试：Gitee contents API 高峰期 429/5xx 是常态，单次失败不代表这次发不上
+            $ptrOk = $false
+            $ptrErr = ''
+            for ($ptrTry = 1; $ptrTry -le 3 -and -not $ptrOk; $ptrTry++) {
+                $ptrResp = & curl.exe -sS --ssl-revoke-best-effort -m 60 --fail-with-body -X $ptrMethod -H "Content-Type: application/json" `
+                    --data-binary "@$ptrFile" `
+                    "$ptrApi" 2>&1
+                $ptrOk = ($LASTEXITCODE -eq 0)
+                if (-not $ptrOk) {
+                    $ptrErr = ($ptrResp -join ' ').Trim()
+                    Write-Host "  [!] 指针写入第 $ptrTry 次失败：$ptrErr" -ForegroundColor Yellow
+                    Start-Sleep -Seconds 5
+                    # sha 可能因上次半成功写入而变旧：重查一次，避免 409 冲突循环
+                    try {
+                        $rawResp2 = & curl.exe -sS --ssl-revoke-best-effort -m 30 "$ptrApi?access_token=$gTok&ref=master"
+                        $newSha = ($rawResp2 -join "" | ConvertFrom-Json).sha
+                        if ($newSha -and $newSha -ne $ptrSha) {
+                            $ptrSha = $newSha
+                            $ptrJson = @{ access_token = $gTok; branch = 'master'; content = $ptrB64; sha = $ptrSha; message = "update: 版本指针 v$Ver" } | ConvertTo-Json -Compress
+                            [System.IO.File]::WriteAllText($ptrFile, $ptrJson, (New-Object System.Text.UTF8Encoding($false)))
+                        }
+                    } catch {}
+                }
+            }
             Remove-Item $ptrFile -ErrorAction SilentlyContinue
             if ($ptrOk) {
                 Write-Host "  ✓ 版本指针已更新（update/latest.json → v$Ver）"
             } else {
-                Write-Host '  [!] 版本指针更新失败（不影响本次发布；下次发版会自动重试，或到仓库网页手动改 update/latest.json）' -ForegroundColor Yellow
+                Write-Host "  [x] 版本指针更新失败：$ptrErr" -ForegroundColor Red
+                Write-Host '      客户端检查更新会看不到本版本！请到仓库网页手动改 update/latest.json，或立即重跑本脚本。' -ForegroundColor Red
             }
         } catch {
             Write-Host '  [!] 版本指针更新失败（忽略）：' $_.Exception.Message -ForegroundColor Yellow

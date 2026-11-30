@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { state, ui, toast, newConv, activeConv, saveStore, WS_PERM_OPTS, type Workspace, type WsPerm } from '../lib/state'
 import {
   closeWsSheet,
@@ -14,7 +14,11 @@ import { useSheetDrag } from '../lib/sheetDrag'
 import { timeLabel as fmtTimeShort } from '../lib/time'
 
 /* mode：list=一级工作区列表（展开二级对话）；browse=新建工作区（浏览电脑文件夹） */
-const mode = ref<'list' | 'browse'>('list')
+const mode = ref<'list' | 'form' | 'browse'>('list')
+/* 新建项目表单：名称 + 目录（目录从 browse 模式挑选后回填） */
+const formName = ref('')
+const formPath = ref('')
+const formSaving = ref(false)
 const expanded = ref('') // 当前展开的工作区 id
 const confirmDel = ref('')
 let confirmTimer: ReturnType<typeof setTimeout> | null = null
@@ -44,6 +48,13 @@ async function loadFs(path: string) {
 }
 
 function startBrowse() {
+  // 新建项目表单（目录挑完再回来）
+  mode.value = 'form'
+  formName.value = ''
+  formPath.value = ''
+}
+
+function openPicker() {
   mode.value = 'browse'
   fsPath.value = ''
   fsEntries.value = []
@@ -51,25 +62,39 @@ function startBrowse() {
   void loadFs('')
 }
 
-function openDir(e: { path: string; dir: boolean }) {
-  if (e.dir) void loadFs(e.path)
+function pickFolder() {
+  if (!fsPath.value) return
+  formPath.value = fsPath.value
+  // 默认名称 = 文件夹 basename
+  if (!formName.value) {
+    const parts = fsPath.value.replace(/[\\/]+$/, '').split(/[\\/]/)
+    formName.value = parts[parts.length - 1] || ''
+  }
+  mode.value = 'form'
 }
 
-async function setWorkspace() {
-  if (!fsPath.value) return
+async function createProject() {
+  if (!formPath.value || formSaving.value) return
+  formSaving.value = true
   try {
-    const w = await createWorkspace(fsPath.value)
+    const w = await createWorkspace(formPath.value, formName.value || undefined)
     if (!w) return
-    toast('已把「' + w.name + '」设为工作区')
+    toast('已创建「' + w.name + '」')
     mode.value = 'list'
     expanded.value = w.id
-    // 仿 WorkBuddy：建好工作区直接开一个绑定它的对话
     newConv(undefined, w)
     closeWsSheet()
   } catch (e: any) {
     toast(e?.message || '创建失败')
+  } finally {
+    formSaving.value = false
   }
 }
+
+function openDir(e: { path: string; dir: boolean }) {
+  if (e.dir) void loadFs(e.path)
+}
+
 
 function toggleExpand(id: string) {
   expanded.value = expanded.value === id ? '' : id
@@ -166,14 +191,27 @@ function convsOf(wsid: string) {
 }
 
 function back() {
-  if (mode.value === 'browse') {
-    mode.value = 'list'
-    return
+    if (mode.value === 'browse') {
+      mode.value = 'form'
+      return
+    }
+    // form（新建项目）的取消 = 直接关面板
+    closeWsSheet()
   }
-  closeWsSheet()
-}
 
 function sheetEl() {
+/* 侧栏「＋」直达新建项目表单 */
+watch(
+  () => ui.wsSheet,
+  (open) => {
+    if (open && (ui as any).wsQuickAdd) {
+      mode.value = 'form'
+      formName.value = ''
+      formPath.value = ''
+      ;(ui as any).wsQuickAdd = false
+    }
+  },
+)
   return document.getElementById('wsSheet')
 }
 const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
@@ -186,7 +224,7 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
         <svg v-if="mode === 'browse'" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7" /></svg>
         <svg v-else width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
       </button>
-      <h2>{{ mode === 'browse' ? '选择电脑上的文件夹' : '工作区' }}</h2>
+      <h2>{{ mode === 'browse' ? '选择目录' : mode === 'form' ? '新建项目' : '工作区' }}</h2>
       <span style="width: 40px"></span>
     </div>
 
@@ -264,11 +302,40 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
 
       <button class="ws-new" @click="startBrowse">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg>
-        新建工作区（选电脑上的文件夹）
+        新建项目
       </button>
       <p class="ws-hint" v-if="!state.workspaces.length">还没有工作区。点上面新建，从电脑上挑一个文件夹（比如 D:\firstone\MB107FW），AI 就能直接帮你改里面的代码。</p>
     </div>
 
+    <!-- 新建项目：Kimi Code 式表单（名称 + 目录拾取） -->
+    <div v-else-if="mode === 'form'" class="ws-body">
+      <div class="pf-field">
+        <label>项目所在主机</label>
+        <div class="pf-host">本机</div>
+      </div>
+      <div class="pf-field">
+        <label>项目名称</label>
+        <input v-model="formName" class="pf-input" maxlength="30" placeholder="输入名称" />
+      </div>
+      <div class="pf-field">
+        <label>项目目录</label>
+        <button class="pf-pick" :class="{ filled: formPath }" @click="openPicker">
+          <template v-if="formPath">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
+            <span class="pf-path">{{ formPath }}</span>
+            <span class="pf-change">更换</span>
+          </template>
+          <template v-else>
+            <span class="pf-plus">＋</span>
+            <span>点击添加可读写文件夹</span>
+          </template>
+        </button>
+      </div>
+      <div class="pf-foot">
+        <button class="ws-btn" @click="back">取消</button>
+        <button class="ws-btn primary" :disabled="!formPath || formSaving" @click="createProject">{{ formSaving ? '创建中…' : '创建' }}</button>
+      </div>
+    </div>
     <!-- 浏览电脑文件夹，选一个设为工作区 -->
     <div v-else class="ws-body">
       <div class="fs-crumb">
@@ -293,13 +360,104 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
         <div v-else-if="!fsEntries.length && !fsErr" class="fs-note">（空文件夹）</div>
       </div>
       <div class="fs-foot">
-        <button class="ws-btn primary" :disabled="!fsPath || fsLoading" @click="setWorkspace">把当前文件夹设为工作区</button>
+        <button class="ws-btn" @click="mode = 'form'">返回</button>
+        <button class="ws-btn primary" :disabled="!fsPath || fsLoading" @click="pickFolder">选择此文件夹</button>
       </div>
     </div>
   </div>
 </template>
 
 <style scoped>
+/* 新建项目表单（Kimi Code 式） */
+.pf-field {
+  margin-bottom: 16px;
+}
+.pf-field label {
+  display: block;
+  margin-bottom: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--txt);
+}
+.pf-host {
+  height: 38px;
+  display: flex;
+  align-items: center;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--txt-dim);
+  font-size: 13px;
+}
+.pf-input {
+  width: 100%;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--txt);
+  font-size: 13.5px;
+  outline: none;
+}
+.pf-input:focus {
+  border-color: rgba(var(--accent-rgb), 0.6);
+}
+.pf-pick {
+  width: 100%;
+  min-height: 96px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1.5px dashed var(--border-strong);
+  background: var(--surface);
+  color: var(--txt-faint);
+  font-size: 12.5px;
+  transition: border-color 0.15s, color 0.15s;
+}
+.pf-pick:hover {
+  border-color: rgba(var(--accent-rgb), 0.55);
+  color: var(--txt-dim);
+}
+.pf-pick.filled {
+  flex-direction: row;
+  justify-content: flex-start;
+  gap: 8px;
+  color: var(--txt-dim);
+  border-style: solid;
+  border-color: var(--line);
+}
+.pf-pick .pf-plus {
+  font-size: 20px;
+  line-height: 1;
+}
+.pf-pick .pf-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+.pf-pick .pf-change {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--accent-text);
+}
+.pf-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 22px;
+}
+
 .ws-body {
   flex: 1;
   min-height: 0;
