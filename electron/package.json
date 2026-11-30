@@ -1,16 +1,9 @@
 {
   "name": "aivoice-shell",
-  "version": "1.2.11",
+  "version": "1.2.26",
   "description": "AI 语音助手 · Electron 壳（拉起 PyInstaller 后端 + 桌面窗口）",
   "main": "main.cjs",
   "author": "GT029604",
   "private": true,
-  "scripts": {
-    "dist": "electron-builder --dir --config electron-builder.yml"
-  },
-  "devDependencies": {
-    "electron": "^33.2.0",
-    "electron-builder": "^25.1.8"
-  },
   "dependencies": {}
 }

@@ -8,11 +8,89 @@
  *   外部链接交给系统浏览器；导出自动落「下载」文件夹；关窗 = 后端随之退出。
  */
 
-const { app, BrowserWindow, shell, dialog, ipcMain, nativeTheme } = require('electron');
-const { spawn, execFile } = require('child_process');
+const { spawn, execFile, spawnSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const net = require('net');
+
+// ---------------- 安装助手模式（独立进程，脱离 Electron 主流程） ----------------
+// 由主进程以环境变量 AIVOICE_INSTALL_TASK=<task.json> 拉起另一个自己：
+//   等主进程退出 → 清场（杀掉所有同名应用/后端进程）→ 启动 NSIS 静默安装 → 助手立即退出
+//   → 安装器装完经 --force-run 自己拉起新版（electron-updater 同款机制）。
+// 三个踩过的坑，都写进流程里防复发：
+//   1. NSIS 的「程序正在运行」检查和处理用的是它内嵌的中文进程名，tasklist/taskkill
+//      匹配不到 → 杀不掉进程 → 静默模式直接 Quit，什么都不装。所以安装启动前必须
+//      由助手用 Unicode 命令行把同名进程杀干净，且助手自己要先退出（助手也同名）。
+//   2. 拉起新版绝不能由助手负责：助手退出后安装器才跑，装完由安装器自己拉起。
+//   3. 任何情况下 spawn 出的新版应用都不能带 AIVOICE_INSTALL_TASK，否则一进 main
+//      又当自己是助手，陷入无限重装、窗口永远不出现。
+const helperArgIndex = process.argv.indexOf('install-update');
+if (process.env.AIVOICE_INSTALL_TASK || helperArgIndex >= 0) {
+  const taskPath = process.env.AIVOICE_INSTALL_TASK || process.argv[helperArgIndex + 1];
+  const baseDir = taskPath ? path.dirname(taskPath) : __dirname;
+  const hlog = (s) => {
+    try {
+      fs.appendFileSync(path.join(baseDir, 'install.log'), `[helper ${new Date().toISOString()}] ${s}\r\n`);
+    } catch {
+      /* ignore */
+    }
+  };
+  const sleep1s = () => spawnSync('ping', ['-n', '2', '127.0.0.1'], { windowsHide: true, stdio: 'ignore' });
+  try {
+    const task = JSON.parse(fs.readFileSync(taskPath, 'utf8'));
+    const appName = path.basename(task.app || 'AI语音助手.exe');
+    hlog(`helper start, parent pid=${task.parentPid}, app=${appName}`);
+    // 轮询等主进程彻底退出（最多 15 秒）。主进程不死，安装器覆盖 exe 会失败
+    const pidAlive = (pid) => {
+      if (!pid) return false;
+      try {
+        const r = spawnSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'csv', '/NH'], {
+          windowsHide: true,
+          encoding: 'utf8',
+        });
+        return String(r.stdout || '').includes(`"${pid}"`);
+      } catch {
+        return false;
+      }
+    };
+    const deadline = Date.now() + 15000;
+    while (pidAlive(task.parentPid) && Date.now() < deadline) sleep1s();
+    hlog('parent exited');
+    // 清场：杀掉本用户所有同名进程（主应用、Chromium 子进程、PyInstaller 后端都同名），
+    // 排除自己。Node 走 CreateProcessW 传 Unicode 命令行，taskkill 能正确匹配中文进程名
+    const kill = spawnSync(
+      'taskkill',
+      ['/F', '/IM', appName, '/FI', `PID ne ${process.pid}`, '/FI', `USERNAME eq ${process.env.USERNAME || ''}`],
+      { windowsHide: true, encoding: 'utf8' },
+    );
+    hlog(`cleanup same-name processes: ${(kill.stdout || kill.stderr || '').toString().trim().slice(0, 200)}`);
+    // 顺手清掉卡死的旧安装器实例（同名互斥体 APP_GUID 会让新安装器一启动就 Abort，
+    // 表现为「点了重启并安装什么都没发生」）。杀不掉的（如已提权的）尽力而为
+    try {
+      const tl = spawnSync('tasklist', ['/FO', 'csv', '/NH'], { windowsHide: true, encoding: 'utf8' });
+      for (const line of String(tl.stdout || '').split(/\r?\n/)) {
+        const m = line.match(/^"([^"]+)","(\d+)"/);
+        if (m && /^AIVoice-Setup-.*\.exe$/i.test(m[1])) {
+          const r = spawnSync('taskkill', ['/F', '/PID', m[2]], { windowsHide: true, encoding: 'utf8' });
+          hlog(`kill stale installer ${m[1]} pid=${m[2]}: ${(r.stdout || r.stderr || '').toString().trim().slice(0, 120)}`);
+        }
+      }
+    } catch (e) {
+      hlog(`kill stale installer skipped: ${(e && e.message) || e}`);
+    }
+    sleep1s(); // 给进程消亡留点时间
+    // 启动安装器后助手立刻退出：安装器的「程序正在运行」检查必须在助手消失后看到干净的系统
+    const child = spawn(task.setup, ['/S', '--force-run'], { detached: true, stdio: 'ignore', windowsHide: true });
+    child.on('error', (e) => hlog(`spawn installer error: ${(e && e.message) || e}`));
+    child.unref();
+    hlog(`installer spawned: ${task.setup}`);
+  } catch (e) {
+    hlog(`helper error: ${(e && e.message) || e}`);
+  }
+  process.exit(0);
+}
+
+const { app, BrowserWindow, shell, dialog, ipcMain, nativeTheme } = require('electron');
 
 const APP_NAME = 'AI 语音助手';
 
@@ -78,7 +156,7 @@ if (isPackaged) {
         // 启动救援：缓存里有下载完成、校验通过、且正好是最新版的安装包
         //（上次装失败/没装成）→ 直接当作待安装，不用重新下载
         const saved = readSavedUpdate();
-        if (saved && saved.version === checked.version) {
+        if (saved && saved.version === checked.version && upd.isNewer(saved.version, app.getVersion())) {
           try {
             const sha = await upd.sha512File(saved.dest);
             if (sha === saved.sha512) {
@@ -91,6 +169,10 @@ if (isPackaged) {
           } catch {
             /* 校验不了就当没有，走正常下载 */
           }
+        } else if (saved && !upd.isNewer(saved.version, app.getVersion())) {
+          // 缓存里的版本已经装上（或比当前还旧）：清掉，避免页面一直显示「重启并安装」
+          fs.rmSync(saved.dest, { force: true });
+          fs.rmSync(savedMetaPath, { force: true });
         }
       }
       return checked;
@@ -111,27 +193,50 @@ if (isPackaged) {
       return null;
     };
 
-    // ---- 安装：等 3 秒让本进程完全退出 → NSIS 静默安装（/S）→ 自动拉起新版应用 ----
-    // NSIS 会记住上次的安装目录，装完从旧 exe 同目录拉起的就是新版
+    // ---- 安装：助手等主进程退出并清场 → NSIS 静默安装（/S --force-run）→ 安装器自己拉起新版 ----
+    // NSIS 记住上次的安装目录；--force-run 让它装完经开始菜单快捷方式启动新版
+    // （electron-updater 同款机制）。助手与应用同名，会先杀净同名进程、启完安装器
+    // 立即退出——绝不能由助手在安装期间存活或负责拉起新版（见文件头助手模式注释）
     const installPending = () => {
       if (installing) return;
       installing = true;
+      const ilog = (s) => {
+        try {
+          fs.appendFileSync(path.join(cacheDir, 'install.log'), `[${new Date().toISOString()}] ${s}\r\n`);
+        } catch {
+          /* 日志写不进去不影响安装 */
+        }
+      };
       try {
         if (pendingSetup && fs.existsSync(pendingSetup)) {
           const appDir = path.dirname(process.execPath);
           const appName = path.basename(process.execPath);
-          const bat = path.join(cacheDir, 'install-update.cmd');
-          fs.writeFileSync(
-            bat,
-            `@echo off\r\ntimeout /t 3 /nobreak >nul\r\nstart "" "${pendingSetup}" /S\r\ntimeout /t 2 /nobreak >nul\r\nstart "" "${path.join(appDir, appName)}"\r\n`,
-          );
-          spawn(bat, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+          const appExe = path.join(appDir, appName);
+          // 拉起“另一个自己”当安装助手：不依赖 PowerShell/cmd，窗口隐藏，脱离主进程。
+          // parentPid 给助手轮询用：必须等本进程完全退出再开始安装，否则覆盖 exe 失败
+          const taskPath = path.join(cacheDir, 'install-task.json');
+          fs.writeFileSync(taskPath, JSON.stringify({ setup: pendingSetup, app: appExe, parentPid: process.pid }));
+          // Electron 会把位置参数当“要运行的脚本”，未知 --option 也会报 bad option；
+          // 因此只能用环境变量触发助手模式
+          const child = spawn(process.execPath, [], {
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: true,
+            env: { ...process.env, AIVOICE_INSTALL_TASK: taskPath },
+          });
+          child.on('error', (e) => ilog(`spawn helper error: ${(e && e.message) || e}`));
+          child.unref();
+          ilog(`spawn install helper: ${pendingSetup}`);
+          sendUpdate({ status: 'installing' });
+        } else {
+          ilog('no pending setup, quit only');
         }
-      } catch {
-        /* 起不动安装器就只退出，用户下次手动开还是旧版（少见） */
+      } catch (e) {
+        ilog(`start installer failed: ${(e && e.message) || e}`);
       }
       pendingSetup = ''; // 一次性：装完（或装失败）都不再用同一个包自动重装
-      app.quit();
+      // 留 1.2 秒让界面上的「正在安装」提示画出来，再退出
+      setTimeout(() => app.quit(), 1200);
     };
     ipcMain.on('aivoice:install-update', installPending);
     app.on('before-quit', () => {
@@ -168,6 +273,7 @@ if (isPackaged) {
         const meta = await getMeta({ force: true });
         const r = await upd.downloadUpdate({
           cacheDir,
+          meta, // 复用上面 getMeta 的结果，不再重复探测更新源
           onProgress: (p) => sendUpdate({ status: 'progress', percent: p.percent, speed: p.speed, stage: '正在下载安装包' }),
           log: ulog,
         });

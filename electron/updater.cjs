@@ -5,11 +5,11 @@
  * 为什么换：electron-updater 只有单线程下载，GitHub 直连在国内实测 ~30KB/s，
  * 社区镜像（gh-proxy 等）也限速、经常挂 → 用户更新一次要几十分钟。
  *
- * 行业做法 = 快主源 + 专业下载器，本模块实现三件事：
- *   1. 元数据/安装包主源放 Gitee Release（国内免费、实测 2-4MB/s），
- *      GitHub 直连与镜像只做兜底；仓库地址在 release-config.json 统一配置
- *   2. 下载策略按源能力自动选择（实测结论：Gitee 附件 CDN 不支持 HTTP Range，
- *      回 200 全量 → 对它整流直下最快；GitHub/镜像支持 Range → 多线程分片 +
+ * 现在发版只走 Gitee（release.ps1 默认不 -AlsoGitHub），本模块：
+ *   1. 元数据/安装包只从 Gitee 取：pointer 文件 + Gitee API + 8MB 分卷并行下载；
+ *      仓库地址在 release-config.json 统一配置，GitHub 兜底默认关闭
+ *   2. 下载策略按源能力自动选择（Gitee 附件 CDN 不支持 HTTP Range，
+ *      回 200 全量 → 分卷并行最快；若开了 GitHub 兜底，其支持 Range → 多线程分片 +
  *      断点续传，进度落盘 update-cache\*.state.json）
  *   3. SHA512 校验（值来自 latest.yml），通过后交给 NSIS 静默安装（/S），
  *      重启即新版（main.cjs 负责调度）
@@ -35,6 +35,10 @@ try {
 } catch {
   /* 没有配置文件就用上面的默认值 */
 }
+
+// 发版链路现在只走 Gitee（release.ps1 默认不 -AlsoGitHub）。
+// GitHub 及其镜像仅作可选兜底；默认关闭，避免国内请求 GitHub 白等超时。
+const USE_GITHUB_FALLBACK = CFG.useGithubFallback === true;
 
 // GitHub 兜底用的社区镜像前缀（治标不治本，Gitee 永远排第一）
 const GH_MIRRORS = ['https://gh-proxy.com/', 'https://ghfast.top/'];
@@ -132,52 +136,70 @@ async function fetchLatestMeta() {
   const LATEST_POINTER = `https://gitee.com/${CFG.giteeOwner}/${CFG.giteeRepo}/raw/master/update/latest.json`;
   const cands = [];
   const errs = [];
+  const assetsOf = (rel) =>
+    ((rel && rel.assets) || [])
+      .filter((a) => a && a.name && a.browser_download_url)
+      .map((a) => ({ name: a.name, size: a.size || 0, url: a.browser_download_url }));
 
-  // 源 1：指针文件（raw，无限流）
-  try {
-    const j = JSON.parse(await httpText(LATEST_POINTER, 12000));
+  // 指针文件与 Gitee API 并发；任何一个拿到就算数，避免 GitHub 慢请求拖住整个「连接更新源」阶段。
+  // 只有 Gitee 两路全挂才退 GitHub（国内 GitHub 常常 10s+ 超时，串行等待就是「0% 卡很久」的根因）。
+  const readPointer = async () => {
+    const j = JSON.parse(await httpText(LATEST_POINTER, 8000));
     const tag = String(j.tag || j.tag_name || '').replace(/^v/, '');
     const ver = String(j.version || tag).replace(/^v/, '');
-    if (ver) {
-      const exeName = `AIVoice-Setup-${ver}.exe`;
-      cands.push({
-        from: 'pointer',
-        tag: ver,
-        assets: [
-          { name: exeName, size: 0, url: `${GITEE_DL_BASE}/v${ver}/${exeName}` },
-          { name: 'latest.yml', size: 0, url: `${GITEE_DL_BASE}/v${ver}/latest.yml` },
-        ],
-      });
+    if (!ver) return null;
+    const exeName = `AIVoice-Setup-${ver}.exe`;
+    return {
+      from: 'pointer',
+      tag: ver,
+      assets: [
+        { name: exeName, size: 0, url: `${GITEE_DL_BASE}/v${ver}/${exeName}` },
+        { name: 'latest.yml', size: 0, url: `${GITEE_DL_BASE}/v${ver}/latest.yml` },
+      ],
+    };
+  };
+
+  const readGitee = async () => {
+    const urls = [GITEE_LATEST_API, `${GITEE_LIST_API}?per_page=1&direction=desc`];
+    const results = await Promise.all(
+      urls.map(async (u) => {
+        try {
+          const j = JSON.parse(await httpText(u, 8000));
+          const rel = Array.isArray(j) ? j[0] : j;
+          const tag = String((rel && rel.tag_name) || '').replace(/^v/, '');
+          return tag ? { from: 'gitee', tag, assets: assetsOf(rel) } : null;
+        } catch (e) {
+          errs.push(`gitee: ${(e && e.message) || e}`);
+          return null;
+        }
+      }),
+    );
+    return results.find(Boolean) || null;
+  };
+
+  const [pointer, gitee] = await Promise.all([
+    readPointer().catch((e) => {
+      errs.push(`pointer: ${(e && e.message) || e}`);
+      return null;
+    }),
+    readGitee(),
+  ]);
+  if (pointer) cands.push(pointer);
+  if (gitee) cands.push(gitee);
+
+  // 只有显式打开 GitHub 兜底时才请求；默认只走 Gitee，完全不碰 GitHub
+  if (USE_GITHUB_FALLBACK && !cands.length) {
+    try {
+      const j = JSON.parse(await httpText(GH_LATEST_API, 8000));
+      const tag = String((j && j.tag_name) || '').replace(/^v/, '');
+      if (tag) cands.push({ from: 'github', tag, assets: assetsOf(j) });
+    } catch (e) {
+      errs.push(`github: ${(e && e.message) || e}`);
     }
-  } catch (e) {
-    errs.push(`pointer: ${(e && e.message) || e}`);
   }
 
-  // 源 2/3：Gitee API + GitHub API
-  const tries = [
-    { name: 'gitee', urls: [GITEE_LATEST_API, `${GITEE_LIST_API}?per_page=1&direction=desc`] },
-    { name: 'github', urls: [GH_LATEST_API] },
-  ];
-  for (const src of tries) {
-    for (const u of src.urls) {
-      try {
-        const j = JSON.parse(await httpText(u, 12000));
-        const rel = Array.isArray(j) ? j[0] : j;
-        const tag = String((rel && rel.tag_name) || '').replace(/^v/, '');
-        if (!tag) continue;
-        const assets = ((rel && rel.assets) || [])
-          .filter((a) => a && a.name && a.browser_download_url)
-          .map((a) => ({ name: a.name, size: a.size || 0, url: a.browser_download_url }));
-        cands.push({ from: src.name, tag, assets });
-        break; // 该源拿到一个就够了
-      } catch (e) {
-        errs.push(`${src.name}: ${(e && e.message) || e}`);
-      }
-    }
-  }
-
-  if (!cands.length) throw new Error('所有源都拿不到版本信息（' + errs.join('；') + '）');
-  // 多源可能各报各的（比如 Gitee 限流只剩 GitHub 旧版）：取版本号最新的一份
+  if (!cands.length) throw new Error('Gitee 所有源都拿不到版本信息（' + errs.join('；') + '）');
+  // 多源可能各报各的（pointer 与 Gitee API 不同步）：取版本号最新的一份
   cands.sort((a, b) => -cmpVer(a.tag, b.tag));
   return cands[0];
 }
@@ -220,7 +242,7 @@ function parseLatestYml(text) {
 
 /**
  * 检查更新：返回 { version, from, exe: {urls,size,sha512}, zip: {urls,size}, assetNames }
- * exe/zip 的 urls 是按速度排的下载链：Gitee → GitHub 直连 → 社区镜像
+ * urls 默认只含 Gitee；GitHub 兜底需在 release-config.json 里显式 useGithubFallback=true
  */
 async function checkUpdate({ log = () => {} } = {}) {
   const meta = await fetchLatestMeta();
@@ -246,8 +268,8 @@ async function checkUpdate({ log = () => {} } = {}) {
 
   const ghUrl = (name) => `${GH_DL_BASE}/v${meta.tag}/${name}`;
   const giteeUrl = (name) => `${GITEE_DL_BASE}/v${meta.tag}/${name}`;
-  // 谁响应了检查就用谁的原生 URL 打头，另一个平台的 URL 也补进链（文件双发后都存在）
   const chain = (asset) => {
+    if (!USE_GITHUB_FALLBACK) return asset.url ? [asset.url] : [];
     const urls = [];
     const gh = asset.url && /github\.com/.test(asset.url) ? asset.url : ghUrl(asset.name);
     const gt = asset.url && /gitee\.com/.test(asset.url) ? asset.url : giteeUrl(asset.name);
@@ -258,11 +280,13 @@ async function checkUpdate({ log = () => {} } = {}) {
   };
 
   // 安装包：Gitee 只放分卷（release.ps1 不传整包，避开单附件 100MB 上限），
-  // 所以 URL 一律按命名规则构造 —— 整包 URL 给 GitHub/镜像与整流模式，
-  // 分卷模式自己会探测 gitee 的 part00，整包在 Gitee 404 不影响
+  // 所以整包 URL 按命名规则构造；分卷模式自己探测 part00，整包在 Gitee 404 不影响
   const exeSize = (yml && yml.firstFile && parseInt(yml.firstFile.size, 10)) || 0;
-  const exeUrls = [giteeUrl(exeName), ghUrl(exeName)];
-  for (const m of GH_MIRRORS) exeUrls.push(m + ghUrl(exeName));
+  const exeUrls = [giteeUrl(exeName)];
+  if (USE_GITHUB_FALLBACK) {
+    exeUrls.push(ghUrl(exeName));
+    for (const m of GH_MIRRORS) exeUrls.push(m + ghUrl(exeName));
+  }
   return {
     version,
     from: meta.from,
@@ -273,10 +297,11 @@ async function checkUpdate({ log = () => {} } = {}) {
 }
 
 /** 下载并校验完整安装包：检查 → 智能下载 → SHA512，成功返回 { dest, version, via } */
-async function downloadUpdate({ cacheDir, onProgress = () => {}, log = () => {} } = {}) {
+async function downloadUpdate({ cacheDir, meta: knownMeta = null, onProgress = () => {}, log = () => {} } = {}) {
   if (!cacheDir) throw new Error('缺 cacheDir');
   fs.mkdirSync(cacheDir, { recursive: true });
-  const meta = await checkUpdate({ log });
+  // 主进程手动下载时已经 check 过一次，直接复用，避免再跑一遍元数据探测
+  const meta = knownMeta || (await checkUpdate({ log }));
   const dest = path.join(cacheDir, `AIVoice-Setup-${meta.version}.exe`);
   await downloadFile({ urls: meta.exe.urls, dest, size: meta.exe.size, sha512: meta.exe.sha512, onProgress, log });
   // 元数据落盘：安装器万一没生效，下次启动可校验缓存里的包直接续用，不必重下
@@ -300,8 +325,8 @@ async function downloadUpdate({ cacheDir, onProgress = () => {}, log = () => {} 
  *   workers   分片模式并发连接数
  *   onProgress({ received, size, percent, speed })
  *
- * 策略：不支持 Range 的源（Gitee 附件 CDN 回 200 全量）整流直下，单流就有 2-4MB/s；
- *       整流失败/太慢再切支持 Range 的源（GitHub/镜像）走多线程分片 + 断点续传。
+ * 策略：Gitee 附件 CDN 不支持 Range（回 200 全量）→ 8MB 分卷并行；
+ *       只有显式开了 GitHub 兜底时，才用其 Range 能力走多线程分片 + 断点续传。
  */
 async function downloadFile({
   urls,
@@ -315,20 +340,6 @@ async function downloadFile({
   if (!Array.isArray(urls) || !urls.length) throw new Error('没有可用的下载地址');
   const statePath = dest + '.state.json';
 
-  // 逐个探测（最多 4 个源，每个 ~几百 ms）：拿到大小 + Range 能力
-  const sources = [];
-  for (const u of urls.slice(0, 4)) {
-    const p = await probeSource(u);
-    if (p.size) {
-      if (!size) size = p.size;
-      sources.push({ url: u, range: p.range });
-    } else {
-      log(`源不可用：${shorten(u)}`);
-    }
-    if (sources.length >= 3) break;
-  }
-  if (!size) throw new Error('拿不到文件大小，无法下载');
-
   const verify = async () => {
     if (!wantSha) return;
     const got = await sha512File(dest);
@@ -340,18 +351,15 @@ async function downloadFile({
     }
   };
 
-  // ---- 策略 0：分卷并行（源不支持 Range 时最快的方案，如 Gitee 附件 CDN） ----
-  // 8MB/卷、8 并发整流，103MB 约 15-25 秒。注意：Gitee 只放分卷不放整包，
-  // 所以分卷候选源直接从原始 URL 链里挑 gitee 的（整包 URL 在 Gitee 404 是正常的，
-  // part00 是否存在由 partsDownload 自己探测，探测失败自然回退）
+  // ---- 策略 0：Gitee 分卷并行 ----
+  // Gitee 只放分卷不放整包，整包 URL 必然 404；先探测它会白白等一个超时，
+  // 所以只要 size 已知且来自 Gitee，直接进分卷下载，不再做整包/part00 探测。
   const giteeWhole = urls.find((u) => /gitee\.com/.test(u));
-  const wholeSrc = sources.find((x) => !x.range);
-  const partsSrc = giteeWhole || (wholeSrc && wholeSrc.url);
-  if (partsSrc && size > PART_SIZE) {
+  if (giteeWhole && size > PART_SIZE) {
     try {
       await partsDownload({
-        dir: partsSrc.replace(/\/[^/]+$/, ''),
-        exeName: partsSrc.split('/').pop(),
+        dir: giteeWhole.replace(/\/[^/]+$/, ''),
+        exeName: giteeWhole.split('/').pop(),
         dest,
         size,
         workers,
@@ -367,6 +375,22 @@ async function downloadFile({
     }
   }
 
+  // 并行探测（最多 4 个源）：避免任一源超时把「0%」拖成几十秒
+  const probed = await Promise.all(
+    urls.slice(0, 4).map(async (u) => ({ url: u, p: await probeSource(u) })),
+  );
+  const sources = [];
+  for (const { url: u, p } of probed) {
+    if (p.size) {
+      if (!size) size = p.size;
+      sources.push({ url: u, range: p.range });
+    } else {
+      log(`源不可用：${shorten(u)}`);
+    }
+    if (sources.length >= 3) break;
+  }
+  if (!size) throw new Error('拿不到文件大小，无法下载');
+
   // ---- 策略 1：整流直下（Gitee 等不支持 Range 的源，速度快就赢在简单） ----
   for (const s of sources.filter((x) => !x.range)) {
     const got = await singleStream(s.url, dest, { onProgress, log, expect: size });
@@ -378,7 +402,7 @@ async function downloadFile({
     log(`整流下载不完整（${got}/${size}）via ${shorten(s.url)}，换源`);
   }
 
-  // ---- 策略 2：Range 源多线程分片 + 断点续传（GitHub/镜像） ----
+  // ---- 策略 2：Range 源多线程分片 + 断点续传（仅 GitHub 兜底开启时会有） ----
   const rangeUrls = sources.filter((x) => x.range).map((x) => x.url);
   if (!rangeUrls.length) throw new Error('所有下载源都失败了');
   log(`整流源都不可用，改走多线程分片（${rangeUrls.length} 个源）`);
@@ -674,9 +698,8 @@ async function partsDownload({
   const partUrl = (i) => `${dir}/${exeName}.part${pad(i)}`;
   const partLen = (i) => Math.min(PART_SIZE, size - i * PART_SIZE);
 
-  // 探测 0 号卷存在且大小吻合（没传过分卷的旧版在这里快速失败，让上层回退）
-  const p0 = await probeSource(partUrl(0));
-  if (!p0.size || p0.size !== partLen(0)) throw new Error('分卷不存在或大小不符');
+  // 不再预探测 part00：Gitee 附件的 Range/HEAD 探测可能等满超时，是「0% 卡很久」的元凶。
+  // 直接并发拉全部分卷，缺卷会由 singleStream 快速失败，最终还有 SHA512 兜底。
 
   // 断点续传：快照里已完成的卷直接跳过（卷内容早已按偏移写进目标文件）
   let done;
@@ -717,8 +740,18 @@ async function partsDownload({
         if (i >= queue.length) return;
         const temp = `${dest}.p${pad(i)}`;
         let ok = false;
+        parts[i].got = 0;
+        report();
         for (let attempt = 0; attempt < 2 && !ok; attempt++) {
-          const got = await singleStream(partUrl(i), temp, { expect: partLen(i) });
+          // 把每个分卷的流式进度并进总进度：原来只有整卷写完才上报，
+          // 8MB 一卷在慢源上要 8 秒，界面就一直停在 0%。
+          const got = await singleStream(partUrl(i), temp, {
+            expect: partLen(i),
+            onProgress: ({ received }) => {
+              parts[i].got = Math.min(partLen(i), received || 0);
+              report();
+            },
+          });
           ok = got === partLen(i);
           if (!ok) log(`分卷 ${i} 不完整（${got}/${partLen(i)}），重试`);
         }

@@ -93,6 +93,17 @@ if ($LASTEXITCODE -ne 0) {
 # ---- 5. 发布 Release：默认只发 Gitee（国内快源）；-AlsoGitHub 可选同步 GitHub ----
 # 说明：latest.yml 由 electron-builder 打包时生成（yml/blockmap 依赖 electron-builder.yml 的 publish 配置，保留不动）
 $dist = Join-Path $root $outDir
+$gCfg = Get-Content (Join-Path $root 'electron\release-config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+
+# Gitee 附件单文件上限 100MB；整包超限时改传自包含的一键合并脚本
+$exeFullPath = Join-Path $dist "AIVoice-Setup-$Ver.exe"
+$exeFullSize = if (Test-Path -LiteralPath $exeFullPath) { (Get-Item -LiteralPath $exeFullPath).Length } else { 0 }
+$giteeAttachLimit = 100 * 1024 * 1024
+$exeTooLarge = $exeFullSize -ge $giteeAttachLimit
+$exeShaHex = ''
+if ($exeTooLarge) {
+    $exeShaHex = (Get-FileHash -Algorithm SHA512 -LiteralPath $exeFullPath).Hash
+}
 
 $body = @"
 ## AI 语音助手 v$Ver（Windows 安装版）
@@ -104,6 +115,11 @@ $body = @"
 不用手动下载——应用启动后会自动后台下载新版，退出再打开即为新版本。
 "@
 
+$gReleaseBody = $body
+if ($exeTooLarge) {
+    $note = "`n`n### 完整安装包`nGitee 单附件上限 100MB，完整包约 {0:N1} MB，无法直接作为附件上传。`n`n请下载本页的 Merge-Full-EXE-$Ver.bat，和所有 .part 文件放在同一文件夹后双击；脚本会自动下载缺失分卷、拼回原版 EXE 并校验 SHA512。" -f ($exeFullSize / 1MB)
+    $gReleaseBody = $body + $note
+}
 
 if ($AlsoGitHub) {
     # GitHub 兜底发布：v1.2.2 之后老用户都已迁移到新更新器（走 Gitee），平时不需要
@@ -131,7 +147,6 @@ if ($AlsoGitHub) {
 #       每卷也远低于 Gitee 免费版 100MB 单附件上限；整包只传 GitHub。
 #       Gitee 免费版附件总量 1GB → 本脚本只留最近 3 个版本，旧的自动清。
 Write-Host '[5/5] 发布 Gitee Release（国内主下载源）……'
-$gCfg = Get-Content (Join-Path $root 'electron\release-config.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $gTok = $env:GITEE_TOKEN
 if (-not $gTok -and (Test-Path (Join-Path $root 'gitee-token.txt'))) {
     $gTok = (Get-Content (Join-Path $root 'gitee-token.txt') -Raw).Trim()
@@ -146,7 +161,7 @@ if (-not $gTok) {
         $gDefBr = 'master'
         try { $gDefBr = (Invoke-RestMethod -Method Get -Uri "$gApi?access_token=$gTok" -TimeoutSec 60).default_branch } catch {}
         if (-not $gDefBr) { $gDefBr = 'master' }
-        $gBody = @{ access_token = $gTok; tag_name = "v$Ver"; target_commitish = $gDefBr; name = "AI语音助手 v$Ver"; body = $body; prerelease = $false } | ConvertTo-Json
+        $gBody = @{ access_token = $gTok; tag_name = "v$Ver"; target_commitish = $gDefBr; name = "AI语音助手 v$Ver"; body = $gReleaseBody; prerelease = $false } | ConvertTo-Json
         $gRel = $null
         try {
             $gRel = Invoke-RestMethod -Method Post -Uri "$gApi/releases" -ContentType 'application/json' -Body ([System.Text.Encoding]::UTF8.GetBytes($gBody)) -TimeoutSec 60
@@ -158,14 +173,78 @@ if (-not $gTok) {
         $gRid = $gRel.id
 
         # 切分卷（8MB/卷，与 updater.cjs PART_SIZE 一致，少一卷都不行）
-        # Gitee 上整包 + 分卷都传：整包给网页手动下载的人（实测 98.4MiB < 上限 100MiB），
-        # 分卷给应用内自动更新的并行快车道；分卷放列表后面，网页下载的人先看到整包
+        # Gitee 单附件上限 100MB；超限整包不传，改传自包含的一键合并脚本。
         Write-Host '  切分安装包为 8MB 分卷……'
         $exePath = Join-Path $dist "AIVoice-Setup-$Ver.exe"
         $partSize = 8 * 1024 * 1024
         $exeBytes = [IO.File]::ReadAllBytes($exePath)
         $gN = [Math]::Ceiling($exeBytes.Length / $partSize)
-        $gFiles = @("AIVoice-Setup-$Ver.exe", 'latest.yml')
+        if ($exeTooLarge) {
+            $mergeTpl = @'
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+try {
+    $ver = '__VER__'
+    $exe = "AIVoice-Setup-$ver.exe"
+    $size = __SIZE__
+    $sha = '__SHA__'
+    $base = "https://gitee.com/__OWNER__/__REPO__/releases/download/v$ver/"
+    $root = (Get-Location).Path
+    Write-Host '============================================================'
+    Write-Host " AI Voice Assistant $ver - Full EXE rebuilder"
+    Write-Host '============================================================'
+    Write-Host ''
+    Write-Host '[1/3] Checking/downloading 13 parts ...'
+    $partPaths = @()
+    for ($i = 0; $i -le 12; $i++) {
+        $n = '{0:d2}' -f $i
+        $part = "$exe.part$n"
+        $path = Join-Path $root $part
+        if (-not (Test-Path -LiteralPath $path)) {
+            Write-Host "  Downloading $part ..."
+            Invoke-WebRequest -Uri ($base + $part) -OutFile $path -UseBasicParsing
+        }
+        $partPaths += $path
+    }
+    Write-Host '  All parts ready.'
+    Write-Host ''
+    Write-Host "[2/3] Merging into $exe ..."
+    $out = Join-Path $root $exe
+    $dst = [IO.File]::Create($out)
+    try {
+        foreach ($p in $partPaths) {
+            $src = [IO.File]::OpenRead($p)
+            try { $src.CopyTo($dst) } finally { $src.Dispose() }
+        }
+    } finally { $dst.Dispose() }
+    $gotSize = (Get-Item -LiteralPath $out).Length
+    if ($gotSize -ne $size) { throw "Size mismatch: expected $size, got $gotSize" }
+    Write-Host "  Size OK: $gotSize"
+    Write-Host ''
+    Write-Host '[3/3] Verifying SHA512 ...'
+    $gotSha = (Get-FileHash -Algorithm SHA512 -LiteralPath $out).Hash
+    if ($gotSha -ne $sha) { throw "SHA512 mismatch" }
+    Write-Host '  SHA512 OK.'
+    Write-Host ''
+    Write-Host '============================================================'
+    Write-Host " DONE: $out"
+    Write-Host ' You can run the installer now.'
+    Write-Host '============================================================'
+} catch {
+    Write-Host "ERROR: $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
+}
+'@
+            $mergeScript = $mergeTpl.Replace('__VER__', $Ver).Replace('__SIZE__', [string]$exeFullSize).Replace('__SHA__', $exeShaHex).Replace('__OWNER__', $gCfg.giteeOwner).Replace('__REPO__', $gCfg.giteeRepo)
+            $mergeB64 = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($mergeScript))
+            $mergeBat = Join-Path $dist "Merge-Full-EXE-$Ver.bat"
+            [IO.File]::WriteAllText($mergeBat, "@echo off`r`nchcp 65001 >nul`r`npowershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand $mergeB64`r`necho.`r`npause`r`n")
+            $gFiles = @("Merge-Full-EXE-$Ver.bat", 'latest.yml')
+            Write-Host ("  整包 {0:N1} MB 超过 Gitee 100MB 单附件上限，改传一键合并脚本" -f ($exeFullSize / 1MB))
+        } else {
+            $gFiles = @("AIVoice-Setup-$Ver.exe", 'latest.yml')
+        }
         for ($i = 0; $i -lt $gN; $i++) {
             $s = $i * $partSize
             $len = [Math]::Min($partSize, $exeBytes.Length - $s)
@@ -173,7 +252,7 @@ if (-not $gTok) {
             [IO.File]::WriteAllBytes((Join-Path $dist $partName), [byte[]]$exeBytes[$s..($s + $len - 1)])
             $gFiles += $partName
         }
-        Write-Host "  共 $gN 卷（整包+分卷都要传，附件总量注意 1GB 配额，脚本只留最近 3 版）"
+        Write-Host "  共 $gN 卷（分卷给自动更新；整包/合并脚本给网页手动下载，附件总量注意 1GB 配额）"
 
         foreach ($f in $gFiles) {
             Write-Host "  上传 $f 到 Gitee ……"

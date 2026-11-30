@@ -10,7 +10,7 @@ import { toast } from './state'
  * 服务端事件来自 Electron 主进程 autoUpdater；源码模式/浏览器无壳时静默跳过。
  */
 export const upd = reactive({
-  status: 'idle' as 'idle' | 'available' | 'downloading' | 'ready',
+  status: 'idle' as 'idle' | 'available' | 'downloading' | 'ready' | 'installing',
   version: '',
   percent: 0,
   speed: 0, // 字节/秒（下载中显示「xx.x MB/s」用）
@@ -37,6 +37,9 @@ export function initUpdaterBridge() {
       upd.version = info.version || ''
       upd.percent = 100
       toast(`v${info.version} 已下载完成，重启应用即更新`, 4200)
+    } else if (info.status === 'installing') {
+      upd.status = 'installing'
+      toast('正在退出并安装更新，完成后会自动重新打开…', 5000)
     } else if (info.status === 'updated') {
       toast(`已更新到 v${info.version} ✨`)
     } else if (info.status === 'welcome') {

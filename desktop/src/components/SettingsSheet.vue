@@ -48,6 +48,7 @@ const verNote = ref('')
 const fmtSpeed = (b: number) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB/s` : `${Math.round(b / 1024)} KB/s`)
 const verStatusLine = computed(() => {
   if (verBusy.value) return '正在检查更新…'
+  if (upd.status === 'installing') return '正在退出并安装更新，完成后会自动重新打开…'
   if (verNote.value.startsWith('检查失败') || verNote.value.startsWith('检查超时')) return verNote.value
   if (upd.status === 'downloading' && upd.stage) return `${upd.stage}… ${upd.percent}%`
   if (upd.status === 'available') return `发现完整更新 v${upd.version}：点「完整更新」下载`
@@ -121,7 +122,11 @@ async function downloadNow() {
   }
 }
 function installNow() {
-  ;(window as any).aivoiceShell?.installUpdate?.()
+  // 先给用户明确反馈，再发 IPC；主进程也会延迟 1.2 秒退出，保证这条提示看得见。
+  toast('正在退出并安装更新，完成后会自动重新打开…', 5000)
+  setTimeout(() => {
+    ;(window as any).aivoiceShell?.installUpdate?.()
+  }, 400)
 }
 function openReleases() {
   // 主进程会把外链转交系统浏览器；下载页指向 Gitee（国内主下载源，直下整包）
