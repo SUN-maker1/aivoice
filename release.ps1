@@ -302,7 +302,9 @@ try {
             }
             [System.IO.File]::WriteAllText($ptrFile, $ptrJson, (New-Object System.Text.UTF8Encoding($false)))
             $ptrMethod = if ($ptrSha) { 'PUT' } else { 'POST' }
-            & curl.exe -sS --ssl-revoke-best-effort -m 60 -X $ptrMethod -H "Content-Type: application/json" `
+            # --fail-with-body：Gitee 对重复创建等情况返回 HTTP 4xx + JSON 错误体，
+            # 不加 --fail 时 curl 退出码为 0，会把失败误报成「✓ 已更新」
+            & curl.exe -sS --ssl-revoke-best-effort -m 60 --fail-with-body -X $ptrMethod -H "Content-Type: application/json" `
                 --data-binary "@$ptrFile" `
                 "$ptrApi"
             $ptrOk = ($LASTEXITCODE -eq 0)
