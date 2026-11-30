@@ -97,8 +97,8 @@ watch(
 </script>
 
 <template>
-  <Teleport to="body">
-    <Transition name="cpal">
+  <!-- 中视图：不再 teleport 到 body，渲染进中间列（as-page 由 App.vue 注入） -->
+  <Transition name="cpal">
       <div v-if="palette.open" class="cpal-root">
         <div class="cpal-backdrop" @click="closePalette"></div>
         <div class="cpal" role="dialog" aria-label="命令面板" @keydown.esc.prevent="closePalette">
@@ -158,8 +158,7 @@ watch(
           </div>
         </div>
       </div>
-    </Transition>
-  </Teleport>
+  </Transition>
 </template>
 
 <style scoped>

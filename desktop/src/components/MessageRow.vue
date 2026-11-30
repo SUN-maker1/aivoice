@@ -120,6 +120,19 @@ const actSummary = computed(() => {
 
 const recentActs = computed(() => (props.activity || []).filter((a) => a.kind !== '清单').slice(-3))
 
+/* 工具种类 → Kimi Code 式线性图标（path 数据，12px 渲染） */
+const KIND_ICON: Record<string, string> = {
+  修改: 'M12 20h9 M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z',
+  命令: 'M5 8l5 4-5 4 M12 16h7',
+  查阅: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z M21 21l-4.3-4.3',
+  生成: 'M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z M9 10h.01 M21 15l-5-5-9 9',
+  MCP: 'M4 4h7v7H4z M13 4h7v7h-7z M4 13h7v7H4z M13 13h7v7h-7z',
+  执行: 'M13 2L4 14h6l-1 8 9-12h-6l1-8z',
+}
+function kindIcon(kind: string) {
+  return KIND_ICON[kind] || KIND_ICON['执行']
+}
+
 /** 工具活动拆成「动作 + 目标 + 尾部说明」，目标用链接蓝等宽字，贴近参考图的执行日志 */
 const ACT_PREFIXES = [
   '已读取网页',
@@ -411,10 +424,12 @@ const usageTitle = computed(() => {
         {{ cleanNote || '处理中' }}<span v-if="liveSec" class="note-sec"> · {{ liveSec }}s</span>
       </div>
 
-      <!-- 流式中的工具活动：最近 3 行 ✓，更早的折叠进最终摘要 -->
+      <!-- 流式中的工具活动：最近 3 行（Kimi Code 式：图标 + 动作 + 目标），更早的折叠进最终摘要 -->
       <div v-if="streaming && recentActs.length" class="act-list">
         <div v-for="(a, i) in recentActs" :key="i" class="act-row">
-          <span class="act-dot"></span>
+          <span class="act-ico" aria-hidden="true">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path :d="kindIcon(a.kind)" /></svg>
+          </span>
           <template v-if="actParts(a.label).verb">
             <span class="act-verb">{{ actParts(a.label).verb }}</span>
             <span class="act-target" :title="actParts(a.label).target">{{ actParts(a.label).target }}</span>
@@ -449,7 +464,9 @@ const usageTitle = computed(() => {
         </summary>
         <div class="act-detail">
           <div v-for="(a, i) in activity.filter(x => x.kind !== '清单')" :key="i" class="act-row">
-            <span class="act-dot"></span>
+            <span class="act-ico" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path :d="kindIcon(a.kind)" /></svg>
+            </span>
             <template v-if="actParts(a.label).verb">
               <span class="act-verb">{{ actParts(a.label).verb }}</span>
               <span class="act-target" :title="actParts(a.label).target">{{ actParts(a.label).target }}</span>
@@ -779,13 +796,18 @@ const usageTitle = computed(() => {
   line-height: 1.55;
   color: var(--txt-dim);
 }
-.act-dot {
+/* 工具图标（Kimi Code 式）：圆角小方块里放线性图标，单色不抢戏 */
+.act-ico {
   flex: none;
-  width: 8px;
-  height: 8px;
-  border: 1.4px solid var(--accent);
-  border-radius: 50%;
-  opacity: 0.8;
+  width: 21px;
+  height: 21px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(var(--w-rgb), 0.07);
+  border: 1px solid rgba(var(--w-rgb), 0.05);
+  color: var(--txt-dim);
 }
 .act-ok {
   flex: none;

@@ -253,6 +253,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   live.bashRunning = false
 
   state.streaming = true
+  state.streamingConvId = conv.id
   if (ui.voiceOpen) ui.phase = 'thinking'
 
   // 回答耗时：流式期间每秒跳动，结束后随消息落库，在回答下方显示
@@ -280,6 +281,10 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   let usageInfo: Usage | null = null
   let raf: number | null = null
   let drainResolve: (() => void) | null = null
+  /* 思考链优先：reasoning 还在输出时，正文 delta 先攒着不显示，
+     等思考静默 1.5s（或流结束）再一次性放出——否则正文从思考链中间蹦出来，阅读节奏全乱 */
+  let heldText = ''
+  let lastReasoningAt = 0
 
   const reveal = (piece: string) => {
     if (!piece) return
@@ -456,6 +461,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           if (obj.reasoning) {
             reasoningFull += obj.reasoning
             live.reasoning = reasoningFull
+            lastReasoningAt = Date.now()
             live.thinking = false
             if (!live.reasoningStart) live.reasoningStart = Date.now()
             if (!full) live.note = '正在思考…'
@@ -477,6 +483,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           if (obj.status === 'reasoning') {
             live.thinking = false
             live.note = '正在思考…'
+            lastReasoningAt = Date.now()
             if (!live.reasoningStart) live.reasoningStart = Date.now()
             scrollToBottom(false)
             continue
@@ -580,12 +587,26 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           const piece = obj.delta || ''
           if (!piece) continue
 
+          // 思考链未停时正文先攒着；静默 1.5s 后才放出来
+          if (reasoningFull && Date.now() - lastReasoningAt < 1500) {
+            heldText += piece
+            continue
+          }
+          if (heldText) {
+            full += heldText
+            heldText = ''
+          }
           full += piece
           paint()
         }
       }
     }
 
+    // 流结束：思考链若一直没静默（如 reasoning 和正文粘连到达），攒住的正文在此放出
+    if (heldText) {
+      full += heldText
+      heldText = ''
+    }
     await drainText()
     const tail = (speakBuf || '').replace(/\n+/g, ' ').trim()
     if (tail && state.speakOn && ui.voiceOpen && !wantServerTts) enqueueSpeechChunk(tail)
@@ -654,6 +675,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     live.bashRunning = false
     drainResolve = null
     state.streaming = false
+    state.streamingConvId = ''
     state.abort = null
     conv.ts = Date.now()
     saveStore(true)

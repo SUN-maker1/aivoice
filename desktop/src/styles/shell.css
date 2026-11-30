@@ -372,9 +372,10 @@ kbd {
 }
 
 /* 输入卡永远钉在底部，并与消息列同一中心线（800px 内容列居中）。
-   之前 margin: 0 导致有消息时输入卡靠左、消息居中，窗口越宽越明显（全屏时彻底错位） */
-.center .cp-card,
-.center .cp-under {
+   之前 margin: 0 导致有消息时输入卡靠左、消息居中，窗口越宽越明显（全屏时彻底错位）。
+   用 #composer 提权：Composer.vue 的 scoped 样式（.cp-card[data-v]）会与类选择器平手后按顺序胜出 */
+.center #composer .cp-card,
+.center #composer .cp-under {
   margin-left: auto;
   margin-right: auto;
 }
@@ -391,6 +392,52 @@ kbd {
   height: 32px;
   /* 对准输入卡（左停靠列）的中心，而不是整窗中心 */
   left: calc(min(800px, 100% - 80px) / 2 + 40px);
+}
+
+/* ---------------- 中视图：插件中心 / 命令面板改为中间列整页 ----------------
+   「手机连接」同款体验——不再盖全窗的居中大弹窗。as-page 类由 App.vue 注入，
+   元素已挪进 .center 内部，绝对定位铺满中间列；显隐仍走各自的 .open / v-if 逻辑 */
+.center {
+  position: relative;
+}
+.center .sheet.as-page {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  width: 100%;
+  max-width: none;
+  height: 100%;
+  max-height: none;
+  border-radius: 0;
+  border: none;
+  transform: none;
+  box-shadow: none;
+}
+.center .sheet.as-page .sheet-head {
+  height: 52px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line);
+  cursor: default;
+}
+.center .cpal-root.as-page {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+}
+.center .cpal-root.as-page .cpal-backdrop {
+  display: none;
+}
+.center .cpal-root.as-page .cpal {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  max-height: none;
+  height: 100%;
+  transform: none;
+  border-radius: 0;
+  border: none;
+  box-shadow: none;
 }
 
 /* ---------------- 右面板 ---------------- */

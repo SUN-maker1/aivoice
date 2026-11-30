@@ -379,6 +379,10 @@ onUnmounted(() => {
 
     <Composer />
     </template>
+
+    <!-- 中视图面板：不再盖全窗的弹窗，而是占据中间列（「手机连接」页同款体验） -->
+    <SkillSheet class="as-page" />
+    <CommandPalette class="as-page" />
   </div>
 
   <RightPanel />
@@ -405,7 +409,6 @@ onUnmounted(() => {
     </div>
   </div>
 
-  <CommandPalette />
   <PairModal />
   <SettingsSheet />
   <ModelSheet />
@@ -414,7 +417,6 @@ onUnmounted(() => {
   <FsSheet />
   <WsSheet />
   <PairSheet />
-  <SkillSheet />
   <CodeViewer />
   <VoiceOverlay />
   <EditSheet />

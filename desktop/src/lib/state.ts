@@ -133,7 +133,7 @@ export type ThemeMode = 'system' | 'light' | 'dark'
 const LS_THEME = 'aivoice.theme'
 const media = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: light)') : null
 
-export const theme = reactive({ mode: (localStorage.getItem(LS_THEME) || 'system') as ThemeMode })
+export const theme = reactive({ mode: (localStorage.getItem(LS_THEME) || 'dark') as ThemeMode })
 
 export function applyTheme() {
   const light =
@@ -181,6 +181,8 @@ export const state = reactive({
   convs: [] as Conv[],
   activeId: '' as string,
   streaming: false,
+  /** 正在生成回答的对话 id（侧边栏对该对话显示「工作中」转圈；切走对话也不丢） */
+  streamingConvId: '' as string,
   speakOn: true,
   // 回答完成的提示音效（气泡音），设置里可关（默认开）
   soundOn: localStorage.getItem('aivoice.sound') !== '0',

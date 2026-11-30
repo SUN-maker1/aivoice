@@ -209,6 +209,7 @@ function onPhone() {
               @click="pick(c.id)"
             >
               <Icon v-if="c.starred" class="star-mini" name="star-filled" :size="11" />
+              <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
               <span class="t">{{ c.title || '新对话' }}</span>
               <span class="acts">
                 <button :title="c.starred ? '取消收藏' : '收藏'" @click="star(c.id, $event)"><Icon :name="c.starred ? 'star-filled' : 'star'" :size="13" /></button>
@@ -231,6 +232,7 @@ function onPhone() {
           @click="pick(c.id)"
         >
           <Icon class="star-mini on" name="star-filled" :size="12" />
+          <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
           <span class="t">{{ c.title || '新对话' }}</span>
           <span v-if="c.folder" class="tag">{{ c.folder }}</span>
           <span class="acts">
@@ -266,6 +268,7 @@ function onPhone() {
             @click="pick(c.id)"
           >
             <Icon name="message" :size="13" class="ico-dim" />
+            <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
             <span class="t">{{ c.title || '新对话' }}</span>
             <span v-if="c.folder" class="tag">{{ c.folder }}</span>
             <span class="acts">
@@ -290,6 +293,23 @@ function onPhone() {
 </template>
 
 <style scoped>
+/* 对话正在处理时的转圈（Kimi Code 式工作状态指示） */
+.sb-spin {
+  flex: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1.6px solid rgba(var(--accent-rgb), 0.22);
+  border-top-color: var(--accent);
+  animation: sbspin 0.8s linear infinite;
+  align-self: center;
+}
+@keyframes sbspin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .sb {
   flex: 0 0 var(--sb-w);
   display: flex;

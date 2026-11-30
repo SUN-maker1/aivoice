@@ -1365,7 +1365,7 @@ function closePops() {
   font-variant-numeric: tabular-nums;
 }
 .task-pill.bash.running {
-  border-color: rgba(126, 198, 153, 0.4);
+  border-color: rgba(var(--accent-rgb), 0.4);
   color: var(--txt);
 }
 .task-pill.bash .bash-ico {
@@ -1373,21 +1373,21 @@ function closePops() {
   color: var(--txt-dim);
 }
 .task-pill.bash.running .bash-ico {
-  background: rgba(126, 198, 153, 0.16);
-  color: #7ec699;
+  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--accent);
 }
 .bash-run {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   font-size: 11.5px;
-  color: #7ec699;
+  color: var(--accent);
 }
 .bash-run .pulse {
   width: 6px;
   height: 6px;
   border-radius: 50%;
-  background: #7ec699;
+  background: var(--accent);
   animation: bashpulse 1.1s ease-in-out infinite;
 }
 @keyframes bashpulse {
