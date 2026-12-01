@@ -33,14 +33,19 @@ const tagsOf = (prov: any, m: string) => {
   return tags
 }
 
-/* 运营商 = 一级（可折叠），模型 = 二级。默认只展开当前模型所在组 */
+/* 运营商 = 一级（可折叠），模型 = 二级。默认只展开当前模型所在组。
+   只自动展开这一次：之后选模型/拖思考强度会刷新 providers，绝不能把用户折叠的组又顶开 */
 const openGroups = ref<Set<number>>(new Set())
+let groupsInited = false
 watch(groups, (gs) => {
-  if (openGroups.value.size) return
-  gs.forEach((g, i) => {
+  if (groupsInited) return
+  const real = gs.map((g, i) => ({ g, i })).filter((x) => x.g.prov)
+  if (!real.length) return // 兜底组（当前模型）不消耗初始化，等真实运营商列表
+  groupsInited = true
+  real.forEach(({ g, i }) => {
     if (g.models.includes(current.value)) openGroups.value.add(i)
   })
-  if (!openGroups.value.size && gs.length) openGroups.value.add(0)
+  if (!openGroups.value.size) openGroups.value.add(real[0].i)
 }, { immediate: true })
 function toggleGroup(i: number) {
   if (openGroups.value.has(i)) openGroups.value.delete(i)
@@ -100,18 +105,19 @@ function close() {
 </template>
 
 <style scoped>
+/* 一级：运营商组头——加粗提亮，与二级模型行拉开层级 */
 .mp-prov {
   display: flex;
   align-items: center;
   gap: 6px;
   width: 100%;
-  padding: 8px 10px 5px;
+  padding: 9px 10px 6px;
   border: none;
   background: transparent;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--txt-faint);
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--txt-dim);
   cursor: pointer;
   text-align: left;
 }
@@ -135,9 +141,6 @@ function close() {
   flex: none;
   font-weight: 500;
   opacity: 0.7;
-}
-.mp-row {
-  padding-left: 26px;
 }
 
 .mp-backdrop {
@@ -170,22 +173,16 @@ function close() {
 .mp-group {
   margin-bottom: 4px;
 }
-.mp-prov {
-  padding: 8px 10px 5px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  color: var(--txt-faint);
-}
+/* 二级：模型行——缩进两字符，挂在组头之下 */
 .mp-row {
   display: flex;
   align-items: center;
   gap: 8px;
   width: 100%;
-  padding: 9px 10px;
+  padding: 8px 10px 8px 30px;
   border-radius: 10px;
   text-align: left;
-  font-size: 13.5px;
+  font-size: 13px;
   color: var(--txt-dim);
 }
 .mp-row:hover {

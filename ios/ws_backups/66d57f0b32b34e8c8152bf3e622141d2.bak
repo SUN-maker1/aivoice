@@ -1,0 +1,37 @@
+# -*- coding: utf-8 -*-
+# 逐行核对显示宽度，确认所有框线严格对齐
+import sys, unicodedata, collections
+
+try:
+    sys.stdout.reconfigure(encoding='utf-8')
+except Exception:
+    pass
+
+def w(s):
+    return sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in s)
+
+raw = open('_verify/out.txt', 'rb').read()
+for enc in ('utf-8', 'utf-8-sig', 'gbk', 'cp936'):
+    try:
+        text = raw.decode(enc)
+        print('decoded as', enc)
+        break
+    except UnicodeDecodeError:
+        continue
+else:
+    text = raw.decode('utf-8', 'replace')
+    print('decoded with replace')
+
+lines = text.splitlines()
+bad = 0
+for i, l in enumerate(lines, 1):
+    n = w(l)
+    flag = ''
+    if l.strip() and n != EXPECT:
+        flag = '  <== MISALIGNED'
+        bad += 1
+    print('%3d %3d %s%s' % (i, n, l, flag))
+
+print()
+print('width histogram:', dict(collections.Counter(w(l) for l in lines if l.strip())))
+print('misaligned lines: %d' % bad)

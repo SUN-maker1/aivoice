@@ -7,8 +7,10 @@ import {
   createWorkspace,
   deleteWorkspace,
   listFs,
+  pickFolderNative,
   setWsPerm,
   setWsGroup,
+  setWsRules,
 } from '../lib/api'
 import { useSheetDrag } from '../lib/sheetDrag'
 import { timeLabel as fmtTimeShort } from '../lib/time'
@@ -54,12 +56,25 @@ function startBrowse() {
   formPath.value = ''
 }
 
-function openPicker() {
-  mode.value = 'browse'
-  fsPath.value = ''
-  fsEntries.value = []
-  fsUp.value = null
-  void loadFs('')
+async function openPicker() {
+  // 优先弹系统原生目录选择（Kimi Code 式）；纯浏览器没有桥才回退内置目录浏览
+  const p = await pickFolderNative()
+  if (p === undefined) {
+    mode.value = 'browse'
+    fsPath.value = ''
+    fsEntries.value = []
+    fsUp.value = null
+    void loadFs('')
+    return
+  }
+  if (p) {
+    formPath.value = p
+    // 默认名称 = 文件夹 basename
+    if (!formName.value) {
+      const parts = p.replace(/[\\/]+$/, '').split(/[\\/]/)
+      formName.value = parts[parts.length - 1] || ''
+    }
+  }
 }
 
 function pickFolder() {
@@ -157,6 +172,24 @@ async function setPerm(w: Workspace, v: WsPerm) {
     toast('「' + w.name + '」写入权限：' + (WS_PERM_OPTS.find((o) => o.v === v)?.n || v))
   } catch (e: any) {
     toast(e?.message || '设置失败')
+  }
+}
+
+/* 权限规则：allow/ask/deny，首条命中生效（Kimi Code 式）；改动即保存，失败才提示 */
+function addRule(w: Workspace) {
+  if (!w.rules) w.rules = []
+  w.rules.push({ tool: '*', pattern: '', action: 'ask' })
+}
+function delRule(w: Workspace, i: number) {
+  w.rules?.splice(i, 1)
+  void saveRules(w)
+}
+async function saveRules(w: Workspace) {
+  try {
+    // 空白通配的行还没填完，不同步到服务端（本地保留编辑中状态）
+    await setWsRules(w.id, (w.rules || []).filter((r) => r.pattern.trim()))
+  } catch (e: any) {
+    toast(e?.message || '规则保存失败')
   }
 }
 
@@ -286,6 +319,36 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
                 @click="setPerm(w, p.v)"
               >{{ p.s }}</button>
             </div>
+          </div>
+
+          <!-- 权限规则（Kimi Code 式 allow/ask/deny）：按工具 + 路径/命令通配，首条命中生效，优先于权限档位 -->
+          <div class="ws-rules">
+            <div class="ws-rules-head">
+              <span class="ws-perm-label">权限规则</span>
+              <button class="ws-rule-add" @click="addRule(w)">＋ 添加</button>
+            </div>
+            <div v-for="(r, ri) in w.rules || []" :key="ri" class="ws-rule-row">
+              <select v-model="r.tool" class="ws-rule-sel" @change="saveRules(w)">
+                <option value="*">全部工具</option>
+                <option value="ws_write_file">写入</option>
+                <option value="ws_edit_file">编辑</option>
+                <option value="ws_run_command">命令</option>
+              </select>
+              <input
+                v-model="r.pattern"
+                class="ws-rule-input"
+                placeholder="路径/命令通配，如 src/** 或 npm *"
+                @keyup.enter="saveRules(w)"
+                @blur="saveRules(w)"
+              />
+              <select v-model="r.action" class="ws-rule-sel act" @change="saveRules(w)">
+                <option value="allow">允许</option>
+                <option value="ask">询问</option>
+                <option value="deny">拒绝</option>
+              </select>
+              <button class="ws-rule-del" title="删除规则" @click="delRule(w, ri)">×</button>
+            </div>
+            <p v-if="!(w.rules || []).length" class="ws-rules-empty">没有规则时按上面的档位执行；规则首条命中生效，优先于档位。</p>
           </div>
 
           <!-- 分组：归到自定义分组，列表按分组小标题折叠展示 -->
@@ -506,6 +569,80 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
   font-size: 12.5px;
   padding: 0 10px;
   outline: none;
+}
+
+/* 权限规则编辑器（Kimi Code 式 allow/ask/deny） */
+.ws-rules {
+  padding: 8px 6px 0;
+}
+.ws-rules-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 5px;
+}
+.ws-rule-add {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 11px;
+  color: var(--accent-text);
+  background: rgba(var(--accent-rgb), 0.1);
+  border: none;
+  cursor: pointer;
+}
+.ws-rule-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 5px;
+}
+.ws-rule-sel {
+  flex: none;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--txt-dim);
+  font-size: 11.5px;
+  padding: 0 4px;
+  outline: none;
+}
+.ws-rule-sel.act {
+  width: 62px;
+}
+.ws-rule-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--txt);
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  padding: 0 8px;
+  outline: none;
+}
+.ws-rule-del {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  color: var(--txt-faint);
+  font-size: 13px;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+.ws-rule-del:hover {
+  color: var(--danger);
+  background: rgba(var(--danger-rgb), 0.1);
+}
+.ws-rules-empty {
+  margin: 2px 0 4px;
+  font-size: 10.5px;
+  color: var(--txt-faint);
 }
 .ws-row {
   width: 100%;

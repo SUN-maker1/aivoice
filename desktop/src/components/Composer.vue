@@ -345,7 +345,7 @@ function closePops() {
         <span class="q-label">排队 {{ sendQueue.length }} · 答完自动发</span>
         <div class="q-items">
           <span v-for="(q, i) in sendQueue" :key="i" class="q-item" :class="{ head: i === 0 }">
-            <span class="q-text">{{ q.text || (q.images?.length ? '图片' : '文件') }}</span>
+            <span class="q-text" :title="q.text">{{ q.text || (q.images?.length ? '图片' : '文件') }}</span>
             <span class="q-acts">
               <button
                 class="q-act bolt"
@@ -357,9 +357,6 @@ function closePops() {
               </button>
               <button class="q-act edit" title="放回输入框编辑" @click="editQueue(i)">
                 <Icon name="edit" :size="12" /><span>编辑</span>
-              </button>
-              <button class="q-x" title="取消这条" @click="sendQueue.splice(i, 1)">
-                <Icon name="close" :size="11" />
               </button>
             </span>
           </span>
@@ -552,14 +549,17 @@ function closePops() {
 .cp-ctxring svg {
   display: block;
 }
-/* 模型 pill 的思考强度后缀 */
+/* 模型 pill 的思考强度后缀：固定不缩，限宽时只省略模型名（图1 被裁掉的修复） */
 .cp-chip.model .cp-think-lv {
+  flex: none;
   color: var(--accent-text);
   font-weight: 600;
 }
 
 #composer {
   width: 100%;
+  /* 容器查询基准：主视图（而非窗口）宽度，侧栏/右面板挤压时也能正确响应 */
+  container-type: inline-size;
 }
 .cp-card {
   position: relative;
@@ -742,6 +742,7 @@ function closePops() {
   opacity: 0.6;
 }
 .cp-chip .chev {
+  flex: none;
   color: var(--txt-faint);
 }
 .cp-chip.model {
@@ -777,7 +778,8 @@ function closePops() {
 #btnSend {
   width: 30px;
   height: 30px;
-  border-radius: 8px;
+  /* Kimi Code 式圆形发送键 */
+  border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1301,7 +1303,7 @@ function closePops() {
   border-color: rgba(var(--accent-rgb), 0.35);
 }
 .cp-queue .q-text {
-  max-width: 130px;
+  max-width: 200px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1337,18 +1339,34 @@ function closePops() {
 .cp-queue .q-act:disabled {
   opacity: 0.4;
 }
-.cp-queue .q-x {
-  flex: none;
-  width: 20px;
-  height: 20px;
-  border-radius: 6px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--txt-faint);
+
+/* ---------------- 窄视图自适应（Kimi Code 式） ----------------
+   主视图变窄时先收模型名（省略号），权限文字尽量保留；
+   主视图有 400px 最小宽度兜底，权限 chip 几乎不会走到纯图标 */
+@container (max-width: 640px) {
+  .cp-chip.model {
+    max-width: 150px;
+  }
 }
-.cp-queue .q-x:hover {
-  background: rgba(var(--danger-rgb), 0.12);
-  color: var(--danger);
+@container (max-width: 460px) {
+  .cp-chip.model {
+    max-width: 110px;
+  }
+  .cp-bar {
+    padding: 5px 6px 7px 8px;
+  }
+  .cp-left,
+  .cp-right {
+    gap: 2px;
+  }
+}
+@container (max-width: 360px) {
+  .cp-chip.perm {
+    padding: 0 7px;
+    gap: 0;
+  }
+  .cp-chip.perm span {
+    display: none;
+  }
 }
 </style>

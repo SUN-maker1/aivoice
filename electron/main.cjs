@@ -245,6 +245,15 @@ if (isPackaged) {
     });
 
     ipcMain.handle('aivoice:app-version', () => app.getVersion());
+    // 原生目录选择器：新建项目「点击添加可读写文件夹」直接弹系统浏览窗口（不再用内置目录 UI）
+    ipcMain.handle('aivoice:pick-folder', async () => {
+      const r = await dialog.showOpenDialog(win, {
+        title: '选择项目目录',
+        buttonLabel: '选择此文件夹',
+        properties: ['openDirectory', 'createDirectory'],
+      });
+      return r.canceled ? null : r.filePaths[0] || null;
+    });
     ipcMain.handle('aivoice:check-update', async () => {
       // Gitee / GitHub 双源，失败自动重试 3 次（网络抖动是常态）
       const wait = (ms) => new Promise((r) => setTimeout(r, ms));

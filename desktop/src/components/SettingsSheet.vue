@@ -1865,7 +1865,7 @@ async function delMemory(i: number) {
   background: var(--surface-2);
   border: 1px solid var(--line);
   color: var(--txt-dim);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-family: var(--font-mono);
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;

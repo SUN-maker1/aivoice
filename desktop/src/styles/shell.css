@@ -102,9 +102,24 @@ kbd {
 }
 
 /* ---------------- 中间列 ---------------- */
-.center {
+/* 头部通栏（Kimi Code 式）：窗口控制按钮独占顶行右侧，右面板从头行下方才开始，
+   面板标签不会再和最小化/关闭撞在一起 */
+.main-col {
   flex: 1 1 auto;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+}
+.main-row {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+}
+.center {
+  flex: 1 1 auto;
+  /* 主视图最小宽度：再挤也不让输入栏/正文缩成一团（窗口最小 960 = 侧栏240 + 主视图400 + 面板320） */
+  min-width: 400px;
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -635,8 +650,6 @@ html.electron .conv-head { -webkit-app-region: drag; padding-right: 136px; }
 html.electron .conv-head button,
 html.electron .conv-head input,
 html.electron .conv-head .ch-title { -webkit-app-region: no-drag; }
-html.electron .rp-head { -webkit-app-region: drag; padding-right: 136px; }
-html.electron .rp-head .rp-tabs,
 html.electron .rp-head button { -webkit-app-region: no-drag; }
 html.electron .rp-resizer { -webkit-app-region: no-drag; }
 html.electron #voice { padding-top: 36px; }

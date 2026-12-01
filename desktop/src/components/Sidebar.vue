@@ -88,6 +88,19 @@ function groupLabel(ts: number): string {
   return `${d.getFullYear()} 年`
 }
 
+/* 行尾相对时间（Kimi Code 式「3m / 2h / 5天」），hover 时让位给操作按钮 */
+function relTime(ts: number): string {
+  const diff = Date.now() - (ts || 0)
+  const m = Math.floor(diff / 60000)
+  if (m < 1) return '刚刚'
+  if (m < 60) return `${m}m`
+  const h = Math.floor(m / 60)
+  if (h < 24) return `${h}h`
+  const d = Math.floor(h / 24)
+  if (d < 30) return `${d}天`
+  return `${Math.floor(d / 30)}月`
+}
+
 const groups = computed(() => {
   const out: { label: string; items: Conv[] }[] = []
   const idx = new Map<string, number>()
@@ -208,9 +221,10 @@ function onPhone() {
               :class="{ act: c.id === state.activeId }"
               @click="pick(c.id)"
             >
-              <Icon v-if="c.starred" class="star-mini" name="star-filled" :size="11" />
-<span class="t">{{ c.title || '新对话' }}</span>
+              <span class="t">{{ c.title || '新对话' }}</span>
+              <span v-if="c.starred" class="star-mini" title="已收藏"><Icon name="star-filled" :size="11" /></span>
               <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
+              <span v-else class="sb-time">{{ relTime(c.ts) }}</span>
             <span class="acts">
                 <button :title="c.starred ? '取消收藏' : '收藏'" @click="star(c.id, $event)"><Icon :name="c.starred ? 'star-filled' : 'star'" :size="13" /></button>
                 <button class="danger" title="删除" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
@@ -231,10 +245,10 @@ function onPhone() {
           :class="{ act: c.id === state.activeId }"
           @click="pick(c.id)"
         >
-          <Icon class="star-mini on" name="star-filled" :size="12" />
 <span class="t">{{ c.title || '新对话' }}</span>
           <span v-if="c.folder" class="tag">{{ c.folder }}</span>
           <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
+          <span v-else class="sb-time">{{ relTime(c.ts) }}</span>
             <span class="acts">
             <button title="取消收藏" @click="star(c.id, $event)"><Icon name="star-filled" :size="13" /></button>
             <button class="danger" title="删除" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
@@ -267,10 +281,10 @@ function onPhone() {
             :class="{ act: c.id === state.activeId }"
             @click="pick(c.id)"
           >
-            <Icon name="message" :size="13" class="ico-dim" />
 <span class="t">{{ c.title || '新对话' }}</span>
             <span v-if="c.folder" class="tag">{{ c.folder }}</span>
             <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
+            <span v-else class="sb-time">{{ relTime(c.ts) }}</span>
             <span class="acts">
               <button title="收藏" @click="star(c.id, $event)"><Icon name="star" :size="13" /></button>
               <button class="danger" title="删除" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
@@ -535,23 +549,25 @@ function onPhone() {
   opacity: 0.85;
 }
 
-/* 通用条目 */
+/* 通用条目：标题用亮色（--conv-txt），在深色侧栏里更白更醒目；
+   缩进与工作区子对话一致（43px），整个侧栏的文字都在同一条竖线上 */
 .sb-item {
   display: flex;
   align-items: center;
   gap: 6px;
   height: 30px;
-  padding: 0 6px 0 8px;
+  padding: 0 6px 0 43px;
   border-radius: var(--radius-s);
-  color: var(--txt-dim);
+  color: var(--conv-txt);
   font-size: 13.5px;
   font-weight: 450;
   cursor: pointer;
   user-select: none;
   position: relative;
 }
+/* 工作区二级对话：缩进与通用条目一致（.sb-item 已统一 43px） */
 .sb-item.sub {
-  padding-left: 30px;
+  padding-left: 43px;
 }
 .sb-item:hover {
   background: rgba(var(--w-rgb), 0.06);
@@ -569,11 +585,11 @@ function onPhone() {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.sb-item .ico-dim {
-  color: var(--txt-faint);
-  opacity: 0.7;
-}
 .star-mini {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  align-self: center;
   color: #e8b339;
 }
 .sb-item .tag {
@@ -640,6 +656,17 @@ function onPhone() {
 .sb-item:hover .tag {
   display: none;
 }
+/* 行尾相对时间（Kimi Code 式）：hover 时让位给操作按钮 */
+.sb-time {
+  flex: none;
+  align-self: center;
+  font-size: 10.5px;
+  color: var(--txt-faint);
+  font-variant-numeric: tabular-nums;
+}
+.sb-item:hover .sb-time {
+  display: none;
+}
 
 .sb-empty {
   padding: 6px 8px 8px;
@@ -655,7 +682,7 @@ function onPhone() {
   text-decoration: underline;
 }
 .sb-ws-empty {
-  padding: 2px 8px 6px 30px;
+  padding: 2px 8px 6px 43px;
   font-size: 12px;
   color: var(--txt-faint);
 }

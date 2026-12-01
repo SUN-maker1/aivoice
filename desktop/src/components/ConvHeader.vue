@@ -12,6 +12,12 @@ defineProps<{ empty?: boolean }>()
 
 const conv = computed(() => activeConv())
 const title = computed(() => conv.value?.title || '新对话')
+/* 面包屑前缀（Kimi Code 式「工作区 / 对话标题」）：绑定工作区的对话显示所属工作区名 */
+const wsName = computed(() => {
+  const c = conv.value
+  if (!c?.ws) return ''
+  return state.workspaces.find((w) => w.id === c.ws)?.name || c.wsName || ''
+})
 
 /* ---------------- 新对话 ---------------- */
 function onNew() {
@@ -222,6 +228,8 @@ onUnmounted(() => {
         @blur="commitRename"
       />
       <template v-else>
+        <span v-if="wsName" class="ch-ws" :title="`工作区：${wsName}`">{{ wsName }}</span>
+        <span v-if="wsName" class="ch-sep">/</span>
         <span class="ch-t">{{ title }}</span>
         <button class="ch-edit" title="重命名" @click="startRename"><Icon name="edit" :size="12" /></button>
       </template>
@@ -295,6 +303,21 @@ onUnmounted(() => {
 }
 .ch-title:hover {
   background: rgba(var(--w-rgb), 0.05);
+}
+/* 面包屑：工作区名（灰）/ 对话标题（亮），Kimi Code 式 */
+.ch-ws {
+  flex: none;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--txt-faint);
+  font-weight: 450;
+}
+.ch-sep {
+  flex: none;
+  color: var(--txt-faint);
+  opacity: 0.6;
 }
 .ch-title:hover .ch-edit {
   opacity: 1;

@@ -193,6 +193,7 @@ async function sendImageGen(conv: Conv, prompt: string, model: string) {
   }
   live.active = false
   live.note = ''
+  live.runningTool = null
   live.thinking = false
   state.streaming = false
   conv.ts = Date.now()
@@ -261,6 +262,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   live.usage = null
   live.error = ''
   live.note = ''
+  live.runningTool = null
   live.thinking = true
   live.streaming = true
   live.reasoningStart = null
@@ -270,6 +272,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   live.activity = []
   live.thinkSegs = []
   let segStartAt = Date.now()
+  /* 每段思考各自的文本起点：分段落盘时切出属于这一段的内容，
+     时间线里每段「思考过程」展开是自己那段，而不是整份思考链 */
+  let segStartLen = 0
   live.bashRunning = false
   live.editRunning = false
   ;(ui as any).bashLogs = []
@@ -315,6 +320,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     live.text = shown
     live.thinking = false
     live.note = ''
+    live.runningTool = null
     // 正文开始 = 思考结束：把思考耗时定格（首个正文片段时算一次）
     if (live.reasoningStart && live.reasoningDur === null) {
       live.reasoningDur = Math.max(1, Math.round((Date.now() - live.reasoningStart) / 1000))
@@ -503,6 +509,16 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             scrollToBottom(false)
             continue
           }
+          if (obj.status === 'tool_prep') {
+            // 长写入/长参数生成中：蓝点运行行显示已生成字数（状态行不重复）
+            live.thinking = false
+            const nm = String(obj.name || '')
+            const label = (RUN_LABEL[nm] || `正在调用 ${nm}`) + `（已生成 ${(Number(obj.chars || 0) / 1000).toFixed(1)}k 字）`
+            live.runningTool = { kind: actKind(nm, nm), label }
+            live.note = ''
+            scrollToBottom(false)
+            continue
+          }
           if (obj.status === 'reasoning') {
             live.thinking = false
             live.note = '正在思考…'
@@ -556,8 +572,14 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             if (t.name === 'ws_run_command') live.bashRunning = t.status === 'running'
             if (t.name === 'ws_write_file') live.editRunning = t.status === 'running'
             if (t.status === 'running' && reasoningFull && Date.now() - lastReasoningAt < 5000 && Date.now() - segStartAt > 1500) {
-              live.thinkSegs.push({ sec: Math.max(1, Math.round((Date.now() - segStartAt) / 1000)), at: segStartAt })
+              live.thinkSegs.push({
+                sec: Math.max(1, Math.round((Date.now() - segStartAt) / 1000)),
+                at: segStartAt,
+                text: reasoningFull.slice(segStartLen),
+                tl: full.length,
+              })
               segStartAt = Date.now()
+              segStartLen = reasoningFull.length
             }
             if (t.name === 'ws_run_command' && t.status !== 'running' && t.cmd !== undefined) {
               const logs = (ui as any).bashLogs as { label: string; cmd?: string; out?: string; exit?: number; ts: number }[]
@@ -565,42 +587,48 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               if (logs.length > 50) logs.splice(0, logs.length - 50)
             }
             if (t.status === 'running') {
-              live.note =
-                t.label
-                  ? `正在调用 ${t.label}…`
-                  : t.name === 'generate_image'
-                  ? '正在生成图片…'
-                  : t.name === 'web_search'
-                    ? `正在联网搜索：${String(t.detail || '').slice(0, 40)}`
-                    : t.name === 'read_url'
-                      ? '正在读取网页…'
-                      : t.name === 'manage_reminders'
-                        ? '正在处理提醒…'
-                        : `正在调用 ${t.name}…`
+              // 运行行（Kimi 式蓝点慢闪）：友好的动作名 + 目标（文件路径/命令）
+              let runTarget = ''
+              try {
+                const a = JSON.parse(t.detail || '{}')
+                runTarget = a.path || a.command || a.query || a.pattern || ''
+              } catch {
+                /* detail 截断的 JSON 解析不了就用动作名 */
+              }
+                            live.runningTool = {
+                kind: actKind(t.name, t.label || t.name),
+                label: (RUN_LABEL[t.name] || `正在调用 ${t.label || t.name}`) + (runTarget ? ` ${runTarget}` : ''),
+              }
+              // 运行行已经在时间线里展示状态，状态行不再重复一遍
+              live.note = ''
             } else {
+              live.runningTool = null
               // 活动历史：完成的每次工具调用追加一行（不覆盖），渲染成 ✓ 列表
               live.activity.push({
                 kind: actKind(t.name, t.label || t.name),
                 label: t.summary || t.label || t.name,
-                ok: true,
                 ts: Date.now(),
                 cmd: t.name === 'ws_run_command' ? t.cmd : undefined,
                 out: t.name === 'ws_run_command' ? t.output : undefined,
                 exit: t.name === 'ws_run_command' ? t.exit : undefined,
+                added: t.diff && typeof t.diff.added === 'number' ? t.diff.added : undefined,
+                removed: t.diff && typeof t.diff.removed === 'number' ? t.diff.removed : undefined,
+                ok: t.ok !== false,
+                tl: full.length,
               })
               if (t.name === 'generate_image' && Array.isArray(t.images) && t.images.length) {
                 toolImages = t.images
               }
               // 工作区文件工具：记下读/写过的文件，回答结束后展示成可点条目（点开进代码阅读器）
               if (t.label && t.label.startsWith('工作区 › ')) {
-                const m = /^(写入|读取)\s+(.+)$/.exec(t.label.slice('工作区 › '.length))
+                const m = /^(写入|读取|编辑)\s+(.+)$/.exec(t.label.slice('工作区 › '.length))
                 if (m && m[2]) {
                   if (!wsFiles) wsFiles = []
                   const ex = wsFiles.find((f) => f.path === m[2])
-                  if (ex) ex.written = ex.written || m[1] === '写入'
-                  else wsFiles.push({ path: m[2], written: m[1] === '写入' })
-                  // 写入携带行数统计（+新增 / -删除）
-                  if (m[1] === '写入' && t.diff && typeof t.diff.added === 'number') {
+                  if (ex) ex.written = ex.written || m[1] !== '读取'
+                  else wsFiles.push({ path: m[2], written: m[1] !== '读取' })
+                  // 写入/编辑携带行数统计（+新增 / -删除）
+                  if (m[1] !== '读取' && t.diff && typeof t.diff.added === 'number') {
                     const f2 = wsFiles.find((f) => f.path === m[2])
                     if (f2) {
                       f2.added = t.diff.added
@@ -652,7 +680,12 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     }
 
     if (reasoningFull && lastReasoningAt > segStartAt) {
-      live.thinkSegs.push({ sec: Math.max(1, Math.round((lastReasoningAt - segStartAt) / 1000)), at: segStartAt })
+      live.thinkSegs.push({
+        sec: Math.max(1, Math.round((lastReasoningAt - segStartAt) / 1000)),
+        at: segStartAt,
+        text: reasoningFull.slice(segStartLen),
+        tl: full.length,
+      })
     }
     // 流结束：思考链若一直没静默（如 reasoning 和正文粘连到达），攒住的正文在此放出
     if (heldText) {
@@ -666,6 +699,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     live.text = full
     live.thinking = false
     live.note = ''
+    live.runningTool = null
     if (full.trim()) {
       const am: Msg = { role: 'assistant', content: full, ts: Date.now(), elapsed: Date.now() - t0 }
       if (sources) am.sources = sources
@@ -717,12 +751,14 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       }
       live.text = full
       live.note = ''
+      live.runningTool = null
       live.thinking = false
       state.activeTask = null
     } else {
       const msg = err?.message || String(err)
       live.text = full
       live.note = ''
+      live.runningTool = null
       live.error = msg
       conv.messages.push({ role: 'assistant', content: full, error: msg, sources: sources || undefined, wsFiles: wsFiles || undefined, ts: Date.now() })
     }
@@ -775,11 +811,29 @@ export function renderMarkdown(text: string) {
 }
 
 /** 工具活动分类（聚合摘要「查阅 N · 命令 N · 修改 N」用） */
+/** 工具运行中的友好动作名（运行行 + tool_prep 进度共用） */
+const RUN_LABEL: Record<string, string> = {
+  ws_read_file: '正在读取',
+  ws_write_file: '正在写入',
+  ws_edit_file: '正在编辑',
+  ws_list_dir: '正在列出',
+  ws_run_command: '正在执行',
+  ws_task_output: '查看后台任务',
+  ws_grep: '正在搜索',
+  ws_glob: '正在找文件',
+  ws_agent: '子代理调研中',
+  web_search: '正在联网搜索',
+  read_url: '正在读取网页',
+  generate_image: '正在生成图片',
+  todo_write: '正在更新清单',
+  manage_reminders: '正在处理提醒',
+}
+
 function actKind(name: string, label: string): string {
   const n = name || ''
-  if (n === 'web_search' || n === 'read_url' || n === 'search_knowledge' || n === 'ws_read_file' || n === 'ws_list_dir') return '查阅'
-  if (n === 'ws_run_command') return '命令'
-  if (n === 'ws_write_file') return '修改'
+  if (n === 'web_search' || n === 'read_url' || n === 'search_knowledge' || n === 'ws_read_file' || n === 'ws_list_dir' || n === 'ws_grep' || n === 'ws_glob') return '查阅'
+  if (n === 'ws_run_command' || n === 'ws_task_output') return '命令'
+  if (n === 'ws_write_file' || n === 'ws_edit_file') return '修改'
   if (n === 'generate_image') return '生成'
   if (n === 'todo_write') return '清单'
   if (n.startsWith('mcp__')) return 'MCP'

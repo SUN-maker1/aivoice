@@ -342,13 +342,14 @@ onUnmounted(() => {
 <template>
   <Sidebar />
 
-  <div class="center" :class="{ 'is-empty': isEmpty }">
+  <div class="main-col">
     <template v-if="shell.page === 'remote'">
       <RemotePage />
     </template>
     <template v-else>
     <ConvHeader :empty="isEmpty" />
-
+    <div class="main-row">
+    <div class="center" :class="{ 'is-empty': isEmpty }">
     <main id="scroller" @scroll.passive="onScroll">
       <Welcome v-if="!hasMessages && !live.active" />
       <div id="messages">
@@ -394,6 +395,7 @@ onUnmounted(() => {
           :activity="live.activity"
           :note="live.note"
           :thinking="live.thinking"
+          :running-tool="live.runningTool"
           :usage="live.streaming ? null : live.usage"
           :live-sec="live.elapsedSec"
           :streaming="live.streaming"
@@ -402,14 +404,15 @@ onUnmounted(() => {
     </main>
 
     <Composer />
-    </template>
 
     <!-- 中视图面板：不再盖全窗的弹窗，而是占据中间列（「手机连接」页同款体验） -->
     <SkillSheet class="as-page" />
     <CommandPalette class="as-page" />
+    </div>
+    <RightPanel />
+    </div>
+    </template>
   </div>
-
-  <RightPanel />
 
   <div id="scrim" :class="{ show: ui.scrim }" @click="closeAll" />
 

@@ -1,0 +1,69 @@
+# -*- coding: utf-8 -*-
+# 复刻 Row/Kv/Pad/Clip 的宽度数学，验证 44..96 全区间每行显示宽度恒等于 W+5
+import sys, unicodedata
+
+try:
+    sys.stdout.reconfigure(encoding='utf-8')
+except Exception:
+    pass
+
+def dw(s):
+    return sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in s)
+
+def pad(s, width):
+    d = width - dw(s)
+    return s + ' ' * d if d > 0 else s
+
+def clip(s, width):
+    if dw(s) <= width:
+        return s
+    out, w = [], 0
+    for ch in s:
+        cw = dw(ch)
+        if w + cw > width - 1:
+            break
+        out.append(ch); w += cw
+    return ''.join(out) + '~'
+
+def keyw(W):
+    return min(20, max(8, W // 3))
+
+def row(inner, W):
+    return '  ┃ ' + pad(clip(inner, W - 1), W) + '┃'
+
+def kv(key, val, W):
+    kw = keyw(W)
+    vw = W - kw - 3
+    return '  ┃ ' + pad(clip(key, kw), kw) + ' │ ' + pad(clip(val, vw - 1), vw) + '┃'
+
+def top(W):
+    return '  ┏' + '━' * (W + 1) + '┓'
+
+LONG = '长文本测试：这一段刻意写得很长很长很长很长很长很长很长很长很长很长很长很长很长很长很长的尾巴'
+LONGID = r'\\?\USB#VID_0B05&PID_1E96#ABC123#{a5dcbf10-6530-11d2-901f-00c04fb951ed}\MI_01'
+
+bad = 0
+for W in range(44, 97):
+    expect = W + 5
+    cases = [
+        top(W),
+        row('ROG 鼠标 Dongle 配对工具', W),
+        row('', W),
+        row(LONG, W),
+        row('  ✔ 已选定接口设备: ROG Strix Impact III Wireless Dongle (HID)', W),
+        kv('设备名称', 'ROG Strix Impact III Wireless Dongle (HID)', W),
+        kv('设备 ID', LONGID, W),
+        kv('发现设备数', '1', W),
+        kv('VID', '0x0B05', W),
+    ]
+    for c in cases:
+        if dw(c) != expect:
+            bad += 1
+            print('W=%d expect=%d got=%d  %s' % (W, expect, dw(c), c))
+    # 键列不能挤掉值列
+    if W - keyw(W) - 3 < 8:
+        print('W=%d value column too narrow: %d' % (W, W - keyw(W) - 3))
+        bad += 1
+
+print()
+print('checked W=44..96, failures: %d' % bad)

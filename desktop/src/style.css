@@ -1,13 +1,14 @@
 :root{
   color-scheme:dark;
-  --bg:#101012;
-  --bg-soft:#0c0c0e;
-  --bubble:#26262b;
+  /* Kimi Code 式中性深灰：无蓝味，chrome(#0d0d0d) < 内容(#121212) < 卡片(#1a1a1a) 三层递进 */
+  --bg:#121212;
+  --bg-soft:#0d0d0d;
+  --bubble:#262626;
   --line:rgba(var(--w-rgb),.10);
   --line-strong:rgba(var(--w-rgb),.18);
-  --txt:#ececec;
-  --txt-dim:#b3b3b3;
-  --txt-faint:#8a8a8a;
+  --txt:#dedede;
+  --txt-dim:#b8b8b8;
+  --txt-faint:#7a7a7a;
   --accent:#4d6bfe;
   --danger:#ff6b6b;
   --danger-rgb:255,107,107;
@@ -16,12 +17,12 @@
   --header-h:52px;
   --w-rgb:255,255,255;
   --accent-rgb:77,107,254;
-  --surface:#19191d;
-  --surface-2:#222227;
-  --surface-3:#2c2c32;
-  --panel:#0b0b0d;
-  --sheet:#121215;
-  --code:#0b0b0d;
+  --surface:#1a1a1a;
+  --surface-2:#242424;
+  --surface-3:#2e2e2e;
+  --panel:#0d0d0d;
+  --sheet:#161616;
+  --code:#0d0d0d;
   --btn-bg:#fff;
   --btn-fg:#000;
   --link:#7cb8ff;
@@ -30,10 +31,15 @@
   --accent-soft:#6d88ff;
   --accent-text:#8ba2ff;
   --danger-soft:#e98b8b;
-  --border-strong:#38383f;
-  --conv-txt:#cfcfcf;
-  --prov-logo-bg:#26262b;
+  --border-strong:#333333;
+  --conv-txt:#dbdbdb;
+  --prov-logo-bg:#262626;
   --prov-logo-txt:#d8d8d8;
+  /* diff 配色：GitHub Dark / Kimi Code 同款（计数用饱和色，行内文字用亮色） */
+  --diff-add:#3fb950;
+  --diff-del:#f85149;
+  --diff-add-txt:#7ee787;
+  --diff-del-txt:#ffa198;
   /* 语音层（沉浸式全屏）配色，跟随主题 */
   --voice-bg-1:#123c33;
   --voice-bg-2:#101010;
@@ -94,6 +100,11 @@
   --voice-hint:#8a8a8a;
   --jump-bg:#1f1f1f;
   --jump-fg:#ffffff;
+  /* diff 配色（GitHub Light） */
+  --diff-add:#1a7f37;
+  --diff-del:#cf222e;
+  --diff-add-txt:#1a7f37;
+  --diff-del-txt:#cf222e;
   color-scheme:light;
 }
 *{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
@@ -197,9 +208,9 @@ body{height:100dvh}
 .msg.user .bubble{
   background:var(--bubble);border-radius:22px;
   padding:10px 15px;max-width:82%;white-space:pre-wrap;word-break:break-word;
-  font-size:16px;line-height:1.62;
+  font-size:15px;line-height:1.65;
 }
-.assistant-body{flex:1 1 auto;min-width:0;font-size:16px;line-height:1.72}
+.assistant-body{flex:1 1 auto;min-width:0;font-size:15px;line-height:1.75}
 .md{word-break:break-word;overflow-wrap:anywhere;max-width:100%;min-width:0}
 .md img{max-width:100%;height:auto;border-radius:10px}
 .md p{margin:0 0 .72em}
@@ -210,8 +221,8 @@ body{height:100dvh}
 .md .h3{font-size:16.5px}
 .md ul,.md ol{margin:.15em 0 .7em;padding-left:1.35em}
 .md li{margin:.18em 0}
-.md code.inline{background:rgba(var(--w-rgb),.11);padding:1.5px 5px;border-radius:5px;font-size:.89em;
-  font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.md code.inline{background:rgba(var(--w-rgb),.11);border:1px solid var(--line);padding:1px 5px;border-radius:6px;font-size:.89em;
+  font-family:var(--font-mono)}
 .md pre{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:13px 14px;overflow-x:auto;max-width:100%;margin:.6em 0}
 /* 代码块：外壳 + 底部信息条（语言名 + 复制按钮），GPT 式 */
 .md .code-block{margin:.6em 0}
@@ -220,13 +231,13 @@ body{height:100dvh}
 .md .code-lang{font-size:10.5px;color:var(--txt-faint);letter-spacing:.4px;text-transform:uppercase}
 .md .code-foot .code-copy{font-size:11.5px;color:var(--txt-dim);background:var(--surface-2);border:1px solid var(--line);border-radius:9px;padding:4px 12px}
 .md .code-foot .code-copy:active{background:var(--surface-3);color:var(--txt)}
-.md pre code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13.5px;line-height:1.55;white-space:pre}
+.md pre code{font-family:var(--font-mono);font-size:13.5px;line-height:1.55;white-space:pre}
 .md a{color:var(--link);text-decoration:none}
 .md a:active{text-decoration:underline}
 .md blockquote{border-left:3px solid var(--border-strong);padding-left:12px;color:var(--txt-dim);margin:.5em 0}
 .md hr{border:0;border-top:1px solid var(--line);margin:.9em 0}
 .table-wrap{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;margin:.6em 0;border-radius:12px}
-.md table{border-collapse:collapse;font-size:14.5px;white-space:nowrap}
+.md table{border-collapse:collapse;font-size:13.5px;white-space:nowrap}
 .md th,.md td{border:1px solid var(--border-strong);padding:7px 11px;text-align:left}
 .md th{background:rgba(var(--w-rgb),.06);font-weight:600}
 
@@ -236,6 +247,8 @@ body{height:100dvh}
   color:var(--txt-faint)
 }
 .msg-actions button:active{background:rgba(var(--w-rgb),.1);color:var(--txt)}
+/* 消息时间戳（Kimi Code 式操作行末尾的 HH:MM） */
+.msg-actions .msg-time{margin-left:6px;align-self:center;font-size:11px;color:var(--txt-faint);font-variant-numeric:tabular-nums}
 .err-note{
   margin-top:9px;font-size:13.5px;color:var(--danger);background:rgba(var(--danger-rgb,255,107,107),.1);
   border:1px solid rgba(var(--danger-rgb,255,107,107),.22);padding:9px 11px;border-radius:12px;white-space:pre-wrap;

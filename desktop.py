@@ -320,6 +320,20 @@ class TitlebarBridge:
     def set_titlebar(self, dark: bool):
         log("[标题栏] " + apply_titlebar_theme(bool(dark)))
 
+    def pick_folder(self):
+        """新建项目用：弹系统原生目录选择框，返回所选路径（取消/失败返回 None）。"""
+        try:
+            import webview
+
+            win = webview.windows[0] if webview.windows else None
+            if not win:
+                return None
+            r = win.create_file_dialog(webview.FOLDER_DIALOG)
+            return r[0] if r else None
+        except Exception as e:
+            log("[目录选择] 失败：" + str(e))
+            return None
+
 
 # ---------------------------------------------------------------- 窗口
 def run_window(url: str, data_dir: Path, debug: bool) -> int:

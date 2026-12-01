@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { activeConv, state, ui } from '../lib/state'
-import { openCodeViewer, openWsSheet } from '../lib/api'
+import { computed, ref } from 'vue'
+import { activeConv, state, ui, toast } from '../lib/state'
+import { openCodeViewer, openWsSheet, revertWsFile } from '../lib/api'
 import { shell } from '../lib/shell'
 import Icon from './Icon.vue'
 
-/** 右面板「变更」页：本对话里 AI 读 / 写过的工作区文件（ZCode 式「文件变更」反馈） */
+/** 右面板「变更」页：本对话里 AI 读 / 写过的工作区文件（Kimi Code 式：M/R 徽章 + 列表/树形切换） */
 
 interface Change {
   path: string
@@ -34,15 +34,98 @@ const changes = computed<Change[]>(() => {
 })
 
 const written = computed(() => changes.value.filter((c) => c.written).length)
+/* 改动总计数（Kimi Code 右栏「改动 +462 -1032」同款）：每个文件取最后一次写入的统计求和 */
+const totals = computed(() => {
+  const c = activeConv()
+  let a = 0
+  let r = 0
+  if (!c) return { a, r }
+  const seen = new Map<string, { added?: number; removed?: number }>()
+  for (const m of c.messages) for (const f of m.wsFiles || []) if (f.written) seen.set(f.path, f)
+  for (const f of seen.values()) {
+    a += f.added || 0
+    r += f.removed || 0
+  }
+  return { a, r }
+})
 const ws = computed(() => {
   const c = activeConv()
   return (c?.ws && state.workspaces.find((w) => w.id === c.ws)) || null
 })
 
-/* 点文件 → 现有代码阅读器（全屏、带文件树） */
+/* ---------------- 列表 / 树形（Kimi Code 式） ---------------- */
+const viewMode = ref<'list' | 'tree'>('list')
+type ChangeNode = { name: string; path: string; children: ChangeNode[]; file?: Change }
+const collapsed = ref(new Set<string>())
+function toggleDir(p: string) {
+  const s = new Set(collapsed.value)
+  if (s.has(p)) s.delete(p)
+  else s.add(p)
+  collapsed.value = s
+}
+const tree = computed<ChangeNode[]>(() => {
+  const root: ChangeNode = { name: '', path: '', children: [] }
+  for (const c of changes.value) {
+    const parts = c.path.split('/')
+    let cur = root
+    parts.forEach((p, i) => {
+      if (i === parts.length - 1) {
+        cur.children.push({ name: p, path: c.path, children: [], file: c })
+        return
+      }
+      const dirPath = parts.slice(0, i + 1).join('/')
+      let nxt = cur.children.find((n) => !n.file && n.path === dirPath)
+      if (!nxt) {
+        nxt = { name: p, path: dirPath, children: [] }
+        cur.children.push(nxt)
+      }
+      cur = nxt
+    })
+  }
+  const sortRec = (n: ChangeNode) => {
+    n.children.sort((a, b) => (a.file ? 1 : 0) - (b.file ? 1 : 0) || a.name.localeCompare(b.name))
+    n.children.forEach(sortRec)
+  }
+  sortRec(root)
+  return root.children
+})
+const flatRows = computed(() => {
+  const rows: { depth: number; node: ChangeNode }[] = []
+  const walk = (nodes: ChangeNode[], depth: number) => {
+    for (const n of nodes) {
+      rows.push({ depth, node: n })
+      if (!n.file && !collapsed.value.has(n.path)) walk(n.children, depth + 1)
+    }
+  }
+  walk(tree.value, 0)
+  return rows
+})
+
+/* 点文件：修改过的 → 右面板内直接展开改动 diff（Kimi Code 式，不跳代码编辑器）；
+   只读过的没有 diff 可看，才进代码阅读器 */
 function open(c: Change) {
   if (!ws.value) return
-  void openCodeViewer(ws.value.id, c.path, true)
+  if (!c.written) {
+    void openCodeViewer(ws.value.id, c.path, true)
+    return
+  }
+  const conv = activeConv()
+  let entry: { diff?: { t: string; s: string }[]; added?: number; removed?: number; diffTruncated?: boolean } | undefined
+  for (let i = (conv?.messages.length || 0) - 1; i >= 0; i--) {
+    const f = conv!.messages[i].wsFiles?.find((x) => x.path === c.path && x.written)
+    if (f) {
+      entry = f
+      break
+    }
+  }
+  ;(ui as any).changeView = {
+    wsId: ws.value.id,
+    path: c.path,
+    diff: entry?.diff || [],
+    added: entry?.added,
+    removed: entry?.removed,
+    truncated: entry?.diffTruncated,
+  }
 }
 function goFiles() {
   shell.tab = 'files'
@@ -60,6 +143,22 @@ function openFullFromView() {
   if (!v) return
   void openCodeViewer(v.wsId, v.path, true)
 }
+/* 撤销这次改动（Kimi Code 的 rewind 同款）：从服务端备份栈还原到改动前 */
+const reverting = ref(false)
+async function revertView() {
+  const v = view.value
+  if (!v || reverting.value) return
+  reverting.value = true
+  try {
+    const r = await revertWsFile(v.wsId, v.path)
+    toast(`已还原 ${v.path.split('/').pop()}（还剩 ${r.left} 份备份可继续撤销）`)
+    closeView()
+  } catch (e: any) {
+    toast(e?.message || '还原失败')
+  } finally {
+    reverting.value = false
+  }
+}
 const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
 </script>
 
@@ -75,6 +174,9 @@ const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
         <span v-if="view.added != null || view.removed != null" class="pcv-diff">
           <i v-if="view.added" class="d-add">+{{ view.added }}</i><i v-if="view.removed" class="d-rem">-{{ view.removed }}</i>
         </span>
+        <button class="pcv-full" :disabled="reverting" title="撤销这次改动（还原到改动前）" @click="revertView">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10h11a5 5 0 0 1 0 10h-3" /><path d="M8 6l-4 4 4 4" /></svg>
+        </button>
         <button class="pcv-full" title="全屏查看当前文件" @click="openFullFromView">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" /></svg>
         </button>
@@ -113,19 +215,44 @@ const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
     </template>
     <template v-else>
       <div class="pc-sum">
-        <span><b>{{ changes.length }}</b> 个文件</span>
-        <span v-if="written"><b>{{ written }}</b> 个被修改</span>
-        <span v-if="ws" class="pc-ws" :title="ws.path"><Icon name="folder" :size="12" />{{ ws.name }}</span>
+        <Icon name="folder" :size="14" class="pc-wsico" />
+        <b class="pc-wsname" :title="ws?.path">{{ ws?.name }}</b>
+        <span class="pc-n">{{ changes.length }} 个文件<template v-if="written"> · {{ written }} 个被修改</template></span>
+        <span v-if="totals.a || totals.r" class="pc-total" title="累计改动行数"><i v-if="totals.a" class="d-add">+{{ totals.a }}</i><i v-if="totals.r" class="d-rem">-{{ totals.r }}</i></span>
+        <div class="pc-mode">
+          <button :class="{ on: viewMode === 'list' }" title="列表" @click="viewMode = 'list'">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01" /></svg>
+          </button>
+          <button :class="{ on: viewMode === 'tree' }" title="树形" @click="viewMode = 'tree'">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v13a2 2 0 0 0 2 2h13" /><path d="M4 9h4M8 15h6" /></svg>
+          </button>
+        </div>
       </div>
-      <div class="pc-list">
+      <div v-if="viewMode === 'list'" class="pc-list">
         <button v-for="c in changes" :key="c.path" class="pc-row" @click="open(c)">
-          <span class="badge" :class="{ w: c.written }">{{ c.written ? '改' : '读' }}</span>
-          <span class="path" :title="c.path">
-            <small v-if="c.path.includes('/')">{{ c.path.split('/').slice(0, -1).join('/') }}/</small>{{ c.path.split('/').pop() }}
-          </span>
+          <span class="badge" :class="c.written ? 'm' : 'r'" :title="c.written ? '被修改' : '被读取'">{{ c.written ? 'M' : 'R' }}</span>
+          <span class="path" :title="c.path">{{ c.path }}</span>
           <span class="meta">{{ c.touches > 1 ? `×${c.touches}` : '' }}</span>
-          <Icon name="chevron-right" :size="12" class="go" />
         </button>
+      </div>
+      <div v-else class="pc-list">
+        <template v-for="row in flatRows" :key="row.node.path">
+          <button
+            v-if="!row.node.file"
+            class="pc-row dir"
+            :style="{ paddingLeft: 8 + row.depth * 14 + 'px' }"
+            @click="toggleDir(row.node.path)"
+          >
+            <Icon name="chevron-right" :size="11" class="dir-chev" :class="{ open: !collapsed.has(row.node.path) }" />
+            <Icon name="folder" :size="13" class="dir-ico" />
+            <span class="path">{{ row.node.name }}</span>
+          </button>
+          <button v-else class="pc-row" :style="{ paddingLeft: 8 + row.depth * 14 + 'px' }" @click="open(row.node.file)">
+            <span class="badge" :class="row.node.file.written ? 'm' : 'r'" :title="row.node.file.written ? '被修改' : '被读取'">{{ row.node.file.written ? 'M' : 'R' }}</span>
+            <span class="path" :title="row.node.path">{{ row.node.name }}</span>
+            <span class="meta">{{ row.node.file.touches > 1 ? `×${row.node.file.touches}` : '' }}</span>
+          </button>
+        </template>
       </div>
       <p class="pc-tip">写入前都经过确认卡批准；点文件可在阅读器里查看当前内容。</p>
     </template>
@@ -174,11 +301,11 @@ const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
   font-size: 11px;
 }
 .pcv-diff .d-add {
-  color: #7ec699;
+  color: var(--diff-add);
   font-style: normal;
 }
 .pcv-diff .d-rem {
-  color: #e06c75;
+  color: var(--diff-del);
   font-style: normal;
 }
 .pcv-full {
@@ -219,18 +346,18 @@ const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
   min-width: 0;
 }
 .pcv-lines .dl.add {
-  background: rgba(126, 198, 153, 0.13);
-  color: #a7d8bc;
+  background: rgba(63, 185, 80, 0.13);
+  color: var(--diff-add-txt);
 }
 .pcv-lines .dl.add .dl-sign {
-  color: #7ec699;
+  color: var(--diff-add);
 }
 .pcv-lines .dl.del {
-  background: rgba(224, 108, 117, 0.12);
-  color: #e5a9ae;
+  background: rgba(248, 81, 73, 0.12);
+  color: var(--diff-del-txt);
 }
 .pcv-lines .dl.del .dl-sign {
-  color: #e06c75;
+  color: var(--diff-del);
 }
 .pcv-lines .dl.ctx {
   color: var(--txt-faint);
@@ -257,25 +384,73 @@ const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
   flex: none;
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 10px 14px 8px;
+  gap: 7px;
+  padding: 10px 12px 8px;
   font-size: 12px;
   color: var(--txt-dim);
 }
-.pc-sum b {
+.pc-wsico {
+  flex: none;
+  color: var(--txt-faint);
+}
+.pc-wsname {
+  flex: none;
+  max-width: 40%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--txt);
   font-weight: 600;
 }
-.pc-ws {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  max-width: 160px;
+.pc-n {
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--txt-faint);
+}
+/* 累计改动计数（Kimi Code 右栏「改动 +462 -1032」同款） */
+.pc-total {
+  flex: none;
+  display: inline-flex;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.pc-total .d-add {
+  color: var(--diff-add);
+  font-style: normal;
+}
+.pc-total .d-rem {
+  color: var(--diff-del);
+  font-style: normal;
+}
+/* 列表 / 树形切换（Kimi Code 式分段小按钮） */
+.pc-mode {
+  flex: none;
+  display: inline-flex;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+}
+.pc-mode button {
+  width: 24px;
+  height: 20px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--txt-faint);
+}
+.pc-mode button:hover {
+  color: var(--txt);
+}
+.pc-mode button.on {
+  background: var(--surface-3);
+  color: var(--txt);
 }
 .pc-list {
   flex: 1;
@@ -290,7 +465,7 @@ const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 32px;
+  height: 30px;
   padding: 0 8px;
   border-radius: 8px;
   text-align: left;
@@ -300,21 +475,40 @@ const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
   background: rgba(var(--w-rgb), 0.06);
   color: var(--txt);
 }
+/* 状态徽章：M = 被修改（琥珀），R = 被读取（中性），Kimi Code 式单字母小方块 */
 .badge {
   flex: none;
-  width: 18px;
-  height: 18px;
+  width: 17px;
+  height: 17px;
   border-radius: 5px;
-  font-size: 10.5px;
-  line-height: 18px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 17px;
   text-align: center;
-  background: rgba(var(--accent-rgb), 0.16);
-  color: var(--accent-text);
-  font-weight: 600;
 }
-.badge.w {
-  background: rgba(209, 154, 102, 0.22);
-  color: #d19a66;
+.badge.m {
+  background: rgba(210, 153, 34, 0.18);
+  color: #d29922;
+}
+.badge.r {
+  background: rgba(var(--w-rgb), 0.08);
+  color: var(--txt-faint);
+}
+.pc-row.dir {
+  color: var(--txt);
+  font-weight: 500;
+}
+.dir-chev {
+  flex: none;
+  color: var(--txt-faint);
+  transition: transform 0.15s var(--ease);
+}
+.dir-chev.open {
+  transform: rotate(90deg);
+}
+.dir-ico {
+  flex: none;
+  color: var(--txt-faint);
 }
 .path {
   flex: 1;
@@ -324,21 +518,15 @@ const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  direction: rtl;
-  text-align: left;
   color: var(--txt);
 }
-.path small {
-  color: var(--txt-faint);
-  font-size: 11px;
+.pc-row.dir .path {
+  font-family: inherit;
+  color: var(--txt-dim);
 }
 .meta {
   flex: none;
   font-size: 10.5px;
-  color: var(--txt-faint);
-}
-.go {
-  flex: none;
   color: var(--txt-faint);
 }
 .pc-tip {

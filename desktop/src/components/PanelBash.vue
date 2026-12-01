@@ -107,12 +107,12 @@ function fmtExit(e?: number) {
   color: var(--txt-faint);
 }
 .bt-dot.ok {
-  background: rgba(126, 198, 153, 0.15);
-  color: #7ec699;
+  background: rgba(63, 185, 80, 0.15);
+  color: var(--diff-add);
 }
 .bt-dot.bad {
-  background: rgba(224, 108, 117, 0.15);
-  color: #e06c75;
+  background: rgba(248, 81, 73, 0.15);
+  color: var(--diff-del);
 }
 .bt-cmd {
   flex: 1;
@@ -132,7 +132,7 @@ function fmtExit(e?: number) {
 .bt-exit.bad {
   flex: none;
   font-size: 10.5px;
-  color: #e06c75;
+  color: var(--diff-del);
 }
 .bt-chev {
   flex: none;

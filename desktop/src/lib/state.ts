@@ -41,9 +41,9 @@ export interface Msg {
   /** AI 干活时维护的任务清单（todo_write 工具同步） */
   todo?: { text: string; done: boolean }[]
   /** 工具活动历史（聚合摘要用） */
-  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number }[]
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[]
   /** 思考分段（两次工具调用之间的思考各一段） */
-  thinkSegs?: { sec: number; at: number }[]
+  thinkSegs?: { sec: number; at: number; text?: string; tl?: number }[]
   usage?: Usage
   /** 本轮回答总耗时（毫秒，前端从发送计到落库） */
   elapsed?: number
@@ -80,6 +80,8 @@ export interface Workspace {
   perm?: WsPerm
   /** 分组名（空 = 未分组） */
   grp?: string
+  /** 权限规则（allow/ask/deny，按工具+路径/命令通配，首条命中生效） */
+  rules?: { tool: string; pattern: string; action: 'allow' | 'ask' | 'deny' }[]
 }
 
 /** 工作区写入权限：ask=默认（每次弹卡确认）/ auto=自动审核（新建直写、覆盖仍确认）/ full=完全访问（不再弹卡） */
@@ -298,13 +300,15 @@ export const live = reactive({
   /** AI 干活时维护的任务清单 */
   todo: null as { text: string; done: boolean }[] | null,
   /** 工具活动历史（不覆盖，逐条追加；ts=发生时间，命令类带 cmd/out/exit 供时间线展开） */
-  activity: [] as { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number }[],
+  activity: [] as { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[],
   /** 思考分段：两次工具调用之间的思考各算一段（时间线里的「思考过程 · Ns」行） */
-  thinkSegs: [] as { sec: number; at: number }[],
+  thinkSegs: [] as { sec: number; at: number; text?: string; tl?: number }[],
   /** 有 bash 命令正在执行（后台 Bash 芯片的「运行中」态） */
   bashRunning: false,
   /** 有文件正在被 AI 编辑（消息区「编辑中…」行 + 蓝点） */
   editRunning: false,
+  /** 正在执行中的工具（时间线末尾的「蓝点慢闪」运行行） */
+  runningTool: null as { kind: string; label: string } | null,
 })
 
 /** 流式中的排队消息：答完当前回答后自动逐条发出（ZCode 式插队队列） */

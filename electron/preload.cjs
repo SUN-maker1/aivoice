@@ -9,6 +9,8 @@ contextBridge.exposeInMainWorld('aivoiceShell', {
   onUpdate: (cb) => {
     if (typeof cb === 'function') ipcRenderer.on('aivoice:update', (_e, info) => cb(info));
   },
+  // 原生目录选择器（新建项目用）：返回所选路径，取消返回 null
+  pickFolder: () => ipcRenderer.invoke('aivoice:pick-folder'),
   // 手动检查（设置页用）：返回 { version } 或 null（已是最新/失败）
   checkUpdate: (force = false) => ipcRenderer.invoke('aivoice:check-update', force),
   // 用户点「下载更新」后才开始下载（进度经 onUpdate 推送）

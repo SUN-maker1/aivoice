@@ -1,6 +1,6 @@
 {
   "name": "aivoice-shell",
-  "version": "1.2.33",
+  "version": "1.2.34",
   "description": "AI 语音助手 · Electron 壳（拉起 PyInstaller 后端 + 桌面窗口）",
   "main": "main.cjs",
   "author": "GT029604",

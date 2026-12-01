@@ -1,0 +1,18 @@
+# -*- coding: utf-8 -*-
+# 逐行核对显示宽度，确认所有框线严格对齐
+import unicodedata
+
+def w(s):
+    return sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in s)
+
+lines = open('_verify/out.txt', encoding='utf-8').read().splitlines()
+bad = 0
+for i, l in enumerate(lines, 1):
+    n = w(l)
+    flag = ''
+    if l.strip() and n != 66:
+        flag = '  <== MISALIGNED'
+        bad += 1
+    print('%3d %3d %s%s' % (i, n, l, flag))
+print()
+print('misaligned lines: %d' % bad)

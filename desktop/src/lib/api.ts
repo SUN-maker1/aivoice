@@ -264,6 +264,27 @@ export function openWsSheet(quickAdd = false) {
   void loadWorkspaces()
 }
 
+/** 原生目录选择器（Electron / pywebview 桥）：返回所选路径，取消 = null，没有桥 = undefined（走内置浏览） */
+export async function pickFolderNative(): Promise<string | null | undefined> {
+  const sh = (window as any).aivoiceShell
+  if (sh?.pickFolder) {
+    try {
+      return ((await sh.pickFolder()) as string | null) || null
+    } catch {
+      return null
+    }
+  }
+  const pv = (window as any).pywebview?.api
+  if (pv?.pick_folder) {
+    try {
+      return ((await pv.pick_folder()) as string | null) || null
+    } catch {
+      return null
+    }
+  }
+  return undefined
+}
+
 export function closeWsSheet() {
   ui.wsSheet = false
   if (!ui.settings && !ui.toolSheet && !ui.modelSheet && !ui.kbSheet && !ui.fsSheet && !ui.pair && !codeView.open) ui.scrim = false
@@ -587,6 +608,35 @@ export async function setWsPerm(id: string, perm: WsPerm) {
   if (!res.ok || !body?.ok) throw new Error(body?.error || '设置失败')
   const w = state.workspaces.find((x) => x.id === id)
   if (w) w.perm = perm
+}
+
+/** 权限规则（Kimi Code 的 allow/ask/deny 规则）：按工具 + 路径/命令通配，首条命中生效 */
+export interface WsRule {
+  tool: string
+  pattern: string
+  action: 'allow' | 'ask' | 'deny'
+}
+
+/** 保存工作区的权限规则（全量提交）；本地缓存由调用方维护（避免覆盖正在编辑的行） */
+export async function setWsRules(id: string, rules: WsRule[]) {
+  const { res, body } = await jsonFetch('/api/ws', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ wsid: id, rules }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '保存失败')
+  void id
+}
+
+/** 撤销工作区文件的最近一次 AI 改动（从服务端备份栈还原） */
+export async function revertWsFile(id: string, path: string): Promise<{ size: number; left: number }> {
+  const { res, body } = await jsonFetch('/api/ws/revert', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ws_id: id, path }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '还原失败')
+  return { size: body.size || 0, left: body.left || 0 }
 }
 
 /** 浏览电脑文件夹（新建工作区时选目录）；path 为空返回入口列表 */
