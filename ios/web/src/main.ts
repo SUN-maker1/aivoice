@@ -2,6 +2,7 @@ import { createApp } from 'vue'
 import 'katex/dist/katex.min.css'
 import './style.css'
 import './lib/boot' // 必须先于 App/state 执行：扫码带来的 ?token= 要在 state 读 localStorage 之前写入
+import { startEvents } from './lib/events'
 import App from './App.vue'
 import { state, ui } from './lib/state'
 import { openDrawer, closeDrawer } from './lib/api'
@@ -29,6 +30,9 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 document.getElementById('sk')?.remove()
 
 createApp(App).mount('#app')
+
+// 接上电脑端的实时事件：手机发的指令在电脑处理完，会话一变化就立刻拉回来
+startEvents()
 
 // 注册通知 Service Worker：主屏幕应用收推送用，不拦截任何请求
 if ('serviceWorker' in navigator) {

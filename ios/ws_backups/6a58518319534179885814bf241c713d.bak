@@ -1,0 +1,126 @@
+// 最小 DOM 桩：真实执行游戏脚本并模拟对局
+const fs=require('fs');
+const src=fs.readFileSync('neon-snake-deluxe.html','utf8');
+const js=src.match(/<script>([\s\S]*?)<\/script>/)[1];
+
+const store={nsd_wallet:'1000'};
+const localStorage={getItem:k=>k in store?store[k]:null,setItem:(k,v)=>{store[k]=String(v);},removeItem:k=>{delete store[k];}};
+const noop=()=>{};
+function mkCtx(){
+  const grad={addColorStop:noop};
+  return new Proxy({},{get(t,p){
+    if(p==='createLinearGradient'||p==='createRadialGradient') return ()=>grad;
+    if(p==='canvas') return {width:600,height:600};
+    if(p in t) return t[p];
+    return noop;
+  },set(t,p,v){t[p]=v;return true;}});
+}
+
+const all=[];
+function mkEl(tag,id){
+  const el={
+    tagName:tag,id:id||'',children:[],dataset:{},style:{},_cls:new Set(),
+    textContent:'',innerHTML:'',width:600,height:600,
+    classList:{add(c){el._cls.add(c);},remove(c){el._cls.delete(c);},toggle(c,f){f?el._cls.add(c):el._cls.delete(c);},contains(c){return el._cls.has(c);}},
+    addEventListener(t,f){(el._h=el._h||{})[t]=f;},
+    appendChild(c){el.children.push(c);return c;},
+    getContext(){return mkCtx();},
+    querySelectorAll(){return [];}
+  };
+  all.push(el);
+  return el;
+}
+const byId={};
+const ids=['game','score','best','len','level','coins','combo','buffbar','overlay','ovTitle','ovSub','ovStats','startBtn','shop','shopWallet','shopMsg','skinGrid','shopBtn','shopClose'];
+ids.forEach(i=>{byId[i]=mkEl('div',i);});
+
+const dbtns=['up','down','left','right'].map(d=>{const e=mkEl('div');e.dataset.dir=d;return e;});
+const diffBtns=['easy','normal','hard','insane'].map(d=>{const e=mkEl('button');e.dataset.diff=d;return e;});
+
+const document={
+  getElementById:i=>byId[i]||mkEl('div',i),
+  createElement:t=>mkEl(t),
+  querySelectorAll(sel){
+    if(sel.indexOf('dbtn')>=0) return dbtns;
+    if(sel.indexOf('diff')>=0) return diffBtns;
+    return [];
+  },
+  addEventListener:noop
+};
+
+let rafCb=null;
+const window={addEventListener:noop,AudioContext:null,webkitAudioContext:null};
+const requestAnimationFrame=cb=>{rafCb=cb;return 1;};
+
+const fn=new Function('document','window','localStorage','requestAnimationFrame','console',js);
+fn(document,window,localStorage,requestAnimationFrame,console);
+
+// ---- 模拟对局 ----
+console.log('BOOT_OK state=',byId.overlay.classList.contains('hidden')?'hidden':'menu-visible');
+
+byId.startBtn._h.click();          // 开始
+console.log('START_OK overlay_hidden=',byId.overlay.classList.contains('hidden'));
+
+const DIRS=['up','down','left','right'];
+const VEC={up:[0,-1],down:[0,1],left:[-1,0],right:[1,0]};
+const OPP={up:'down',down:'up',left:'right',right:'left'};
+let curDir='right';
+
+// 贪心机器人：优先朝食物，避开障碍与身体，不反向
+function botMove(){
+  const head={x:snakeRef[0].x,y:snakeRef[0].y};
+  const food=foodRef;
+  const blocked=d=>{
+    const v=VEC[d]; let nx=head.x+v[0], ny=head.y+v[1];
+    if(nx<0)nx=23; if(nx>23)nx=0; if(ny<0)ny=23; if(ny>23)ny=0;
+    for(const o of obsRef) if(o.x===nx&&o.y===ny) return true;
+    for(let i=0;i<snakeRef.length-1;i++) if(snakeRef[i].x===nx&&snakeRef[i].y===ny) return true;
+    return false;
+  };
+  const cands=DIRS.filter(d=>d!==OPP[curDir]&&!blocked(d));
+  if(!cands.length) return;
+  let best=cands[0], bd=1e9;
+  for(const d of cands){
+    const v=VEC[d]; let nx=head.x+v[0], ny=head.y+v[1];
+    if(nx<0)nx=23; if(nx>23)nx=0; if(ny<0)ny=23; if(ny>23)ny=0;
+    const dist=Math.abs(nx-food.x)+Math.abs(ny-food.y);
+    if(dist<bd){bd=dist;best=d;}
+  }
+  curDir=best;
+  dbtns.find(b=>b.dataset.dir===best)._h.mousedown({preventDefault:noop});
+}
+
+let t=0, frames=0;
+for(let i=0;i<20000;i++){
+  t+=16.7;
+  if(i%3===0) botMove();
+  rafCb(t); frames++;
+  if(!byId.overlay.classList.contains('hidden') && i>50) break;
+}
+console.log('FRAMES',frames,'score=',byId.score.textContent,'len=',byId.len.textContent,'level=',byId.level.textContent,'coins=',byId.coins.textContent);
+console.log('GAMEOVER_SHOWN',byId.ovTitle.textContent);
+console.log('WALLET_SAVED',store.nsd_wallet);
+
+// ---- 商店 ----
+byId.shopBtn._h.click();
+console.log('SHOP_OPEN',byId.shop.classList.contains('show'),'wallet_label=',byId.shopWallet.textContent);
+console.log('SKIN_CARDS',byId.skinGrid.children.length);
+const toxicCard=byId.skinGrid.children.find(c=>c.children[1]&&c.children[1].textContent==='毒液绿');
+toxicCard._h.click();
+console.log('BUY_MSG',byId.shopMsg.textContent,'wallet=',store.nsd_wallet,'skin=',store.nsd_skin,'owned=',store.nsd_owned);
+const goldCard=byId.skinGrid.children.find(c=>c.children[1]&&c.children[1].textContent==='黄金蛇');
+goldCard._h.click();
+console.log('EXPENSIVE_MSG',byId.shopMsg.textContent,'wallet=',store.nsd_wallet);
+byId.shopClose._h.click();
+console.log('SHOP_CLOSED',!byId.shop.classList.contains('show'));
+
+// ---- 难度 ----
+diffBtns.find(b=>b.dataset.diff==='insane')._h.click();
+console.log('DIFF',store.nsd_diff,'ovTitle=',byId.ovTitle.textContent,'startBtn=',byId.startBtn.textContent);
+
+// ---- 再跑一局确认难度生效不崩 ----
+byId.startBtn._h.click();
+curDir='right';
+for(let i=0;i<3000;i++){ t+=16.7; if(i%3===0) botMove(); rafCb(t); }
+console.log('SECOND_RUN_OK score=',byId.score.textContent,'level=',byId.level.textContent,'skin=',store.nsd_skin);
+console.log('ALL_OK');

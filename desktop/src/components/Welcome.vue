@@ -2,8 +2,6 @@
 import { computed } from 'vue'
 import { state, activeConv } from '../lib/state'
 import { openWsSheet } from '../lib/api'
-import { mascot, pet, poke } from '../lib/mascot'
-import Mascot from './Mascot.vue'
 
 /** 空对话首屏（Kimi Code 式）：只留一个大字标 + 一句问候。
  *  输入卡和快捷建议在 Composer 里，二者靠 .center.is-empty 的 auto margin 作为一组居中。 */
@@ -20,16 +18,6 @@ const greeting = hour < 6 ? '夜深了' : hour < 12 ? '早上好' : hour < 18 ? 
 
 <template>
   <div class="welcome">
-    <!-- 首屏主角：表情跟全局情绪总线同步，点一下说话、长按摸摸头、双击撒星星 -->
-    <Mascot
-      class="hero"
-      :size="104"
-      :state="mascot.mood"
-      :level="mascot.level"
-      title="点我一下 · 长按摸摸头 · 双击撒星星"
-      @poke="poke"
-      @pet="pet"
-    />
     <h1 class="wordmark" aria-label="SCODE">
       <span class="wm-s">S</span><span class="wm-code">CODE</span>
     </h1>

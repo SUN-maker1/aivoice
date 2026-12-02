@@ -1,4 +1,4 @@
-/* AI 语音助手通知 Service Worker
+/* SCODE 通知 Service Worker
    只负责「收到推送 → 显示系统通知」和「点通知 → 打开应用」，
    不拦截任何网络请求，不影响页面本身。 */
 self.addEventListener('install', () => self.skipWaiting())

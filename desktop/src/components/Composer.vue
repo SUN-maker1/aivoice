@@ -4,6 +4,7 @@ import { state, live, ui, activeConv, toast, sendQueue, WS_PERM_OPTS, type WsPer
 import { sendMessage, scrollToBottom } from '../lib/chat'
 import { setPanelTab } from '../lib/shell'
 import { openToolSheet, setWsPerm } from '../lib/api'
+import { addImageFiles } from '../lib/images'
 import { openVoice, startVoiceTurn } from '../lib/recorder'
 import { stopSpeaking } from '../lib/tts'
 import { fmtTokens, messagesTokens } from '../lib/context'
@@ -12,6 +13,7 @@ import { mascot, cheer as cheerMascot, pet as petMascot, poke as pokeMascot, set
 import Icon from './Icon.vue'
 import Mascot from './Mascot.vue'
 import ModelPickPop from './ModelPickPop.vue'
+import ChoiceCard from './ChoiceCard.vue'
 
 /** 桌面输入卡片：附件条 → 输入框 → 工具行（左：附件/联网/思考；右：上下文/模型/语音/发送）；
  *  工作区 / 写入权限在卡片下方一行（WorkBuddy 式），窄窗口也不挤工具行 */
@@ -170,7 +172,8 @@ const lastTodo = computed<TaskItem[] | null>(() => {
 })
 /** 流式中只显示本轮的实时清单；结束后保留最后一轮的清单，直到下一条消息发出 */
 const taskTodo = computed<TaskItem[] | null>(() => {
-  if (state.streaming) return live.todo?.length ? live.todo : null
+  // 只显示当前对话自己的任务清单：别的对话在跑时不串台
+  if (state.streaming && state.streamingConvId === activeConv()?.id) return live.todo?.length ? live.todo : null
   return lastTodo.value
 })
 const taskDone = computed(() => (taskTodo.value || []).filter((t) => t.done).length)
@@ -207,7 +210,8 @@ const lastBash = computed<BashAct[]>(() => {
 })
 /** 流式中显示本轮实时命令；结束后保留最后一轮的，跟任务清单同一策略 */
 const bashActs = computed<BashAct[]>(() => {
-  if (state.streaming) return live.activity.filter((a) => a.kind === '命令').map((a) => ({ label: a.label, ok: a.ok }))
+  // 同上：流式命令列表只属于发起它的那个对话，切走不串台
+  if (state.streaming && state.streamingConvId === activeConv()?.id) return live.activity.filter((a) => a.kind === '命令').map((a) => ({ label: a.label, ok: a.ok }))
   return lastBash.value
 })
 const bashOpen = ref(false)
@@ -248,6 +252,40 @@ function removeImage(i: number) {
 }
 function removeFile(i: number) {
   state.pendingFiles.splice(i, 1)
+}
+
+/* ---------------- Ctrl+V 粘贴 / 拖拽图片进输入框 ---------------- */
+function onPaste(e: ClipboardEvent) {
+  const cd = e.clipboardData
+  if (!cd) return
+  const files: File[] = []
+  // 优先取图片文件项；截图（PrintScreen）在剪贴板里就是 image/png 的 File
+  for (const item of Array.from(cd.items || [])) {
+    if (item.kind !== 'file' || !item.type.startsWith('image/')) continue
+    const f = item.getAsFile()
+    if (f) files.push(f)
+  }
+  if (!files.length) return // 纯文本粘贴交给 textarea 自己处理
+  e.preventDefault()
+  void addImageFiles(files)
+}
+const dragOver = ref(false)
+function onDragOver(e: DragEvent) {
+  if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
+  e.preventDefault()
+  dragOver.value = true
+}
+function onDragLeave(e: DragEvent) {
+  // 只有真正离开卡片才收起高亮，移过子元素不闪
+  if ((e.currentTarget as HTMLElement)?.contains(e.relatedTarget as Node)) return
+  dragOver.value = false
+}
+function onDrop(e: DragEvent) {
+  dragOver.value = false
+  const files = Array.from(e.dataTransfer?.files || []).filter((f) => f.type.startsWith('image/'))
+  if (!files.length) return
+  e.preventDefault()
+  void addImageFiles(files)
 }
 function onMic() {
   openVoice()
@@ -408,11 +446,20 @@ function closePops() {
       </div>
     </div>
 
-    <div class="cp-card" :class="{ empty: isEmpty }" @pointerdown="closePops">
-      <!-- 聊天中：小助手趴在卡片右上角（首屏的大只交给欢迎页，避免同一屏两张脸） -->
+    <!-- AI 的方案选择卡：贴着输入窗上方弹出，服务端挂起等用户拍板 -->
+    <ChoiceCard />
+
+    <div
+      class="cp-card"
+      :class="{ empty: isEmpty, dragover: dragOver }"
+      @pointerdown="closePops"
+      @dragover="onDragOver"
+      @dragleave="onDragLeave"
+      @drop="onDrop"
+    >
+      <!-- 全应用唯一的吉祥物：趴在输入卡右上角，首屏和对话中都在 -->
       <Mascot
-        v-if="!isEmpty"
-        class="cp-mascot"
+        :class="['cp-mascot', { duck: !!state.pendingChoice || !!state.pendingConfirm }]"
         :size="64"
         :state="mascot.mood"
         :level="mascot.level"
@@ -451,6 +498,7 @@ function closePops() {
         @input="autoResize"
         @keydown="onEnter"
         @focus="onFocus"
+        @paste="onPaste"
       ></textarea>
 
       <!-- 工具行（图4 式极简）：左 = ＋ / 写入权限；右 = 上下文圆环 / 模型 / 语音 / 发送。联网/工具/实时在 ＋ 菜单，思考强度在模型弹层 -->
@@ -633,10 +681,17 @@ function closePops() {
 
 /* ---------------- 空会话首屏 ---------------- */
 /* 小助手：趴在卡片右上角，一半在卡片外（Kimi Code 式） */
+/* 有确认卡/选择卡弹出时吉祥物先躲开，别压住「继续」按钮 */
+.cp-mascot.duck {
+  opacity: 0;
+  transform: translateY(12px) scale(0.92);
+  pointer-events: none;
+}
 .cp-mascot {
   position: absolute;
   right: 20px;
   top: -46px;
+  transition: opacity 0.22s var(--ease), transform 0.22s var(--ease);
   z-index: 3;
   pointer-events: auto;
   cursor: pointer;
@@ -715,6 +770,27 @@ function closePops() {
 .cp-card:focus-within {
   border-color: rgba(var(--accent-rgb), 0.5);
   box-shadow: 0 4px 18px rgba(0, 0, 0, 0.1), 0 0 0 3px rgba(var(--accent-rgb), 0.08);
+}
+/* 拖图片进输入卡：虚线高亮，明确告诉用户松手就能收 */
+.cp-card.dragover {
+  border-color: var(--accent);
+  border-style: dashed;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.1), 0 0 0 3px rgba(var(--accent-rgb), 0.14);
+}
+.cp-card.dragover::after {
+  content: '松开即可添加图片';
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: inherit;
+  background: rgba(var(--accent-rgb), 0.08);
+  color: var(--accent-text);
+  font-size: 13px;
+  font-weight: 500;
+  pointer-events: none;
 }
 
 /* 附件条 */

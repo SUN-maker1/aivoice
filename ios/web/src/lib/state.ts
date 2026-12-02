@@ -80,15 +80,35 @@ export function wsPermLabel(p?: WsPerm): string {
   return (WS_PERM_OPTS.find((o) => o.v === (p || 'ask')) || WS_PERM_OPTS[0]).s
 }
 
-/** AI 请求写文件时弹的确认卡（人在环：批准了才真正落盘） */
+/** AI 请求写文件/执行命令时弹的确认卡（人在环：批准了才真正落盘） */
 export interface ConfirmCard {
   id: string
   ws: string
-  path: string
-  exists: boolean
-  old_size: number
-  chars: number
+  /** cmd 非空 = 命令确认卡（ws_run_command），不是写文件 */
+  cmd?: string
+  path?: string
+  exists?: boolean
+  old_size?: number
+  chars?: number
   preview: string
+}
+
+/** 方案选择卡的一个候选方案 */
+export interface ChoiceOption {
+  id: string
+  title: string
+  detail?: string
+  recommended?: boolean
+}
+
+/** AI 给出多个方案、等用户拍板（输入窗上方弹卡，选完继续做） */
+export interface ChoiceCardData {
+  id: string
+  question: string
+  options: ChoiceOption[]
+  context?: string
+  allow_custom?: boolean
+  ws?: string
 }
 
 export interface ModelMeta {
@@ -188,8 +208,10 @@ export const state = reactive({
   >,
   // 电脑上登记的工作区列表（打开工作区面板时从服务端拉）
   workspaces: [] as Workspace[],
-  // AI 写文件确认卡（流式回答中途弹出，批准后对话继续）
+  // AI 写文件/执行命令确认卡（流式回答中途弹出，批准后对话继续）
   pendingConfirm: null as ConfirmCard | null,
+  // AI 的方案选择题（多方案取舍），电脑端弹卡、手机同步显示
+  pendingChoice: null as ChoiceCardData | null,
 })
 
 /** 界面状态：抽屉/弹层/语音层/提示，对应原版直接改 DOM class 的那些地方 */

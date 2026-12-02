@@ -51,6 +51,29 @@ export function compressImage(file: File, maxSide = 1024, quality = 0.72): Promi
   })
 }
 
+/**
+ * 把一批图片文件压成 data URL 塞进待发送区。
+ * 选文件 / Ctrl+V 粘贴 / 拖拽进来都走这里，保证 4 张上限和压缩参数一致。
+ */
+export async function addImageFiles(files: File[] | FileList, max = 4): Promise<number> {
+  let added = 0
+  for (const f of Array.from(files)) {
+    if (!f.type.startsWith('image/')) continue
+    if (state.pendingImages.length >= max) {
+      toast(`最多 ${max} 张图片`)
+      break
+    }
+    try {
+      const data = await compressImage(f)
+      state.pendingImages.push(data)
+      added++
+    } catch (err: any) {
+      toast(err.message || '图片处理失败')
+    }
+  }
+  return added
+}
+
 /** 拍照 / 从相册选：原版是一个隐藏 input，这里按需创建，行为一致 */
 export function pickImages(capture = false) {
   const input = document.createElement('input')
@@ -62,23 +85,10 @@ export function pickImages(capture = false) {
   document.body.appendChild(input)
 
   input.onchange = async () => {
-    const files = [...(input.files || [])].slice(0, 4)
+    const files = [...(input.files || [])]
     input.value = ''
     document.body.removeChild(input)
-    if (!files.length) return
-    for (const f of files) {
-      if (!f.type.startsWith('image/')) continue
-      try {
-        const data = await compressImage(f)
-        if (state.pendingImages.length >= 4) {
-          toast('最多 4 张图片')
-          break
-        }
-        state.pendingImages.push(data)
-      } catch (err: any) {
-        toast(err.message || '图片处理失败')
-      }
-    }
+    if (files.length) await addImageFiles(files)
   }
   input.click()
 }

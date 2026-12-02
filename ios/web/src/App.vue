@@ -24,7 +24,8 @@ import QaRail from './components/QaRail.vue'
 import ToastHost from './components/ToastHost.vue'
 import EditSheet from './components/EditSheet.vue'
 import CodeBlock from './components/CodeBlock.vue'
-import { answerConfirm } from './lib/api'
+import { answerConfirm, answerChoice } from './lib/api'
+import { startEvents } from './lib/events'
 
 const conv = computed(() => activeConv())
 const messages = computed(() => conv.value?.messages || [])
@@ -41,6 +42,7 @@ async function submitToken() {
   await loadConfig()
   if (!ui.tokenPrompt) {
     tokenInput.value = ''
+    startEvents() // 口令就绪，立刻接上电脑端实时事件，不用等退避重连
   } else {
     tokenError.value = '口令不对，请再试一次'
   }
@@ -132,6 +134,39 @@ function denyConfirm() {
   const c = state.pendingConfirm
   if (!c) return
   void answerConfirm(c.id, false)
+}
+
+/* 方案选择：手机也能替电脑拍板（后端挂起 300s 等这一个回答） */
+const choicePicked = ref('')
+const choiceCustom = ref('')
+const choiceCustomOpen = ref(false)
+const choiceBusy = ref(false)
+watch(
+  () => state.pendingChoice?.id,
+  () => {
+    choicePicked.value = state.pendingChoice?.options.find((o) => o.recommended)?.id || ''
+    choiceCustom.value = ''
+    choiceCustomOpen.value = false
+    choiceBusy.value = false
+  },
+  { immediate: true },
+)
+async function submitChoice(optionId = choicePicked.value, custom = '') {
+  const c = state.pendingChoice
+  if (!c || choiceBusy.value) return
+  if (!optionId && !custom.trim()) {
+    toast('选一个方案，或直接写下你的想法')
+    return
+  }
+  choiceBusy.value = true
+  await answerChoice(c.id, optionId, custom.trim())
+  choiceBusy.value = false
+}
+function cancelChoice() {
+  const c = state.pendingChoice
+  if (!c) return
+  state.pendingChoice = null
+  void answerChoice(c.id, '', '')
 }
 
 function onVisible() {
@@ -381,23 +416,72 @@ onUnmounted(() => {
     <div class="confirm-card">
       <div class="cf-head">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /><path d="M12 18v-6M9.5 14.5L12 12l2.5 2.5" /></svg>
-        <b>AI 请求写入文件</b>
+        <b>{{ state.pendingConfirm.cmd ? 'AI 请求执行命令' : 'AI 请求写入文件' }}</b>
       </div>
       <div class="cf-row"><span>工作区</span><i>{{ state.pendingConfirm.ws }}</i></div>
-      <div class="cf-row"><span>文件</span><i class="cf-path">{{ state.pendingConfirm.path }}</i></div>
-      <div class="cf-row">
-        <span>方式</span>
-        <i>{{ state.pendingConfirm.exists ? `覆盖已有文件（原 ${state.pendingConfirm.old_size} 字节）` : '新建文件' }} · {{ state.pendingConfirm.chars }} 字</i>
-      </div>
-      <CodeBlock
-        :text="state.pendingConfirm.preview"
-        :path="state.pendingConfirm.path"
-        :max-h="200"
-      />
-      <p class="cf-hint">批准后内容会写入电脑上这个文件；拒绝则 AI 会换方式跟你确认。</p>
+      <template v-if="state.pendingConfirm.cmd">
+        <div class="cf-row"><span>命令</span><i class="cf-path">{{ state.pendingConfirm.cmd }}</i></div>
+        <CodeBlock :text="state.pendingConfirm.preview" path="命令" :max-h="200" />
+        <p class="cf-hint">批准后这条命令会在你的电脑上运行；拒绝则 AI 会换方式。</p>
+      </template>
+      <template v-else>
+        <div class="cf-row"><span>文件</span><i class="cf-path">{{ state.pendingConfirm.path }}</i></div>
+        <div class="cf-row">
+          <span>方式</span>
+          <i>{{ state.pendingConfirm.exists ? `覆盖已有文件（原 ${state.pendingConfirm.old_size} 字节）` : '新建文件' }} · {{ state.pendingConfirm.chars }} 字</i>
+        </div>
+        <CodeBlock
+          :text="state.pendingConfirm.preview"
+          :path="state.pendingConfirm.path"
+          :max-h="200"
+        />
+        <p class="cf-hint">批准后内容会写入电脑上这个文件；拒绝则 AI 会换方式跟你确认。</p>
+      </template>
       <div class="cf-btns">
         <button class="cf-deny" @click="denyConfirm">拒绝</button>
-        <button class="cf-ok" @click="approveConfirm">批准写入</button>
+        <button class="cf-ok" @click="approveConfirm">{{ state.pendingConfirm.cmd ? '批准执行' : '批准写入' }}</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 方案选择卡：电脑端给出多个方案，手机也能直接拍板，选完电脑继续干活 -->
+  <div v-if="state.pendingChoice" class="confirm-wrap">
+    <div class="confirm-card choice-card">
+      <div class="cf-head">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2" /><circle cx="18" cy="12" r="2" /><circle cx="6" cy="19" r="2" /><path d="M8 5h4a4 4 0 0 1 4 4v1M8 19h4a4 4 0 0 0 4-4v-1" /></svg>
+        <b>{{ state.pendingChoice.question }}</b>
+      </div>
+      <p v-if="state.pendingChoice.context" class="ch-ctx">{{ state.pendingChoice.context }}</p>
+      <div class="ch-options">
+        <button
+          v-for="(o, i) in state.pendingChoice.options"
+          :key="o.id"
+          class="ch-opt"
+          :class="{ on: choicePicked === o.id }"
+          @click="choicePicked = o.id"
+        >
+          <span class="ch-key">{{ i + 1 }}</span>
+          <span class="ch-body">
+            <span class="ch-title">{{ o.title }}<em v-if="o.recommended" class="ch-rec">推荐</em></span>
+            <span v-if="o.detail" class="ch-detail">{{ o.detail }}</span>
+          </span>
+        </button>
+      </div>
+      <input
+        v-if="state.pendingChoice.allow_custom !== false"
+        v-model="choiceCustom"
+        class="ch-custom"
+        placeholder="都不合适？写下你的想法…"
+      />
+      <div class="cf-btns">
+        <button class="cf-deny" @click="cancelChoice">取消</button>
+        <button
+          class="cf-ok"
+          :disabled="choiceBusy || (!choicePicked && !choiceCustom.trim())"
+          @click="choiceCustom.trim() ? submitChoice('', choiceCustom) : submitChoice()"
+        >
+          {{ choiceBusy ? '已发送' : '继续' }}
+        </button>
       </div>
     </div>
   </div>
@@ -558,5 +642,94 @@ onUnmounted(() => {
 .cf-ok {
   background: var(--accent);
   color: #fff;
+}
+.cf-ok:disabled {
+  opacity: 0.45;
+}
+
+/* 方案选择卡（手机底部浮层，沿用确认卡的壳） */
+.ch-ctx {
+  margin: -4px 0 12px;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--txt-faint);
+}
+.ch-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ch-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(var(--accent-rgb), 0.03);
+  text-align: left;
+}
+.ch-opt.on {
+  border-color: var(--accent);
+  background: rgba(var(--accent-rgb), 0.11);
+}
+.ch-key {
+  flex: none;
+  width: 21px;
+  height: 21px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--txt-faint);
+  background: rgba(var(--accent-rgb), 0.1);
+}
+.ch-opt.on .ch-key {
+  color: #fff;
+  background: var(--accent);
+}
+.ch-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.ch-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--txt);
+}
+.ch-rec {
+  margin-left: 7px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-style: normal;
+  color: #fff;
+  background: linear-gradient(100deg, #6c7bff, #9a6cff);
+}
+.ch-detail {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--txt-dim);
+}
+.ch-custom {
+  width: 100%;
+  height: 42px;
+  margin-top: 10px;
+  padding: 0 11px;
+  border-radius: 11px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--txt);
+  font-size: 13px;
+  outline: none;
+}
+.ch-custom:focus {
+  border-color: var(--accent);
 }
 </style>

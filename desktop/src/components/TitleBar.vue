@@ -3,9 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { state, newConv, toast } from '../lib/state'
 import { openSettings, openSkills } from '../lib/api'
 import { shell, toggleSidebar, togglePanel, setPanelTab, openPalette, toggleRemotePage } from '../lib/shell'
-import { mascot, poke as pokeMascot, togglePet } from '../lib/mascot'
 import Logo from './Logo.vue'
-import Mascot from './Mascot.vue'
 import Icon from './Icon.vue'
 
 /**
@@ -88,11 +86,6 @@ const menus = computed<{ key: MenuKey; label: string; items: Item[] }[]>(() => [
       { label: '终端', icon: 'terminal', run: () => setPanelTab('terminal') },
       { sep: true },
       { label: '手机连接', icon: 'phone', run: toggleRemotePage },
-      {
-        label: mascot.petOn ? '收起桌面小助手' : '打开桌面小助手',
-        icon: 'sparkle',
-        run: () => togglePet(),
-      },
     ],
   },
   {
@@ -174,16 +167,6 @@ onUnmounted(() => {
     </nav>
 
     <div class="tb-space" />
-
-    <!-- 常驻小搭子：和输入卡共用情绪总线，点一下会说句话，双击撒星星 -->
-    <button
-      class="tb-buddy"
-      :title="`SCODE 小助手（${mascot.mood}）· 点我聊聊`"
-      :aria-label="`SCODE 小助手，当前状态：${mascot.mood}`"
-      @click="pokeMascot"
-    >
-      <Mascot :size="23" :state="mascot.mood" :follow="false" />
-    </button>
   </header>
 
   <Teleport to="body">
@@ -191,7 +174,6 @@ onUnmounted(() => {
       <div class="about-card">
         <button class="about-x" aria-label="关闭" @click="about = false"><Icon name="close" :size="15" /></button>
         <div class="about-head">
-          <Mascot :size="58" :state="mascot.mood" :follow="false" />
           <div>
             <div class="about-name">SCODE</div>
             <div class="about-ver">v{{ appVer || '1.0.0' }} · 本地工作区编程搭子</div>
@@ -261,25 +243,6 @@ onUnmounted(() => {
 .tb-space {
   flex: 1;
   height: 100%;
-}
-/* 常驻小搭子：落在原生窗口按钮左侧的留白里，不参与菜单流 */
-.tb-buddy {
-  flex: none;
-  width: 27px;
-  height: 27px;
-  margin-right: 4px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  border-radius: 8px;
-  cursor: pointer;
-  transition: background 0.15s;
-}
-.tb-buddy:hover {
-  background: rgba(var(--w-rgb), 0.08);
-}
-.tb-buddy:active {
-  transform: scale(0.94);
 }
 
 /* 下拉菜单 */

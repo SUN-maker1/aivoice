@@ -710,6 +710,20 @@ export async function answerConfirm(id: string, ok: boolean) {
   if (state.pendingConfirm?.id === id) state.pendingConfirm = null
 }
 
+/** 回应 AI 的方案选择卡：选了 option_id，或填了自定义回答（都不填＝取消） */
+export async function answerChoice(id: string, optionId: string, custom: string) {
+  try {
+    await jsonFetch('/api/answer-choice', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, option_id: optionId, custom }),
+    })
+  } catch {
+    /* 服务端 300s 超时同样视为放弃 */
+  }
+  if (state.pendingChoice?.id === id) state.pendingChoice = null
+}
+
 /* ---------------- 第二大脑：资料库 ---------------- */
 export interface KbDoc {
   id: number

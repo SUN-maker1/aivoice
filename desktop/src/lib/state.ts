@@ -110,6 +110,24 @@ export interface ConfirmCard {
   preview: string
 }
 
+/** 方案选择卡里的一个候选方案 */
+export interface ChoiceOption {
+  id: string
+  title: string
+  detail?: string
+  recommended?: boolean
+}
+
+/** 服务端下发、等用户拍板的选择题（输入窗上方弹卡，选完继续跑） */
+export interface ChoiceCardData {
+  id: string
+  question: string
+  options: ChoiceOption[]
+  context?: string
+  allow_custom?: boolean
+  ws?: string
+}
+
 export interface ModelMeta {
   /** vision 看图 · image 生图 · audio 语音 · video 视频 · reasoning 推理 · realtime 实时 */
   caps: string[]
@@ -229,6 +247,8 @@ export const state = reactive({
   workspaces: [] as Workspace[],
   // AI 写文件确认卡（流式回答中途弹出，批准后对话继续）
   pendingConfirm: null as ConfirmCard | null,
+  // AI 的方案选择题（多方案取舍 / 问答式选择），输入窗上方弹卡
+  pendingChoice: null as ChoiceCardData | null,
 })
 
 /** 界面状态：抽屉/弹层/语音层/提示，对应原版直接改 DOM class 的那些地方 */
@@ -373,9 +393,6 @@ export function saveStore(immediate = false) {
     if (state.activeId) localStorage.setItem(LS_ACTIVE, state.activeId)
     else localStorage.removeItem(LS_ACTIVE)
     localStorage.setItem('aivoice.deleted', JSON.stringify(state.deletedIds.slice(-100)))
-    // 记住最近绑定的工作区，新对话自动继承
-    const cur = state.convs.find((c) => c.id === state.activeId)
-    if (cur?.ws) localStorage.setItem('aivoice.lastws', cur.ws)
   }
   if (immediate) {
     clearTimeout(saveTimer)
@@ -474,16 +491,11 @@ export async function syncToServer() {
 export function newConv(folder?: string, ws?: Workspace | string): Conv {
   const conv: Conv = { id: 'c' + Date.now().toString(36), title: '新对话', messages: [], ts: Date.now() }
   if (folder && folder !== '__ungrouped__') conv.folder = folder.trim().slice(0, 40)
-  // 新对话默认继承「上一次用过的工作区」：Kimi Code / WorkBuddy 的工作目录永远在，
-  // 不能每开一个新对话就退回纯聊天、把改代码的能力丢掉。
-  let target = ws
-  if (!target) {
-    const last = localStorage.getItem('aivoice.lastws') || ''
-    if (last) target = state.workspaces.find((x) => x.id === last)
-  }
-  if (target) {
-    const w = typeof target === 'string' ? state.workspaces.find((x) => x.id === target) : target
-    conv.ws = typeof target === 'string' ? target : target.id
+  // 新对话一律是普通对话；要工作区对话走左视图工作区条目的 ＋（那里显式传 ws）。
+  // 之前默认继承「上一次用过的工作区」，普通对话删光后就再也建不出普通对话了。
+  if (ws) {
+    const w = typeof ws === 'string' ? state.workspaces.find((x) => x.id === ws) : ws
+    conv.ws = typeof ws === 'string' ? ws : ws.id
     conv.wsName = w?.name || ''
   }
   state.convs.unshift(conv)

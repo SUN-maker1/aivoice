@@ -378,7 +378,10 @@ def thinking_params(model: str, level: str) -> dict[str, Any]:
         if level == "off":
             return {"thinking": {"type": "disabled"}}
         return {"thinking": {"type": "enabled", "budget_tokens": budget}}
-    if any(k in low for k in ("qwen", "glm", "kimi", "hunyuan", "ernie")):
+    if "kimi" in low:
+        # Moonshot 官方接口没有思考开关字段（思考系模型自动思考），带自定义字段反而会被拒
+        return {}
+    if any(k in low for k in ("qwen", "glm", "hunyuan", "ernie")):
         params: dict[str, Any] = {"enable_thinking": level != "off"}
         if level != "off":
             params["thinking_budget"] = budget
@@ -749,7 +752,13 @@ def api_root(cfg: dict[str, Any]) -> str:
 
 
 def auth_headers(cfg: dict[str, Any]) -> dict[str, str]:
-    headers = {"Content-Type": "application/json"}
+    # 部分国内中转（bailu / easydata）对 python-httpx 默认 UA 直接回 403，
+    # 带一个常规浏览器 UA 才能通；对官方接口无副作用。
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    }
     key = (cfg.get("api_key") or "").strip()
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -1037,6 +1046,8 @@ TOOLS_SPEC: list[dict[str, Any]] = [
 # ---------------- 工作区（AI 直接读写电脑文件夹） ----------------
 # 待确认的写操作：confirm_id → {ev: 事件, ok: 用户是否批准}
 _PENDING_CONFIRMS: dict[str, dict[str, Any]] = {}
+# 等待用户拍板的选择题：choice_id → {ev: 事件, answer: 用户选择/自定义输入}
+_PENDING_CHOICES: dict[str, dict[str, Any]] = {}
 
 # 工作区专属工具：只在会话绑定了工作区时注入，工具内部不需要传工作区参数
 _WS_TOOLS: list[dict[str, Any]] = [
@@ -1215,6 +1226,39 @@ _UI_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "ask_choice",
+            "description": "需要用户在几个明确选项里拍板时调用：多种合理实现方案、技术/产品取舍、问答式选择题。界面会在输入窗上方弹出方案卡，推荐项带「推荐」标记；用户选完或自定义输入后把结果回给你，你再按他的选择继续做。不要替用户猜答案，也不要在正文里列一堆方案让他自己挑。一次最多 6 个选项。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "要用户选择的问题，一句话，如：这个页面用哪种方案实现？",
+                    },
+                    "options": {
+                        "type": "array",
+                        "description": "2~6 个候选方案，按推荐程度从高到低排列。",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string", "description": "稳定短标识，如 a / b / c"},
+                                "title": {"type": "string", "description": "方案名，6~14 字"},
+                                "detail": {"type": "string", "description": "一句话说明做法、代价或效果"},
+                                "recommended": {"type": "boolean", "description": "是否推荐；不填则默认第一项为推荐"},
+                            },
+                            "required": ["id", "title"],
+                        },
+                    },
+                    "context": {"type": "string", "description": "可选：为什么需要用户选（取舍点、风险、已查到的事实）"},
+                    "allow_custom": {"type": "boolean", "description": "是否允许用户输入自定义答案，默认 true"},
+                },
+                "required": ["question", "options"],
+            },
+        },
+    },
 ]
 
 
@@ -1236,6 +1280,7 @@ AGENT_SYSTEM = """你是 SCODE，一个直接运行在用户电脑上的编程�
 8. 长文件只改局部：优先 ws_edit_file 提交改动片段，别整文件重写——输出有上限，长文件整写必被截断。
 9. 写完立刻看语法检查结果：服务端会在写入后自动做一次语法检查，报错就当场改，别把坏文件留到最后。
 10. 收尾必须可验证：给出「改了什么 + 用什么命令验证 + 实际结果」；没验证就说明原因，不要假装跑过。
+11. 多种合理方案或产品取舍必须让用户拍板：调用 ask_choice 弹方案卡，推荐项放第一位；用户选完再按他的选择执行，别替他决定，也别在正文里列一堆方案让他自己挑。
 
 【输出风格】
 - 先做事，再汇报；不要复述计划，不要「好的，我来帮你」这类寒暄。
@@ -1268,6 +1313,7 @@ TEXT_TOOL_SYSTEM = """
 - ws_write_file {"path":"...","content":"完整内容"}                          新建或整文件重写
 - ws_run_command {"kind":"cmd","command":"..."}   跑命令验证（kind 可为 cmd / powershell）
 - todo_write {"items":[{"text":"步骤","done":false}]}   维护任务清单
+- ask_choice {"question":"...","options":[{"id":"a","title":"方案名","detail":"说明","recommended":true}]}   多方案时弹卡让用户拍板（推荐项放第一个）
 - web_search {"query":"..."}                  联网搜索
 - read_url {"url":"https://..."}              读网页正文
 
@@ -1292,7 +1338,7 @@ def _looks_like_code_task(text: str) -> bool:
 
 _CODE_TASK_RE = re.compile(
     r"(改|修改|修复|实现|新增|添加|删除|删掉|重构|优化|替换|重命名|迁移|接入|升级|"
-    r"写个|写一个|加个|加上|改成|改成|跑一下|编译|测试|安装|配置|部署|报错|崩溃|bug|不生效)",
+    r"写个|写一个|加个|加上|改成|改成|跑一下|编译|测试|安装|配置|部署|报错|崩溃|bug|不生效|继续|接着)",
     re.IGNORECASE,
 )
 
@@ -1346,6 +1392,41 @@ def _cap_head_tail(s: str, head: int = 14000, tail: int = 4000) -> str:
     if len(s) <= head + tail + 60:
         return s
     return s[:head] + f"\n\n…（中间省略 {len(s) - head - tail} 字）…\n\n" + s[-tail:]
+
+
+# 大工具结果落盘（Claude Code 式）：超长结果写进工作区内隐藏目录，上下文只留预览+路径，
+# 模型可用 ws_read_file 读回完整内容（路径在工作区内，不会被越界检查拦）。
+SPILL_REL_DIR = ".aivoice-tool-results"
+SPILL_THRESHOLD = 12000  # 字，超过就落盘
+SPILL_PREVIEW = 1500     # 上下文里保留的预览字数
+
+
+def _spill_large_result(text: str, label: str, wsrow) -> str:
+    """超过阈值的结果完整写盘（工作区内），返回「预览 + 相对路径 + 读回提示」；未超阈值原样返回。
+    写盘失败时退回头尾截断，绝不让工具结果丢失导致任务失败。"""
+    if not text or len(text) <= SPILL_THRESHOLD or not wsrow:
+        return text
+    try:
+        target, err = _ws_resolve(wsrow, SPILL_REL_DIR)
+        if err:
+            return _cap_head_tail(text)
+        target.mkdir(parents=True, exist_ok=True)
+        import hashlib as _hl
+        key = _hl.md5(f"{label}:{text[:200]}:{len(text)}".encode("utf-8", "replace")).hexdigest()[:12]
+        safe_label = "".join(c if c.isalnum() or c in "-_" else "_" for c in (label or "result"))[:40]
+        fname = f"{safe_label}_{key}.txt"
+        (target / fname).write_text(text, encoding="utf-8")
+        rel_path = f"{SPILL_REL_DIR}/{fname}"
+        head = text[:SPILL_PREVIEW]
+        tail = text[-800:]
+        return (
+            f"{head}\n\n…（结果共 {len(text)} 字，中间已省略）…\n{tail}\n\n"
+            f"【完整结果已保存到工作区文件：{rel_path}】\n"
+            f"如需查看被省略的中间部分，用 ws_read_file 读 {rel_path}（可配合 offset/limit 分段读）。"
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[spill] 落盘失败，退回头尾截断：{exc}", flush=True)
+        return _cap_head_tail(text)
 
 
 def _shrink_tool_history(messages: list[dict[str, Any]], budget_tokens: int) -> None:
@@ -2191,7 +2272,8 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
             }
         text_out = (out or b"").decode("utf-8", errors="replace").strip()
         if len(text_out) > 8000:
-            text_out = text_out[:8000] + "\n…（输出过长已截断）"
+            # 头尾保留：编译/测试报错常在末尾，只留头部会漏掉真正的错误行
+            text_out = text_out[:6000] + "\n…（中间输出已省略）…\n" + text_out[-2000:]
         return {
             "summary": f"已执行 {kind}：{command[:36]}（退出码 {proc.returncode}）",
             "for_model": f"命令（{kind}，在工作区 {wsrow['name']} 目录下执行，退出码 {proc.returncode}）：\n{command}\n\n输出：\n{text_out or '（无输出）'}",
@@ -2879,6 +2961,11 @@ async def list_models():
 CHAT_TASKS: dict[str, dict[str, Any]] = {}
 TASK_TTL = 900  # 秒
 
+# 会话级 agent 进度快照（内存，随进程重启丢失但可接受）：
+# 大工程多轮任务中断/用户回「继续」时，把上次做到哪注入提示，避免模型从头猜进度。
+AGENT_SNAPSHOTS: dict[str, dict[str, Any]] = {}
+SNAPSHOT_TTL = 3600  # 秒，1 小时内接上有效
+
 
 def _est_tokens(content: Any) -> int:
     """粗估一条消息的 token：中文约 0.75 token/字，图片按 1200 计。宁大勿小。"""
@@ -2943,6 +3030,9 @@ async def chat_events(body: dict[str, Any]):
 
     # 上下文预算：窗口的一半留给本轮历史，其余给系统提示/搜索资料/输出
     prov = _provider_for_model(cfg, model_name)
+    # 看图必须走「配置了 vision_model 的那家运营商」：原来不管视觉模型属于谁，
+    # 都用顶层 base_url/key 发请求，结果 step-1o-turbo-vision 被发到日日新 → 404 model not found。
+    chat_cfg = prov if has_image and prov else cfg
     pid = str((prov or {}).get("id") or "")
     prov_caps = _caps_of(cfg, pid, model_name)
     ctx_tokens = DEFAULT_CTX
@@ -2951,7 +3041,14 @@ async def chat_events(body: dict[str, Any]):
         ctx_tokens = meta.get("ctx") or infer_ctx(model_name)
     else:
         ctx_tokens = infer_ctx(model_name)
-    budget = max(4000, int(ctx_tokens * 0.5))
+    # P0：预算要扣除本轮输出预留 + 系统提示/tools schema 占位，否则「历史 64k + 输出 16k」
+    # 会直接超窗，首请求就被上游截断/报错。工具模式输出预留取实际 max_tokens。
+    configured_limit = int(cfg.get("max_tokens") or 0) or int(body.get("max_tokens") or 0)
+    want_tools_here = bool(body.get("tools", True)) or bool(body.get("ws_id"))
+    out_reserve = max(configured_limit, 16384) if (configured_limit > 0 and want_tools_here) else (configured_limit if configured_limit > 0 else 16384)
+    sys_overhead = 6000  # 系统提示 + 工具 schema + 工作区目录树的大致占位
+    usable = max(8000, ctx_tokens - out_reserve - sys_overhead)
+    budget = max(4000, int(usable * 0.5))
     kept: list[dict[str, Any]] = []
     acc = 0
     for item in reversed(valid):
@@ -2961,10 +3058,11 @@ async def chat_events(body: dict[str, Any]):
         kept.append(item)
         acc += t
     kept.reverse()
-    # 上下文压缩：被预算裁掉的早期对话不直接丢弃，摘要成「前情提要」注入（Kimi Code 的 compaction）
+    # 上下文压缩：被预算裁掉的早期对话不直接丢弃，摘要成「前情提要」注入（Kimi Code 的 compaction）。
+    # 阈值从 4 降到 1：哪怕只裁掉 1~3 条，里面也可能有用户早期的关键约束，不能无声丢弃。
     dropped = valid[: len(valid) - len(kept)]
     history_summary = ""
-    if len(dropped) >= 4:
+    if dropped:
         history_summary = await _summarize_history(cfg, dropped)
 
     messages: list[dict[str, Any]] = []
@@ -2976,13 +3074,61 @@ async def chat_events(body: dict[str, Any]):
     fmt_rule = (
         "\n\n【输出格式】输出多行代码（含 HTML/JS/TS/CSS/Python 等）时必须使用 ``` 围栏代码块并标注语言，"
         "不要用纯文本平铺代码；行内短代码用反引号。写文件的场景说明放在代码块外的正文里。"
-        "绝对禁止在正文里输出 <tool_call>、<arg_key>、<arg_value> 之类的伪 XML 工具调用文本——工具调用由 API 通道完成，"
-        "正文出现这些标记是严重错误；要写入文件就使用文件工具，不要在正文里贴 tool_call。"
+        "绝对禁止在正文里输出 <tool_call>、<arg_key>、<arg_value>、<|DSML|> 之类的伪 XML / DSML 工具调用文本——工具调用由 API 通道完成，"
+        "正文出现这些标记是严重错误；要调用工具就用标准 tool_calls 通道，不要在正文里贴工具标记。"
     )
     if messages and messages[0]["role"] == "system":
         messages[0]["content"] += fmt_rule
     else:
         messages.insert(0, {"role": "system", "content": fmt_rule.strip()})
+    # 会话级 agent 进度快照：用户回「继续」或断线重开时，把上次做到哪注入，
+    # 而不是让模型从压缩摘要里猜。只在有快照时注入，正常首轮零开销。
+    conv_id = str(body.get("conv_id") or "")
+    snap = _snapshot_load(conv_id) if conv_id else None
+    # 「继续」意图识别：已收尾的快照只在用户明确说「继续/接着」这类短句时注入，
+    # 普通消息不打扰（中断未收尾的快照维持原行为，照常注入）。重启后说「继续」
+    # 也能接上之前的进度，不用让模型从盘上重新猜。
+    _last_user_text = ""
+    for _m in reversed(body.get("messages") or []):
+        if isinstance(_m, dict) and _m.get("role") == "user":
+            _c = _m.get("content")
+            if isinstance(_c, str):
+                _last_user_text = _c
+            elif isinstance(_c, list):
+                _last_user_text = " ".join(
+                    str(p.get("text") or "") for p in _c if isinstance(p, dict) and p.get("type") == "text"
+                )
+            break
+    _is_continue = len(_last_user_text.strip()) <= 24 and bool(
+        re.search(r"继续|接着|然后呢|说下去|continue|go\s*on", _last_user_text, re.I)
+    )
+    if snap and not (snap.get("finished") and not _is_continue):
+        snap_lines: list[str] = []
+        snap_todo = snap.get("todo") or []
+        if snap_todo:
+            done_n = sum(1 for t in snap_todo if isinstance(t, dict) and t.get("done"))
+            snap_lines.append(f"任务清单：{done_n}/{len(snap_todo)} 项已完成，逐项：")
+            for t in snap_todo:
+                if isinstance(t, dict):
+                    snap_lines.append(f"  [{'x' if t.get('done') else ' '}] {t.get('text', '')}")
+        snap_lines.extend(f"- {x}" for x in (snap.get("notes") or [])[-20:])
+        if snap.get("pending_verify"):
+            snap_lines.append("- ⚠ 上次改了文件但还没跑验证，继续时优先补一次编译/测试")
+        if snap.get("last_text"):
+            snap_lines.append(f"- 上次回答结尾：{snap['last_text'][-160:]}")
+        if snap_lines:
+            _snap_head = (
+                "\n\n【上次任务进度 · 继续时必读】本会话上一轮大工程任务中断前的进度（已落盘，重启也在）。"
+                "用户说「继续」时从这里接着做，不要重复已完成的工作；如清单已全勾且验证通过，就直接告诉用户任务已完成：\n"
+            )
+            if snap.get("finished"):
+                _snap_head = (
+                    "\n\n【上次任务进度 · 已收尾】本会话上一轮任务已正常完成，动作记录如下（已落盘，重启也在）。"
+                    "用户说「继续」时基于这些成果接着做下一步（完善细节、扩展清单里还没做的项，或推进任务的自然延续），"
+                    "不要重做已完成的动作；如果用户其实是新任务，就按新任务处理：\n"
+                )
+            messages[0]["content"] += _snap_head + "\n".join(snap_lines)
+            print(f"[agent] 注入会话进度快照（{conv_id[:8]}，{len(snap_lines)} 行）", flush=True)
     if history_summary:
         messages.append({"role": "system", "content": "【前情摘要】以下是更早对话的压缩摘要（原文已超出上下文预算，细节以此为准）：\n" + history_summary})
     messages.extend(kept)
@@ -3029,7 +3175,7 @@ async def chat_events(body: dict[str, Any]):
         )
 
     try:
-        root = api_root(cfg)
+        root = api_root(chat_cfg)
     except ValueError as exc:
         yield {"error": str(exc)}
         return
@@ -3093,11 +3239,12 @@ async def chat_events(body: dict[str, Any]):
         "stream_options": {"include_usage": True},
     }
     limit = int(cfg.get("max_tokens") or 0) or int(body.get("max_tokens") or 0)
-    if limit > 0:
+    if body.get("tools") or body.get("ws_id"):
+        # 带工具（尤其写文件）时给足输出预算：不少上游默认只有 4k，长文件写到一半就被截断。
+        # 用户手填的 max_tokens 若偏小，工具场景强行抬到至少 16384，避免长文件写入被腰斩。
+        payload["max_tokens"] = max(limit, 16384)
+    elif limit > 0:
         payload["max_tokens"] = limit
-    elif body.get("tools") or body.get("ws_id"):
-        # 带工具（尤其写文件）时给足输出预算：不少上游默认只有 4k，长文件写到一半就被截断
-        payload["max_tokens"] = 16384
     think_level = resolve_thinking(cfg, model_name, body.get("thinking"))
     think_params = thinking_params(model_name, think_level)
     payload.update(think_params)
@@ -3135,6 +3282,11 @@ async def chat_events(body: dict[str, Any]):
         # 同一份 messages 对象已被 payload 引用，这里改完立刻发出去
         messages[0]["content"] += TEXT_TOOL_SYSTEM
         print(f"[工具] {model_name} 走文本工具协议（该模型不支持原生 tools）", flush=True)
+    # Kimi（Moonshot）思考系模型锁死 temperature=1，带上直接 400：Kimi 一律不发采样参数，
+    # 用上游默认值，省一次 400 往返（其它家不受影响，温度重试兜底仍在）。
+    if "kimi" in (model_name or "").lower() and "temperature" in payload:
+        payload.pop("temperature", None)
+        print("[chat] Kimi 模型：跳过 temperature（上游锁死为 1）", flush=True)
     # 有些上游不认思考字段/工具字段会直接 400：逐个去掉再试，别让整条消息失败
     attempts = [payload]
     if think_params:
@@ -3206,10 +3358,20 @@ async def chat_events(body: dict[str, Any]):
                 "改代码的固定流程：先 ws_read_file 读原文件；只改局部时用 ws_edit_file 提交改动片段（old 逐字符照抄原文），新建文件或整文件重写才用 ws_write_file。"
                 "工作纪律（对齐专业编程助手）：① 改之前一定先读，不凭记忆改代码；② 一次改一小处，改完用 ws_run_command 跑编译/测试验证，通过再进行下一步；"
                 "③ 工具报错先读错误原因再调整，不要原样重试；④ 大文件用 offset/limit 分段读，不要一次全读；"
-                "⑤ 找代码先用 ws_grep/ws_glob 定位再精读；大范围调研（跨多文件的梳理）派 ws_agent 子代理，避免中间过程占满对话。"
+                "⑤ 找代码先用 ws_grep/ws_glob 定位再精读；大范围调研（跨多文件的梳理）派 ws_agent 子代理，避免中间过程占满对话；"
+                "⑥ 用户问的是与代码/项目无关的普通问题（问候、闲聊、算数、常识问答）时直接回答，不要读文件、列目录或翻项目。"
                 f"当前写入权限：{_perm_txt}。无论哪种权限，写完都要如实汇报改了哪个文件、改了什么。"
                 + _ws_overview(_wsrow)
             )
+
+    # 选择题提示对所有会话生效（不只是工作区）：问答式的「帮我选一个」也走同一张卡。
+    # 这段是稳定内容，放系统消息里吃提示缓存。
+    if want_tools:
+        sysmsg += (
+            "\n\n【需要用户拍板时】任务存在多种合理实现方案、技术/产品取舍，或本身就是选择题时，"
+            "调用 ask_choice 弹出方案卡（推荐项放第一位并标 recommended，最多 6 项）。"
+            "不要在正文里列一堆选项让用户自己挑，也不要替他决定；等他选完或自定义回答后再按结果继续。"
+        )
 
     if messages and messages[0]["role"] == "system":
         # 代理人格排在最前：用户自己的 system_prompt 通常是聊天口吻，排在前面会把 agent 行为准则压住。
@@ -3247,7 +3409,8 @@ async def chat_events(body: dict[str, Any]):
     reasoning_notified = False
     pre_model_ms = (request_started - started) * 1000
     tool_rounds = 0
-    nudged = False  # 「只说不做」时是否已经推过一把
+    nudge_count = 0  # 「只说不做」已推了几把（最多 2 次，第二次加重话）
+    temp_dropped = False  # 上游 400「invalid temperature」后是否已去掉 temperature 重试过
     tools_requested = bool(payload.get("tools"))
     tools_warned = False
     forced_final = False  # 工具轮次用完后是否已强制终答过一轮
@@ -3256,17 +3419,39 @@ async def chat_events(body: dict[str, Any]):
     ran_command = False  # 改动后是否跑过命令验证
     verify_nudged = False  # 是否已经催过一次「改完要验证」
     empty_retried = False  # 空回复是否已经自动重试过
+    agent_notes: list[str] = []  # 本轮关键动作（改了哪些文件/跑了什么命令），落进会话快照供「继续」接上
+    agent_todo: list[dict[str, Any]] = []  # 最近一次任务清单，断点续跑时恢复
+    agent_dirty = False  # 本轮是否动过文件还没验证
+    tool_fail_counts: dict[str, int] = {}  # 同一工具连续失败次数（结构化重试用）
+    last_failed_sig = ""  # 上一次失败的工具+参数签名，防原样重试
+
+    def _checkpoint() -> None:
+        """随时落盘进度：每轮工具执行后调一次，中途断网/崩溃也能从上一轮恢复。"""
+        if not conv_id or not agent_notes:
+            return
+        _snapshot_save(conv_id, {
+            "notes": agent_notes[-40:],
+            "todo": agent_todo,
+            "wrote_files": wrote_files,
+            "ran_command": ran_command,
+            "tool_rounds": tool_rounds,
+            "pending_verify": wrote_files and not ran_command,
+            "last_text": (round_content or "")[-400:],
+        })
     total_model_ms = 0.0
     # 实际应答的模型/运营商（降级后会变），记账时要用它而不是请求时的
     used_model = model_name
-    used_provider = next(
-        (
-            str(p.get("name") or p.get("id") or "")
-            for p in (cfg.get("providers") or [])
-            if str(p.get("id")) == str((cfg.get("active") or {}).get("provider") or "")
-        ),
-        "",
-    )
+    if has_image and prov:
+        used_provider = str(prov.get("name") or prov.get("id") or "")
+    else:
+        used_provider = next(
+            (
+                str(p.get("name") or p.get("id") or "")
+                for p in (cfg.get("providers") or [])
+                if str(p.get("id")) == str((cfg.get("active") or {}).get("provider") or "")
+            ),
+            "",
+        )
     usage_total = {"prompt": 0, "completion": 0, "cached": 0}
     usage_rounds = 0
     usage_logged = False
@@ -3301,7 +3486,7 @@ async def chat_events(body: dict[str, Any]):
         if str(p.get("id")) not in tried and (p.get("models") or [])
     ]
     cur_root = root
-    cur_headers = auth_headers(cfg)
+    cur_headers = auth_headers(chat_cfg)
     try:
         client = http_client()
         while True:  # 工具调用会触发多轮请求：模型要工具 → 执行 → 结果回投 → 续答
@@ -3330,11 +3515,30 @@ async def chat_events(body: dict[str, Any]):
                     break
                 last_status = res.status_code
                 last_detail = (await res.aread()).decode("utf-8", "ignore")[:600]
+                print(f"[chat] 尝试失败 HTTP {res.status_code}：{last_detail[:220]}", flush=True)
                 await res.aclose()
                 res = None
             if res is None:
+                # 采样参数被上游拒绝（如 Kimi K2 思考系锁死 temperature=1，带 0.3 直接 400）：
+                # 去掉 temperature 用上游默认值原样重发一轮，不换运营商。
+                if (
+                    last_status == 400
+                    and not temp_dropped
+                    and "temperature" in (last_detail or "").lower()
+                    and "temperature" in payload
+                ):
+                    temp_dropped = True
+                    payload.pop("temperature", None)
+                    # attempts 里除 [0]（就是 payload 本体）外都是预构建的副本，也一并清掉，
+                    # 否则去掉思考字段/工具字段的变体重试时还会带着 temperature 再 400 一轮
+                    attempts = [{k: v for k, v in a.items() if k != "temperature"} for a in attempts]
+                    print("[chat] 上游拒绝 temperature，已去掉并重试", flush=True)
+                    yield {"status": "retry_temp"}
+                    continue
                 # 主运营商失败：网络不通 / 401/403（Key 问题）/ 429 / 5xx 时自动换下一家
-                can_failover = last_status == 0 or last_status in (401, 403, 429) or last_status >= 500
+                # 带图消息不能随机降级到别的运营商：那家的模型未必能看图，且降级会
+                # 把 message 里的 image_url 发给纯文本模型，用户只会看到「我看不到图片」。
+                can_failover = not has_image and (last_status == 0 or last_status in (401, 403, 429) or last_status >= 500)
                 cand = None
                 fb_model = ""
                 if can_failover:
@@ -3345,7 +3549,19 @@ async def chat_events(body: dict[str, Any]):
                             break
                         cand = None
                 if cand is None or not fb_model:
-                    err = f"网络错误：{last_detail.split(':')[0]}" if last_status == 0 else f"上游返回 {last_status}"
+                    if has_image:
+                        if last_status == 402:
+                            err = "视觉模型额度已用尽，请在「设置 → 模型」里换个视觉模型"
+                        elif last_status == 404:
+                            err = f"视觉模型 {used_model} 在对应运营商不可用，请在「设置 → 模型」里换个视觉模型"
+                        elif last_status in (401, 403):
+                            err = "视觉模型所属运营商的密钥无效或无权访问，请检查运营商配置"
+                        elif last_status == 0:
+                            err = "连不上视觉模型所属运营商，请检查网络或 Base URL"
+                        else:
+                            err = f"视觉模型调用失败（上游 {last_status}）"
+                    else:
+                        err = f"网络错误：{last_detail.split(':')[0]}" if last_status == 0 else f"上游返回 {last_status}"
                     yield {"error": err, "detail": last_detail}
                     return
                 try:
@@ -3491,12 +3707,16 @@ async def chat_events(body: dict[str, Any]):
             if finish_reason == "length":
                 print("[chat] 输出达到 max_tokens 上限，本轮内容/工具参数可能被截断", flush=True)
             if in_fake and not tool_slots:
-                # 文本协议 → 原生通道的桥：把吞掉的伪调用还原成一次真实工具调用，
-                # 走下面同一套执行路径（确认卡 / 权限 / 结果回投全部生效）
+                # 文本协议 / DSML → 原生通道的桥：把吞掉的伪调用还原成真实工具调用，
+                # 走下面同一套执行路径（确认卡 / 权限 / 结果回投全部生效）。
+                # DSML 一个块可能并行多个 invoke，这里逐个塞进 slot。
                 salvaged = _parse_fake_call(fake_swallow)
                 if salvaged:
-                    tool_slots = {0: {"id": "", "name": salvaged[0], "arguments": json.dumps(salvaged[1], ensure_ascii=False)}}
-                    print(f"[工具] 正文伪调用已还原执行：{salvaged[0]}", flush=True)
+                    tool_slots = {
+                        i: {"id": "", "name": nm, "arguments": json.dumps(ar, ensure_ascii=False)}
+                        for i, (nm, ar) in enumerate(salvaged)
+                    }
+                    print(f"[工具] 正文伪调用已还原执行：{', '.join(nm for nm, _ in salvaged)}", flush=True)
                 else:
                     print(f"[工具] 吞掉一段无法还原的伪调用文本（{len(fake_swallow)} 字）", flush=True)
             in_fake = False
@@ -3513,10 +3733,12 @@ async def chat_events(body: dict[str, Any]):
                 yield {"status": "retry_empty"}
                 continue
 
-            if finish_reason == "length" and not tool_slots and round_content and continue_rounds < 2:
-                # 断点续写（Kimi Code 式）：输出撞上限不戛然而止，把已输出部分回投，让模型接着写
+            if finish_reason == "length" and not tool_slots and continue_rounds < 4:
+                # 断点续写（Kimi Code 式）：输出撞上限不戛然而止，把已输出部分回投，让模型接着写。
+                # 即使 round_content 为空（只吐了思考就撞上限）也要续，否则任务无声中断。
                 continue_rounds += 1
-                payload["messages"].append({"role": "assistant", "content": round_content})
+                if round_content:
+                    payload["messages"].append({"role": "assistant", "content": round_content})
                 payload["messages"].append(
                     {
                         "role": "user",
@@ -3525,6 +3747,53 @@ async def chat_events(body: dict[str, Any]):
                 )
                 yield {"status": "continue"}
                 continue
+
+            # P0：工具参数被 max_tokens 截断的恢复（大工程整写文件的头号杀手）。
+            # 长文件 ws_write_file 的 content 如果生成到一半撞上限，arguments 就是半截 JSON，
+            # 直接执行会写坏文件。这里在落盘前拦一道：参数解析失败就把已生成的部分回投，
+            # 让模型接着写剩余参数，而不是拿残缺 JSON 去执行。
+            if finish_reason == "length" and tool_slots and continue_rounds < 4:
+                broken = False
+                for s in tool_slots.values():
+                    a = (s.get("arguments") or "").strip()
+                    if not a:
+                        continue
+                    try:
+                        parsed = json.loads(a)
+                        # 解析成功但 content 疑被腰斩（非闭合字符串也能解析成空？这里只认真 JSON）
+                        if not isinstance(parsed, dict):
+                            broken = True
+                    except Exception:
+                        broken = True
+                        break
+                if broken:
+                    continue_rounds += 1
+                    # assistant 回投用合法空参数（严格 API 不接受残缺 JSON），
+                    # 断点信息放在 user 提示里让模型知道写到哪。
+                    partial_names = ", ".join(s.get("name", "?") for s in tool_slots.values())
+                    # 取已生成参数尾部一段做断点线索，别把整段塞进提示又超窗
+                    first_args = ""
+                    for s in tool_slots.values():
+                        first_args = (s.get("arguments") or "")[-600:]
+                        break
+                    # 不回投残缺的 tool_calls（严格 API 要求每个 tool_call 都有对应结果），
+                    # 只回投正文 + 说明，让模型下次用分段编辑重做这件事。
+                    if round_content:
+                        payload["messages"].append({"role": "assistant", "content": round_content})
+                    payload["messages"].append({
+                        "role": "user",
+                        "content": (
+                            f"（系统提示：刚才准备调用的工具（{partial_names}）参数太长，写到一半被长度上限截断了，"
+                            f"因此没有执行。已生成的参数尾部片段：\n{first_args}\n"
+                            "请改用 ws_edit_file 分多次提交小的改动片段，每次只改一处；"
+                            "新建大文件就先写前半部分、再用 ws_edit_file 追加后续内容。"
+                            "不要整文件重写（一定会被截断），从上面已完成的工作继续。）"
+                        ),
+                    })
+                    print("[chat] 工具参数被截断，已回投让模型续写（改用分段编辑）", flush=True)
+                    yield {"status": "continue"}
+                    tool_slots = {}
+                    continue
 
             if tool_slots:
                 tool_rounds += 1
@@ -3651,7 +3920,9 @@ async def chat_events(body: dict[str, Any]):
                             cid = uuid.uuid4().hex[:12]
                             ev = asyncio.Event()
                             _PENDING_CONFIRMS[cid] = {"ev": ev, "ok": False}
-                            yield {"confirm": {"id": cid, "ws": (wsrow_c or {}).get("name", ""), "cmd": f"{kind_c}: {command_c}", "preview": command_c[:500]}}
+                            # wsrow_c 是 sqlite3.Row（没有 .get），用下标取值
+                            ws_c_name = str(wsrow_c["name"]) if wsrow_c else ""
+                            yield {"confirm": {"id": cid, "ws": ws_c_name, "cmd": f"{kind_c}: {command_c}", "preview": command_c[:500]}}
                             approved = False
                             try:
                                 await asyncio.wait_for(ev.wait(), timeout=300)
@@ -3666,13 +3937,132 @@ async def chat_events(body: dict[str, Any]):
                         else:
                             print(f"[工具] ws_run_command 权限放行（{perm_c}）", flush=True)
                             result = await run_tool(cfg, name, args, body)
+                    elif name == "ask_choice":
+                        # 方案选择卡：挂起等用户拍板，跟写文件确认卡走同一套 SSE 下发 / HTTP 应答管道
+                        raw_opts = args.get("options")
+                        opts: list[dict[str, Any]] = []
+                        if isinstance(raw_opts, list):
+                            for oi, o in enumerate(raw_opts):
+                                if not isinstance(o, dict):
+                                    continue
+                                title = str(o.get("title") or "").strip()
+                                if not title:
+                                    continue
+                                opts.append({
+                                    "id": str(o.get("id") or chr(ord("a") + oi))[:24],
+                                    "title": title[:60],
+                                    "detail": str(o.get("detail") or "")[:300],
+                                    "recommended": bool(o.get("recommended")),
+                                })
+                                if len(opts) >= 6:
+                                    break
+                        if opts and not any(o["recommended"] for o in opts):
+                            opts[0]["recommended"] = True
+                        question = str(args.get("question") or "").strip()[:300] or "请选择一个方案"
+                        if len(opts) < 2:
+                            result = {
+                                "summary": "选项不足",
+                                "for_model": "ask_choice 至少需要 2 个有效选项。请改为直接问用户想要什么，不要重复调用。",
+                                "ok": False,
+                            }
+                        else:
+                            cid = uuid.uuid4().hex[:12]
+                            ev = asyncio.Event()
+                            _PENDING_CHOICES[cid] = {"ev": ev, "answer": None}
+                            # _ws_get 返回 sqlite3.Row（没有 .get），用下标取值；顺手复用上面已有的 wsrow
+                            _wsrow_choice = _ws_get(str(body.get("ws_id") or ""))
+                            ws_name = str(_wsrow_choice["name"]) if _wsrow_choice else ""
+                            print(f"[工具] ask_choice 弹方案卡：{question[:40]}（{len(opts)} 项）", flush=True)
+                            yield {
+                                "choice": {
+                                    "id": cid,
+                                    "question": question,
+                                    "options": opts,
+                                    "context": str(args.get("context") or "")[:600],
+                                    "allow_custom": args.get("allow_custom") is not False,
+                                    "ws": ws_name,
+                                }
+                            }
+                            chosen: dict[str, Any] | None = None
+                            try:
+                                await asyncio.wait_for(ev.wait(), timeout=300)
+                                got = _PENDING_CHOICES.get(cid, {}).get("answer")
+                                if isinstance(got, dict):
+                                    chosen = got
+                            except asyncio.TimeoutError:
+                                pass
+                            _PENDING_CHOICES.pop(cid, None)
+                            if chosen is None:
+                                result = {
+                                    "summary": "用户未选择",
+                                    "for_model": "用户超时未选择或取消了选择。不要替他拍板；用一句话问他倾向哪个方案，等他回答。",
+                                    "ok": False,
+                                }
+                            else:
+                                custom = str(chosen.get("custom") or "").strip()
+                                pick_id = str(chosen.get("option_id") or "")
+                                picked = next((o for o in opts if o["id"] == pick_id), None)
+                                if custom:
+                                    human = "用户没有选预设方案，而是自定义回答：" + custom[:800]
+                                elif picked:
+                                    human = f"用户选择了方案「{picked['title']}」（id={picked['id']}）。"
+                                    if picked["detail"]:
+                                        human += f"方案说明：{picked['detail']}"
+                                else:
+                                    human = "用户取消了选择，没有给出答案。"
+                                result = {"summary": human[:120], "for_model": human, "ok": True, "choice": chosen}
                     else:
                         result = await run_tool(cfg, name, args, body)
+                    # 大结果落盘可恢复：超长 for_model 写进工作区隐藏目录，上下文只留预览+路径
+                    if isinstance(result, dict) and result.get("for_model"):
+                        # 防止无限 spill：读 spill 目录里的文件时不再二次落盘
+                        _read_path = str(args.get("path") or "") if name == "ws_read_file" else ""
+                        _already_spill = _read_path.startswith(SPILL_REL_DIR) or "【完整结果已保存到工作区文件" in str(result["for_model"])
+                        if not _already_spill:
+                            _spill_wsrow = _ws_get(str(body.get("ws_id") or ""))
+                            if _spill_wsrow:
+                                result["for_model"] = _spill_large_result(
+                                    str(result["for_model"]), name, _spill_wsrow
+                                )
                     # 验证闭环：只统计「真的落盘了」的改动（被用户拒绝/参数不全的不算）
                     if name in ("ws_write_file", "ws_edit_file") and isinstance(result, dict) and result.get("diff"):
                         wrote_files = True
                     if name == "ws_run_command" and isinstance(result, dict) and result.get("ok") is not False:
                         ran_command = True
+                    # 收集进度快照：改文件/跑命令/联网/读网页/画图/清单等关键动作（含结果摘要），
+                    # 普通对话（没绑工作区）也一样能留下「做到哪」的记录，重启后「继续」接得上
+                    if name in (
+                        "ws_write_file", "ws_edit_file", "ws_run_command",
+                        "web_search", "read_url", "generate_image", "todo_write", "manage_reminders",
+                    ) and isinstance(result, dict):
+                        _brief = str(result.get("summary") or "")[:120]
+                        if _brief:
+                            agent_notes.append(f"{name}: {_brief}")
+
+                    # 结构化失败重试：统计同一工具连续失败，检测原样重试，给模型明确换招指引。
+                    if isinstance(result, dict) and result.get("ok") is False:
+                        tool_fail_counts[name] = tool_fail_counts.get(name, 0) + 1
+                        _sig = f"{name}:{json.dumps(args, ensure_ascii=False, sort_keys=True)[:300]}"
+                        _same = _sig == last_failed_sig
+                        last_failed_sig = _sig
+                        _nfail = tool_fail_counts[name]
+                        _err = str(result.get("for_model") or result.get("summary") or "未知错误")[:400]
+                        _hint = ""
+                        if _same:
+                            _hint += "\n⚠ 你和上一次用了完全相同的工具+参数，那次已经失败——绝对不要原样重试。"
+                        if _nfail >= 3:
+                            _hint += (
+                                f"\n⚠ 这个工具已连续失败 {_nfail} 次。请停止重试它，换一个思路："
+                                "用 ws_grep / ws_read_file 先确认真实情况，或改用其它工具，"
+                                "并把卡住的原因如实告诉用户。"
+                            )
+                        if _hint:
+                            result["for_model"] = str(result.get("for_model") or "") + "\n\n【自动诊断】" + _hint
+                        print(f"[工具] {name} 失败第 {_nfail} 次{'（原样重试）' if _same else ''}", flush=True)
+                    else:
+                        # 成功一次就清零该工具的失败计数
+                        tool_fail_counts.pop(name, None)
+                        last_failed_sig = ""
                     print(f"[工具] {name} → {str(result.get('summary') or '')[:90]}", flush=True)
                     payload["messages"].append(
                         {
@@ -3699,7 +4089,10 @@ async def chat_events(body: dict[str, Any]):
                         done_ev["exit"] = result.get("exit")
                     yield {"tool": done_ev}
                     if result.get("todo"):
+                        agent_todo = result["todo"]
                         yield {"todo": result["todo"]}
+                    # 每个工具落盘一次进度：中途断网/崩溃也能从这一步恢复
+                    _checkpoint()
                 # 验证闭环（对齐 Kimi Code 的「改完必须验证」）：这一轮动过文件却一次命令都没跑，
                 # 自动推它去做一次最相关的编译/测试，而不是把「应该能跑」当成结论交付。
                 if wrote_files and not ran_command and not verify_nudged and tool_rounds < 40:
@@ -3722,33 +4115,54 @@ async def chat_events(body: dict[str, Any]):
                     continue
                 if not forced_final:
                     # 工具轮次到上限：拿掉工具清单再答一轮，让模型用已拿到的资料把话说完，
-                    # 而不是“我来查一下…”就戛然而止（部分上游返回 stop 也会走到这，统一兜底）
+                    # 而不是“我来查一下…”就戛然而止（部分上游返回 stop 也会走到这，统一兜底）。
+                    # P0：要求输出交接清单，用户回一句"继续"就能接着做，而不是从头猜进度。
                     forced_final = True
                     payload.pop("tools", None)
                     attempts = [payload]
+                    payload["messages"].append({
+                        "role": "user",
+                        "content": (
+                            "（系统提示：本轮工具调用轮次已达上限，接下来不能再调用工具。"
+                            "请先用一段话总结「已完成什么」，再列出「未完成 / 下一步要做什么」的清单"
+                            "（含关键文件路径、已排除的方案、验证命令与结果），让用户能直接回「继续」接着做。）"
+                        ),
+                    })
                     yield {"status": "tool_limit"}
                     continue
                 break
             # 只说不做：模型给了方案/代码片段却没调用任何工具 → 明确要求它动手，再跑一轮
             if (
-                body.get("ws_id")
-                and not nudged
+                nudge_count < 2
                 and tool_rounds == 0
                 and round_content.strip()
-                and _looks_like_code_task(last_user)
+                and (_looks_like_code_task(last_user) or snap)
                 and not _asks_back(round_content)
             ):
-                nudged = True
+                nudge_count += 1
                 payload["messages"].append({"role": "assistant", "content": round_content})
-                payload["messages"].append(
-                    {
-                        "role": "user",
-                        "content": "（系统提示：这是需要直接动手的任务。不要只给方案或代码片段，现在就用工具开始："
+                in_ws = bool(body.get("ws_id"))
+                if nudge_count >= 2:
+                    # 第一次推完模型又只输出文字 → 加重话再推一次，明确「别再解释，直接出成果」
+                    msg = (
+                        "（系统提示：这是第二次提醒。你上一轮又只输出了说明文字、没有调用任何工具。"
+                        "现在立刻调用工具动手：先 ws_read_file / ws_grep 查看现状，再 ws_edit_file / ws_write_file 修改，"
+                        "最后用 ws_run_command 验证。不要再输出任何计划或解释性文字，直接调用工具。）"
+                        if in_ws
+                        else "（系统提示：这是第二次提醒。你上一轮又只给了思路或半成品。现在直接输出完整成果，不要再输出任何计划或解释性文字。）"
+                    )
+                    payload["messages"].append({"role": "user", "content": msg})
+                else:
+                    msg = (
+                        "（系统提示：这是需要直接动手的任务。不要只给方案或代码片段，现在就用工具开始："
                         "先 ws_grep / ws_read_file 定位并读取相关文件，再用 ws_edit_file 修改，"
-                        "最后用 ws_run_command 验证。如果确实缺少关键信息，只问一个最关键的问题。）",
-                    }
-                )
-                print("[工具] 模型只给了方案没动手，已自动要求其执行", flush=True)
+                        "最后用 ws_run_command 验证。如果确实缺少关键信息，只问一个最关键的问题。）"
+                        if in_ws
+                        else "（系统提示：这是需要直接完成的任务。不要只给方案、思路，也不要问用户要不要继续——"
+                        "直接输出完整成果：完整代码、完整步骤或完整内容，一次给出能直接用的结果。）"
+                    )
+                    payload["messages"].append({"role": "user", "content": msg})
+                print(f"[工具] 模型只给了方案没动手，已自动要求其执行（第 {nudge_count} 次，{'工作区' if in_ws else '普通对话'}）", flush=True)
                 yield {"status": "nudge"}
                 continue
             break
@@ -3786,6 +4200,29 @@ async def chat_events(body: dict[str, Any]):
                 "price_source": source,
             }
         }
+    # 落会话进度快照到 sessions.db：进程重启后仍能续，普通聊天不污染。
+    # 用户回「继续」时上面会读它注入提示，大工程任务能接上进度。
+    # 若本轮任务已正常收尾（有正文 + 没有待验证），清掉旧快照，避免下次普通消息误注入。
+    if conv_id:
+        task_finished = bool(round_content.strip()) and not (wrote_files and not ran_command)
+        if agent_notes:
+            # 正常收尾也留一份带 finished 标记的快照：重启后在同一对话里说「继续」，
+            # 注入上轮动作记录让模型接着做。收尾快照只在用户说「继续/接着」时注入
+            # （见上方 _is_continue），普通消息不受影响；TTL（1 小时）到期自动失效。
+            _snapshot_save(conv_id, {
+                "notes": agent_notes[-40:],
+                "todo": agent_todo,
+                "wrote_files": wrote_files,
+                "ran_command": ran_command,
+                "tool_rounds": tool_rounds,
+                "pending_verify": bool(wrote_files and not ran_command),
+                "finished": task_finished,
+                "last_text": (round_content or "")[-400:],  # 收尾时正文尾部，辅助判断做到哪
+            })
+            print(f"[agent] 已保存会话进度快照（{conv_id[:8]}，{'finished' if task_finished else '中断续跑'}，{len(agent_notes)} 条动作）", flush=True)
+        elif task_finished:
+            # 纯聊天收尾（没动过工具）：清掉旧快照，避免下次误注入陈旧进度
+            _snapshot_clear(conv_id)
     yield {"done": True}
 
 
@@ -3794,10 +4231,30 @@ _SENT_RE = re.compile(r"[^。！？!?\n]*[。！？!?\n]+")
 # ---------------- 伪工具调用文本（弱模型把工具调用写进正文） ----------------
 # 形态：ws_write_file<arg_key>path</arg_key><arg_value>…</arg_value>，或 <tool_call>{json}</tool_call>
 _FAKE_HOLD = 48
-_FAKE_CALL_RE = re.compile(r"(?:[A-Za-z_][\w.]*\s*)?<(?:tool_call|arg_key|arg_value)[^>\n]*>")
+_FAKE_CALL_RE = re.compile(r"(?:[A-Za-z_][\w.]*\s*)?<(?:tool_call|arg_key|arg_value)[^>\n]*>|<\|\s*DSML\s*\|", re.I)
 _FAKE_NAME_RE = re.compile(r"([A-Za-z_][\w.]*)\s*<")
 _FAKE_PAIR_RE = re.compile(r"<arg_key>\s*([^<]+?)\s*</arg_key>\s*<arg_value>([\s\S]*?)</arg_value>")
 _FAKE_JSON_RE = re.compile(r"<tool_call>\s*(\{[\s\S]*?\})\s*</tool_call>")
+
+# DSML（DeepSeek V4 系列的工具调用协议）：模型把工具调用写成 XML 风格标记放在正文里，
+# 中转接口没转成标准 tool_calls 时就会漏到正文。格式见 DeepSeek V4 论文 Table 4：
+#   <|DSML|tool_calls>
+#     <|DSML|invoke name="ws_run_command">
+#       <|DSML|parameter name="command" string="true">del a.js</|DSML|parameter>
+#       <|DSML|parameter name="kind" string="false">"cmd"</|DSML|parameter>
+#     </|DSML|invoke>
+#   </|DSML|tool_calls>
+# string="true" 是原样字符串；string="false" 是 JSON（数字/布尔/数组/对象）。
+_DSML_OPEN_RE = re.compile(r"<\|\s*DSML\s*\|", re.I)
+# 闭标记可能是 <|/DSML|invoke> 或 </|DSML|invoke>（不同中转写法不一），统一用 <\|?/?\s*DSML 宽松匹配
+_DSML_INVOKE_RE = re.compile(
+    r"<\|\s*DSML\s*\|\s*invoke\s+name\s*=\s*[\"']([^\"']+)[\"'][^>]*>([\s\S]*?)<\|?/?\|?\s*DSML\s*\|\s*invoke\s*>",
+    re.I,
+)
+_DSML_PARAM_RE = re.compile(
+    r"<\|\s*DSML\s*\|\s*parameter\s+name\s*=\s*[\"']([^\"']+)[\"']\s*string\s*=\s*[\"'](true|false)[\"'][^>]*>([\s\S]*?)<\|?/?\|?\s*DSML\s*\|\s*parameter\s*>",
+    re.I,
+)
 _FAKE_TOOLS = {
     "web_search", "generate_image", "manage_reminders", "read_url", "search_knowledge",
     "save_memory", "ws_list_dir", "ws_read_file", "ws_write_file", "ws_edit_file", "ws_run_command",
@@ -3805,11 +4262,42 @@ _FAKE_TOOLS = {
 }
 
 
-def _parse_fake_call(text: str) -> tuple[str, dict[str, Any]] | None:
-    """把吞掉的伪工具调用文本还原成 (工具名, 参数)；认不出工具名/参数就丢掉（正文已被拦截，不外泄）。"""
-    m = _FAKE_NAME_RE.search(text)
-    name = m.group(1) if m else ""
+def _parse_dsml_calls(text: str) -> list[dict[str, Any]]:
+    """把 DSML 块还原成一组 {name, arguments}。参数 string=true 原样、false 按 JSON 解析。"""
+    calls: list[dict[str, Any]] = []
+    for m in _DSML_INVOKE_RE.finditer(text):
+        name = m.group(1).strip()
+        body = m.group(2) or ""
+        args: dict[str, Any] = {}
+        for pname, ptype, pval in _DSML_PARAM_RE.findall(body):
+            raw = pval.strip()
+            if ptype.lower() == "true":
+                args[pname.strip()] = raw
+            else:
+                try:
+                    args[pname.strip()] = json.loads(raw)
+                except Exception:
+                    # JSON 解析失败就退回字符串，别丢参数（弱模型偶尔给非标准 bool/数字）
+                    args[pname.strip()] = raw.strip('"')
+        if name in _FAKE_TOOLS or name.startswith("mcp__"):
+            calls.append({"name": name, "arguments": args})
+    return calls
+
+
+def _parse_fake_call(text: str) -> list[tuple[str, dict[str, Any]]]:
+    """把吞掉的伪工具调用文本还原成 [(工具名, 参数), ...]；认不出就返回空（正文已被拦截，不外泄）。
+    同时兼容三种格式：DSML 块、<tool_call>{json}</tool_call>、arg_key/arg_value 序列。"""
+    # DSML 优先：一个块里可能有多个 invoke
+    dsml = _parse_dsml_calls(text)
+    if dsml:
+        return [(c["name"], c["arguments"]) for c in dsml]
+
+    out: list[tuple[str, dict[str, Any]]] = []
+    name = ""
     args: dict[str, Any] = {}
+    m = _FAKE_NAME_RE.search(text)
+    if m:
+        name = m.group(1)
     for k, v in _FAKE_PAIR_RE.findall(text):
         args[k.strip()] = v
     jm = _FAKE_JSON_RE.search(text)
@@ -3822,11 +4310,9 @@ def _parse_fake_call(text: str) -> tuple[str, dict[str, Any]] | None:
                     args = obj["arguments"]
         except Exception:
             pass
-    if name not in _FAKE_TOOLS and not name.startswith("mcp__"):
-        return None
-    if not args:
-        return None
-    return name, args
+    if (name in _FAKE_TOOLS or name.startswith("mcp__")) and args:
+        out.append((name, args))
+    return out
 
 
 def _split_sentences(buf: str, force: bool = False) -> tuple[list[str], str]:
@@ -5473,6 +5959,9 @@ def _init_db() -> None:
                 prompt INTEGER, completion INTEGER, cached INTEGER, cost REAL, rounds INTEGER, conv_id TEXT
             );
             CREATE INDEX IF NOT EXISTS usage_log_ts ON usage_log(ts);
+            CREATE TABLE IF NOT EXISTS agent_snapshots(
+                conv_id TEXT PRIMARY KEY, ts REAL, data TEXT
+            );
             """
         )
         # 旧库迁移：补 folder 列（文件夹/标签）与 ws_id 列（会话所属工作区）
@@ -5522,6 +6011,66 @@ def _init_db() -> None:
             print(f"[工作区] 重复登记合并失败（不影响启动）：{_exc}", flush=True)
         conn.commit()
         conn.close()
+
+
+def _snapshot_load(conv_id: str, ttl: int = SNAPSHOT_TTL) -> dict[str, Any] | None:
+    """从 sessions.db 读会话进度快照（进程重启也能续）；过期返回 None。内存缓存优先。"""
+    if not conv_id:
+        return None
+    now = time.time()
+    cached = AGENT_SNAPSHOTS.get(conv_id)
+    if cached and now - cached.get("ts", 0) < ttl:
+        return cached
+    try:
+        with _db_lock:
+            conn = sqlite3.connect(DB_PATH)
+            conn.row_factory = sqlite3.Row
+            row = conn.execute("SELECT ts, data FROM agent_snapshots WHERE conv_id=?", (conv_id,)).fetchone()
+            conn.close()
+        if row and now - float(row["ts"]) < ttl:
+            data = json.loads(row["data"])
+            if isinstance(data, dict):
+                AGENT_SNAPSHOTS[conv_id] = data
+                return data
+    except Exception as exc:  # noqa: BLE001
+        print(f"[agent] 读取进度快照失败（忽略）: {exc}", flush=True)
+    return None
+
+
+def _snapshot_save(conv_id: str, data: dict[str, Any]) -> None:
+    """把会话进度快照落盘到 sessions.db，同时更新内存缓存。失败只打日志不影响回答。"""
+    if not conv_id:
+        return
+    data = dict(data)
+    data["ts"] = time.time()
+    AGENT_SNAPSHOTS[conv_id] = data
+    try:
+        with _db_lock:
+            conn = sqlite3.connect(DB_PATH)
+            conn.execute(
+                "INSERT INTO agent_snapshots(conv_id, ts, data) VALUES (?, ?, ?) "
+                "ON CONFLICT(conv_id) DO UPDATE SET ts=excluded.ts, data=excluded.data",
+                (conv_id, data["ts"], json.dumps(data, ensure_ascii=False)),
+            )
+            conn.commit()
+            conn.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[agent] 保存进度快照失败（不影响回答）: {exc}", flush=True)
+
+
+def _snapshot_clear(conv_id: str) -> None:
+    """任务完成/用户明确开新任务时清掉旧快照，避免继续时误注入。"""
+    if not conv_id:
+        return
+    AGENT_SNAPSHOTS.pop(conv_id, None)
+    try:
+        with _db_lock:
+            conn = sqlite3.connect(DB_PATH)
+            conn.execute("DELETE FROM agent_snapshots WHERE conv_id=?", (conv_id,))
+            conn.commit()
+            conn.close()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _log_usage(row: dict[str, Any]) -> None:
@@ -8069,6 +8618,25 @@ async def tool_confirm(req: Request):
     if not pending:
         return JSONResponse({"ok": False, "error": "确认已过期或不存在"})
     pending["ok"] = bool(body.get("ok"))
+    pending["ev"].set()
+    return JSONResponse({"ok": True})
+
+
+@app.post("/api/answer-choice")
+async def answer_choice(req: Request):
+    """前端对方案选择卡的应答：选了某个 option_id，或填了自定义回答。超时（300s）视为放弃。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    cid = str(body.get("id") or "")[:24]
+    pending = _PENDING_CHOICES.get(cid)
+    if not pending:
+        return JSONResponse({"ok": False, "error": "选择已过期或不存在"})
+    pending["answer"] = {
+        "option_id": str(body.get("option_id") or "")[:24],
+        "custom": str(body.get("custom") or "")[:2000],
+    }
     pending["ev"].set()
     return JSONResponse({"ok": True})
 

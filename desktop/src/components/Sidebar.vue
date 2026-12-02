@@ -106,18 +106,6 @@ const plain = computed(() => {
 
 const starred = computed(() => plain.value.filter((c) => c.starred))
 
-function groupLabel(ts: number): string {
-  const d = new Date(ts)
-  const now = new Date()
-  const startOf = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime()
-  const diff = Math.round((startOf(now) - startOf(d)) / 86400000)
-  if (diff <= 0) return '今天'
-  if (diff === 1) return '昨天'
-  if (diff < 7) return '最近 7 天'
-  if (d.getFullYear() === now.getFullYear()) return `${d.getMonth() + 1} 月`
-  return `${d.getFullYear()} 年`
-}
-
 /* 行尾相对时间（Kimi Code 式「3m / 2h / 5天」），hover 时让位给操作按钮 */
 function relTime(ts: number): string {
   const diff = Date.now() - (ts || 0)
@@ -131,22 +119,35 @@ function relTime(ts: number): string {
   return `${Math.floor(d / 30)}月`
 }
 
+/* WorkBuddy 式：按文件夹分组（组名带文件夹图标、可折叠），未分组归到「最近」。
+   组内会话按时间倒序；「最近」永远排在最前。 */
 const groups = computed(() => {
-  const out: { label: string; items: Conv[] }[] = []
+  const out: { label: string; folder: boolean; items: Conv[] }[] = []
   const idx = new Map<string, number>()
   for (const c of plain.value) {
     if (c.starred) continue
-    const label = groupLabel(c.ts)
+    const label = c.folder || '最近'
     let i = idx.get(label)
     if (i === undefined) {
       i = out.length
       idx.set(label, i)
-      out.push({ label, items: [] })
+      out.push({ label, folder: !!c.folder, items: [] })
     }
     out[i].items.push(c)
   }
-  return out
+  // 「最近」排最前，其余文件夹按名字排
+  return out.sort((a, b) => {
+    if (a.label === '最近') return -1
+    if (b.label === '最近') return 1
+    return a.label.localeCompare(b.label)
+  })
 })
+
+/* 分组折叠状态：默认全展开 */
+const collapsedGroups = ref<Record<string, boolean>>({})
+function toggleGroup(label: string) {
+  collapsedGroups.value = { ...collapsedGroups.value, [label]: !collapsedGroups.value[label] }
+}
 
 const hasPlain = computed(() => state.convs.some((c) => !c.ws))
 
@@ -277,7 +278,7 @@ function onPhone() {
         </div>
       </div>
 
-      <!-- 对话：按时间分组（工作区里已有对话时，不再显示空的「对话」区） -->
+      <!-- 对话：按文件夹分组（WorkBuddy 式，组名带文件夹图标可折叠） -->
       <div v-if="plain.length || !state.workspaces.length" class="sb-sec">
         <div class="sb-sec-head">
           <span>对话</span>
@@ -294,23 +295,30 @@ function onPhone() {
           </select>
         </div>
         <template v-for="g in groups" :key="g.label">
-          <div v-if="groups.length > 1" class="sb-group">{{ g.label }}</div>
-          <div
-            v-for="c in g.items"
-            :key="c.id"
-            class="sb-item"
-            :class="{ act: c.id === state.activeId }"
-            @click="pick(c.id)"
-          >
-<span class="t">{{ c.title || '新对话' }}</span>
-            <span v-if="c.folder" class="tag">{{ c.folder }}</span>
-            <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
-            <span v-else class="sb-time">{{ relTime(c.ts) }}</span>
-            <span class="acts">
-              <button title="收藏" @click="star(c.id, $event)"><Icon name="star" :size="13" /></button>
-              <button class="danger" title="删除" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
-            </span>
+          <!-- 只有一个「最近」组时不显示分组行，直接列会话（WorkBuddy 式）；有文件夹时才分组折叠 -->
+          <div v-if="groups.length > 1" class="sb-group" @click="toggleGroup(g.label)">
+            <Icon :name="g.folder ? 'folder' : 'clock'" :size="14" />
+            <span class="n">{{ g.label }}</span>
+            <span class="c">{{ g.items.length }}</span>
+            <svg class="chev" :class="{ open: !collapsedGroups[g.label] }" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6" /></svg>
           </div>
+          <template v-if="!collapsedGroups[g.label]">
+            <div
+              v-for="c in g.items"
+              :key="c.id"
+              class="sb-item"
+              :class="{ act: c.id === state.activeId, 'in-group': groups.length > 1 }"
+              @click="pick(c.id)"
+            >
+              <span class="t">{{ c.title || '新对话' }}</span>
+              <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
+              <span v-else class="sb-time">{{ relTime(c.ts) }}</span>
+              <span class="acts">
+                <button title="收藏" @click="star(c.id, $event)"><Icon name="star" :size="13" /></button>
+                <button class="danger" title="删除" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
+              </span>
+            </div>
+          </template>
         </template>
         <div v-if="!plain.length" class="sb-empty">
           {{ hasPlain ? '当前筛选下没有对话' : '还没有普通对话。点上方「新对话」开始。' }}
@@ -510,12 +518,54 @@ function onPhone() {
   background: rgba(var(--w-rgb), 0.07);
   border-color: var(--line);
 }
+/* 分组标题：文件夹图标 + 组名 + 会话数 + 折叠箭头（WorkBuddy 式） */
 .sb-group {
-  padding: 8px 8px 2px;
-  font-size: 11.5px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  margin-top: 4px;
+  padding: 0 8px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--txt-dim);
+  border-radius: var(--radius-s);
+  cursor: pointer;
   user-select: none;
+}
+.sb-group:hover {
+  background: rgba(var(--w-rgb), 0.05);
+  color: var(--txt);
+}
+.sb-group > :first-child {
+  flex: none;
+  color: var(--txt-faint);
+}
+.sb-group .n {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sb-group .c {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--txt-faint);
+  font-variant-numeric: tabular-nums;
+}
+.sb-group .chev {
+  flex: none;
+  color: var(--txt-faint);
+  transition: transform 0.15s;
+}
+.sb-group .chev.open {
+  transform: rotate(90deg);
+}
+/* 组内会话与普通条目同一条竖线（顶格，不额外缩进——用户要求对话列表全部对齐） */
+.sb-item.in-group {
+  padding-left: 43px;
 }
 
 /* 工作区行 */

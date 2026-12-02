@@ -1,0 +1,97 @@
+/** 模型能力 / 上下文窗口 / 思考强度的前端读取工具。
+ *  权威数据来自后端 /api/config 里的 provider.model_meta，
+ *  这里的推断规则只是兜底（老配置或后端未返回时用）。
+ */
+import { state } from './state';
+/** 能力标签：短标签直接写人话，别用「图 / 画」这种一个字让人猜的写法 */
+export const CAP_INFO = {
+    vision: { label: '看图', short: '看图', hint: '能识别图片' },
+    image: { label: '生图', short: '生图', hint: '能画图（需专用接口）' },
+    audio: { label: '语音', short: '语音', hint: '能听会说' },
+    video: { label: '视频', short: '视频', hint: '能生成视频（需专用接口）' },
+    reasoning: { label: '推理', short: '推理', hint: '先思考再回答' },
+    realtime: { label: '实时', short: '实时', hint: '实时语音对话' },
+};
+/** 列表图例里展示的几项（生图/视频标注「需专用接口」，避免以为聊天能画图） */
+export const CAP_LEGEND = ['vision', 'image', 'audio', 'reasoning'];
+export const CAP_KEYS = Object.keys(CAP_INFO);
+export const THINK_INFO = {
+    auto: { label: '自动', hint: '跟随模型默认行为' },
+    off: { label: '关', hint: '不思考，最快出字' },
+    low: { label: '低', hint: '轻量思考' },
+    medium: { label: '中', hint: '平衡速度与质量' },
+    high: { label: '高', hint: '深度思考，较慢' },
+};
+export const THINK_LEVELS = ['auto', 'off', 'low', 'medium', 'high'];
+const CAP_WORDS = {
+    image: ['dall-e', 'dalle', 'flux', 'seedream', 'imagen', 'kolors', 'midjourney', 'sd3', 'sdxl', 'text2img', 'image-gen', 'cogview', 'wanx'],
+    video: ['sora', 'veo', 'kling', 'hailuo', 'runway', 'pika', 'cogvideo'],
+    vision: ['-vl', 'vl-', 'vision', '-4v', 'omni', 'gemini', 'claude-3', 'claude-4', 'claude-sonnet', 'claude-opus', 'claude-haiku', 'gpt-4o', 'gpt-5', 'gpt-6', 'step-1o'],
+    audio: ['asr', 'whisper', 'transcribe', 'tts', 'speech', '-audio', 'audio-', 'stepaudio'],
+    realtime: ['realtime'],
+    reasoning: ['-think', 'thinking', 'reasoner', 'deepseek-r', 'qwq', '-r1'],
+};
+const CAP_BLOCK = ['search', 'ocr', 'remove', 'upscale', 'matting', 'segment', 'caption', 'embed', 'rerank', 'detect', 'parse', 'edit', 'describe'];
+const CTX_WORDS = [
+    ['gemini', 1_000_000],
+    ['-1m', 1_000_000],
+    ['claude', 200_000],
+    ['gpt-5', 400_000],
+    ['gpt-6', 400_000],
+    ['gpt-4o', 128_000],
+    ['kimi', 256_000],
+    ['step-1o', 32_000],
+];
+function guessCaps(model) {
+    const low = (model || '').toLowerCase();
+    const utility = CAP_BLOCK.some((w) => low.includes(w));
+    return CAP_KEYS.filter((k) => {
+        if ((k === 'image' || k === 'video') && utility)
+            return false;
+        return (CAP_WORDS[k] || []).some((w) => low.includes(w));
+    });
+}
+function guessCtx(model) {
+    const low = (model || '').toLowerCase();
+    for (const [k, v] of CTX_WORDS)
+        if (low.includes(k))
+            return v;
+    return 128_000;
+}
+/** 优先用已单独加载的 providers，其次用 /api/config 带回的那份 */
+export function allProviders() {
+    if (state.providers.length)
+        return state.providers;
+    const fromCfg = state.cfg.providers;
+    return Array.isArray(fromCfg) ? fromCfg : [];
+}
+export function providerById(id) {
+    return allProviders().find((p) => p.id === id);
+}
+export function modelMeta(providerId, model) {
+    const meta = providerById(providerId)?.model_meta?.[model];
+    if (meta)
+        return meta;
+    return { caps: guessCaps(model), ctx: guessCtx(model), thinking: 'auto' };
+}
+export function activeModel() {
+    const active = state.cfg.active || {};
+    return {
+        provider: active.provider || '',
+        model: active.model || state.cfg.model || '',
+    };
+}
+export function activeModelMeta() {
+    const { provider, model } = activeModel();
+    return modelMeta(provider, model);
+}
+/** 128000 → 128k，1000000 → 1M */
+export function fmtCtx(n) {
+    if (!n)
+        return '—';
+    if (n >= 1_000_000)
+        return (n / 1_000_000).toFixed(n % 1_000_000 ? 1 : 0) + 'M';
+    if (n >= 1000)
+        return Math.round(n / 1000) + 'k';
+    return String(n);
+}

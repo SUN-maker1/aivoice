@@ -1,0 +1,93 @@
+// 最小 DOM 桩：真实执行游戏脚本并模拟对局
+const fs=require('fs');
+const src=fs.readFileSync('neon-snake-deluxe.html','utf8');
+const js=src.match(/<script>([\s\S]*?)<\/script>/)[1];
+
+const store={};
+const localStorage={getItem:k=>k in store?store[k]:null,setItem:(k,v)=>{store[k]=String(v);},removeItem:k=>{delete store[k];}};
+const noop=()=>{};
+function mkCtx(){
+  const grad={addColorStop:noop};
+  return new Proxy({},{get(t,p){
+    if(p==='createLinearGradient'||p==='createRadialGradient') return ()=>grad;
+    if(p==='canvas') return {width:600,height:600};
+    if(p in t) return t[p];
+    return noop;
+  },set(t,p,v){t[p]=v;return true;}});
+}
+
+const all=[];
+function mkEl(tag,id){
+  const el={
+    tagName:tag,id:id||'',children:[],dataset:{},style:{},_cls:new Set(),
+    textContent:'',innerHTML:'',width:600,height:600,
+    classList:{add(c){el._cls.add(c);},remove(c){el._cls.delete(c);},toggle(c,f){f?el._cls.add(c):el._cls.delete(c);},contains(c){return el._cls.has(c);}},
+    addEventListener(t,f){(el._h=el._h||{})[t]=f;},
+    appendChild(c){el.children.push(c);return c;},
+    getContext(){return mkCtx();},
+    querySelectorAll(){return [];}
+  };
+  all.push(el);
+  return el;
+}
+const byId={};
+const ids=['game','score','best','len','level','coins','combo','buffbar','overlay','ovTitle','ovSub','ovStats','startBtn','shop','shopWallet','shopMsg','skinGrid','shopBtn','shopClose'];
+ids.forEach(i=>{byId[i]=mkEl('div',i);});
+
+const dbtns=['up','down','left','right'].map(d=>{const e=mkEl('div');e.dataset.dir=d;return e;});
+const diffBtns=['easy','normal','hard','insane'].map(d=>{const e=mkEl('button');e.dataset.diff=d;return e;});
+
+const document={
+  getElementById:i=>byId[i]||mkEl('div',i),
+  createElement:t=>mkEl(t),
+  querySelectorAll(sel){
+    if(sel.indexOf('dbtn')>=0) return dbtns;
+    if(sel.indexOf('diff')>=0) return diffBtns;
+    return [];
+  },
+  addEventListener:noop
+};
+
+let rafCb=null;
+const window={addEventListener:noop,AudioContext:null,webkitAudioContext:null};
+const requestAnimationFrame=cb=>{rafCb=cb;return 1;};
+
+const fn=new Function('document','window','localStorage','requestAnimationFrame','console',js);
+fn(document,window,localStorage,requestAnimationFrame,console);
+
+// ---- 模拟对局 ----
+console.log('BOOT_OK state=',byId.overlay.classList.contains('hidden')?'hidden':'menu-visible');
+
+byId.startBtn._h.click();          // 开始
+console.log('START_OK overlay_hidden=',byId.overlay.classList.contains('hidden'));
+
+const DIRS=['up','down','left','right'];
+let t=0, frames=0;
+for(let i=0;i<3000;i++){
+  t+=16.7;
+  if(i%7===0){ const d=DIRS[Math.floor(Math.random()*4)]; dbtns.find(b=>b.dataset.dir===d)._h.mousedown({preventDefault:noop}); }
+  rafCb(t); frames++;
+  if(byId.overlay.classList.contains('hidden')===false && i>50) break;
+}
+console.log('FRAMES',frames,'score=',byId.score.textContent,'len=',byId.len.textContent,'level=',byId.level.textContent,'coins=',byId.coins.textContent);
+console.log('GAMEOVER_SHOWN',byId.ovTitle.textContent);
+console.log('WALLET_SAVED',store.nsd_wallet);
+
+// ---- 商店 ----
+store.nsd_wallet='1000';
+byId.shopBtn._h.click();
+console.log('SHOP_OPEN',byId.shop.classList.contains('show'),'wallet_label=',byId.shopWallet.textContent);
+console.log('SKIN_CARDS',byId.skinGrid.children.length);
+const toxicCard=byId.skinGrid.children.find(c=>c.children[1]&&c.children[1].textContent==='毒液绿');
+toxicCard._h.click();
+console.log('BUY_MSG',byId.shopMsg.textContent,'wallet=',store.nsd_wallet,'skin=',store.nsd_skin,'owned=',store.nsd_owned);
+
+// ---- 难度 ----
+diffBtns.find(b=>b.dataset.diff==='insane')._h.click();
+console.log('DIFF',store.nsd_diff,'ovTitle=',byId.ovTitle.textContent);
+
+// ---- 再跑一局确认难度生效不崩 ----
+byId.startBtn._h.click();
+for(let i=0;i<800;i++){ t+=16.7; rafCb(t); }
+console.log('SECOND_RUN_OK score=',byId.score.textContent,'level=',byId.level.textContent);
+console.log('ALL_OK');

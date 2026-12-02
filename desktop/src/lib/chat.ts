@@ -270,6 +270,16 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   live.reasoningSec = 0
   live.todo = null
   live.activity = []
+  // 带图消息：先记一条「已查看 N 张图像」，让模型真的看过图这件事在操作流水里看得见
+  if (!resuming && images.length) {
+    live.activity.push({
+      kind: '图像',
+      label: `已查看 ${images.length} 张图像`,
+      ok: true,
+      ts: Date.now() - 1,
+      tl: 0,
+    })
+  }
   live.thinkSegs = []
   let segStartAt = Date.now()
   /* 每段思考各自的文本起点：分段落盘时切出属于这一段的内容，
@@ -494,7 +504,10 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             lastReasoningAt = Date.now()
             live.thinking = false
             if (!live.reasoningStart) live.reasoningStart = Date.now()
-            if (!full) live.note = '正在思考…'
+            // 思考中状态不只在正文未出时挂：工具轮次之间的思考也要挂，
+            // 否则长任务里「改完一段→下一段思考」的间隙界面零反馈（看起来像卡死）；
+            // 正文一恢复，reveal() 会把它清掉
+            live.note = '正在思考…'
             scrollToBottom(false)
             continue
           }
@@ -525,7 +538,34 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           if (obj.status === 'nudge') {
             // 模型只给了方案没动手，服务端已要求它直接执行
             live.thinking = false
-            live.note = '直接开始改…'
+            live.note = '直接开始执行…'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'retry_empty') {
+            // 模型只吐了思考没给正文，服务端自动重发一次
+            live.thinking = false
+            live.note = '刚才回复是空的，正在重试…'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'continue') {
+            // 输出/工具参数撞上限，服务端已回投让模型接着写
+            live.thinking = false
+            live.note = '输出较长，正在分段续写…'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'tool_limit') {
+            // 工具轮次到上限，服务端会输出交接清单
+            live.thinking = false
+            live.note = '步骤较多，正在整理进度与下一步…'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'verify_nudge') {
+            live.thinking = false
+            live.note = '改完了，正在跑验证…'
             scrollToBottom(false)
             continue
           }
@@ -533,7 +573,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             // 长写入/长参数生成中：蓝点运行行显示已生成字数（状态行不重复）
             live.thinking = false
             const nm = String(obj.name || '')
-            const label = (RUN_LABEL[nm] || `正在调用 ${nm}`) + `（已生成 ${(Number(obj.chars || 0) / 1000).toFixed(1)}k 字）`
+            const label = RUN_LABEL[nm] || `正在调用 ${nm}`
             live.runningTool = { kind: actKind(nm, nm), label }
             live.note = ''
             scrollToBottom(false)
@@ -541,9 +581,16 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           }
           if (obj.status === 'reasoning') {
             live.thinking = false
-            live.note = '正在思考…'
+            // 「思考中」由置顶思考块独占显示，状态行不再写一遍（WorkBuddy 式去重）
+            live.note = ''
             lastReasoningAt = Date.now()
             if (!live.reasoningStart) live.reasoningStart = Date.now()
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'retry_temp') {
+            live.thinking = false
+            live.note = '接口不接受当前采样参数，已自动调整并重试…'
             scrollToBottom(false)
             continue
           }
@@ -554,6 +601,15 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             state.pendingConfirm = obj.confirm
             live.thinking = false
             live.note = 'AI 想写入文件，等你批准…'
+            scrollToBottom(false)
+            continue
+          }
+
+          // AI 给出多个方案让用户拍板：服务端挂起等应答，界面在输入窗上方弹卡
+          if (obj.choice && typeof obj.choice === 'object') {
+            state.pendingChoice = obj.choice
+            live.thinking = false
+            live.note = '等你选一个方案，再继续做…'
             scrollToBottom(false)
             continue
           }
@@ -666,7 +722,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                 sources = t.sources
                 live.sources = sources
               }
-              live.note = t.name === 'todo_write' ? '' : t.summary || ''
+              // 工具结果已经进入操作时间线，状态行不再复述一遍 summary，
+              // 否则同一件事会在「时间线」和「生成中」状态行里各出现一次（WorkBuddy 式去重）
+              live.note = ''
             }
             scrollToBottom(false)
             continue
@@ -785,6 +843,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   } finally {
     if (raf !== null) cancelAnimationFrame(raf)
     clearInterval(secTimer)
+    // 流结束（含出错/中断）时等待中的确认/选择卡不应残留
+    state.pendingConfirm = null
+    state.pendingChoice = null
     live.elapsedSec = 0
     live.reasoningSec = 0
     live.bashRunning = false

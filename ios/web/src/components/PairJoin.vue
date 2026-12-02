@@ -84,7 +84,7 @@ const visible = computed(() => !!joinCode.value)
 <template>
   <div v-if="visible" class="pj-wrap">
     <div class="pj-card">
-      <div class="pj-badge">AI 语音助手</div>
+      <div class="pj-badge">SCODE</div>
       <h1 class="pj-title">连接到电脑</h1>
 
       <template v-if="step === 'name'">

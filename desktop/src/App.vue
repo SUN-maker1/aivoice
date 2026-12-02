@@ -10,7 +10,6 @@ import { startPairWatch } from './lib/pairwatch'
 import { startMascot, stopMascot } from './lib/mascot'
 
 import TitleBar from './components/TitleBar.vue'
-import MascotPet from './components/MascotPet.vue'
 import Sidebar from './components/Sidebar.vue'
 import ConvHeader from './components/ConvHeader.vue'
 import Welcome from './components/Welcome.vue'
@@ -44,6 +43,9 @@ const messages = computed(() => conv.value?.messages || [])
 const hasMessages = computed(() => messages.value.length > 0)
 /** 空会话：欢迎 + 输入框居中成一组（WorkBuddy 式），头部也减到最简 */
 const isEmpty = computed(() => !hasMessages.value && !live.active)
+/* 流式状态只属于发起它的那个对话：切到别的对话时，实时输出/确认卡/选择卡不再跟着显示 */
+const liveHere = computed(() => live.active && state.streamingConvId === (activeConv()?.id || ''))
+const cardHere = computed(() => !!state.pendingConfirm && state.streamingConvId === (activeConv()?.id || ''))
 
 /* ---------------- 访问口令弹窗 ---------------- */
 const tokenInput = ref('')
@@ -197,7 +199,7 @@ function isTyping(t: EventTarget | null) {
 function anyOverlay() {
   return (
     ui.settings || ui.modelSheet || ui.toolSheet || ui.kbSheet || ui.fsSheet || ui.wsSheet || ui.pair ||
-    ui.editIndex >= 0 || !!state.pendingConfirm || codeView.open
+    ui.editIndex >= 0 || !!state.pendingConfirm || !!state.pendingChoice || codeView.open
   )
 }
 function newChat() {
@@ -359,7 +361,7 @@ onUnmounted(() => {
     <div class="main-row">
     <div class="center" :class="{ 'is-empty': isEmpty }">
     <main id="scroller" @scroll.passive="onScroll">
-      <Welcome v-if="!hasMessages && !live.active" />
+      <Welcome v-if="!hasMessages && !liveHere" />
       <div id="messages">
         <MessageRow
           v-for="(m, i) in messages"
@@ -390,7 +392,7 @@ onUnmounted(() => {
           @edit="onEdit"
         />
         <MessageRow
-          v-if="live.active"
+          v-if="liveHere"
           role="assistant"
           :content="live.text"
           :sources="live.sources"
@@ -446,7 +448,6 @@ onUnmounted(() => {
   </div>
 
   <PairModal />
-  <MascotPet />
   <SettingsSheet />
   <ModelSheet />
   <ToolSheet />
@@ -460,7 +461,7 @@ onUnmounted(() => {
   <ToastHost />
 
   <!-- AI 写文件确认卡：批准前服务端一直挂着等待，写入不会发生 -->
-  <div v-if="state.pendingConfirm" class="confirm-wrap">
+  <div v-if="state.pendingConfirm && cardHere" class="confirm-wrap">
     <div class="confirm-card">
       <div class="cf-head">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /><path d="M12 18v-6M9.5 14.5L12 12l2.5 2.5" /></svg>

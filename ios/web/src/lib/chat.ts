@@ -457,7 +457,59 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             scrollToBottom(false)
             continue
           }
+          if (obj.status === 'retry_empty') {
+            live.thinking = false
+            live.note = '刚才回复是空的，正在重试…'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'continue') {
+            live.thinking = false
+            live.note = '输出较长，正在分段续写…'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'nudge') {
+            live.thinking = false
+            live.note = '直接开始改…'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'tool_prep') {
+            live.thinking = false
+            const nm = String(obj.name || '')
+            live.note = `正在生成工具参数（${(Number(obj.chars || 0) / 1000).toFixed(1)}k 字）…`
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'tools_unsupported') {
+            live.thinking = false
+            live.note = '当前接口不支持原生工具，已切换文本协议（工具照常可用）'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'tool_limit') {
+            live.thinking = false
+            live.note = '步骤较多，正在整理进度与下一步…'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'verify_nudge') {
+            live.thinking = false
+            live.note = '改完了，正在跑验证…'
+            scrollToBottom(false)
+            continue
+          }
           if (obj.status === 'search_empty' || obj.status === 'search_failed') continue
+
+          // AI 给出多个方案让用户拍板：弹选择卡，服务端挂起等应答
+          if (obj.choice && typeof obj.choice === 'object') {
+            state.pendingChoice = obj.choice
+            live.thinking = false
+            live.note = '等你选一个方案，电脑端再继续做…'
+            scrollToBottom(false)
+            continue
+          }
 
           // AI 请求写工作区文件：弹确认卡等用户批准，服务端挂起等待应答（最长 300s）
           if (obj.confirm && typeof obj.confirm === 'object') {
