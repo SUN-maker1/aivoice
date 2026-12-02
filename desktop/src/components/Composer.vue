@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { state, live, ui, activeConv, toast, sendQueue, WS_PERM_OPTS, type WsPerm } from '../lib/state'
 import { sendMessage, scrollToBottom } from '../lib/chat'
 import { setPanelTab } from '../lib/shell'
@@ -342,6 +342,24 @@ function closePops() {
   permOpen.value = false
   modelOpen.value = false
 }
+
+/* 上下文弹层点外面就收起：开着时挂 document 捕获监听，点弹层/圆环以外的地方关掉 */
+let ctxDocHandler: ((e: Event) => void) | null = null
+watch(ctxOpen, (v) => {
+  if (v && !ctxDocHandler) {
+    ctxDocHandler = (e: Event) => {
+      const t = e.target as HTMLElement | null
+      if (!t?.closest('.cp-pop') && !t?.closest('.cp-ctxring')) closePops()
+    }
+    document.addEventListener('pointerdown', ctxDocHandler, true)
+  } else if (!v && ctxDocHandler) {
+    document.removeEventListener('pointerdown', ctxDocHandler, true)
+    ctxDocHandler = null
+  }
+})
+onUnmounted(() => {
+  if (ctxDocHandler) document.removeEventListener('pointerdown', ctxDocHandler, true)
+})
 </script>
 
 <template>
@@ -580,7 +598,7 @@ function closePops() {
         <div class="cp-pop-row"><span>已用</span><b>{{ fmtTokens(ctxUsed) }} tokens</b></div>
         <div class="cp-pop-row"><span>上限</span><b>{{ fmtCtx(ctxLimit) }}</b></div>
         <div class="cp-pop-row"><span>剩余</span><b>{{ fmtTokens(ctxLeft) }}</b></div>
-        <p>上限是该模型的上下文窗口，可在「模型 → ⋯ → 上下文」里改；快满了就新建对话。</p>
+        <p>上限是该模型的上下文窗口，可在「模型 → ⋯ → 上下文」里改；超出的早期对话会自动压缩成摘要接着用，太满了再新建对话。</p>
       </div>
     </div>
 

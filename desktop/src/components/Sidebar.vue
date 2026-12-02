@@ -565,7 +565,7 @@ function onPhone() {
 }
 /* 组内会话与普通条目同一条竖线（顶格，不额外缩进——用户要求对话列表全部对齐） */
 .sb-item.in-group {
-  padding-left: 43px;
+  padding-left: 10px;
 }
 
 /* 工作区行 */
@@ -620,13 +620,13 @@ function onPhone() {
 }
 
 /* 通用条目：标题用亮色（--conv-txt），在深色侧栏里更白更醒目；
-   缩进与工作区子对话一致（43px），整个侧栏的文字都在同一条竖线上 */
+   顶格对齐分区标题（10px），用户要求对话列表不做额外缩进 */
 .sb-item {
   display: flex;
   align-items: center;
   gap: 6px;
   height: 30px;
-  padding: 0 6px 0 43px;
+  padding: 0 6px 0 10px;
   border-radius: var(--radius-s);
   color: var(--conv-txt);
   font-size: 13.5px;
@@ -635,9 +635,9 @@ function onPhone() {
   user-select: none;
   position: relative;
 }
-/* 工作区二级对话：缩进与通用条目一致（.sb-item 已统一 43px） */
+/* 工作区二级对话：顶格（与分区标题同一条竖线，不额外缩进） */
 .sb-item.sub {
-  padding-left: 43px;
+  padding-left: 10px;
 }
 .sb-item:hover {
   background: rgba(var(--w-rgb), 0.06);

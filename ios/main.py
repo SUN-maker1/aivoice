@@ -379,7 +379,18 @@ def thinking_params(model: str, level: str) -> dict[str, Any]:
             return {"thinking": {"type": "disabled"}}
         return {"thinking": {"type": "enabled", "budget_tokens": budget}}
     if "kimi" in low:
-        # Moonshot 官方接口没有思考开关字段（思考系模型自动思考），带自定义字段反而会被拒
+        # Moonshot 各系列思考开关不同（platform.kimi.com 模型参数参考）：
+        # - K3（kimi-k3*）：顶层 reasoning_effort，low/high/max 三档；始终思考，off 档不发
+        # - kimi-k2.7-code（含 highspeed）：始终思考不可关，没有可调字段，什么都不发
+        # - 其它 K2.x（kimi-k2.6 等）：thinking {"type": enabled/disabled}，只有开关没有强度
+        if "k3" in low:
+            if level == "off":
+                return {}
+            return {"reasoning_effort": {"low": "low", "medium": "high", "high": "max"}[level]}
+        if "k2.7" in low:
+            return {}
+        if "k2" in low:
+            return {"thinking": {"type": "enabled" if level != "off" else "disabled"}}
         return {}
     if any(k in low for k in ("qwen", "glm", "hunyuan", "ernie")):
         params: dict[str, Any] = {"enable_thinking": level != "off"}
@@ -1620,10 +1631,16 @@ def _ws_write_with_diff(wsrow, rel: str, content: str, verb: str) -> dict[str, A
     diff_lines: list[dict] = []
     diff_cap = 240
 
-    def _push(t: str, lines: list[str]) -> None:
-        for ln in lines:
+    def _push(t: str, lines: list[str], a_start: int | None = None, b_start: int | None = None) -> None:
+        """a = 旧文件行号（- 与上下文），b = 新文件行号（+ 与上下文）；AutoClaw 式双行号栏。"""
+        for k, ln in enumerate(lines):
             if len(diff_lines) < diff_cap:
-                diff_lines.append({"t": t, "s": ln[:500]})
+                item: dict[str, Any] = {"t": t, "s": ln[:500]}
+                if a_start is not None:
+                    item["a"] = a_start + k
+                if b_start is not None:
+                    item["b"] = b_start + k
+                diff_lines.append(item)
 
     if existed:
         sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
@@ -1634,16 +1651,15 @@ def _ws_write_with_diff(wsrow, rel: str, content: str, verb: str) -> dict[str, A
                 added += j2 - j1
             if tag == "equal":
                 # 上下文最多留 3 行，避免大文件没改动的部分刷屏
-                for ln in old_lines[i1 : min(i2, i1 + 3)]:
-                    _push(" ", [ln])
+                _push(" ", old_lines[i1 : min(i2, i1 + 3)], a_start=i1 + 1, b_start=j1 + 1)
                 if i2 - i1 > 3:
                     _push(" ", ["…"])
             else:
-                _push("-", old_lines[i1:i2])
-                _push("+", new_lines[j1:j2])
+                _push("-", old_lines[i1:i2], a_start=i1 + 1)
+                _push("+", new_lines[j1:j2], b_start=j1 + 1)
     else:
         added = len(new_lines)
-        _push("+", new_lines)
+        _push("+", new_lines, b_start=1)
     diff_truncated = len(diff_lines) >= diff_cap
     stat = f"+{added} -{removed}" if existed else f"+{added}"
     diff_obj = {"added": added, "removed": removed, "lines": diff_lines, "truncated": diff_truncated}
@@ -3411,6 +3427,7 @@ async def chat_events(body: dict[str, Any]):
     tool_rounds = 0
     nudge_count = 0  # 「只说不做」已推了几把（最多 2 次，第二次加重话）
     temp_dropped = False  # 上游 400「invalid temperature」后是否已去掉 temperature 重试过
+    ctx_shrunk = False  # 上游 400「context length」后是否已裁剪早期对话重试过
     tools_requested = bool(payload.get("tools"))
     tools_warned = False
     forced_final = False  # 工具轮次用完后是否已强制终答过一轮
@@ -3519,6 +3536,29 @@ async def chat_events(body: dict[str, Any]):
                 await res.aclose()
                 res = None
             if res is None:
+                # 上下文超长（AutoClaw 的 compaction 思路的兜底）：压缩后仍超窗时，
+                # 保系统提示/前情摘要，按「用户消息边界」只留最近 3 轮，重试一次
+                if (
+                    last_status == 400
+                    and not ctx_shrunk
+                    and re.search(r"context|上下文|超长|太长|maximum", (last_detail or ""), re.I)
+                ):
+                    ctx_shrunk = True
+                    msgs = payload["messages"]
+                    sys_n = 0
+                    for m in msgs:
+                        if m.get("role") == "system":
+                            sys_n += 1
+                        else:
+                            break
+                    tail = msgs[sys_n:]
+                    uidx = [i for i, m in enumerate(tail) if m.get("role") == "user"]
+                    cut = uidx[-3] if len(uidx) >= 3 else 0
+                    if cut > 0:
+                        payload["messages"] = msgs[:sys_n] + tail[cut:]
+                        print(f"[chat] 上下文超长，已裁到最近 {len(tail) - cut} 条消息重试", flush=True)
+                        yield {"status": "retry_ctx"}
+                        continue
                 # 采样参数被上游拒绝（如 Kimi K2 思考系锁死 temperature=1，带 0.3 直接 400）：
                 # 去掉 temperature 用上游默认值原样重发一轮，不换运营商。
                 if (
@@ -3538,7 +3578,8 @@ async def chat_events(body: dict[str, Any]):
                 # 主运营商失败：网络不通 / 401/403（Key 问题）/ 429 / 5xx 时自动换下一家
                 # 带图消息不能随机降级到别的运营商：那家的模型未必能看图，且降级会
                 # 把 message 里的 image_url 发给纯文本模型，用户只会看到「我看不到图片」。
-                can_failover = not has_image and (last_status == 0 or last_status in (401, 403, 429) or last_status >= 500)
+                # 402（quota_exceeded）也切备用：中转上游间歇性额度耗尽时，换一家往往就能继续跑
+                can_failover = not has_image and (last_status == 0 or last_status in (401, 402, 403, 429) or last_status >= 500)
                 cand = None
                 fb_model = ""
                 if can_failover:
@@ -3561,7 +3602,15 @@ async def chat_events(body: dict[str, Any]):
                         else:
                             err = f"视觉模型调用失败（上游 {last_status}）"
                     else:
-                        err = f"网络错误：{last_detail.split(':')[0]}" if last_status == 0 else f"上游返回 {last_status}"
+                        if last_status == 402:
+                            err = (
+                                "模型额度不足（402 quota_exceeded）：这个 Key 所属账户/套餐的额度或权限不够。"
+                                "自查：①网页版余额 ≠ 开放平台 API 余额，确认 Key 和余额是同一个账户；"
+                                "②kimi-k2.7-code 这类模型可能需要单独套餐/权限；"
+                                "③用中转的话，多半是中转上游额度间歇性耗尽——重试一次或换个模型往往就能继续。"
+                            )
+                        else:
+                            err = f"网络错误：{last_detail.split(':')[0]}" if last_status == 0 else f"上游返回 {last_status}"
                     yield {"error": err, "detail": last_detail}
                     return
                 try:
@@ -7189,7 +7238,8 @@ async def pair_list():
 # 手机打开后 POST /api/pair/join（屏幕显示 4 位确认码）→ 电脑端核对确认码点「允许」
 # → 服务端签发设备令牌，手机 poll 拿到令牌存本地；此后设备令牌就是钥匙，电脑端可随时吊销。
 # 二维码里不再带主口令：拍到二维码的人没有电脑端点「允许」也进不来。
-_JOIN_TTL = 600  # 加入码有效期（秒）
+_JOIN_TTL = 1800  # 加入码有效期（秒，30 分钟）：手机经常过一会儿才扫，太短会「配对码已失效」
+_JOIN_GRACE = 600  # 过期宽限（秒）：刚过期不久的旧码仍可发起配对（仍需电脑端确认码，安全不受影响）
 _REQ_TTL = 300   # 待确认请求有效期（秒）
 _join_lock = threading.Lock()
 _join_codes: dict[str, dict[str, Any]] = {}  # code -> {expires, attempts, req_id}
@@ -7402,7 +7452,7 @@ def _join_code() -> str:
 
 
 def _purge_pair(now: float) -> None:
-    for c in [c for c, v in _join_codes.items() if v["expires"] <= now]:
+    for c in [c for c, v in _join_codes.items() if v["expires"] + _JOIN_GRACE <= now]:
         _join_codes.pop(c, None)
     for r in [r for r, v in _pair_reqs.items() if v["state"] == "pending" and v["expires"] <= now]:
         _pair_reqs.pop(r, None)
@@ -7450,7 +7500,7 @@ async def pair_join(request: Request):
                 headers={"Cache-Control": "no-store"},
             )
         rec["attempts"] += 1
-        if rec["attempts"] > 8:
+        if rec["attempts"] > 20:
             _join_codes.pop(code, None)
             return JSONResponse({"ok": False, "error": "请求次数过多，加入码已作废，请重新扫码"}, status_code=429)
         req_id = secrets.token_urlsafe(12)

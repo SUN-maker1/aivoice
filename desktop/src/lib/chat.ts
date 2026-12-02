@@ -270,6 +270,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   live.reasoningSec = 0
   live.todo = null
   live.activity = []
+  live.wsFiles = null
   // 带图消息：先记一条「已查看 N 张图像」，让模型真的看过图这件事在操作流水里看得见
   if (!resuming && images.length) {
     live.activity.push({
@@ -594,6 +595,12 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             scrollToBottom(false)
             continue
           }
+          if (obj.status === 'retry_ctx') {
+            live.thinking = false
+            live.note = '上下文太长，已自动精简早期对话并重试…'
+            scrollToBottom(false)
+            continue
+          }
           if (obj.status === 'search_empty' || obj.status === 'search_failed') continue
 
           // AI 请求写工作区文件：弹确认卡等用户批准，服务端挂起等待应答（最长 300s）
@@ -647,7 +654,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             live.thinking = false
             if (t.name === 'ws_run_command') live.bashRunning = t.status === 'running'
             if (t.name === 'ws_write_file') live.editRunning = t.status === 'running'
-            if (t.status === 'running' && reasoningFull && Date.now() - lastReasoningAt < 5000 && Date.now() - segStartAt > 1500) {
+            if (t.status === 'running' && reasoningFull.length > segStartLen) {
+              // 只要有新思考就切段（不再限 5 秒/1.5 秒时间窗）：否则隔久了的思考
+              // 不会进时间线，用户就少了一段可下拉看的「思考过程」
               live.thinkSegs.push({
                 sec: Math.max(1, Math.round((Date.now() - segStartAt) / 1000)),
                 at: segStartAt,
@@ -718,6 +727,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                   }
                 }
               }
+              live.wsFiles = wsFiles || null
               if (Array.isArray(t.sources) && t.sources.length) {
                 sources = t.sources
                 live.sources = sources

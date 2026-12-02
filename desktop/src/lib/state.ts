@@ -155,7 +155,7 @@ export type ThemeMode = 'system' | 'light' | 'dark'
 const LS_THEME = 'aivoice.theme'
 const media = typeof matchMedia === 'function' ? matchMedia('(prefers-color-scheme: light)') : null
 
-export const theme = reactive({ mode: (localStorage.getItem(LS_THEME) || 'dark') as ThemeMode })
+export const theme = reactive({ mode: (localStorage.getItem(LS_THEME) || 'light') as ThemeMode })
 
 export function applyTheme() {
   const light =
@@ -323,6 +323,8 @@ export const live = reactive({
   activity: [] as { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[],
   /** 思考分段：两次工具调用之间的思考各算一段（时间线里的「思考过程 · Ns」行） */
   thinkSegs: [] as { sec: number; at: number; text?: string; tl?: number }[],
+  /** 本轮已读/写的工作区文件（含 diff 行级数据，时间线里的修改行靠它下拉展开） */
+  wsFiles: null as { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[] | null,
   /** 有 bash 命令正在执行（后台 Bash 芯片的「运行中」态） */
   bashRunning: false,
   /** 有文件正在被 AI 编辑（消息区「编辑中…」行 + 蓝点） */

@@ -401,6 +401,7 @@ onUnmounted(() => {
           :reasoning-dur="live.reasoningDur"
           :reasoning-sec="live.reasoningSec"
           :think-segs="live.thinkSegs"
+          :ws-files="live.wsFiles || undefined"
           :todo="live.todo"
           :activity="live.activity"
           :note="live.note"

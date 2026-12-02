@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch, onUnmounted, nextTick } from 'vue'
 import { mdToHtml, createStreamMarkdownRenderer, escapeHtml, extractCodeBlocks } from '../lib/md'
+import { highlightLines, langOf } from '../lib/codehl'
 import { speak } from '../lib/tts'
 import { toast, activeConv, ui, type Source, type Usage } from '../lib/state'
 import { setPanelTab } from '../lib/shell'
@@ -125,7 +126,8 @@ type OpsRow = {
   cmd?: string
   out?: string
   exit?: number
-  diff?: { t: string; s: string }[]
+  diff?: { t: string; s: string; a?: number; b?: number }[]
+  diffTruncated?: boolean
   /** 修改行的 +A -R 计数（Kimi Code 式「编辑 main.py +19 -2」） */
   added?: number
   removed?: number
@@ -171,6 +173,7 @@ const opsRows = computed<OpsRow[]>(() => {
       out: a.out,
       exit: a.exit,
       diff: wf?.diff,
+      diffTruncated: wf?.diffTruncated,
       added: a.added ?? wf?.added,
       removed: a.removed ?? wf?.removed,
       tl: a.tl ?? 0,
@@ -227,6 +230,10 @@ function sameKind(a: OpsRow, b: OpsRow): boolean {
   if (a.kind === '清单' && b.kind === '清单') return true
   return a.kind === b.kind && a.verb === b.verb && a.target === b.target
 }
+/** 运行中行的实时秒数（每秒重算，长时间写入也能看出在动） */
+function runSecs(row: OpsRow) {
+  return Math.max(1, Math.floor((Date.now() - row.at) / 1000))
+}
 /** 时长显示：60s 以上缩写为分钟（Kimi 式「1m」） */
 function fmtDur(s: number) {
   return s >= 60 ? `${Math.round(s / 60)}m` : `${s}s`
@@ -277,6 +284,19 @@ function renderChunk(text: string, key: string): string {
   }
   return html
 }
+/* AutoClaw 式修改卡：整段一次高亮（保住跨行注释/字符串状态），按内容缓存避免每秒重算 */
+const hlCache = new Map<string, string[]>()
+function diffHl(row: OpsRow): string[] {
+  const diff = row.diff || []
+  const key = `${langOf(row.target || '')}|${row.target}|${diff.length}|${diff[0]?.s || ''}|${diff[diff.length - 1]?.s || ''}`
+  const hit = hlCache.get(key)
+  if (hit) return hit
+  const html = highlightLines(diff.map((d) => d.s || ' ').join('\n'), langOf(row.target || ''))
+  if (hlCache.size > 60) hlCache.clear()
+  hlCache.set(key, html)
+  return html
+}
+
 const blocks = computed<MsgBlock[]>(() => {
   const rows = opsRows.value
   const raw = props.content || ''
@@ -828,6 +848,7 @@ const usageTitle = computed(() => {
                 <span v-if="row.added != null || row.removed != null" class="op-diff"><i v-if="row.added" class="d-add">+{{ row.added }}</i><i v-if="row.removed" class="d-rem">-{{ row.removed }}</i></span>
                 <span v-if="row.meta" class="op-meta">· {{ row.meta }}</span>
                 <span v-if="rowDoing(row)" class="op-doing" aria-hidden="true"><i></i></span>
+                <span v-if="rowDoing(row)" class="op-dur">· {{ fmtDur(runSecs(row)) }}</span>
                 <span v-else-if="row.kind !== '图像'" class="op-dur">· {{ fmtDur(row.dur) }}</span>
                 <svg v-if="row.ok === false" class="op-fail-x" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
                 <svg v-if="hasDetail(row)" class="op-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
@@ -839,13 +860,18 @@ const usageTitle = computed(() => {
                   <pre class="od-pre">{{ row.out || '（无输出）' }}</pre>
                 </template>
                 <template v-else-if="row.kind === '修改' && row.diff && row.diff.length">
-                  <div class="od-diffhead">
-                    <span class="od-path">{{ row.target }}</span>
-                    <span class="op-diff"><i v-if="row.added" class="d-add">+{{ row.added }}</i><i v-if="row.removed" class="d-rem">-{{ row.removed }}</i></span>
-                  </div>
-                  <div class="wf-diff-lines od-diff">
-                    <div v-for="(ln, j) in row.diff" :key="j" class="dl" :class="{ add: ln.t === '+', del: ln.t === '-', ctx: ln.t === ' ' }">
-                      <span class="dl-sign">{{ ln.t }}</span><span class="dl-txt">{{ ln.s || ' ' }}</span>
+                  <div class="ac-diff">
+                    <div class="ac-diff-head">
+                      <span class="ac-path" :title="row.target">{{ row.target }}</span>
+                      <span class="op-diff"><i v-if="row.added" class="d-add">+{{ row.added }}</i><i v-if="row.removed" class="d-rem">-{{ row.removed }}</i></span>
+                    </div>
+                    <div class="ac-lines">
+                      <div v-for="(ln, j) in row.diff" :key="j" class="dl" :class="{ add: ln.t === '+', del: ln.t === '-', ctx: ln.t === ' ' }">
+                        <span class="dl-no">{{ ln.a || '' }}</span>
+                        <span class="dl-no">{{ ln.b || '' }}</span>
+                        <span class="dl-code" v-html="diffHl(row)[j]"></span>
+                      </div>
+                      <div v-if="row.diffTruncated" class="dl more">… 改动超过 240 行已截断，点文件条目看完整文件</div>
                     </div>
                   </div>
                 </template>
@@ -885,7 +911,7 @@ const usageTitle = computed(() => {
           <span class="wc-ico" aria-hidden="true">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" /></svg>
           </span>
-          <span class="wc-t">{{ writtenCount ? `${writtenCount} 个文件已修改` : `${wsFiles.length} 个文件已读取` }}</span>
+          <span class="wc-t">{{ writtenCount ? `更新文件 ${writtenCount} 项改动` : `${wsFiles.length} 个文件已读取` }}</span>
           <span v-if="wsStats && anyCounts" class="wc-diff"><i v-if="wsStats.added" class="d-add">+{{ wsStats.added }}</i><i v-if="wsStats.removed" class="d-rem">-{{ wsStats.removed }}</i></span>
           <span v-if="wsStats && anyCounts" class="wc-bar" :title="`+${wsStats.added} -${wsStats.removed}`"><i class="b-add" :style="{ width: barAddPct + '%' }"></i><i class="b-rem" :style="{ width: barRemPct + '%' }"></i></span>
           <svg class="wc-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
@@ -1252,6 +1278,80 @@ const usageTitle = computed(() => {
   max-height: 260px;
   border: 1px solid var(--line);
   border-radius: 7px;
+}
+
+/* ===== 修改行的下拉 diff（AutoClaw 式）：卡片头 + 双行号栏 + 语法高亮，无 +/- 符号列 ===== */
+.ac-diff {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0b0b0d;
+}
+.ac-diff-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(var(--w-rgb), 0.04);
+}
+.ac-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--txt);
+}
+.ac-lines {
+  max-height: 320px;
+  overflow: auto;
+  padding: 5px 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+.ac-lines .dl {
+  display: flex;
+  align-items: baseline;
+  white-space: pre;
+}
+.ac-lines .dl-no {
+  flex: none;
+  width: 30px;
+  padding-right: 6px;
+  text-align: right;
+  color: var(--txt-faint);
+  opacity: 0.7;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.ac-lines .dl-code {
+  flex: 1;
+  min-width: 0;
+  padding: 0 10px 0 6px;
+}
+.ac-lines .dl.add {
+  background: rgba(63, 185, 80, 0.13);
+}
+.ac-lines .dl.del {
+  background: rgba(248, 81, 73, 0.12);
+}
+.ac-lines .dl.add .dl-code {
+  color: var(--diff-add-txt);
+}
+.ac-lines .dl.del .dl-code {
+  color: var(--diff-del-txt);
+}
+.ac-lines .dl.ctx .dl-code {
+  color: var(--txt-dim);
+}
+.ac-lines .dl.more {
+  padding: 5px 10px;
+  color: var(--txt-faint);
+  white-space: normal;
 }
 
 /* ===== 文件变更汇总卡（Kimi Code 式）：细标题条 + 扁平文件行，点行内联展开 diff ===== */
