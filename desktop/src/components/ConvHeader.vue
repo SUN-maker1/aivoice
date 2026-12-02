@@ -212,7 +212,11 @@ onUnmounted(() => {
 
 <template>
   <header class="conv-head">
-    <button v-if="!shell.sidebar" class="icon-btn" title="展开侧栏  Ctrl+B" @click="toggleSidebar">
+    <button
+      class="icon-btn"
+      :title="shell.sidebar ? '收起侧栏  Ctrl+B' : '展开侧栏  Ctrl+B'"
+      @click="toggleSidebar"
+    >
       <Icon name="sidebar" :size="17" />
     </button>
 

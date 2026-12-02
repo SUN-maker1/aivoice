@@ -206,8 +206,8 @@ export const state = reactive({
   accessToken: localStorage.getItem('aivoice.token') || '',
   // 下一条消息直接生图（工具面板开关）
   imageGen: false,
-  // 工具调用模式：模型自动决定联网搜索 / 生图
-  toolsMode: false,
+  // 工具调用模式：模型自动决定联网搜索 / 生图（默认开：开了才是 agent，关掉就退化成聊天）
+  toolsMode: localStorage.getItem('aivoice.tools') !== '0',
   // 实时语音（全双工、服务端 VAD、可打断）
   realtimeMode: localStorage.getItem('aivoice.rt') === '1',
   // 待发送的文件附件（解析后的文本）
@@ -373,6 +373,9 @@ export function saveStore(immediate = false) {
     if (state.activeId) localStorage.setItem(LS_ACTIVE, state.activeId)
     else localStorage.removeItem(LS_ACTIVE)
     localStorage.setItem('aivoice.deleted', JSON.stringify(state.deletedIds.slice(-100)))
+    // 记住最近绑定的工作区，新对话自动继承
+    const cur = state.convs.find((c) => c.id === state.activeId)
+    if (cur?.ws) localStorage.setItem('aivoice.lastws', cur.ws)
   }
   if (immediate) {
     clearTimeout(saveTimer)
@@ -471,9 +474,16 @@ export async function syncToServer() {
 export function newConv(folder?: string, ws?: Workspace | string): Conv {
   const conv: Conv = { id: 'c' + Date.now().toString(36), title: '新对话', messages: [], ts: Date.now() }
   if (folder && folder !== '__ungrouped__') conv.folder = folder.trim().slice(0, 40)
-  if (ws) {
-    const w = typeof ws === 'string' ? state.workspaces.find((x) => x.id === ws) : ws
-    conv.ws = typeof ws === 'string' ? ws : ws.id
+  // 新对话默认继承「上一次用过的工作区」：Kimi Code / WorkBuddy 的工作目录永远在，
+  // 不能每开一个新对话就退回纯聊天、把改代码的能力丢掉。
+  let target = ws
+  if (!target) {
+    const last = localStorage.getItem('aivoice.lastws') || ''
+    if (last) target = state.workspaces.find((x) => x.id === last)
+  }
+  if (target) {
+    const w = typeof target === 'string' ? state.workspaces.find((x) => x.id === target) : target
+    conv.ws = typeof target === 'string' ? target : target.id
     conv.wsName = w?.name || ''
   }
   state.convs.unshift(conv)

@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { state, saveStore, newConv, type Conv, type Workspace } from '../lib/state'
 import { openSettings, openWsSheet, openSkills, loadWorkspaces, pairDevices } from '../lib/api'
-import { shell, toggleSidebar, openPalette, toggleRemotePage } from '../lib/shell'
+import { shell, openPalette, toggleRemotePage, setSbW, SB_W_DEFAULT } from '../lib/shell'
 import Icon from './Icon.vue'
 
 /**
@@ -20,6 +20,36 @@ let phoneTimer: ReturnType<typeof setInterval> | undefined
 onUnmounted(() => {
   if (phoneTimer) clearInterval(phoneTimer)
 })
+
+/* ---------------- 宽度拖拽（右边缘）：双击复位 ---------------- */
+function startResize(e: PointerEvent) {
+  const el = e.currentTarget as HTMLElement
+  el.setPointerCapture(e.pointerId)
+  // rAF 节流：pointermove 频率高于刷新率，每帧最多改一次布局；松手才写 localStorage
+  let rafId = 0
+  let pendingW = 0
+  const flush = () => {
+    rafId = 0
+    setSbW(pendingW, false)
+  }
+  const move = (ev: PointerEvent) => {
+    pendingW = ev.clientX
+    if (!rafId) rafId = requestAnimationFrame(flush)
+  }
+  const up = () => {
+    el.removeEventListener('pointermove', move)
+    el.removeEventListener('pointerup', up)
+    el.removeEventListener('pointercancel', up)
+    if (rafId) cancelAnimationFrame(rafId)
+    setSbW(pendingW)
+  }
+  el.addEventListener('pointermove', move)
+  el.addEventListener('pointerup', up)
+  el.addEventListener('pointercancel', up)
+}
+function resetW() {
+  setSbW(SB_W_DEFAULT)
+}
 
 /* ---------------- 手机在线状态（小圆点） ---------------- */
 const phoneOnline = ref(0)
@@ -159,16 +189,7 @@ function onPhone() {
 
 <template>
   <aside v-if="shell.sidebar" class="sb">
-    <div class="sb-top">
-      <div class="brand">
-        <span class="brand-mark"><Icon name="sparkle" :size="15" /></span>
-        <span class="brand-name">AI 语音助手</span>
-      </div>
-      <button class="icon-btn" title="收起侧栏  Ctrl+B" @click="toggleSidebar">
-        <Icon name="sidebar" :size="17" />
-      </button>
-    </div>
-
+    <div class="sb-resizer" title="拖拽调宽 · 双击复位" @pointerdown="startResize" @dblclick="resetW"></div>
     <nav class="sb-nav">
       <button class="sb-nav-item" title="新建对话  Ctrl+Shift+O" @click="newChat">
         <Icon name="plus" :size="16" />
@@ -329,44 +350,41 @@ function onPhone() {
   display: flex;
   flex-direction: column;
   min-height: 0;
+  /* 关键：不写 min-width:0 的话，flex 项的最小尺寸会被内容（长标题）撑大，
+     --sb-w 形同虚设（实测 248 被撑到 336），拖窄也拖不动 */
+  min-width: 0;
+  /* 关键：不写 min-width:0 的话，flex 项的最小尺寸会被内容（长标题）撑大，
+     --sb-w 形同虚设（实测 248 被撑到 336），拖窄也拖不动 */
+  min-width: 0;
   background: var(--bg-soft);
   border-right: 1px solid var(--line-strong);
+  position: relative;
+}
+/* 右边缘拖拽把手：命中区 7px，hover / 拖拽时显示 2px 强调线 */
+.sb-resizer {
+  position: absolute;
+  right: -4px;
+  top: 0;
+  bottom: 0;
+  width: 7px;
+  cursor: col-resize;
+  z-index: 12;
+}
+.sb-resizer::after {
+  content: '';
+  position: absolute;
+  left: 3px;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+  transition: background 0.12s;
+}
+.sb-resizer:hover::after,
+.sb-resizer:active::after {
+  background: rgba(var(--accent-rgb), 0.42);
 }
 
-/* 顶栏 */
-.sb-top {
-  flex: none;
-  height: 48px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 10px 0 14px;
-}
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  min-width: 0;
-}
-.brand-mark {
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: #fff;
-  /* 跟主题色走（蓝→紫），换主题/深浅色都适配；不再是写死的绿色 */
-  background: linear-gradient(140deg, var(--accent) 0%, #8b5cf6 100%);
-  box-shadow: 0 0 0 1px rgba(var(--w-rgb), 0.08) inset;
-}
-.brand-name {
-  font-size: 15px;
-  font-weight: 700;
-  letter-spacing: -0.2px;
-  color: var(--txt);
-  white-space: nowrap;
-}
 
 /* 操作区：普通导航行（WorkBuddy 式，无描边按钮、无快捷键标签） */
 .sb-nav {
@@ -374,7 +392,7 @@ function onPhone() {
   display: flex;
   flex-direction: column;
   gap: 1px;
-  padding: 2px 10px 8px;
+  padding: 12px 10px 8px;
 }
 .sb-nav-item {
   display: flex;
@@ -423,6 +441,8 @@ function onPhone() {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  overflow-x: hidden;
   padding: 2px 10px 12px;
   scrollbar-width: thin;
   scrollbar-color: rgba(var(--w-rgb), 0.14) transparent;

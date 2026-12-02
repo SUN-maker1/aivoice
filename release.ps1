@@ -77,7 +77,7 @@ if ($_packCode -ne 0) { Write-Host '[x] 打包失败。' -ForegroundColor Red; e
 if ($DevPack) {
     Write-Host ''
     Write-Host '================= 本地打包完成（未发版） =================' -ForegroundColor Green
-    Write-Host '直接运行验收：dist-electron\win-unpacked\AI语音助手.exe'
+    Write-Host '直接运行验收：dist-electron\win-unpacked\SCODE.exe'
     exit 0
 }
 

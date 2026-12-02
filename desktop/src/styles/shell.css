@@ -9,8 +9,8 @@
     "Microsoft YaHei UI", "Microsoft YaHei", "MiSans", "HarmonyOS Sans SC",
     "PingFang SC", system-ui, -apple-system, sans-serif;
   --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, "SF Mono", Menlo, monospace;
-  --sb-w: 264px;
-  --panel-w: 372px;
+  --sb-w: 248px;
+  --panel-w: 352px;
   --radius-s: 6px;
   --radius: 10px;
   --radius-l: 14px;
@@ -54,11 +54,18 @@ input {
 
 #app {
   display: flex;
-  flex-direction: row;
+  flex-direction: column;
   height: 100%;
   width: 100%;
   min-height: 0;
   position: relative;
+}
+/* 标题栏之下的一行：侧栏 ｜ 主列（原 #app 的横向骨架） */
+.app-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
 }
 
 kbd {
@@ -395,6 +402,25 @@ kbd {
   margin-right: auto;
 }
 
+/* ---------------- 空会话：标题 + 输入卡作为一个整体垂直居中（Kimi Code 式首屏） ----------------
+   #scroller 与 #composer 是兄弟节点，靠上下 auto margin 把这一组推到视口中间，
+   输入卡不再贴底，首屏看起来是一整块「招呼 + 输入」。 */
+.center.is-empty #scroller {
+  flex: 0 0 auto;
+  overflow: visible;
+  margin-top: auto;
+  padding-bottom: 0;
+}
+.center.is-empty #scroller > .welcome {
+  margin: 0 auto;
+}
+.center.is-empty #composer {
+  flex: 0 0 auto;
+  margin-bottom: auto;
+  padding-top: 22px;
+  padding-bottom: 0;
+}
+
 /* ---------------- 输入区容器（卡片样式在 Composer.vue 内） ---------------- */
 #composer {
   position: relative;
@@ -470,7 +496,8 @@ kbd {
 /* ---------------- 全局浮层位置微调 ---------------- */
 #toast {
   bottom: auto;
-  top: 64px;
+  /* 36px 标题栏 + 头部留白：toast 落在内容区上方，不压住标题栏 */
+  top: 92px;
   transform: translate(-50%, -14px);
   font-size: 13px;
   padding: 9px 14px;
@@ -480,7 +507,7 @@ kbd {
   transform: translate(-50%, 0);
 }
 #toast.top {
-  top: 64px;
+  top: 92px;
 }
 .sheet {
   width: 600px;
@@ -494,7 +521,7 @@ kbd {
 /* 窄窗口：侧栏变窄、留白收紧 */
 @media (max-width: 1180px) {
   :root {
-    --sb-w: 240px;
+    --sb-w: 232px;
     --panel-w: 320px;
   }
 }
@@ -639,22 +666,16 @@ kbd {
   color: #4b5158;
 }
 
-/* ---------------- Electron 无边框标题栏（ZCode 式纤细一体化） ---------------- */
-/* 不加高任何头部：现有 48px 头部直接充当标题栏——整条可拖拽（双击最大化），
-   右侧内容避开原生窗口按钮区（padding-right），交互元素一律 no-drag。
+/* ---------------- Electron 无边框标题栏 ----------------
+   顶部 36px 是独立标题栏（TitleBar.vue）：左侧品牌 + 菜单，右侧 138px 留给原生
+   最小化/最大化/关闭。下面各栏头部不再需要给窗口按钮让位，也不会挤在一起。
    仅 html.electron（安装版壳）生效；源码模式 pywebview 保留原生标题栏。 */
 html.electron body { background: var(--bg); }
-html.electron .sb-top { -webkit-app-region: drag; }
-html.electron .sb-top button { -webkit-app-region: no-drag; }
-html.electron .conv-head { -webkit-app-region: drag; padding-right: 136px; }
-html.electron .conv-head button,
-html.electron .conv-head input,
-html.electron .conv-head .ch-title { -webkit-app-region: no-drag; }
-html.electron .rp-head button { -webkit-app-region: no-drag; }
-html.electron .rp-resizer { -webkit-app-region: no-drag; }
+html.electron .tb { -webkit-app-region: drag; }
+html.electron .tb button { -webkit-app-region: no-drag; }
 html.electron #voice { padding-top: 36px; }
 html.electron .set-nav { -webkit-app-region: drag; }
 html.electron .set-nav input,
 html.electron .set-nav button { -webkit-app-region: no-drag; }
-html.electron .set-main-head { -webkit-app-region: drag; padding-right: 136px; }
+html.electron .set-main-head { -webkit-app-region: drag; }
 html.electron .set-main-head .save { -webkit-app-region: no-drag; }

@@ -7,7 +7,10 @@ import { ensureTtsCtx } from './lib/tts'
 import { openVoice, beginHold, endHold } from './lib/recorder'
 import { palette, closePalette, togglePalette, toggleSidebar, togglePanel, shell } from './lib/shell'
 import { startPairWatch } from './lib/pairwatch'
+import { startMascot, stopMascot } from './lib/mascot'
 
+import TitleBar from './components/TitleBar.vue'
+import MascotPet from './components/MascotPet.vue'
 import Sidebar from './components/Sidebar.vue'
 import ConvHeader from './components/ConvHeader.vue'
 import Welcome from './components/Welcome.vue'
@@ -276,6 +279,7 @@ onMounted(async () => {
 
   startPairHeartbeat()
   startPairWatch()
+  startMascot()
   if (sessionStorage.getItem('aivoice.paired')) {
     sessionStorage.removeItem('aivoice.paired')
     toast('已连接电脑端服务：访问口令已自动同步', 4200)
@@ -322,6 +326,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  stopMascot()
   document.removeEventListener('visibilitychange', onVisible)
   window.removeEventListener('online', tryResumeStream)
   window.removeEventListener('focus', tryResumeStream)
@@ -340,6 +345,9 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <TitleBar />
+
+  <div class="app-body">
   <Sidebar />
 
   <div class="main-col">
@@ -413,6 +421,7 @@ onUnmounted(() => {
     </div>
     </template>
   </div>
+  </div>
 
   <div id="scrim" :class="{ show: ui.scrim }" @click="closeAll" />
 
@@ -437,6 +446,7 @@ onUnmounted(() => {
   </div>
 
   <PairModal />
+  <MascotPet />
   <SettingsSheet />
   <ModelSheet />
   <ToolSheet />

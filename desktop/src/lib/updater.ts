@@ -43,7 +43,7 @@ export function initUpdaterBridge() {
     } else if (info.status === 'updated') {
       toast(`已更新到 v${info.version} ✨`)
     } else if (info.status === 'welcome') {
-      toast(`欢迎使用 AI 语音助手 v${info.version}`)
+      toast(`欢迎使用 SCODE v${info.version}`)
     } else if (info.status === 'ui-restarting') {
       toast(`正在重启服务加载新界面 v${info.version}…`, 4000)
     } else if (info.status === 'error') {

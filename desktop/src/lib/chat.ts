@@ -390,7 +390,8 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       search: state.searchMode,
       voice: !!ui.voiceOpen,
       tts: wantServerTts,
-      tools: state.toolsMode,
+      // 工具常开：这是 agent 和聊天机器人的分界线，不再提供关闭入口
+      tools: true,
       conv_id: conv.id,
       // 绑定了工作区的对话：把 ws_id 带给服务端，AI 才有工作区文件工具（读目录/读文件/写文件）
       ws_id: conv.ws || undefined,
@@ -506,6 +507,25 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           if (obj.status === 'failover') {
             live.thinking = false
             live.note = `主模型无响应，已切换到 ${obj.model || '备用模型'}`
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'tools_unsupported') {
+            // 上游不认 tools：服务端会自动改走「文本工具协议」，能力不丢，只是通道变了
+            live.thinking = false
+            live.note = `当前接口不支持原生工具调用，已自动切换文本协议（工具照常可用）`
+            toast(
+              '这个模型/接口不认原生 tools，已自动切到文本工具协议：读文件、改代码、跑命令仍然可用，' +
+                '只是调用方式换成文本标记。如果后续发现不稳定，到「设置 → 模型与运营商」换一个支持 function calling 的模型。',
+              8000,
+            )
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'nudge') {
+            // 模型只给了方案没动手，服务端已要求它直接执行
+            live.thinking = false
+            live.note = '直接开始改…'
             scrollToBottom(false)
             continue
           }

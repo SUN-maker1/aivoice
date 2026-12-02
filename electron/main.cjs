@@ -92,7 +92,7 @@ if (process.env.AIVOICE_INSTALL_TASK || helperArgIndex >= 0) {
 
 const { app, BrowserWindow, shell, dialog, ipcMain, nativeTheme } = require('electron');
 
-const APP_NAME = 'AI 语音助手';
+const APP_NAME = 'SCODE';
 
 // 打包后后端在 resources\backend；开发态直接用 ../dist-exe/AI语音助手
 const isPackaged = app.isPackaged;
@@ -116,8 +116,8 @@ ipcMain.on('aivoice:theme', (_e, mode) => {
       if (win && !win.isDestroyed() && win.setTitleBarOverlay) {
         win.setTitleBarOverlay(
           mode === 'dark'
-            ? { color: '#1e1e1e', symbolColor: '#ececec' }
-            : { color: '#ffffff', symbolColor: '#1f1f1f' },
+            ? { color: '#0d0d0d', symbolColor: '#ececec' }
+            : { color: '#f7f7f7', symbolColor: '#1f1f1f' },
         );
       }
     } catch {
@@ -443,14 +443,14 @@ async function createWindow() {
     minWidth: 960,
     minHeight: 620,
     title: APP_NAME,
-    backgroundColor: '#1e1e1e',
+    backgroundColor: '#121212',
     autoHideMenuBar: true,
     // 无边框化：去掉原生标题栏的图标和「AI 语音助手」文字，保留右上角原生
     // 最小化/最大化/关闭按钮（overlay），顶部 36px 由前端做拖拽区。
     // 初始颜色跟随系统深浅色，之后主题切换由前端 aivoice:theme 消息热同步。
     titleBarStyle: 'hidden',
     titleBarOverlay: {
-      color: nativeTheme.shouldUseDarkColors ? '#1e1e1e' : '#ffffff',
+      color: nativeTheme.shouldUseDarkColors ? '#0d0d0d' : '#f7f7f7',
       symbolColor: nativeTheme.shouldUseDarkColors ? '#ececec' : '#1f1f1f',
       height: 36,
     },

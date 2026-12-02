@@ -1,5 +1,5 @@
 appId: com.gt029604.aivoice
-productName: AI语音助手
+productName: SCODE
 directories:
   output: ../dist-electron
   buildResources: .
@@ -34,6 +34,6 @@ nsis:
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  shortcutName: AI语音助手
-  uninstallDisplayName: AI语音助手
+  shortcutName: SCODE
+  uninstallDisplayName: SCODE
   artifactName: AIVoice-Setup-${version}.${ext}

@@ -8,7 +8,9 @@ import { openVoice, startVoiceTurn } from '../lib/recorder'
 import { stopSpeaking } from '../lib/tts'
 import { fmtTokens, messagesTokens } from '../lib/context'
 import { activeModelMeta, fmtCtx, THINK_INFO } from '../lib/models'
+import { mascot, cheer as cheerMascot, pet as petMascot, poke as pokeMascot, setTyping } from '../lib/mascot'
 import Icon from './Icon.vue'
+import Mascot from './Mascot.vue'
 import ModelPickPop from './ModelPickPop.vue'
 
 /** 桌面输入卡片：附件条 → 输入框 → 工具行（左：附件/联网/思考；右：上下文/模型/语音/发送）；
@@ -18,6 +20,47 @@ const text = ref('')
 const ta = ref<HTMLTextAreaElement | null>(null)
 const modelName = computed(() => state.cfg.model || '未配置模型')
 const modelOpen = ref(false)
+/** 模型胶囊：弹层贴着它向上展开（位置由 ModelPickPop 自己算） */
+const modelBtn = ref<HTMLElement | null>(null)
+
+/* ---------------- 空会话首屏：吉祥物 + 快捷建议（Kimi Code 式） ---------------- */
+const isEmpty = computed(() => !(activeConv()?.messages?.length) && !live.active)
+/* 小助手的表情走全局情绪总线：标题栏/关于面板/输入卡三处同步，
+   打字=思考、跑工具=干活、报错=难过、忙完或被点=开心、久不动=犯困 */
+watch(text, () => setTyping(!!text.value.trim()), { immediate: true })
+
+type Sugg = { icon: string; label: string; prompt: string }
+const suggestions = computed<Sugg[]>(() =>
+  activeConv()?.ws
+    ? [
+        { icon: 'layers', label: '熟悉这个项目', prompt: '请先浏览工作区的目录结构，找出入口文件和主要模块，用一段话讲清楚这个项目是做什么的、怎么组织的。' },
+        { icon: 'search', label: '定位一段实现', prompt: '我想找一段实现：' },
+        { icon: 'bug', label: '修复一个问题', prompt: '遇到了一个问题：' },
+        { icon: 'code', label: '写个脚本', prompt: '帮我在工作区里写一个脚本：' },
+      ]
+    : [
+        { icon: 'clock', label: '安排今天的工作', prompt: '帮我安排今天的工作，先问我几个问题再给方案。' },
+        { icon: 'translate', label: '润色一段文字', prompt: '帮我把下面这段话润色一下，更专业：' },
+        { icon: 'code', label: '写一段代码', prompt: '用 Python 写一个' },
+        { icon: 'sparkle', label: '解释一个概念', prompt: '用三句话解释量子纠缠' },
+      ],
+)
+function pickSugg(s: Sugg) {
+  // 半句话的建议：填进输入框让用户接着说，而不是直接发出去
+  if (s.prompt.endsWith('：') || s.prompt.endsWith('一个')) {
+    text.value = s.prompt
+    nextTick(() => {
+      autoResize()
+      const el = ta.value
+      if (!el) return
+      el.focus()
+      el.setSelectionRange(s.prompt.length, s.prompt.length)
+    })
+    return
+  }
+  sendMessage(s.prompt)
+  cheerMascot()
+}
 
 /* ---------------- 上下文用量 ---------------- */
 const ctxUsed = computed(() => {
@@ -94,6 +137,7 @@ function doSend() {
     return
   }
   sendMessage(t, { images, files })
+  cheerMascot()
 }
 function jumpQueue(i: number) {
   // 插队：把这条挪到队首，当前回答一结束它就是下一条
@@ -364,7 +408,18 @@ function closePops() {
       </div>
     </div>
 
-    <div class="cp-card" @pointerdown="closePops">
+    <div class="cp-card" :class="{ empty: isEmpty }" @pointerdown="closePops">
+      <!-- 聊天中：小助手趴在卡片右上角（首屏的大只交给欢迎页，避免同一屏两张脸） -->
+      <Mascot
+        v-if="!isEmpty"
+        class="cp-mascot"
+        :size="64"
+        :state="mascot.mood"
+        :level="mascot.level"
+        title="点我一下 · 长按摸摸头 · 双击撒星星"
+        @poke="pokeMascot"
+        @pet="petMascot"
+      />
       <!-- 附件条 -->
       <div v-if="state.pendingImages.length" class="cp-attach">
         <div v-for="(src, i) in state.pendingImages" :key="i" class="cp-thumb">
@@ -388,7 +443,7 @@ function closePops() {
         class="cp-input"
         v-model="text"
         rows="1"
-        placeholder="发消息…"
+        :placeholder="isEmpty ? '输入消息…' : '发消息…'"
         autocomplete="off"
         autocorrect="off"
         autocapitalize="off"
@@ -437,7 +492,13 @@ function closePops() {
               />
             </svg>
           </button>
-          <button class="cp-chip model" :title="modelName" @pointerdown.stop @click.stop="modelOpen = !modelOpen; ctxOpen = false; permOpen = false">
+          <button
+            ref="modelBtn"
+            class="cp-chip model"
+            :title="modelName"
+            @pointerdown.stop
+            @click.stop="modelOpen = !modelOpen; ctxOpen = false; permOpen = false"
+          >
             <Icon name="cpu" :size="13" />
             <span>{{ modelName }}</span>
             <span v-if="thinkShow !== 'auto'" class="cp-think-lv">{{ thinkShowLabel }}</span>
@@ -475,6 +536,14 @@ function closePops() {
       </div>
     </div>
 
+    <!-- 空会话：输入卡下方一行轻量建议（点一下直接开工） -->
+    <div v-if="isEmpty" class="cp-suggest">
+      <button v-for="s in suggestions" :key="s.label" class="sugg" @click="pickSugg(s)">
+        <Icon :name="s.icon" :size="13" />
+        <span>{{ s.label }}</span>
+      </button>
+    </div>
+
 
     <!-- 写入权限：Teleport 到 body 用 fixed 定位，不被卡片裁剪 -->
     <Teleport to="body">
@@ -488,7 +557,7 @@ function closePops() {
         <p class="cp-pop-p">权限跟随工作区，对绑定它的所有对话生效。</p>
       </div>
     </Teleport>
-    <ModelPickPop v-if="modelOpen" @close="modelOpen = false" />
+    <ModelPickPop v-if="modelOpen" :anchor="modelBtn" @close="modelOpen = false" />
   </footer>
 </template>
 
@@ -560,6 +629,78 @@ function closePops() {
   width: 100%;
   /* 容器查询基准：主视图（而非窗口）宽度，侧栏/右面板挤压时也能正确响应 */
   container-type: inline-size;
+}
+
+/* ---------------- 空会话首屏 ---------------- */
+/* 小助手：趴在卡片右上角，一半在卡片外（Kimi Code 式） */
+.cp-mascot {
+  position: absolute;
+  right: 20px;
+  top: -46px;
+  z-index: 3;
+  pointer-events: auto;
+  cursor: pointer;
+}
+.cp-card.empty {
+  border-radius: 18px;
+}
+.cp-card.empty .cp-input {
+  min-height: 48px;
+  padding: 15px 16px 4px;
+  font-size: 15px;
+}
+.cp-card.empty .cp-bar {
+  padding: 6px 10px 9px 12px;
+}
+/* 建议行：输入卡下方，胶囊样式，低对比不抢焦点 */
+.cp-suggest {
+  max-width: 800px;
+  margin: 12px auto 0;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  animation: suggIn 0.4s var(--ease) both;
+  animation-delay: 0.06s;
+}
+@keyframes suggIn {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.sugg {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--txt-dim);
+  font-size: 12.5px;
+  transition: background 0.15s, border-color 0.15s, color 0.15s, transform 0.15s var(--ease);
+}
+.sugg svg {
+  color: var(--txt-faint);
+  transition: color 0.15s;
+}
+.sugg:hover {
+  background: rgba(var(--w-rgb), 0.05);
+  border-color: var(--border-strong);
+  color: var(--txt);
+  transform: translateY(-1px);
+}
+.sugg:hover svg {
+  color: var(--accent-text);
+}
+.sugg:active {
+  transform: translateY(0) scale(0.985);
 }
 .cp-card {
   position: relative;

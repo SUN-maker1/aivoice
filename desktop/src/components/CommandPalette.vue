@@ -154,7 +154,7 @@ watch(
             <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
             <span><kbd>Enter</kbd> 打开</span>
             <span><kbd>Esc</kbd> 关闭</span>
-            <span class="brand">AI 语音助手</span>
+            <span class="brand">SCODE</span>
           </div>
         </div>
       </div>

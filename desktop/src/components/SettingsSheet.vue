@@ -40,6 +40,37 @@ function navHit(label: string) {
 }
 const activeLabel = computed(() => NAV.flatMap((g) => g.items).find((i) => i.id === tab.value)?.label || '')
 
+/* ---- 工具调用自检：验证「当前模型能不能真的调工具」 ---- */
+const diagBusy = ref(false)
+const diagOk = ref<null | boolean>(null)
+const diagText = ref('')
+async function runDiag() {
+  if (diagBusy.value) return
+  diagBusy.value = true
+  diagOk.value = null
+  diagText.value = '正在让模型调用一次测试工具…'
+  try {
+    const res = await fetch(withToken('/api/diag/tools'), {
+      method: 'POST',
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ model: state.cfg.model || '' }),
+    })
+    const j = await res.json()
+    if (j.ok) {
+      diagOk.value = true
+      diagText.value = `通过：${j.model} 能正常发起工具调用（${j.ms}ms）。改代码能力正常。`
+    } else {
+      diagOk.value = false
+      diagText.value = `${j.error || '检测失败'}${j.detail ? '：' + String(j.detail).slice(0, 160) : ''}`
+    }
+  } catch (e: any) {
+    diagOk.value = false
+    diagText.value = '检测请求失败：' + (e?.message || '')
+  } finally {
+    diagBusy.value = false
+  }
+}
+
 /* ---- 版本更新面板 ---- */
 const appVer = ref('')
 const verBusy = ref(false)
@@ -990,7 +1021,7 @@ async function delMemory(i: number) {
         <button v-for="it in g.items" v-show="navHit(it.label)" :key="it.id" class="nav-item" :class="{ on: tab === it.id }" @click="tab = it.id">{{ it.label }}</button>
       </template>
     </div>
-    <div class="nav-foot">AI 语音助手<template v-if="appVer"> · v{{ appVer }}</template></div>
+    <div class="nav-foot">SCODE<template v-if="appVer"> · v{{ appVer }}</template></div>
   </aside>
   <div class="set-main">
     <div class="set-main-head">
@@ -1021,6 +1052,14 @@ async function delMemory(i: number) {
         <button class="mini-btn" @click="openModelSheet">打开管理</button>
       </div>
       <div class="field">
+        <label>工具调用自检</label>
+        <div class="diag-row">
+          <button class="mini-btn" :disabled="diagBusy" @click="runDiag">
+            {{ diagBusy ? '检测中…' : '测试当前模型' }}
+          </button>
+          <span class="diag-hint">改代码的前提：模型能发起 function calling</span>
+        </div>
+        <div v-if="diagText" class="diag-line" :class="diagOk === true ? 'ok' : diagOk === false ? 'bad' : ''">{{ diagText }}</div>
       </div>
       <div class="section-title">回答风格</div>
       <div class="field">
@@ -1590,6 +1629,37 @@ async function delMemory(i: number) {
 .mini-btn.danger {
   color: #e5534b;
 }
+.diag-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.diag-hint {
+  font-size: 11.5px;
+  color: var(--txt-faint);
+}
+.diag-line {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--txt-dim);
+  background: rgba(var(--w-rgb), 0.05);
+  border: 1px solid var(--line);
+  word-break: break-word;
+}
+.diag-line.ok {
+  color: var(--accent-text);
+  background: rgba(var(--accent-rgb), 0.1);
+  border-color: rgba(var(--accent-rgb), 0.24);
+}
+.diag-line.bad {
+  color: var(--danger);
+  background: rgba(var(--danger-rgb), 0.09);
+  border-color: rgba(var(--danger-rgb), 0.22);
+}
+
 .section-title.with-ops {
   display: flex;
   align-items: center;

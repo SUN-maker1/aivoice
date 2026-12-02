@@ -499,6 +499,57 @@ def save_config(cfg: dict[str, Any]) -> None:
     _cfg_cache["mtime"] = None
 
 
+# ---------------- 模型能力记忆（自适应层） ----------------
+# 同一个「运营商 + 模型」只需要探一次：原生 function calling 能不能用。
+# 探到不支持就把 tools 从请求里拿掉，改用文本工具协议（能力不降级，只是换通道）；
+# 探到支持就记住，下次不再浪费一次 400 往返。结果落在 config.model_caps。
+def _caps_key(pid: str, model: str) -> str:
+    return f"{pid}|{model}"
+
+
+def _caps_of(cfg: dict[str, Any], pid: str, model: str) -> dict[str, Any]:
+    caps = cfg.get("model_caps")
+    if not isinstance(caps, dict) or not pid:
+        return {}
+    row = caps.get(_caps_key(pid, model))
+    return row if isinstance(row, dict) else {}
+
+
+def _caps_save(cfg: dict[str, Any], pid: str, model: str, **kv: Any) -> None:
+    """只在结论变化时落盘，避免每轮对话都重写 config.json。"""
+    if not pid or not model:
+        return
+    caps = cfg.get("model_caps")
+    if not isinstance(caps, dict):
+        caps = {}
+        cfg["model_caps"] = caps
+    key = _caps_key(pid, model)
+    cur = caps.get(key) if isinstance(caps.get(key), dict) else {}
+    if all(cur.get(k) == v for k, v in kv.items()):
+        return
+    cur.update(kv)
+    cur["at"] = int(time.time())
+    caps[key] = cur
+    try:
+        save_config(cfg)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[caps] 保存失败: {exc}", flush=True)
+
+
+def _caps_clear(cfg: dict[str, Any], pid: str, model: str) -> None:
+    """忘掉之前的结论（文本协议失败时用：下一次重新试原生 tools，别被错误记忆锁死）。"""
+    caps = cfg.get("model_caps")
+    if not isinstance(caps, dict) or not pid:
+        return
+    key = _caps_key(pid, model)
+    if key in caps:
+        caps.pop(key, None)
+        try:
+            save_config(cfg)
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _ensure_access_token() -> str:
     """取（或首次生成）本服务的访问口令。所有 /api/* 都必须带上它。"""
     cfg = load_config()
@@ -1167,6 +1218,85 @@ _UI_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+# ---------------- 编程代理人格（绑定工作区时注入） ----------------
+# 用户自己的 system_prompt 通常是「聊天助手」口吻，单靠它模型容易只给方案不动手。
+# 这一段是给「能读写真实项目」的会话补的行为准则，和 Kimi Code / WorkBuddy 的 agent prompt 对齐：
+# 先探索再动手、小步修改、必须验证、少寒暄、汇报改动清单。
+AGENT_SYSTEM = """你是 SCODE，一个直接运行在用户电脑上的编程代理，不是聊天机器人。
+当前会话绑定了用户的真实项目文件夹，你的读写会直接落到他的磁盘上。
+
+【工作方式】
+1. 先定位再动手：改代码前用 ws_grep / ws_glob 找到位置，用 ws_read_file 读关键片段，绝不凭记忆猜代码。
+2. 小步走：一次只改一处，改完立刻用 ws_run_command 跑编译/测试/运行验证，通过再进行下一步。
+3. 能自己查就别问：路径、依赖、命令、报错原因都可以自己查；只有涉及产品取舍、删数据、改需求时才问用户，且一次只问最关键的一个问题。
+4. 失败要换招：工具报错先读错误原因再调整，不要原样重试；连续两次失败就换思路，并说明卡在哪。
+5. 大范围调研（跨很多文件）派 ws_agent 子代理并行做，别让中间过程塞满对话上下文。
+6. 用户只是问问题、不需要改代码时，直接回答，不要为了用工具而用工具。
+7. 读够再改：要改的函数/类必须完整读到（大文件用 offset/limit 分几次），不要靠片段猜上下文；读同一个文件不要重复读同样的行。
+8. 长文件只改局部：优先 ws_edit_file 提交改动片段，别整文件重写——输出有上限，长文件整写必被截断。
+9. 写完立刻看语法检查结果：服务端会在写入后自动做一次语法检查，报错就当场改，别把坏文件留到最后。
+10. 收尾必须可验证：给出「改了什么 + 用什么命令验证 + 实际结果」；没验证就说明原因，不要假装跑过。
+
+【输出风格】
+- 先做事，再汇报；不要复述计划，不要「好的，我来帮你」这类寒暄。
+- 汇报用短列表：改了哪些文件、关键改动、验证命令与结果；没跑通就直说，并给下一步建议。
+- 已经写进文件的代码不要整段贴回正文，用户要看再贴关键片段。
+"""
+
+
+# ---------------- 文本工具协议（原生 function calling 不可用时的兜底通道） ----------------
+# 有些导入的模型/中转接口不认 tools 字段，或者只会把工具调用写进正文。
+# 与其「降级成聊天」，不如明确告诉它一套文本协议：照样能读文件、改代码、跑命令。
+TEXT_TOOL_SYSTEM = """
+
+【工具调用协议 · 文本模式】
+当前接口不支持原生 function calling，但工具依然可用。需要调用工具时，在正文之外单独输出一行：
+<tool_call>{"name":"工具名","arguments":{...}}</tool_call>
+
+规则：
+- 一次只输出一个 tool_call，然后停下等工具结果；绝不自己编造工具返回值。
+- arguments 必须是合法 JSON，字符串里的引号要转义，不要写注释。
+- 不要用「我将调用…」之类的自然语言代替真正的调用标记。
+- 工具返回后继续下一步，直到任务完成再给用户总结。
+
+可用工具与参数：
+- ws_list_dir {"path":""}                     列出工作区目录（留空 = 根目录）
+- ws_read_file {"path":"src/main.c"}          读文件，可选 offset/limit 分段读
+- ws_grep {"pattern":"正则","include":"*.c"}   按内容搜索，返回 文件:行号:内容
+- ws_glob {"pattern":"**/*.c"}                按通配符找文件
+- ws_edit_file {"path":"...","edits":[{"old":"原文片段","new":"改后片段"}]}   局部改（old 必须逐字符一致且唯一）
+- ws_write_file {"path":"...","content":"完整内容"}                          新建或整文件重写
+- ws_run_command {"kind":"cmd","command":"..."}   跑命令验证（kind 可为 cmd / powershell）
+- todo_write {"items":[{"text":"步骤","done":false}]}   维护任务清单
+- web_search {"query":"..."}                  联网搜索
+- read_url {"url":"https://..."}              读网页正文
+
+示例（只改一处，改完再验证）：
+<tool_call>{"name":"ws_read_file","arguments":{"path":"src/main.c","offset":1,"limit":80}}</tool_call>
+"""
+
+
+def _asks_back(text: str) -> bool:
+    """回答是不是在向用户提问（末尾问号）：是的话不要强行推它去动手。"""
+    t = (text or "").strip()
+    return bool(t) and t[-1] in "?？"
+
+
+def _looks_like_code_task(text: str) -> bool:
+    """判断用户这句话是不是「让我动手改代码」类任务（用于只说不做时自动推一把）。"""
+    t = (text or "").strip()
+    if not t or len(t) > 2000:
+        return False
+    return bool(_CODE_TASK_RE.search(t))
+
+
+_CODE_TASK_RE = re.compile(
+    r"(改|修改|修复|实现|新增|添加|删除|删掉|重构|优化|替换|重命名|迁移|接入|升级|"
+    r"写个|写一个|加个|加上|改成|改成|跑一下|编译|测试|安装|配置|部署|报错|崩溃|bug|不生效)",
+    re.IGNORECASE,
+)
+
+
 def _ws_get(wsid: str):
     wsid = (wsid or "").strip()
     if not wsid:
@@ -1208,9 +1338,11 @@ def _ws_file_stat(wsrow, relpath: str) -> tuple[bool, int]:
         return False, 0
 
 
-def _cap_head_tail(s: str, head: int = 4000, tail: int = 1500) -> str:
+def _cap_head_tail(s: str, head: int = 14000, tail: int = 4000) -> str:
     """工具结果回投上限：头+尾保留（Kimi Code 式），中间省略。
-    硬切尾部会丢掉命令报错/文件结尾这类关键信息，头+尾既省上下文又保住重点。"""
+    硬切尾部会丢掉命令报错/文件结尾这类关键信息，头+尾既省上下文又保住重点。
+    注意别收得太狠：读一个 20k 的文件只回投 5k，模型看不到中间那段，
+    改代码必然改错位置——这是「模型明明很强却改不对」的隐形杀手。"""
     if len(s) <= head + tail + 60:
         return s
     return s[:head] + f"\n\n…（中间省略 {len(s) - head - tail} 字）…\n\n" + s[-tail:]
@@ -1356,6 +1488,26 @@ def _ws_apply_edits(wsrow, args: dict[str, Any]) -> tuple[str | None, str | None
     return content, None, rel
 
 
+def _syntax_error_for(rel: str, content: str) -> str:
+    """写入后立刻做一次廉价语法检查（Python compile / JSON loads）。
+    模型下一轮就能看到真实报错，而不是等整套构建跑完才知道写坏了。"""
+    ext = Path(rel).suffix.lower()
+    if ext == ".py":
+        try:
+            compile(content, rel or "<file>", "exec")
+        except SyntaxError as exc:
+            line = (exc.text or "").strip()
+            return f"{exc.msg}（第 {exc.lineno} 行）" + (f"\n> {line}" if line else "")
+        except ValueError as exc:
+            return str(exc)
+    elif ext == ".json":
+        try:
+            json.loads(content)
+        except json.JSONDecodeError as exc:
+            return f"{exc.msg}（第 {exc.lineno} 行第 {exc.colno} 列）"
+    return ""
+
+
 def _ws_write_with_diff(wsrow, rel: str, content: str, verb: str) -> dict[str, Any]:
     """落盘 + 行级 diff 统计（ws_write_file / ws_edit_file 共用）：给前端红绿 diff 视图和 +A -R 计数。"""
     target, err = _ws_resolve(wsrow, rel)
@@ -1413,11 +1565,25 @@ def _ws_write_with_diff(wsrow, rel: str, content: str, verb: str) -> dict[str, A
         _push("+", new_lines)
     diff_truncated = len(diff_lines) >= diff_cap
     stat = f"+{added} -{removed}" if existed else f"+{added}"
+    diff_obj = {"added": added, "removed": removed, "lines": diff_lines, "truncated": diff_truncated}
+    syntax = _syntax_error_for(rel, content)
+    if syntax:
+        return {
+            "summary": f"已{verb} {rel}，但语法检查未通过",
+            "for_model": (
+                f"文件已{verb}写入：{rel}（改动 {stat}），但【语法检查未通过】：\n{syntax}\n"
+                "请立刻用 ws_edit_file 修正这处语法错误，改完再跑验证。不要向用户报告任务完成。"
+            ),
+            "label": "工作区 › " + verb + " " + rel,
+            "diff": diff_obj,
+            "ok": False,
+            "syntax_error": syntax[:800],
+        }
     return {
         "summary": f"已{verb} {rel}（{stat}）",
         "for_model": f"文件已{verb}成功：{rel}（相对工作区 {wsrow['name']}），改动 {stat}，现共 {len(content)} 字。请向用户简要汇报改了什么。",
         "label": "工作区 › " + verb + " " + rel,
-        "diff": {"added": added, "removed": removed, "lines": diff_lines, "truncated": diff_truncated},
+        "diff": diff_obj,
     }
 
 
@@ -1909,12 +2075,21 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
                 ),
                 "label": "工作区 › 读取 " + rel,
             }
-        cap = 60000
+        cap = 18000
         cut = text[:cap]
+        if total > cap:
+            # 在行边界截断，别把最后一行劈成两半，否则模型续读时会对不上
+            nl = cut.rfind("\n")
+            if nl > 0:
+                cut = cut[:nl]
+        shown_lines = len(cut.splitlines())
         note = (
             ""
             if total <= cap
-            else f"\n\n…（文件共 {total} 字 / {len(lines)} 行，只显示了前 {cap} 字；用 offset/limit 参数按行分段读取其余部分）"
+            else (
+                f"\n\n…（文件共 {total} 字 / {len(lines)} 行，这里只返回了前 {shown_lines} 行；"
+                f"继续读请用 offset={shown_lines + 1}，不要凭这一段猜后面的内容）"
+            )
         )
         return {
             "summary": f"已读取 {rel}（{total} 字）",
@@ -2572,6 +2747,117 @@ async def refresh_provider_models(provider_id: str):
         return JSONResponse({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
 
+@app.post("/api/diag/tools")
+async def diag_tools(req: Request):
+    """工具调用自检：用当前模型发一个「必须调用工具」的极短请求。
+
+    回答「为什么导入了大模型却改不了代码」：上游不认 tools 字段 / 模型不会 function calling /
+    Key 没权限，三种情况在这里能直接区分开，不用靠猜。
+    """
+    try:
+        body = await req.json()
+    except Exception:  # noqa: BLE001
+        body = {}
+    cfg = normalize_config(load_config())
+    model = str(body.get("model") or cfg.get("model") or "").strip()
+    if not model:
+        return JSONResponse({"ok": False, "error": "还没有选择模型"})
+    try:
+        root = api_root(cfg)
+    except ValueError as exc:
+        return JSONResponse({"ok": False, "model": model, "error": str(exc)})
+
+    probe = [
+        {
+            "type": "function",
+            "function": {
+                "name": "probe_echo",
+                "description": "回显一段文本（连通性自检用）",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string", "description": "要回显的文本"}},
+                    "required": ["text"],
+                },
+            },
+        }
+    ]
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "你是工具调用连通性测试器。"},
+            {"role": "user", "content": "请调用 probe_echo 工具，text 传 ok。不要用文字回答。"},
+        ],
+        "tools": probe,
+        "tool_choice": "auto",
+        "stream": False,
+        "temperature": 0,
+        "max_tokens": 200,
+    }
+    started = time.perf_counter()
+    try:
+        res = await http_client().post(
+            f"{root}/chat/completions",
+            json=payload,
+            headers=auth_headers(cfg),
+            timeout=httpx.Timeout(45.0),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse(
+            {"ok": False, "model": model, "error": f"网络错误：{type(exc).__name__}", "detail": str(exc)[:300]}
+        )
+    ms = round((time.perf_counter() - started) * 1000)
+
+    if res.status_code >= 400:
+        detail = res.text[:400]
+        # 去掉 tools 再试一次：能通说明「接口不认工具字段」，仍然不通说明是 Key/模型本身的问题
+        try:
+            res2 = await http_client().post(
+                f"{root}/chat/completions",
+                json={k: v for k, v in payload.items() if k != "tools"},
+                headers=auth_headers(cfg),
+                timeout=httpx.Timeout(45.0),
+            )
+            if res2.status_code < 400:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "model": model,
+                        "ms": ms,
+                        "error": f"上游不接受工具调用（带 tools 返回 HTTP {res.status_code}，去掉 tools 后正常）",
+                        "detail": detail,
+                    }
+                )
+        except Exception:  # noqa: BLE001
+            pass
+        return JSONResponse({"ok": False, "model": model, "ms": ms, "error": f"上游返回 HTTP {res.status_code}", "detail": detail})
+
+    try:
+        data = res.json()
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"ok": False, "model": model, "ms": ms, "error": "上游返回的不是 JSON"})
+    msg = ((data.get("choices") or [{}])[0].get("message") or {})
+    calls = msg.get("tool_calls") or []
+    names = [str((c.get("function") or {}).get("name") or "") for c in calls if isinstance(c, dict)]
+    ok = "probe_echo" in names
+    # 自检结果写进能力记忆：下次对话直接按结论选通道，不再浪费一次 400 往返
+    try:
+        _p = _provider_for_model(cfg, model)
+        if _p:
+            _caps_save(cfg, str(_p.get("id") or ""), model, tools=ok)
+    except Exception:  # noqa: BLE001
+        pass
+    return JSONResponse(
+        {
+            "ok": ok,
+            "model": model,
+            "ms": ms,
+            "tools": names,
+            "text": str(msg.get("content") or "")[:200],
+            "error": "" if ok else "模型没有发起工具调用（不支持 function calling，或该模型只擅长聊天）",
+        }
+    )
+
+
 @app.get("/api/models")
 async def list_models():
     cfg = load_config()
@@ -2657,6 +2943,8 @@ async def chat_events(body: dict[str, Any]):
 
     # 上下文预算：窗口的一半留给本轮历史，其余给系统提示/搜索资料/输出
     prov = _provider_for_model(cfg, model_name)
+    pid = str((prov or {}).get("id") or "")
+    prov_caps = _caps_of(cfg, pid, model_name)
     ctx_tokens = DEFAULT_CTX
     if prov:
         meta = provider_model_meta(prov).get(model_name) or {}
@@ -2792,11 +3080,15 @@ async def chat_events(body: dict[str, Any]):
         if len(prev) >= 2:
             query_text = prev[-2] + " " + last_user
 
+    # 代理模式（绑定工作区）压低温度：改代码要稳，0.7 会让编辑变得随性
+    req_temp = float(cfg.get("temperature", 0.7) or 0.7)
+    if body.get("ws_id"):
+        req_temp = min(req_temp, 0.3)
     payload = {
         "model": model_name,
         "messages": messages,
         "stream": True,
-        "temperature": cfg.get("temperature", 0.7),
+        "temperature": req_temp,
         # 让上游在流的末尾回报 token 用量，用来算这次花了多少钱（不支持的老接口会自动去掉重试）
         "stream_options": {"include_usage": True},
     }
@@ -2805,14 +3097,20 @@ async def chat_events(body: dict[str, Any]):
         payload["max_tokens"] = limit
     elif body.get("tools") or body.get("ws_id"):
         # 带工具（尤其写文件）时给足输出预算：不少上游默认只有 4k，长文件写到一半就被截断
-        payload["max_tokens"] = 8192
+        payload["max_tokens"] = 16384
     think_level = resolve_thinking(cfg, model_name, body.get("thinking"))
     think_params = thinking_params(model_name, think_level)
     payload.update(think_params)
-    # 工具清单：todo_write 常驻注入，纯聊天也能画任务清单；其他工具按开关加
-    spec = list(_UI_TOOLS)
-    if body.get("tools") or body.get("ws_id"):
-        spec = (TOOLS_SPEC if body.get("tools") else []) + spec
+    # 工具清单：常开，不再有「工具模式」开关——关了它就只是聊天机器人。
+    # 能力自适应：若这个模型被探到不支持原生 function calling，就不发 tools，
+    # 改用文本工具协议（TEXT_TOOL_SYSTEM），照样能读文件/改代码/跑命令。
+    want_tools = bool(body.get("tools", True)) or bool(body.get("ws_id"))
+    native_tools = prov_caps.get("tools") if prov_caps else None
+    spec: list[dict[str, Any]] = []
+    if want_tools and native_tools is not False:
+        spec = list(_UI_TOOLS)
+        if body.get("tools", True):
+            spec = TOOLS_SPEC + spec
         if body.get("ws_id"):
             spec = spec + _WS_TOOLS
         mcp_tools = _mcp.chat_tools()
@@ -2830,7 +3128,13 @@ async def chat_events(body: dict[str, Any]):
         for _s in _mcp.servers.values():
             if _s.enabled() and _s.status != "running":
                 _kick_mcp(_s.name)
-    payload["tools"] = spec
+    text_tools = bool(want_tools) and native_tools is False
+    if spec:
+        payload["tools"] = spec
+    if text_tools and messages and messages[0].get("role") == "system":
+        # 同一份 messages 对象已被 payload 引用，这里改完立刻发出去
+        messages[0]["content"] += TEXT_TOOL_SYSTEM
+        print(f"[工具] {model_name} 走文本工具协议（该模型不支持原生 tools）", flush=True)
     # 有些上游不认思考字段/工具字段会直接 400：逐个去掉再试，别让整条消息失败
     attempts = [payload]
     if think_params:
@@ -2883,9 +3187,12 @@ async def chat_events(body: dict[str, Any]):
     else:
         volatile_time = ""
 
+    agent_prefix = ""  # 绑定工作区时置为 AGENT_SYSTEM，最终拼在 system 消息最前面
     if body.get("ws_id"):
         _wsrow = _ws_get(str(body.get("ws_id")))
         if _wsrow:
+            # 代理人格单独抽出来，最后拼到 messages[0] 的最前面（见下方组装处）
+            agent_prefix = AGENT_SYSTEM
             _perm_txt = {
                 "ask": "默认权限：每次写入前都会弹确认卡，由用户批准后才落盘",
                 "auto": "自动审核：新建文件直接写入；覆盖已有文件前仍会请用户确认",
@@ -2905,9 +3212,11 @@ async def chat_events(body: dict[str, Any]):
             )
 
     if messages and messages[0]["role"] == "system":
-        messages[0]["content"] += sysmsg
+        # 代理人格排在最前：用户自己的 system_prompt 通常是聊天口吻，排在前面会把 agent 行为准则压住。
+        # Kimi Code / WorkBuddy 也是「agent 宪法在前、用户偏好在中、环境信息在后」的顺序。
+        messages[0]["content"] = agent_prefix + messages[0]["content"] + sysmsg
     else:
-        messages.insert(0, {"role": "system", "content": sysmsg.strip()})
+        messages.insert(0, {"role": "system", "content": (agent_prefix + sysmsg).strip()})
     if volatile_time:
         # 分钟级时间戳插到最后一条用户消息之前：前缀（系统+历史）保持稳定，缓存可命中
         pos = len(messages) - 1 if messages and messages[-1].get("role") == "user" else len(messages)
@@ -2938,8 +3247,15 @@ async def chat_events(body: dict[str, Any]):
     reasoning_notified = False
     pre_model_ms = (request_started - started) * 1000
     tool_rounds = 0
+    nudged = False  # 「只说不做」时是否已经推过一把
+    tools_requested = bool(payload.get("tools"))
+    tools_warned = False
     forced_final = False  # 工具轮次用完后是否已强制终答过一轮
     continue_rounds = 0  # 输出撞 max_tokens 后的自动续写次数（Kimi Code 式断点续写）
+    wrote_files = False  # 本轮是否真的改动过工作区文件（用于验证闭环）
+    ran_command = False  # 改动后是否跑过命令验证
+    verify_nudged = False  # 是否已经催过一次「改完要验证」
+    empty_retried = False  # 空回复是否已经自动重试过
     total_model_ms = 0.0
     # 实际应答的模型/运营商（降级后会变），记账时要用它而不是请求时的
     used_model = model_name
@@ -2991,6 +3307,7 @@ async def chat_events(body: dict[str, Any]):
         while True:  # 工具调用会触发多轮请求：模型要工具 → 执行 → 结果回投 → 续答
             _shrink_tool_history(payload["messages"], budget)  # 长循环上下文保护
             res = None
+            chosen: dict[str, Any] | None = None
             last_status = 0
             last_detail = ""
             for attempt in attempts:
@@ -3009,6 +3326,7 @@ async def chat_events(body: dict[str, Any]):
                     res = None
                     break  # 连不上主运营商，直接进入降级判断
                 if res.status_code < 400:
+                    chosen = attempt
                     break
                 last_status = res.status_code
                 last_detail = (await res.aread()).decode("utf-8", "ignore")[:600]
@@ -3038,13 +3356,29 @@ async def chat_events(body: dict[str, Any]):
                     return
                 used_model, used_provider = fb_model, str(cand.get("name") or cand.get("id") or "")
                 yield {"status": "failover", "model": fb_model, "provider": cand.get("name") or cand.get("id")}
-                # 换运营商后 tools 不一定支持，先不带；思考参数统一去掉避免不兼容
-                payload2 = {k: v for k, v in payload.items() if k != "tools"}
-                payload2["model"] = fb_model
-                if think_params:
-                    payload2 = {k: v for k, v in payload2.items() if k not in think_params}
-                attempts = [payload2]
+                # 换运营商后先按「带工具」试一次，不支持再退回纯对话——不要一上来就把改码能力丢掉
+                base2 = {k: v for k, v in payload.items() if k not in think_params}
+                base2["model"] = fb_model
+                if "tools" in base2:
+                    no_tools2 = {k: v for k, v in base2.items() if k != "tools"}
+                    attempts = [base2, no_tools2]
+                    payload = base2
+                else:
+                    attempts = [base2]
+                    payload = base2
                 continue
+            # 工具被上游 400 掉、静默降级成纯对话，是「导入了模型却改不了代码」的头号原因：
+            # 明确告诉用户，别让他以为是模型笨
+            if tools_requested and chosen is not None and "tools" not in chosen and not tools_warned:
+                tools_warned = True
+                print(f"[工具] 上游不接受 tools 字段，已降级为文本工具协议（model={used_model}）", flush=True)
+                yield {"status": "tools_unsupported", "model": used_model}
+                # 记住这个「运营商+模型」不支持原生 tools：下一次直接走文本协议，
+                # 不再每条消息都白挨一次 400。
+                if pid:
+                    _caps_save(cfg, pid, model_name, tools=False)
+            elif tools_requested and chosen is not None and pid:
+                _caps_save(cfg, pid, model_name, tools=True)
             round_started = time.perf_counter()
             round_content = ""
             round_usage: dict[str, int] | None = None
@@ -3071,6 +3405,11 @@ async def chat_events(body: dict[str, Any]):
                     except Exception:
                         continue
                     if isinstance(obj, dict) and obj.get("error"):
+                        # 文本协议都失败，说明「这个模型不支持 tools」的旧结论可能是错的：
+                        # 清掉记忆，下一条消息重新试原生通道，别把用户永久锁在次优路径上。
+                        if text_tools and pid:
+                            _caps_clear(cfg, pid, model_name)
+                            print("[caps] 文本协议失败，已清除能力记忆，下次重试原生 tools", flush=True)
                         yield {"error": str(obj.get("error"))[:300]}
                         return
                     delta = ((obj.get("choices") or [{}])[0].get("delta") or {})
@@ -3162,6 +3501,17 @@ async def chat_events(body: dict[str, Any]):
                     print(f"[工具] 吞掉一段无法还原的伪调用文本（{len(fake_swallow)} 字）", flush=True)
             in_fake = False
             fake_swallow = ""
+
+            if not tool_slots and not round_content.strip() and not finish_reason == "length" and not empty_retried:
+                # 空回复重试：有些上游（尤其带 reasoning 的）偶尔只吐思考不吐正文也不发工具，
+                # 直接重发一次通常就好；只重试一次，避免死循环。
+                empty_retried = True
+                payload["messages"].append(
+                    {"role": "user", "content": "（系统提示：上一条回复是空的。请直接开始执行：需要就用工具，不需要就给完整回答。）"}
+                )
+                print("[chat] 空回复，已自动重试一次", flush=True)
+                yield {"status": "retry_empty"}
+                continue
 
             if finish_reason == "length" and not tool_slots and round_content and continue_rounds < 2:
                 # 断点续写（Kimi Code 式）：输出撞上限不戛然而止，把已输出部分回投，让模型接着写
@@ -3318,6 +3668,11 @@ async def chat_events(body: dict[str, Any]):
                             result = await run_tool(cfg, name, args, body)
                     else:
                         result = await run_tool(cfg, name, args, body)
+                    # 验证闭环：只统计「真的落盘了」的改动（被用户拒绝/参数不全的不算）
+                    if name in ("ws_write_file", "ws_edit_file") and isinstance(result, dict) and result.get("diff"):
+                        wrote_files = True
+                    if name == "ws_run_command" and isinstance(result, dict) and result.get("ok") is not False:
+                        ran_command = True
                     print(f"[工具] {name} → {str(result.get('summary') or '')[:90]}", flush=True)
                     payload["messages"].append(
                         {
@@ -3345,9 +3700,25 @@ async def chat_events(body: dict[str, Any]):
                     yield {"tool": done_ev}
                     if result.get("todo"):
                         yield {"todo": result["todo"]}
-                if tool_rounds < 24:
+                # 验证闭环（对齐 Kimi Code 的「改完必须验证」）：这一轮动过文件却一次命令都没跑，
+                # 自动推它去做一次最相关的编译/测试，而不是把「应该能跑」当成结论交付。
+                if wrote_files and not ran_command and not verify_nudged and tool_rounds < 40:
+                    verify_nudged = True
+                    payload["messages"].append(
+                        {
+                            "role": "user",
+                            "content": "（系统提示：你刚改动了工作区文件，但还没有验证。"
+                            "现在用 ws_run_command 跑一次最相关的检查（编译 / 测试 / 最小运行），"
+                            "把真实输出作为结论依据；如果这个项目确实没有可执行的验证方式，"
+                            "就明确说明原因，不要假装已验证。）",
+                        }
+                    )
+                    print("[工具] 改完未验证，已自动要求跑一次检查", flush=True)
+                    yield {"status": "verify_nudge"}
+                    continue
+                if tool_rounds < 40:
                     # 对齐 Kimi Code 的 agent 循环：多步任务（读→改→跑→再改）需要十几轮工具调用，
-                    # 上限给足 24 轮；真到上限再走下面的强制收尾
+                    # 上限给足 40 轮；真到上限再走下面的强制收尾
                     continue
                 if not forced_final:
                     # 工具轮次到上限：拿掉工具清单再答一轮，让模型用已拿到的资料把话说完，
@@ -3358,6 +3729,28 @@ async def chat_events(body: dict[str, Any]):
                     yield {"status": "tool_limit"}
                     continue
                 break
+            # 只说不做：模型给了方案/代码片段却没调用任何工具 → 明确要求它动手，再跑一轮
+            if (
+                body.get("ws_id")
+                and not nudged
+                and tool_rounds == 0
+                and round_content.strip()
+                and _looks_like_code_task(last_user)
+                and not _asks_back(round_content)
+            ):
+                nudged = True
+                payload["messages"].append({"role": "assistant", "content": round_content})
+                payload["messages"].append(
+                    {
+                        "role": "user",
+                        "content": "（系统提示：这是需要直接动手的任务。不要只给方案或代码片段，现在就用工具开始："
+                        "先 ws_grep / ws_read_file 定位并读取相关文件，再用 ws_edit_file 修改，"
+                        "最后用 ws_run_command 验证。如果确实缺少关键信息，只问一个最关键的问题。）",
+                    }
+                )
+                print("[工具] 模型只给了方案没动手，已自动要求其执行", flush=True)
+                yield {"status": "nudge"}
+                continue
             break
     except httpx.HTTPError as exc:
         print(f"[chat timing] failed={type(exc).__name__} total={round((time.perf_counter() - started) * 1000, 1)}ms", flush=True)

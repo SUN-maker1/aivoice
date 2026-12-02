@@ -31,7 +31,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-APP_NAME = "AI 语音助手"
+APP_NAME = "SCODE"
 APP_FILE_NAME = "AI语音助手"
 DEFAULT_PORT = 8080
 LEGACY_FILES = ("config.json", "sessions.db", "sessions.db-wal", "sessions.db-shm", "kb.db")

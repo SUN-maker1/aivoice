@@ -25,14 +25,11 @@ function cycleSearch() {
 
 function toggleImageGen() {
   state.imageGen = !state.imageGen
-  if (state.imageGen) state.toolsMode = false
+  if (state.imageGen) {
+    state.toolsMode = false
+    localStorage.setItem('aivoice.tools', '0')
+  }
   toast(state.imageGen ? '下一条消息将直接生图' : '已退出生图')
-}
-
-function toggleTools() {
-  state.toolsMode = !state.toolsMode
-  if (state.toolsMode) state.imageGen = false
-  toast(state.toolsMode ? '工具调用已开启：模型自动决定搜索/生图' : '工具调用已关闭')
 }
 
 function toggleRealtime() {
@@ -115,13 +112,13 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeToolSheet)
         <span class="state">{{ state.imageGen ? '开' : '关' }}</span>
       </button>
 
-      <button class="tool-row" :class="{ on: state.toolsMode }" @click="toggleTools">
+      <div class="tool-row on static">
         <span class="ico">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4.5 4.5 0 0 0-6 5.6L3 17.6V21h3.4l5.7-5.7a4.5 4.5 0 0 0 5.6-6l-3 3-2.4-2.4z" /></svg>
         </span>
-        <span class="txt"><b>工具调用</b><small>模型自动决定联网搜索 / 画图 / 设提醒 / 查你的资料库（需模型支持）</small></span>
-        <span class="state">{{ state.toolsMode ? '开' : '关' }}</span>
-      </button>
+        <span class="txt"><b>工具调用 · 常开</b><small>读文件 / 改代码 / 跑命令 / 联网 / 画图 / 提醒，全由模型自己判断</small></span>
+        <span class="state">常开</span>
+      </div>
 
       <button class="tool-row" :class="{ on: state.realtimeMode }" @click="toggleRealtime">
         <span class="ico">
@@ -192,3 +189,14 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeToolSheet)
     </div>
   </div>
 </template>
+
+<style scoped>
+/* 常开行只是说明，不是按钮：去掉按压反馈 */
+.tool-row.static {
+  cursor: default;
+}
+.tool-row.static:active {
+  background: none;
+  transform: none;
+}
+</style>

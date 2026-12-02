@@ -2,7 +2,7 @@
 
 流程：复用 build_exe.py 的后端产物（dist-exe\\AI语音助手，含 PyInstaller 服务与最新桌面 UI）
 → 同步最新 desktop/dist 进 bundle → electron\\ 下 npm install + electron-builder --dir
-产物：dist-electron\\win-unpacked\\AI语音助手.exe（整个文件夹可挪动）
+产物：dist-electron\\win-unpacked\\SCODE.exe（整个文件夹可挪动）
 
 前置：npm build（desktop/dist）→ build_exe.py（后端与打包产物）→ 本脚本。
 """
@@ -57,7 +57,7 @@ def main() -> int:
     run([npx, "electron-builder", "--dir"], cwd=ELECTRON)
 
     print(f"[4/4] 完成：{OUT}", flush=True)
-    print(f"启动：{OUT / 'AI语音助手.exe'}", flush=True)
+    print(f"启动：{OUT / 'SCODE.exe'}", flush=True)
     return 0
 
 

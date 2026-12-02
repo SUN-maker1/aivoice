@@ -3,8 +3,12 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AI 语音助手</title>
+    <title>SCODE</title>
     <meta name="theme-color" content="#1e1e1e" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%234d6bfe'/%3E%3Cpath d='M16.9 7.5C16.1 5.9 14.2 4.9 12 4.9c-2.8 0-4.8 1.6-4.8 3.7 0 2.2 2 3 4.8 3.6 2.8.6 4.8 1.5 4.8 3.7 0 2.1-2 3.7-4.8 3.7-2.2 0-4-1-4.8-2.6' fill='none' stroke='%23fff' stroke-width='2.5' stroke-linecap='round'/%3E%3C/svg%3E"
+    />
     <script>
       // 主题必须在样式生效前定好，否则深色用户会先看到一帧刺眼的白屏
       ;(function () {
@@ -20,8 +24,11 @@
       html { background: #1e1e1e; color: #ececec; }
       html[data-theme='light'] { background: #fff; color: #1f1f1f; }
       body { background: inherit; overflow: hidden; font-family: "Segoe UI Variable Text","Segoe UI","PingFang SC","Microsoft YaHei UI",system-ui,sans-serif; }
-      /* 首帧骨架：三栏轮廓，JS 一到就被 Vue 顶替 */
-      #sk { display: flex; height: 100%; pointer-events: none; }
+      /* 首帧骨架：标题栏 + 三栏轮廓，JS 一到就被 Vue 顶替 */
+      #sk { display: flex; flex-direction: column; height: 100%; pointer-events: none; }
+      .sk-top { flex: none; height: 36px; display: flex; align-items: center; padding: 0 12px; border-bottom: 1px solid rgba(128,128,128,.14); }
+      .sk-top b { width: 82px; height: 10px; border-radius: 5px; background: rgba(128,128,128,.16); }
+      .sk-body { flex: 1 1 auto; min-height: 0; display: flex; }
       .sk-sb { flex: none; width: 264px; background: rgba(128,128,128,.05); border-right: 1px solid rgba(128,128,128,.14); padding: 10px; box-sizing: border-box; }
       .sk-sb i { display: block; height: 30px; border-radius: 8px; background: rgba(128,128,128,.12); margin-bottom: 6px; }
       .sk-sb i.brand { width: 60%; height: 14px; border-radius: 7px; margin: 8px 0 14px; }
@@ -38,11 +45,14 @@
   <body>
     <div id="app">
       <div id="sk" aria-hidden="true">
-        <div class="sk-sb"><i class="brand"></i><i class="new"></i><i></i><i></i><i></i><i></i></div>
-        <div class="sk-main">
-          <div class="sk-head"><b></b></div>
-          <div class="sk-mid"></div>
-          <div class="sk-bot"><i></i></div>
+        <div class="sk-top"><b></b></div>
+        <div class="sk-body">
+          <div class="sk-sb"><i class="new"></i><i></i><i></i><i></i><i></i></div>
+          <div class="sk-main">
+            <div class="sk-head"><b></b></div>
+            <div class="sk-mid"></div>
+            <div class="sk-bot"><i></i></div>
+          </div>
         </div>
       </div>
     </div>
