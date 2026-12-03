@@ -1,0 +1,192 @@
+################################################################################
+# Automatically-generated file. Do not edit!
+################################################################################
+
+# Add inputs and outputs from these tool invocations to the build variables 
+C_SRCS += \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/adc.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/aes.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/analog.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/app_emi.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/bsp.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/clock.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/flash.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/gpio.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/i2c.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/ir_learn.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/keyscan.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/printf.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/qdec.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/s7816.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/spi.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/timer.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/uart.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/uart_b80b.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/usbhw.c \
+D:/firstone/B85m_driver_dongle/chip/B80/drivers/watchdog.c 
+
+OBJS += \
+./drivers/adc.o \
+./drivers/aes.o \
+./drivers/analog.o \
+./drivers/app_emi.o \
+./drivers/bsp.o \
+./drivers/clock.o \
+./drivers/flash.o \
+./drivers/gpio.o \
+./drivers/i2c.o \
+./drivers/ir_learn.o \
+./drivers/keyscan.o \
+./drivers/printf.o \
+./drivers/qdec.o \
+./drivers/s7816.o \
+./drivers/spi.o \
+./drivers/timer.o \
+./drivers/uart.o \
+./drivers/uart_b80b.o \
+./drivers/usbhw.o \
+./drivers/watchdog.o 
+
+
+# Each subdirectory must supply rules for building sources it contributes
+drivers/adc.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/adc.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/aes.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/aes.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/analog.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/analog.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/app_emi.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/app_emi.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/bsp.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/bsp.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/clock.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/clock.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/flash.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/flash.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/gpio.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/gpio.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/i2c.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/i2c.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/ir_learn.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/ir_learn.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/keyscan.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/keyscan.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/printf.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/printf.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/qdec.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/qdec.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/s7816.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/s7816.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/spi.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/spi.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/timer.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/timer.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/uart.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/uart.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/uart_b80b.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/uart_b80b.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/usbhw.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/usbhw.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+drivers/watchdog.o: D:/firstone/B85m_driver_dongle/chip/B80/drivers/watchdog.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80\calibration" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\common" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\demo\vendor\common\B80" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -DMCU_CORE_B80=1 -D_PRJ_EAGLET_DONGLE_=1 -D_CHIP_IS_OTP_=1 -DPM_32K_EXTERNAL_XTAL_EN=0 -DONLY_SUPPORT_OTP_PROGRAM=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+

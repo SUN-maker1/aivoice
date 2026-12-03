@@ -7,6 +7,8 @@ import {
   callMcpTool, loadBalance, loadBillingUsage, loadPrices, setPrice, clearPrice, refreshPrices, loadMarket,
   type McpServer, type McpPreset, type McpServerPayload, type BalanceRow, type BillingUsage, type PriceRow, type MarketMcpEntry,
 } from '../lib/api'
+import ExtSheet from './ExtSheet.vue'
+import MemoryPanel from './MemoryPanel.vue'
 import { enablePush, disablePush, pushReady } from '../lib/push'
 import { stopSpeaking } from '../lib/tts'
 import { SOUND_STYLES, soundStyle, setSoundStyle, soundVol, setSoundVol, playDoneSound, type SoundStyle } from '../lib/sound'
@@ -26,12 +28,12 @@ const saving = ref(false)
 
 
 /* 设置页分段 Tab：助手 / 费用 / 通知 / 扩展(MCP) / 通用 */
-type SettingsTab = 'assistant' | 'billing' | 'push' | 'mcp' | 'general' | 'version'
+type SettingsTab = 'assistant' | 'billing' | 'push' | 'mcp' | 'ext' | 'memory' | 'general' | 'version'
 const tab = ref<SettingsTab>('assistant')
 /* 页面式设置：左侧分组导航（Zed 风格），navQ 做标题过滤 */
 const NAV: { title: string; items: { id: SettingsTab; label: string }[] }[] = [
   { title: '基础设置', items: [{ id: 'assistant', label: '助手与模型' }, { id: 'general', label: '通用与外观' }] },
-  { title: '通知与扩展', items: [{ id: 'push', label: '通知推送' }, { id: 'mcp', label: 'MCP 扩展' }] },
+  { title: '通知与扩展', items: [{ id: 'push', label: '通知推送' }, { id: 'mcp', label: 'MCP 扩展' }, { id: 'ext', label: '钩子与命令' }, { id: 'memory', label: '分层记忆' }] },
   { title: '数据与系统', items: [{ id: 'billing', label: '费用统计' }, { id: 'version', label: '版本更新' }] },
 ]
 const navQ = ref('')
@@ -195,7 +197,6 @@ watch(
       }
       fill()
       loadJobs()
-      loadMemory()
       refreshPushStatus()
       mcpPollLeft = 20
       loadPresets()
@@ -978,33 +979,6 @@ function repeatLabel(j: any) {
   return '仅一次'
 }
 
-/* ---------------- 长期记忆 ---------------- */
-const memoryNotes = ref<string[]>([])
-
-async function loadMemory() {
-  try {
-    const res = await fetch(withToken('/api/memory'))
-    const j = await res.json()
-    memoryNotes.value = Array.isArray(j.notes) ? j.notes : []
-  } catch {
-    memoryNotes.value = []
-  }
-}
-
-async function delMemory(i: number) {
-  try {
-    const res = await fetch(withToken('/api/memory/' + i), { method: 'DELETE', headers: apiHeaders() })
-    const j = await res.json()
-    if (j?.ok) {
-      memoryNotes.value = j.notes || []
-      toast('已删除')
-    } else {
-      toast(j?.error || '删除失败')
-    }
-  } catch {
-    toast('删除失败')
-  }
-}
 </script>
 
 <template>
@@ -1408,16 +1382,11 @@ async function delMemory(i: number) {
         </div>
       </div>
 
-      <div class="section-title">长期记忆</div>
-      <div class="field">
-        <label>AI 记住的内容（{{ memoryNotes.length }}）</label>
-        <div v-for="(n, i) in memoryNotes" :key="i" class="job-row">
-          <span class="job-txt">{{ n }}</span>
-          <button class="mini-btn" @click="delMemory(i)">删除</button>
-        </div>
-        <div v-if="!memoryNotes.length" class="hint">还没有记忆。</div>
       </div>
-      </div>
+
+      <div v-show="tab === 'memory'"><MemoryPanel /></div>
+
+      <div v-show="tab === 'ext'"><ExtSheet /></div>
 
       <div v-show="tab === 'push'">
       <div class="section-title">iPhone 通知推送</div>

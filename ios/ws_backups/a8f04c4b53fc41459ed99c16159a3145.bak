@@ -1,0 +1,324 @@
+(function (root) {
+  'use strict';
+  const D = root.KIMITAN_DATA || (typeof require !== 'undefined' ? require('./data.js') : null);
+  const TAU = Math.PI * 2;
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+  const copy = p => ({ x: p.x, y: p.y });
+  const key = p => `${p.x},${p.y}`;
+  class NeonSnakeGame {
+    constructor(options = {}) {
+      this.options = options;
+      this.onEvent = options.onEvent || (() => {});
+      this.random = options.random || Math.random;
+      this.visualRandom = Math.random;
+      this.state = 'idle';
+      this.particles = [];
+      this.waves = [];
+      this.run = null;
+    }
+    emit(type, detail = {}) { this.onEvent({ type, ...detail }); }
+    rand(a, b) { return a + this.random() * (b - a); }
+    randi(a, b) { return Math.floor(this.rand(a, b + 1)); }
+    pick(list) { return list[Math.floor(this.random() * list.length)]; }
+    start(mode = 'odyssey', difficulty = 'arcade', profile = {}) {
+      this.mode = D.MODES[mode] ? mode : 'odyssey';
+      this.difficultyId = D.DIFFICULTIES[difficulty] ? difficulty : 'arcade';
+      this.difficulty = D.DIFFICULTIES[this.difficultyId];
+      this.profile = profile;
+      this.level = 1;
+      this.zoneIndex = 0;
+      this.zone = D.ZONES[0];
+      this.state = 'intro';
+      this.stateTimer = 2.2;
+      this.elapsed = 0;
+      this.remaining = this.mode === 'zen' ? 150 : 0;
+      this.score = 0;
+      this.kills = 0;
+      this.cores = 0;
+      this.runCredits = 0;
+      this.totalCores = 0;
+      this.upgradeCount = 0;
+      this.upgrades = {};
+      this.combo = 0;
+      this.comboTimer = 0;
+      this.multiplier = 1;
+      this.energyMax = 100 + (profile.garage?.battery || 0) * 8;
+      this.energy = this.energyMax;
+      this.shields = this.difficulty.shields + (profile.garage?.armor || 0);
+      this.shieldMax = Math.max(2, this.shields);
+      this.revives = 0;
+      this.enemies = [];
+      this.bullets = [];
+      this.mines = [];
+      this.walls = [];
+      this.pickups = [];
+      this.lasers = [];
+      this.particles = [];
+      this.waves = [];
+      this.effects = { dash: 0, phase: 0, pulse: 0, slow: 0, magnet: 0, lock: 0, surge: 0, invulnerable: 0 };
+      this.cooldowns = { dash: 0, phase: 0, pulse: 0, slow: 0 };
+      this.stepTimer = 0;
+      this.enemySpawnTimer = 5;
+      this.wallTimer = 12;
+      this.anomalyTimer = 20;
+      this.boss = null;
+      this.bossPending = false;
+      this.flash = 0;
+      this.shake = 0;
+      this.turnQueue = [];
+      this.mouseTarget = null;
+      this.brake = false;
+      this.snake = [];
+      const startLength = this.mode === 'zen' ? 8 : 6;
+      for (let i = 0; i < startLength; i++) this.snake.push({ x: 10 - i, y: 12 });
+      this.previousSnake = this.snake.map(copy);
+      this.direction = { x: 1, y: 0 };
+      this.lastDirection = copy(this.direction);
+      this.setupZone(true);
+      this.emit('start', { mode: this.mode });
+      return this;
+    }
+    setupZone(first = false) {
+      this.zoneIndex = (this.level - 1) % D.ZONES.length;
+      this.zone = D.ZONES[this.zoneIndex];
+      this.cores = 0;
+      this.quota = this.mode === 'endless' ? 8 + this.level * 2 : this.zone.quota;
+      this.enemies = [];
+      this.bullets = [];
+      this.mines = [];
+      this.pickups = [];
+      this.lasers = [];
+      this.boss = null;
+      this.bossPending = false;
+      this.enemySpawnTimer = 4;
+      this.wallTimer = 11;
+      this.anomalyTimer = 18;
+      this.buildWalls();
+      this.snake = [{ x: 7, y: 12 }, { x: 6, y: 12 }, { x: 5, y: 12 }, { x: 4, y: 12 }];
+      const targetLength = first ? (this.mode === 'zen' ? 8 : 6) : Math.min(this.snakeMax || 12, 12 + this.level);
+      this.snakeMax = Math.max(targetLength, this.snakeMax || 6);
+      while (this.snake.length < targetLength) this.snake.push(copy(this.snake[this.snake.length - 1]));
+      this.previousSnake = this.snake.map(copy);
+      this.direction = { x: 1, y: 0 };
+      this.lastDirection = copy(this.direction);
+      this.turnQueue = [];
+      this.stepTimer = 0;
+      this.state = 'intro';
+      this.stateTimer = 2.2;
+      this.effects.invulnerable = 2.5;
+      this.spawnPickup('core');
+      this.spawnPickup(this.random() < 0.5 ? 'surge' : 'data');
+      const initialEnemies = this.mode === 'zen' ? 0 : Math.min(1 + Math.floor(this.level / 2), 3);
+      for (let i = 0; i < initialEnemies; i++) this.spawnEnemy();
+      this.emit('zone', { zone: this.zone, level: this.level, first });
+    }
+    buildWalls() {
+      this.walls = [];
+      if (this.mode === 'zen' || this.level === 1) return;
+      const count = Math.min(2 + this.level, 9);
+      for (let n = 0; n < count; n++) {
+        const horizontal = this.random() > 0.5;
+        const length = this.randi(2, 4);
+        const x = this.randi(12, D.COLS - 8);
+        const y = this.randi(3, D.ROWS - 4);
+        for (let i = 0; i < length; i++) {
+          const p = { x: x + (horizontal ? i : 0), y: y + (horizontal ? 0 : i) };
+          if (p.x < D.COLS - 2 && p.y < D.ROWS - 2 && !this.walls.some(w => key(w) === key(p))) this.walls.push(p);
+        }
+      }
+    }
+    occupied(p, includePickups = false) {
+      if (this.snake.some(s => s.x === p.x && s.y === p.y)) return true;
+      if (this.walls.some(s => s.x === p.x && s.y === p.y)) return true;
+      if (this.enemies.some(e => Math.floor(e.x) === p.x && Math.floor(e.y) === p.y)) return true;
+      if (includePickups && this.pickups.some(e => Math.floor(e.x) === p.x && Math.floor(e.y) === p.y)) return true;
+      return false;
+    }
+    freeCell(minHeadDistance = 5) {
+      for (let i = 0; i < 150; i++) {
+        const p = { x: this.randi(1, D.COLS - 2), y: this.randi(1, D.ROWS - 2) };
+        if (!this.occupied(p, true) && distance(p, this.snake[0]) >= minHeadDistance) return p;
+      }
+      return { x: D.COLS - 3, y: 2 };
+    }
+    spawnPickup(type = 'core', at = null) {
+      if (this.pickups.filter(p => p.type === 'core' || p.type === 'prism').length >= 4 && (type === 'core' || type === 'prism')) return;
+      const p = at ? { x: clamp(Math.round(at.x), 1, D.COLS - 2), y: clamp(Math.round(at.y), 1, D.ROWS - 2) } : this.freeCell(4);
+      this.pickups.push({ ...p, type, age: 0, life: type === 'core' ? 999 : 16, pulse: this.rand(0, TAU) });
+    }
+    randomDrop(at) {
+      const roll = this.random();
+      const type = roll < 0.19 ? 'surge' : roll < 0.32 ? 'data' : roll < 0.43 ? 'shield' : roll < 0.55 ? 'magnet' : roll < 0.66 ? 'lock' : roll < 0.76 ? 'chrono' : roll < 0.86 ? 'nova' : 'prism';
+      this.spawnPickup(type, at || this.freeCell());
+    }
+    spawnEnemy(type = null, at = null) {
+      if (this.mode === 'zen' || this.enemies.length >= 7 + this.level * 2) return;
+      const p = at || this.freeCell(9);
+      type = type || this.pick(this.zone.enemies);
+      const spec = D.ENEMIES[type];
+      this.enemies.push({ id: ++NeonSnakeGame.nextId, type, x: p.x + 0.5, y: p.y + 0.5, hp: spec.hp + Math.floor((this.level - 1) / 4), maxHp: spec.hp + Math.floor((this.level - 1) / 4), dir: this.rand(0, TAU), timer: this.rand(1, 3), state: 'move', age: 0, hit: 0, trailTimer: 0 });
+    }
+    queueDirection(x, y) {
+      if (this.state !== 'playing' && this.state !== 'intro') return false;
+      const last = this.turnQueue.length ? this.turnQueue[this.turnQueue.length - 1] : this.direction;
+      if ((last.x === -x && last.y === -y) || (last.x === x && last.y === y)) return false;
+      if (this.turnQueue.length < 2) this.turnQueue.push({ x, y });
+      this.mouseTarget = null;
+      return true;
+    }
+    steerTo(x, y) {
+      if (this.state !== 'playing') return;
+      const rect = this.options.getRect?.();
+      if (rect) { x = (x - rect.left) / rect.width * D.COLS; y = (y - rect.top) / rect.height * D.ROWS; }
+      this.mouseTarget = { x: clamp(x, 0, D.COLS - 1), y: clamp(y, 0, D.ROWS - 1) };
+    }
+    skillCost(id) { return Math.ceil(D.SKILLS[id].cost * Math.pow(0.9, this.upgrades.efficiency || 0)); }
+    skillCooldown(id) {
+      let value = D.SKILLS[id].cooldown;
+      if (id === 'slow') value -= (this.upgrades.chrono || 0);
+      return Math.max(2, value);
+    }
+    useSkill(id, free = false) {
+      if (this.state !== 'playing' || !D.SKILLS[id]) return false;
+      if (this.cooldowns[id] > 0) { this.emit('notice', { text: '协议冷却中' }); return false; }
+      const cost = free ? 0 : this.skillCost(id);
+      if (this.energy < cost) { this.emit('notice', { text: '能量不足 · 收集核心回复' }); return false; }
+      this.energy -= cost;
+      this.cooldowns[id] = this.skillCooldown(id);
+      if (id === 'pulse') this.firePulse(free ? 1 : 0);
+      else {
+        let duration = D.SKILLS[id].duration;
+        if (id === 'phase') duration += (this.upgrades.phaseDuration || 0) * 0.8;
+        if (id === 'dash') duration += (this.upgrades.dashDuration || 0) * 0.45;
+        if (id === 'slow') duration += (this.upgrades.chrono || 0) * 1.5;
+        this.effects[id] = Math.max(this.effects[id], duration);
+        if (id === 'dash') this.effects.invulnerable = Math.max(this.effects.invulnerable, 0.25);
+      }
+      this.emit('skill', { id });
+      return true;
+    }
+    firePulse(bonus = 0) {
+      this.effects.pulse = 0.65;
+      const radius = 5 + (this.upgrades.pulseRadius || 0) * 1.5 + bonus * 2;
+      const damage = 1 + (this.upgrades.pulseDamage || 0) + bonus;
+      const head = this.snake[0];
+      this.waves.push({ x: head.x + 0.5, y: head.y + 0.5, age: 0, life: 0.65, radius, color: this.zone.color });
+      const beforeBullets = this.bullets.length;
+      this.bullets = this.bullets.filter(b => distance(b, { x: head.x + 0.5, y: head.y + 0.5 }) > radius);
+      this.mines = this.mines.filter(m => distance(m, head) > radius);
+      if (beforeBullets > this.bullets.length) this.addScore((beforeBullets - this.bullets.length) * 20);
+      [...this.enemies].forEach(enemy => {
+        if (distance(enemy, { x: head.x + 0.5, y: head.y + 0.5 }) <= radius) this.damageEnemy(enemy, damage, 'pulse');
+      });
+      if (this.boss && distance(this.boss, head) <= radius + this.boss.radius) this.damageBoss(damage);
+      this.lasers = this.lasers.filter(l => l.age < 0.7 || distance(l, head) > radius);
+      this.shake = Math.max(this.shake, 5);
+    }
+    tick(dt) {
+      if (!this.snake.length || this.state === 'paused' || this.state === 'upgrade' || this.state === 'gameover' || this.state === 'victory' || this.state === 'idle') return;
+      dt = Math.min(Math.max(dt, 0), 0.05);
+      this.updateCosmetics(dt);
+      if (this.state === 'intro') {
+        this.stateTimer -= dt;
+        if (this.stateTimer <= 0) { this.state = 'playing'; this.emit('notice', { text: this.mode === 'zen' ? '150 秒自由同步开始' : '连接稳定 · 开始同步' }); }
+        return;
+      }
+      this.elapsed += dt;
+      this.flash = Math.max(0, this.flash - dt * 2);
+      this.shake = Math.max(0, this.shake - dt * 20);
+      const timeScale = this.effects.slow > 0 ? 0.42 : 1;
+      for (const id of Object.keys(this.cooldowns)) this.cooldowns[id] = Math.max(0, this.cooldowns[id] - dt);
+      for (const id of Object.keys(this.effects)) this.effects[id] = Math.max(0, this.effects[id] - dt);
+      const regen = this.difficulty.energyRegen + (this.profile.garage?.capacitor || 0) * 0.7 + (this.upgrades.regen || 0) * 2;
+      this.energy = Math.min(this.energyMax, this.energy + regen * (this.effects.surge > 0 ? 2.4 : 1) * dt);
+      if (this.comboTimer > 0 && this.effects.lock <= 0) {
+        this.comboTimer -= dt;
+        if (this.comboTimer <= 0) { this.combo = 0; this.multiplier = 1; }
+      }
+      if (this.mode === 'zen') {
+        this.remaining -= dt;
+        if (this.remaining <= 0) { this.remaining = 0; this.finish(true, '时间同步完成'); return; }
+      }
+      this.stepTimer += dt;
+      let safety = 0;
+      while (this.stepTimer >= this.stepInterval() && safety++ < 3) {
+        this.stepTimer -= this.stepInterval();
+        this.stepSnake();
+        if (this.state !== 'playing') return;
+      }
+      this.updatePickups(dt);
+      this.updateEnemies(dt * timeScale);
+      this.updateBullets(dt * timeScale);
+      this.updateMines(dt);
+      this.updateLasers(dt * timeScale);
+      this.updateBoss(dt * timeScale);
+      this.updateSpawning(dt);
+      this.checkTailCombat(dt);
+    }
+    stepInterval() {
+      let interval = this.difficulty.interval - Math.min(0.025, this.totalCores * 0.00035);
+      if (this.mode === 'zen') interval = 0.14 - Math.min(0.025, this.totalCores * 0.0005);
+      interval -= (this.upgrades.growth || 0) * 0.006;
+      if (this.effects.dash > 0) interval *= 0.48;
+      if (this.brake) interval *= 1.85;
+      return Math.max(0.055, interval);
+    }
+    stepSnake() {
+      this.previousSnake = this.snake.map(copy);
+      if (this.turnQueue.length) this.direction = this.turnQueue.shift();
+      else if (this.mouseTarget) this.autoNavigate();
+      this.lastDirection = copy(this.direction);
+      const head = this.snake[0];
+      let next = { x: head.x + this.direction.x, y: head.y + this.direction.y };
+      const outside = next.x < 0 || next.x >= D.COLS || next.y < 0 || next.y >= D.ROWS;
+      if (outside) {
+        if (this.mode === 'zen' || this.effects.phase > 0) {
+          next.x = (next.x + D.COLS) % D.COLS;
+          next.y = (next.y + D.ROWS) % D.ROWS;
+          this.effects.invulnerable = Math.max(this.effects.invulnerable, 0.1);
+          this.emit('wrap');
+        } else { this.hitPlayer('撞上矩阵边界'); return; }
+      }
+      const bodyHit = this.snake.slice(0, -1).some(s => s.x === next.x && s.y === next.y);
+      if (bodyHit && this.effects.phase <= 0) {
+        if (this.effects.dash > 0 && this.snake.length > 6) {
+          const cut = this.snake.findIndex(s => s.x === next.x && s.y === next.y);
+          this.snake = this.snake.slice(0, Math.max(4, cut));
+          this.snakeMax = Math.max(6, this.snakeMax - 2);
+          this.addScore(75);
+          this.emit('notice', { text: '光轨切割 · 牺牲长度换取生路' });
+        } else { this.hitPlayer('咬到自己的光轨'); return; }
+      }
+      if (this.walls.some(w => w.x === next.x && w.y === next.y)) {
+        if (this.effects.phase > 0 || this.effects.dash > 0) {
+          this.walls = this.walls.filter(w => w.x !== next.x || w.y !== next.y);
+          this.addScore(35);
+          this.burst(next.x + 0.5, next.y + 0.5, this.zone.color, 10);
+        } else { this.hitPlayer('撞上防火墙'); return; }
+      }
+      this.snake.unshift(next);
+      this.snake.pop();
+      const pickupIndex = this.pickups.findIndex(p => Math.round(p.x) === next.x && Math.round(p.y) === next.y);
+      if (pickupIndex >= 0) this.collectPickup(this.pickups[pickupIndex], pickupIndex);
+      if (this.mode !== 'zen') this.checkEnemyCollision();
+    }
+    autoNavigate() {
+      const head = this.snake[0], target = this.mouseTarget;
+      if (Math.abs(head.x + 0.5 - target.x) < 0.7 && Math.abs(head.y + 0.5 - target.y) < 0.7) { this.mouseTarget = null; return; }
+      const choices = [];
+      if (Math.abs(target.x - head.x) > 0.6) choices.push({ x: Math.sign(target.x - head.x), y: 0 });
+      if (Math.abs(target.y - head.y) > 0.6) choices.push({ x: 0, y: Math.sign(target.y - head.y) });
+      for (const dir of choices) {
+        if (dir.x === -this.direction.x && dir.y === -this.direction.y) continue;
+        const next = { x: head.x + dir.x, y: head.y + dir.y };
+        const blocked = this.walls.some(w => key(w) === key(next)) || this.snake.slice(0, -2).some(s => key(s) === key(next));
+        if (!blocked || this.effects.phase > 0) { this.direction = dir; return; }
+      }
+    }
+    // ENGINE_CONTINUE
+  }
+  NeonSnakeGame.nextId = 0;
+  root.NeonSnakeGame = NeonSnakeGame;
+  if (typeof module !== 'undefined' && module.exports) module.exports = NeonSnakeGame;
+})(typeof globalThis !== 'undefined' ? globalThis : this);

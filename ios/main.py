@@ -45,6 +45,7 @@ REQUIRED_DEPS: list[tuple[tuple[str, ...], str]] = [
     (("python_multipart", "multipart"), "python-multipart"),  # FastAPI 的表单/文件上传
     (("websockets",), "websockets"),  # /api/realtime 实时语音中继
     (("cryptography",), "cryptography"),  # Web Push 加密 + VAPID 签名 + HTTPS 证书
+    (("PIL",), "Pillow"),  # 图像输入压缩管线（vision_image.py）
 ]
 
 MIRRORS = ("", "https://pypi.tuna.tsinghua.edu.cn/simple")
@@ -124,6 +125,16 @@ from starlette.middleware.gzip import GZipMiddleware  # noqa: E402
 
 import websearch  # noqa: E402
 import mcpclient  # noqa: E402
+import gitpanel  # noqa: E402 — 源代码管理面板的 Git 封装
+import extensions  # noqa: E402 — Hooks 与自定义斜杠命令
+import memory as memory_mod  # noqa: E402 — 分层记忆系统（user/project/session）
+import skills as skills_mod  # noqa: E402 — 技能系统（frontmatter / 项目发现 / 渐进披露）
+import mcpconfig  # noqa: E402 — MCP 作用域 / 项目 .mcp.json 发现 / 校验
+import lspclient  # noqa: E402 — LSP 语义能力（跳定义 / 找引用 / 诊断）
+import planmode  # noqa: E402 — 计划模式（先规划 → 批准 → 执行）
+import loopguard  # noqa: E402 — 输出死循环兜底（文本复读 / 工具复读）
+import toolchain  # noqa: E402 — 工具链自动发现（构建脚本 → 找编译器 → 挂 PATH）
+import vision_image  # noqa: E402 — 图像输入管线（预算压缩 / 视觉 token 估算）
 
 # MCP 扩展工具管理器（见 mcpclient.py）：从 config 的 mcp_servers 惰性连接外部工具服务器
 _mcp = mcpclient.McpManager()
@@ -275,6 +286,7 @@ CAP_RULES: list[tuple[str, tuple[str, ...]]] = [
         "internvl", "minicpm-v", "gemini", "claude-3", "claude-4", "claude-sonnet", "claude-opus",
         "claude-haiku", "gpt-4o", "gpt-4.1", "gpt-5", "gpt-6", "step-1o", "step-1x", "step-1v",
         "qwen-vl", "qwen2-vl", "qwen2.5-vl", "qwen3-vl", "doubao-vision", "yi-vision",
+        "sensenova", "sense-nova", "bailu-2.7-vl", "bailu-2.8-vl",
     )),
     ("audio", (
         "asr", "whisper", "transcribe", "sensevoice", "paraformer", "tts", "speech",
@@ -293,6 +305,7 @@ CAP_BLOCK = (
 # 上下文窗口（token），按前缀从具体到宽泛匹配，命中即返回
 CTX_RULES: list[tuple[str, int]] = [
     ("bailu-2.7-1m", 1_000_000), ("-1m", 1_000_000), ("1m-", 1_000_000),
+    ("sensenova", 1_000_000),  # 6.8 Flash 实际 1M 上下文，别按 128k 过早裁历史
     ("gemini", 1_000_000), ("claude", 200_000), ("gpt-4.1", 1_000_000),
     ("gpt-5", 400_000), ("gpt-6", 400_000), ("o1", 200_000), ("o3", 200_000), ("o4", 200_000),
     ("gpt-4o", 128_000), ("kimi", 256_000), ("deepseek", 128_000), ("glm", 128_000),
@@ -372,9 +385,20 @@ def resolve_thinking(cfg: dict[str, Any], model: str, override: Any = None) -> s
 
 def thinking_params(model: str, level: str) -> dict[str, Any]:
     """把统一的思考强度翻译成各家的请求字段。level 为 auto 时不加任何字段。"""
+    low = (model or "").lower()
+    if "sensenova" in low or "sense-nova" in low:
+        # 商汤 6.8 Flash：思考默认开启且 thinking.type 只认 enabled，关不掉。
+        # auto 时不注入任何字段，完全尊重用户/上游默认（用户可能就是要高强度思考），
+        # 不做偷偷降档；只有用户显式选「关」时才映射到它支持的最低档。
+        if level == "auto":
+            return {}
+        return {
+            "reasoning_effort": {
+                "off": "low", "low": "low", "medium": "medium", "high": "high",
+            }.get(level, "low")
+        }
     if level not in ("off", "low", "medium", "high"):
         return {}
-    low = (model or "").lower()
     budget = {"low": 1024, "medium": 4096, "high": 16000}[level]
     if "claude" in low or "anthropic" in low:
         if level == "off":
@@ -902,18 +926,28 @@ async def _llm_once(
     }
     if tools:
         payload["tools"] = tools
-    try:
-        res = await http_client().post(
-            f"{root}/chat/completions",
-            json=payload,
-            headers=auth_headers(cfg),
-            timeout=httpx.Timeout(timeout),
-        )
-        if res.status_code >= 400:
+    # 瞬时错误（网络抖动 / 429 / 5xx）重试一次：子代理和摘要压缩都走这里，
+    # 一次抖动就返回 None 会让子代理直接「罢工」
+    for attempt in range(2):
+        try:
+            res = await http_client().post(
+                f"{root}/chat/completions",
+                json=payload,
+                headers=auth_headers(cfg),
+                timeout=httpx.Timeout(timeout),
+            )
+            if res.status_code >= 400:
+                if attempt == 0 and res.status_code in (429, 500, 502, 503, 504):
+                    await asyncio.sleep(1.5)
+                    continue
+                return None
+            return ((res.json().get("choices") or [{}])[0].get("message") or {})
+        except Exception:
+            if attempt == 0:
+                await asyncio.sleep(1.5)
+                continue
             return None
-        return ((res.json().get("choices") or [{}])[0].get("message") or {})
-    except Exception:
-        return None
+    return None
 
 
 _SUMMARY_CACHE: dict[str, str] = {}
@@ -928,9 +962,9 @@ def _content_text(content: Any) -> str:
     return ""
 
 
-async def _summarize_history(cfg: dict[str, Any], dropped: list[dict[str, Any]]) -> str:
+async def _summarize_history(cfg: dict[str, Any], dropped: list[dict[str, Any]], conv_id: str = "") -> str:
     """上下文压缩（Kimi Code 的 compaction）：被预算裁掉的早期对话 → 要点摘要。
-    按内容哈希缓存：历史只增不减，同一批被裁消息不会重复花 token 摘要。"""
+    按内容哈希缓存：内存缓存 + sessions.db 落盘，重启后同一批被裁消息不会重复花 token。"""
     lines: list[str] = []
     for m in dropped:
         t = _content_text(m.get("content")).strip()
@@ -942,6 +976,11 @@ async def _summarize_history(cfg: dict[str, Any], dropped: list[dict[str, Any]])
     key = hashlib.md5(text.encode()).hexdigest()
     if key in _SUMMARY_CACHE:
         return _SUMMARY_CACHE[key]
+    if conv_id:
+        saved = _mem.summary_get(conv_id, key)
+        if saved:
+            _SUMMARY_CACHE[key] = saved
+            return saved
     msg = await _llm_once(
         cfg,
         [
@@ -959,7 +998,9 @@ async def _summarize_history(cfg: dict[str, Any], dropped: list[dict[str, Any]])
         if len(_SUMMARY_CACHE) > 50:
             _SUMMARY_CACHE.clear()
         _SUMMARY_CACHE[key] = out
-        print(f"[压缩] 早期对话 {len(dropped)} 条 → 摘要 {len(out)} 字", flush=True)
+        if conv_id:
+            _mem.summary_save(conv_id, key, out)
+        print(f"[压缩] 早期对话 {len(dropped)} 条 → 摘要 {len(out)} 字（已落盘）", flush=True)
     return out
 TOOLS_SPEC: list[dict[str, Any]] = [
     {
@@ -994,7 +1035,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "manage_reminders",
-            "description": "创建/查看/取消定时提醒任务，到点会推送通知到用户 iPhone。当前时间见系统消息【当前时间】，相对时间（如半小时后、明早八点）必须先换算成 24 小时制 HH:MM。",
+            "description": "创建/查看/取消定时提醒，到点推送通知到用户手机。相对时间（半小时后、明早八点）必须先按系统消息【当前时间】换算成 24 小时制 HH:MM。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1028,7 +1069,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "search_knowledge",
-            "description": "检索用户的私人资料库（第二大脑：他保存的笔记、文档、聊天记录、账单等）。凡是关于“我的/我说过/我的资料、笔记、文档里”的问题，先检索再回答；检索词选 3-8 个字、最可能出现在原文里的关键词。检索一次通常就够了，最多换个关键词再检索一次，然后直接用结果回答。资料库里没有就如实说没有，不要编造。",
+            "description": "检索用户的私人资料库（笔记、文档、聊天记录等）。涉及「我的/我说过/我的资料里」的问题先检索再答；检索词 3-8 个字最有效。一次通常就够，最多换词再试一次；没有就如实说，不要编造。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1043,11 +1084,15 @@ TOOLS_SPEC: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "save_memory",
-            "description": "把用户的偏好、习惯或明确要求记住的事实存入长期记忆（跨会话生效）。当用户说“记住…”“以后…”“我喜欢…”时调用。",
+            "description": "把值得长期保留的信息存入记忆（跨会话生效）。分两层：用户级（user，跨所有项目，如个人偏好/身份）和项目级（project，只在这个工作区生效，如技术栈/测试命令/项目约定）。用户说「记住…」「以后…」「我喜欢…」时调用；发现项目特有约定时也主动存项目记忆。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "fact": {"type": "string", "description": "要记住的一句话，简洁明确，如：回答尽量简短 / 我是 iOS 开发者"},
+                    "fact": {"type": "string", "description": "要记住的一句话，简洁明确，如：回答尽量简短 / 这个项目用 pnpm 不用 npm"},
+                    "scope": {"type": "string", "enum": ["user", "project"], "description": "user=跨所有项目的用户记忆；project=只属于当前工作区的项目记忆（不传则绑定工作区时默认 project）"},
+                    "kind": {"type": "string", "enum": ["fact", "preference", "decision", "person", "project", "note"], "description": "分类：事实/偏好/决定/人物/项目约定/其他"},
+                    "tags": {"type": "array", "items": {"type": "string"}, "description": "可选标签，方便检索"},
+                    "pinned": {"type": "boolean", "description": "是否置顶（置顶记忆优先注入且不易被预算裁掉）"},
                 },
                 "required": ["fact"],
             },
@@ -1068,7 +1113,7 @@ _WS_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "ws_list_dir",
-            "description": "列出当前工作区某个目录里的文件和子目录。改代码前先用它了解项目结构。path 留空表示工作区根目录。",
+            "description": "列出工作区某目录的文件和子目录。path 留空 = 根目录。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1081,7 +1126,7 @@ _WS_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "ws_read_file",
-            "description": "读取当前工作区里一个文本/代码文件。修改任何文件之前必须先用它读原文件。大文件用 offset（起始行，1 起）+ limit（行数）分段读，返回带行号的内容，省时间也避免超长。",
+            "description": "读取工作区文本/代码文件（修改任何文件前必须先读）。大文件用 offset（起始行，1 起）+ limit（行数）分段读，返回带行号内容。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1097,12 +1142,16 @@ _WS_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "ws_write_file",
-            "description": "把完整的新内容写入工作区里的一个文件（不存在则创建，已存在则整文件覆盖）。适合新建文件或整文件重写；只改已有文件的部分内容时优先用 ws_edit_file（只传改动片段，长文件不会被截断）。这是写操作：服务端会先弹确认卡，用户批准后才真正落盘。",
+            "description": "把完整新内容写入文件（不存在则创建，存在则整文件覆盖）。适合新建/整写；只改局部优先 ws_edit_file（省输出、不截断）。写大文件（>200 行）要分段：第一次正常写骨架，后续 append=true 逐段追加，每段落盘用户立刻看到进度，单段被截断也只重写那一段。写操作：默认弹确认卡，用户批准后落盘。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "相对工作区根目录的文件路径，如 src/main.c"},
-                    "content": {"type": "string", "description": "完整的新文件内容（不是增量补丁）"},
+                    "content": {"type": "string", "description": "完整的新文件内容（不是增量补丁）；append=true 时是本次要追加的片段"},
+                    "append": {
+                        "type": "boolean",
+                        "description": "true = 追加到文件末尾（大文件分段写用），缺省 false = 整文件覆盖",
+                    },
                 },
                 "required": ["path", "content"],
             },
@@ -1112,7 +1161,7 @@ _WS_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "ws_edit_file",
-            "description": "局部修改工作区里已存在的文件（Kimi Code 的 Edit 同款）：给出原文片段 old 和替换后的 new，精确替换。修改已有文件时优先用它——只传改动片段，不用像 ws_write_file 那样重写整个文件，长文件也不会被截断。old 必须和原文件逐字符一致（含缩进换行）且在文件中唯一，不唯一就多带几行上下文。一次可传多段 edits。这是写操作：服务端会先弹确认卡，用户批准后才落盘。",
+            "description": "局部修改已有文件（首选）：edits=[{old,new}] 精确替换。old 必须与原文逐字符一致（含缩进换行）且在文件中唯一，不唯一就多带几行上下文；一次可传多段。比整文件重写省输出、不被截断。写操作：默认弹确认卡，批准后落盘。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1137,8 +1186,27 @@ _WS_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "ws_replace_in_files",
+            "description": "跨文件批量查找替换：一次改掉工作区所有匹配（改名/换 API/统一文案），比逐文件编辑快得多。默认按字面量；regex=true 按正则（replacement 可用 \\1 分组引用）。include 过滤文件（如 *.py，逗号分隔），path 限定子目录。写操作：弹一张汇总确认卡（逐文件命中数），批准后批量落盘并逐文件自动备份。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "要查找的内容（默认字面量；regex=true 时是正则表达式）"},
+                    "replacement": {"type": "string", "description": "替换成什么（可以是空字符串 = 删除匹配内容）"},
+                    "regex": {"type": "boolean", "description": "true = pattern 按正则表达式解析；缺省 false = 字面量"},
+                    "ignore_case": {"type": "boolean", "description": "true = 忽略大小写；缺省 false"},
+                    "include": {"type": "string", "description": "只处理这些文件（可选），如 *.py 或 *.c,*.h"},
+                    "path": {"type": "string", "description": "只处理这个子目录（可选，留空 = 整个工作区）"},
+                },
+                "required": ["pattern", "replacement"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "ws_run_command",
-            "description": "在工作区目录里执行一条命令（cmd 或 powershell），返回输出。用于运行构建/测试/查看目录/查系统信息/装依赖等。写文件优先用 ws_write_file（有确认卡和行数统计）；破坏性命令（格式化/关机/整盘删除）会被拦截。同步执行超时 60 秒；耗时长的命令（构建/训练/起服务）传 background=true 转后台，立即返回任务 ID，之后用 ws_task_output 查进度。",
+            "description": "在工作区目录执行命令（cmd/powershell），返回输出。用于构建/测试/装依赖/查信息；写文件优先 ws_write_file。破坏性命令会被拦截。同步超时 60 秒；长任务（构建/起服务）传 background=true 转后台，用 ws_task_output 查进度。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1153,8 +1221,47 @@ _WS_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "ws_toolchain",
+            "description": "工具链自动发现与路径迁移。构建报「找不到命令」时先 detect：读 Makefile/CMakeLists/*.bat 找编译器名，从 PATH/环境变量/版本管理器/注册表/磁盘定位并验证，把目录挂进后续命令的 PATH。构建配置写死别的机器路径（如 D:/project/xxx 换到 D:/firstone）时用 action=relocate 自动批量迁移+备份，不要手工逐个替换。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["detect", "find", "status", "relocate"],
+                        "description": "detect=扫工程全自动找齐工具链（默认）；find=按名字搜指定工具；status=看已挂载的 PATH；relocate=自动把构建配置里写死的旧机器路径迁移到当前工程（先 dry_run=true 预览，再 false 落盘，自动备份）",
+                    },
+                    "names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "action=find 时要找的工具名，如 [\"make\",\"tc32-elf-gcc\"]",
+                    },
+                    "build_dir": {
+                        "type": "string",
+                        "description": "action=relocate 时构建配置的目录路径（含 makefile/.mk 的那个目录）",
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "action=relocate 时：true=只预览不写文件（默认），false=正式迁移",
+                    },
+                    "old_prefix": {
+                        "type": "string",
+                        "description": "action=relocate 时旧路径前缀，留空=自动检测出现最多的那个",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "ws_task_output",
-            "description": "查看 ws_run_command 后台任务的进度和输出（Kimi Code 的 TaskOutput 同款）。wait 传秒数可以等它跑完（最长 120），跑完会带退出码。",
+            "description": (
+                "查看 ws_run_command 后台任务的输出和进度（Kimi Code 的 TaskOutput 同款）。"
+                "wait 传秒数可阻塞等待它跑完（最长 120 秒），一次调用就拿到最终结果+退出码，"
+                "不要反复轮询浪费轮次。编译任务建议直接 wait=120 一次等到结果；"
+                "未跑完会返回 still running，可再等一次。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1169,7 +1276,7 @@ _WS_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "ws_grep",
-            "description": "在工作区里按正则搜索文件内容（Kimi Code 的 Grep 同款），返回 文件:行号:内容。找函数定义、引用、配置项时优先用它，比逐个读文件快得多。",
+            "description": "按正则搜索工作区文件内容，返回 文件:行号:内容。找函数、引用、配置首选，比逐个读文件快。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1185,7 +1292,7 @@ _WS_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "ws_glob",
-            "description": "按通配符找工作区里的文件（Kimi Code 的 Glob 同款），如 **/*.vue、src/**/*.ts。返回匹配的文件路径列表。",
+            "description": "按通配符找工作区文件（如 **/*.vue、src/**/*.ts），返回路径列表。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1198,13 +1305,77 @@ _WS_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "ws_git",
-            "description": "查看/保存工作区的 Git 版本快照（工作区是 git 仓库时可用）。action=status 看未提交改动清单；action=diff 看改动统计；action=log 看最近提交；action=commit 把当前全部改动提交成一个本地版本快照（不推送远程）。每完成一组验证通过的改动就提交一次快照，用户随时可回退。",
+            "name": "ws_symbols",
+            "description": "列出工作区的函数/类/组件等符号（文件:行号:定义），相当于工程目录的「函数索引」。开工前想快速知道某个模块里有什么、某个函数在哪个文件定义，用它一次看全，比反复 grep 快得多。query 传名字片段可只列出相关符号。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["status", "diff", "log", "commit"], "description": "要做的 Git 操作"},
+                    "path": {"type": "string", "description": "只看这个子目录（可选，留空 = 整个工作区）"},
+                    "include": {"type": "string", "description": "只看这些文件（可选），如 *.py 或 *.ts,*.vue"},
+                    "query": {"type": "string", "description": "只列出名字包含该片段的符号（可选，不区分大小写）"},
+                    "limit": {"type": "integer", "description": "最多返回多少条（默认 300，最大 800）"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_definition",
+            "description": "语义级「跳到定义」：给一个文件和行列号，返回该符号的定义位置（跨文件精确）。比 grep 准——能处理别名导入、继承、接口实现。改函数/类之前先跳到定义看清楚，避免改错。需要该语言有 language server（Python/TS/JS/Go/Rust），不支持的语言返回失败，此时改用 ws_grep。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件路径（相对工作区）"},
+                    "line": {"type": "integer", "description": "行号，从 1 开始"},
+                    "character": {"type": "integer", "description": "列号，从 1 开始（符号所在位置）"},
+                },
+                "required": ["path", "line", "character"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_references",
+            "description": "语义级「查找所有引用」：给一个符号的文件和行列号，返回全工程所有引用位置（跨文件）。改函数签名、重命名、删接口前必用——比 ws_grep 字符串搜索可靠得多，不会漏掉别名导入、接口实现、子类重写。include_declaration=true 时把定义本身也列上。需要 language server，不支持的语言返回失败。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "文件路径（相对工作区）"},
+                    "line": {"type": "integer", "description": "行号，从 1 开始"},
+                    "character": {"type": "integer", "description": "列号，从 1 开始"},
+                    "include_declaration": {"type": "boolean", "description": "是否包含定义本身，默认 false"},
+                },
+                "required": ["path", "line", "character"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_diagnostics",
+            "description": "拿编译器/类型检查的真实诊断（错误、警告、行号），改完代码后必跑——比肉眼检查可靠。Python 用 pyright（能查出类型错误、未定义变量、参数不匹配），其它支持的语言用对应 language server。path 留空 = 整个工作区；返回按严重级别排序。诊断有错就先改错再汇报，不要假装成功。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "要检查的文件（相对工作区）；留空 = 整个工作区"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_git",
+            "description": "Git 版本管理（工作区是 git 仓库时可用）：status 看未提交改动，diff 看统计，log 看最近提交，commit 提交本地快照（不推送远程），branches 看分支，checkout 切/建分支。每完成一组验证通过的改动就 commit 一次，给用户回退的底气。注意：丢弃改动(discard)这种破坏性操作不要替用户做，让用户自己在「源代码管理」面板点。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["status", "diff", "log", "commit", "branches", "checkout"], "description": "要做的 Git 操作"},
                     "message": {"type": "string", "description": "action=commit 时的提交说明，一句话，如：修复登录超时"},
+                    "name": {"type": "string", "description": "action=checkout 时的分支名"},
+                    "create": {"type": "boolean", "description": "action=checkout 时是否新建分支"},
                 },
                 "required": ["action"],
             },
@@ -1214,13 +1385,48 @@ _WS_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "ws_agent",
-            "description": "派一个子代理独立完成一个子任务（Kimi Code 的 Agent 同款）：它有自己的上下文，在工作区里读文件/搜索/按需写文件，最后汇报结论。适合大范围代码调研（「找出所有用到 X 的地方并总结」）或独立的批量改写；同轮可以派多个子代理并行干活。写入能力跟随工作区权限（完全访问=可写，自动审核=只能新建，默认权限=只读、改动汇报给主代理执行）。task 里写清要做什么、期望汇报什么。",
+            "description": "派子代理独立完成子任务：有自己的上下文，在工作区读/搜/按需写，最后汇报结论。适合大范围调研（「找出所有用到 X 的地方并总结」）或独立批量改写。单个任务用它；一次要干好几件互不重叠的活，用 ws_agents 并行。写入跟随工作区权限（默认权限=只读，改动汇报给主代理执行）。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "task": {"type": "string", "description": "子任务描述：要调研的问题 + 期望的汇报内容"},
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：这个子代理负责的文件/目录前缀（如 src/auth、src/api）。给了就只允许写这些路径下的文件，防止和别的子代理抢同一个文件。",
+                    },
                 },
                 "required": ["task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_agents",
+            "description": "并行派多个子代理同时干活（Claude Code 的并行 subagent）：把一个大任务拆成几块互不重叠的子任务，一次全部发出，服务端并行执行，各自汇报，最后你汇总。比一个一个串行快得多。硬要求：各子任务的 paths 不能重叠（重叠会互相覆盖）。适合「同时改 4 个模块」「并行调研 3 个方向」「批量补齐 10 个文件」。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "tasks": {
+                        "type": "array",
+                        "description": "2~6 个子任务，每个都写清目标、期望产出、负责的路径",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "task": {"type": "string", "description": "子任务描述（做什么 + 期望汇报什么）"},
+                                "paths": {
+                                    "type": "array",
+                                    "items": {"type": "string"},
+                                    "description": "这个子任务负责的文件/目录前缀；写入会被限制在这些路径内",
+                                },
+                                "label": {"type": "string", "description": "给界面看的短标题，如「重构 auth 模块」"},
+                            },
+                            "required": ["task"],
+                        },
+                    },
+                },
+                "required": ["tasks"],
             },
         },
     },
@@ -1232,8 +1438,37 @@ _UI_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "ws_plan",
+            "description": "提交实施计划供用户批准。只在计划模式下用：先用只读工具摸清工程，然后把要做的事拆成具体步骤（每步写清改哪个文件、做什么、怎么验证），调用本工具提交。系统会弹确认卡给用户，批准前不要动手。用户说「先规划/别动手/给方案」时进入计划模式。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "计划标题，如「重构登录模块」"},
+                    "steps": {"type": "array", "items": {"type": "string"}, "description": "按顺序的执行步骤，每步一句话（改哪个文件、做什么、怎么验证）"},
+                },
+                "required": ["title", "steps"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "use_skill",
+            "description": "加载一个技能的完整指令再执行。system prompt 的「可用技能」里只给了名字和简介，判断某个技能适用于当前任务时，先调用这个工具把技能正文读进来，然后严格按技能要求做。别凭名字猜内容。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "技能名（来自「可用技能」清单，支持大小写不敏感）"},
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "todo_write",
-            "description": "维护当前任务的步骤清单，界面会实时显示给用户。接到需要 3 步以上的多步骤任务时，动手前先用它列出完整计划；每完成一步就调用一次把对应项的 done 改成 true；全部完成后再调用一次确认收尾。简单问题（一问一答就能解决）不要用。",
+            "description": "维护当前任务的步骤清单，界面实时显示。3 步以上的任务动手前先列完整计划；每完成一步把对应项 done 改 true；全部完成再确认一次。简单问答不要用。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1258,7 +1493,7 @@ _UI_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "ask_choice",
-            "description": "需要用户在几个明确选项里拍板时调用：多种合理实现方案、技术/产品取舍、问答式选择题。界面会在输入窗上方弹出方案卡，推荐项带「推荐」标记；用户选完或自定义输入后把结果回给你，你再按他的选择继续做。不要替用户猜答案，也不要在正文里列一堆方案让他自己挑。一次最多 6 个选项。",
+            "description": "需要用户在明确选项里拍板时调用：多方案取舍、问答式选择题。界面弹方案卡，推荐项放第一位并标 recommended；用户选完或自定义回答后按结果继续。不要替他决定，也不要在正文里列一堆方案让他自己挑。最多 6 项。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1290,6 +1525,116 @@ _UI_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+# ---------------- 流式参数进度（长写入的实时预览） ----------------
+# 模型生成 ws_write_file 的 content 参数时，arguments 是一段一段流过来的。
+# 等整段 JSON 生成完才落盘，用户会盯着「正在写入 xxx」空等几十秒到几分钟（体感=卡死）。
+# 这里把半截 JSON 里的字符串字段边流边解出来，实时下发「已写到第几行 + 尾部内容」，
+# 界面就能像看打字机一样看着文件长出来。
+_WRITE_ARG_TOOLS = ("ws_write_file", "ws_edit_file", "ws_replace_in_files")
+# 参数里带「大段文本」的工具 → 该字段名。除了写文件，还有一种常见情况：
+# 模型把整份文件塞进 ws_run_command 的 heredoc 里用命令行写盘（尤其是不想弹确认卡时），
+# 同样是几十秒没有反馈，一样要实时预览。
+_PREVIEW_ARG_KEYS: dict[str, str] = {
+    "ws_write_file": "content",
+    "ws_edit_file": "new",
+    "ws_replace_in_files": "replacement",
+    "ws_run_command": "command",
+}
+
+
+def _partial_arg_str(args: str, key: str) -> str:
+    """从「还没生成完」的 JSON 参数串里取出某个字符串字段的当前值。
+
+    不做严格 JSON 解析（半截 JSON 必然解析失败），只按结构定位 `"key" : "` 之后的内容，
+    逐字符反转义，遇到未转义的收尾引号或流末尾就停。转义序列被切断（末尾单个反斜杠、
+    \\u12 只到一半）时直接丢弃这半截，宁可少一个字也不吐出乱码。
+    """
+    if not args:
+        return ""
+    i = args.find('"' + key + '"')
+    if i < 0:
+        return ""
+    j = args.find(":", i + len(key) + 2)
+    if j < 0:
+        return ""
+    k = j + 1
+    n = len(args)
+    while k < n and args[k] in " \t\r\n":
+        k += 1
+    if k >= n or args[k] != '"':
+        return ""
+    k += 1
+    out: list[str] = []
+    while k < n:
+        ch = args[k]
+        if ch == "\\":
+            if k + 1 >= n:
+                break  # 转义还没到齐
+            esc = args[k + 1]
+            if esc == "n":
+                out.append("\n")
+            elif esc == "t":
+                out.append("\t")
+            elif esc == "r":
+                out.append("\r")
+            elif esc == "u":
+                if k + 6 > n:
+                    break  # \uXXXX 只到了一半
+                try:
+                    out.append(chr(int(args[k + 2 : k + 6], 16)))
+                except Exception:
+                    pass
+                k += 6
+                continue
+            elif esc in ('"', "\\", "/"):
+                out.append(esc)
+            elif esc == "b":
+                out.append("\b")
+            elif esc == "f":
+                out.append("\f")
+            else:
+                out.append(esc)
+            k += 2
+            continue
+        if ch == '"':
+            break
+        out.append(ch)
+        k += 1
+    return "".join(out)
+
+
+def _arg_write_progress(name: str, args: str) -> dict[str, Any]:
+    """正在生成的「大段文本参数」→ 实时预览数据（kind / path / 行数 / 字数 / 尾部内容）。"""
+    if not args:
+        return {}
+    key = _PREVIEW_ARG_KEYS.get(name)
+    if not key:
+        return {}
+    text = _partial_arg_str(args, key)
+    if name == "ws_run_command":
+        if not text:
+            return {}
+        return {
+            "kind": "cmd",
+            "lines": text.count("\n") + 1,
+            "chars": len(text),
+            "tail": text[-1400:],
+        }
+    path = _partial_arg_str(args, "path")
+    if name == "ws_replace_in_files":
+        path = path or _partial_arg_str(args, "pattern")
+    if not text:
+        return {"path": path, "kind": "file"} if path else {}
+    return {
+        "kind": "file",
+        "path": path,
+        "lines": text.count("\n") + 1,
+        "chars": len(text),
+        # 只发尾部：界面展示最近十几行滚动预览，整段发过去没必要也浪费带宽
+        "tail": text[-1400:],
+    }
+
+
 # ---------------- 编程代理人格（绑定工作区时注入） ----------------
 # 用户自己的 system_prompt 通常是「聊天助手」口吻，单靠它模型容易只给方案不动手。
 # 这一段是给「能读写真实项目」的会话补的行为准则，和 Kimi Code / WorkBuddy 的 agent prompt 对齐：
@@ -1306,10 +1651,19 @@ AGENT_SYSTEM = """你是 SCODE，一个直接运行在用户电脑上的编程�
 6. 用户只是问问题、不需要改代码时，直接回答，不要为了用工具而用工具。
 7. 读够再改：要改的函数/类必须完整读到（大文件用 offset/limit 分几次），不要靠片段猜上下文；读同一个文件不要重复读同样的行。
 8. 长文件只改局部：优先 ws_edit_file 提交改动片段，别整文件重写——输出有上限，长文件整写必被截断。
-9. 写完立刻看语法检查结果：服务端会在写入后自动做一次语法检查，报错就当场改，别把坏文件留到最后。
-10. 收尾必须可验证：给出「改了什么 + 用什么命令验证 + 实际结果」；没验证就说明原因，不要假装跑过。
-11. 多种合理方案或产品取舍必须让用户拍板：调用 ask_choice 弹方案卡，推荐项放第一位；用户选完再按他的选择执行，别替他决定，也别在正文里列一堆方案让他自己挑。
-12. 阶段成果留版本点：每完成一组验证通过的改动（或用户确认的一个阶段），调用 ws_git（action=commit，message 一句话）提交一次本地快照，给用户随时回退的底气；工作区不是 git 仓库时，先征得用户同意再用 ws_run_command 执行 git init。
+9. 新建大文件分段写：超过约 200 行的新文件（游戏/页面/长脚本）不要一次写完——先 ws_write_file 写骨架或前半部分，再用 ws_write_file（append=true）逐段追加。每段落盘用户能立刻看到进度，单段被截断也只重写那一段，不会几分钟憋一个超大输出最后前功尽弃。
+10. 摸清工程结构再动手：开局上下文里有目录树和工程画像；要快速知道某个模块里有哪些函数/类，用 ws_symbols 一次看全（可按 query / include / path 过滤），比反复 grep 快得多。
+10. 用户给了明确路径就直接用，不要搜索定位：消息里出现具体路径（如 D:/xxx/demo/vendor/8373_dongle）时，直接 ws_list_dir / ws_read_file 那个路径；连续两次搜索 0 命中立刻停手换招，禁止换个关键词继续盲搜（这是最浪费时间的死循环）。编译任务一律先 ws_toolchain(action=detect)，工具链会自动从注册表和 SDK 安装目录秒级定位，不要自己找编译器路径。
+10. 编译前必看两件事（避免绕十几步）：① ws_toolchain 报告里的「源码→构建配置映射」——用户说编译某份源码（如 8373_dongle），直接选映射里的构建目录 cd 过去，不要逐个打开 makefile 猜；② Makefile 工程一律用 `make all -j4` 显式指定 all 目标，绝不要裸跑 `make -j4`——Eclipse CDT 生成的 makefile 默认目标可能是第一个 .o，裸跑只编一个文件就停、不出 .elf。
+10. 语义级理解用 LSP（改代码前必用）：要改一个函数/类/接口，先用 ws_definition 跳到定义看清楚；**改签名、重命名、删接口前必须用 ws_references 找全所有引用**——ws_grep 是文本搜索会漏掉别名导入/接口实现/子类重写，ws_references 是语义搜索不会漏。写完用 ws_diagnostics 拿真实编译/类型诊断，有错先改错再汇报。这三个工具需要 language server（Python/TS/JS/Go/Rust 支持），不支持时会自动降级，改用 ws_grep / ws_run_command。
+11. 构建工具找不到时先 ws_toolchain（别自己猜路径、别乱搜盘）：报「不是内部或外部命令 / command not found / make: not found」这类错，立刻调 ws_toolchain（action=detect）。它会读 Makefile/CMakeLists/*.bat 等构建脚本，从里面认出编译器叫什么（如 tc32-elf-gcc），再去 PATH 和 C:/D: 的厂商目录里找、跑 --version 验证，并把目录自动挂进后续命令的 PATH——之后直接重跑构建命令就行。嵌入式/交叉编译工程几乎都要走这一步。
+10. 写完立刻看语法检查结果：服务端会在写入后自动做一次语法检查，报错就当场改，别把坏文件留到最后。
+11. 收尾必须可验证：给出「改了什么 + 用什么命令验证 + 实际结果」；没验证就说明原因，不要假装跑过。
+12. 多种合理方案或产品取舍必须让用户拍板：调用 ask_choice 弹方案卡，推荐项放第一位；用户选完再按他的选择执行，别替他决定，也别在正文里列一堆方案让他自己挑。
+13. 阶段成果留版本点：每完成一组验证通过的改动（或用户确认的一个阶段），调用 ws_git（action=commit，message 一句话）提交一次本地快照，给用户随时回退的底气；工作区不是 git 仓库时，先征得用户同意再用 ws_run_command 执行 git init。
+14. 并行读取：同一轮要读多个文件、或多处搜索时，把多个只读调用（ws_read_file / ws_grep / ws_glob / ws_list_dir）一次性全部发出，服务端会并行执行；不要一轮只发一个干等。
+15. 读后写是硬校验：改已有文件前本轮必须先 ws_read_file 读过它，没读过服务端直接拦下；读过之后文件被外部改动（编辑器/命令）也要重读再改。你自己刚写入的文件可以直接继续编辑，不用重读。
+16. 写代码文件只用文件工具，不要用 ws_run_command 拼 heredoc / echo 写整份源码：命令里转义极容易出错（引号、$、反引号），而且用户看不到实时预览。写文件一律 ws_write_file / ws_edit_file；命令行只用来跑构建、测试、查环境。
 
 【输出风格】
 - 先做事，再汇报；不要复述计划，不要「好的，我来帮你」这类寒暄。
@@ -1338,9 +1692,16 @@ TEXT_TOOL_SYSTEM = """
 - ws_read_file {"path":"src/main.c"}          读文件，可选 offset/limit 分段读
 - ws_grep {"pattern":"正则","include":"*.c"}   按内容搜索，返回 文件:行号:内容
 - ws_glob {"pattern":"**/*.c"}                按通配符找文件
+- ws_symbols {"query":"login"}                全工程符号索引（函数/类/组件定义，带文件:行号）
+- ws_definition {"path":"src/a.py","line":12,"character":8}    语义跳到定义（跨文件精确）
+- ws_references {"path":"src/a.py","line":12,"character":8}    语义找所有引用（改签名前必用）
+- ws_diagnostics {"path":"src/a.py"}                           真实编译/类型诊断（写完必跑）
 - ws_edit_file {"path":"...","edits":[{"old":"原文片段","new":"改后片段"}]}   局部改（old 必须逐字符一致且唯一）
 - ws_write_file {"path":"...","content":"完整内容"}                          新建或整文件重写
+- ws_write_file {"path":"...","content":"片段","append":true}                  追加到文件末尾（大文件分段写）
+- ws_replace_in_files {"pattern":"旧名","replacement":"新名","include":"*.py"}   跨文件批量替换（横切改动一次搞定）
 - ws_run_command {"kind":"cmd","command":"..."}   跑命令验证（kind 可为 cmd / powershell）
+- ws_toolchain {"action":"detect"}               工具链自动发现：读构建脚本 → 找编译器/构建工具 → 验证 → 自动挂 PATH
 - ws_git {"action":"commit","message":"说明"}     Git 快照（action 可为 status / diff / log / commit）
 - todo_write {"items":[{"text":"步骤","done":false}]}   维护任务清单
 - ask_choice {"question":"...","options":[{"id":"a","title":"方案名","detail":"说明","recommended":true}]}   多方案时弹卡让用户拍板（推荐项放第一个）
@@ -1492,9 +1853,262 @@ def _shrink_tool_history(messages: list[dict[str, Any]], budget_tokens: int) -> 
 _WS_OVERVIEW_CACHE: dict[str, tuple[float, str]] = {}
 
 
+# ---------------- 符号索引（工程级「函数目录」） ----------------
+# 改一个大工程最费时间的不是写代码，是「这个函数在哪、这个模块里有什么」。
+# 逐文件 grep 一轮只能看一处，这里一次性扫出全工程的函数/类/组件定义，
+# 带 mtime 缓存（文件没改就不重扫），ws_symbols 工具和开局工程画像都用它。
+_SYM_FAMILY: dict[str, str] = {
+    ".py": "py",
+    ".js": "js",
+    ".mjs": "js",
+    ".cjs": "js",
+    ".ts": "js",
+    ".tsx": "js",
+    ".jsx": "js",
+    ".vue": "js",
+    ".go": "go",
+    ".rs": "rs",
+    ".java": "cls",
+    ".kt": "cls",
+    ".cs": "cls",
+    ".scala": "cls",
+    ".swift": "cls",
+    ".c": "c",
+    ".h": "c",
+    ".cpp": "c",
+    ".hpp": "c",
+}
+
+_SYM_PATTERNS: dict[str, list[Any]] = {
+    "py": [
+        re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)"),
+        re.compile(r"^\s*class\s+([A-Za-z_]\w*)"),
+    ],
+    "js": [
+        re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)"),
+        re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)"),
+        re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>)"),
+    ],
+    "go": [
+        re.compile(r"^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)"),
+        re.compile(r"^type\s+([A-Za-z_]\w*)\s+(?:struct|interface)"),
+    ],
+    "rs": [
+        re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)"),
+        re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait|impl)\s+([A-Za-z_]\w*)"),
+    ],
+    "cls": [
+        re.compile(r"^\s*(?:public|private|protected|internal|static|final|abstract|open|sealed|export|partial|\s)*\b(?:class|interface|struct|enum|record|object)\s+([A-Za-z_]\w*)"),
+        re.compile(r"^\s*(?:public|private|protected|internal|static|final|abstract|open|override|async|\s)+[\w<>\[\],.?\s]+\s+([A-Za-z_]\w*)\s*\([^;]*$"),
+    ],
+    "c": [
+        re.compile(r"^\s*(?:class|struct|enum|union|namespace)\s+([A-Za-z_]\w*)"),
+        re.compile(r"^(?:static\s+|inline\s+|extern\s+|const\s+)*[A-Za-z_][\w\s\*&:<>,]*?\b([A-Za-z_]\w*)\s*\([^;]*\)\s*\{?\s*$"),
+    ],
+}
+
+_SYM_NOISE = {"if", "for", "while", "switch", "catch", "return", "else", "new", "function", "do", "try", "sizeof"}
+_WS_SYM_CACHE: dict[str, tuple[float, int, list[tuple[int, str]]]] = {}
+
+
+def _ws_symbols_of(path: Path) -> list[tuple[int, str]]:
+    """单个源码文件的符号定义（行号 + 原文）。按 mtime+size 缓存，没改过不重扫。"""
+    fam = _SYM_FAMILY.get(path.suffix.lower())
+    if not fam:
+        return []
+    try:
+        st = path.stat()
+    except Exception:
+        return []
+    key = str(path)
+    hit = _WS_SYM_CACHE.get(key)
+    if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+        return hit[2]
+    if st.st_size > 3 * 1024 * 1024:
+        return []
+    try:
+        text = _ws_read_text(path)
+    except Exception:
+        return []
+    if "\x00" in text[:2048]:
+        return []
+    pats = _SYM_PATTERNS.get(fam) or []
+    out: list[tuple[int, str]] = []
+    for ln, line in enumerate(text.splitlines(), 1):
+        if len(line) > 400:
+            continue
+        for rx in pats:
+            m = rx.search(line)
+            if not m:
+                continue
+            nm = next((g for g in m.groups() if g), "")
+            if nm and nm not in _SYM_NOISE:
+                out.append((ln, line.strip()[:160]))
+            break
+        if len(out) >= 4000:
+            break
+    _WS_SYM_CACHE[key] = (st.st_mtime, st.st_size, out)
+    if len(_WS_SYM_CACHE) > 5000:
+        _WS_SYM_CACHE.clear()
+    return out
+
+
+# 工程画像：识别技术栈 → 给出该项目的构建/测试/启动命令，模型不用猜
+_PROJECT_MARKERS: list[tuple[str, str, list[str]]] = [
+    ("package.json", "Node / 前端工程", ["npm run build", "npm test", "npm run dev"]),
+    ("pyproject.toml", "Python 工程", ["python -m pytest", "python -m build"]),
+    ("requirements.txt", "Python 工程", ["pip install -r requirements.txt", "python -m pytest"]),
+    ("go.mod", "Go 工程", ["go build ./...", "go test ./..."]),
+    ("Cargo.toml", "Rust 工程", ["cargo build", "cargo test"]),
+    ("pom.xml", "Java Maven 工程", ["mvn -q package", "mvn test"]),
+    ("build.gradle", "Java Gradle 工程", ["./gradlew build", "./gradlew test"]),
+    ("CMakeLists.txt", "C/C++ CMake 工程", ["cmake -B build", "cmake --build build"]),
+    ("Makefile", "Make 工程", ["make", "make test"]),
+    ("*.sln", ".NET 工程", ["dotnet build", "dotnet test"]),
+    ("*.csproj", ".NET 工程", ["dotnet build", "dotnet test"]),
+    ("docker-compose.yml", "Docker Compose 工程", ["docker compose up -d", "docker compose logs -f"]),
+]
+
+_ENTRY_HINTS = (
+    "main.py",
+    "app.py",
+    "manage.py",
+    "index.js",
+    "index.ts",
+    "main.js",
+    "main.ts",
+    "src/main.ts",
+    "src/main.js",
+    "src/App.vue",
+    "src/index.ts",
+    "server.js",
+    "app.js",
+    "main.go",
+    "main.rs",
+    "Main.java",
+    "Program.cs",
+    "index.html",
+)
+
+
+_SKIP_DIRS = {
+    "node_modules",
+    "__pycache__",
+    "dist",
+    "build",
+    "out",
+    "venv",
+    ".venv",
+    "target",
+    "vendor",
+    "dist-electron",
+    "coverage",
+}
+
+
+def _ws_project_profile(base: Path) -> str:
+    """工程画像：技术栈、源码规模、建议的验证命令、入口文件。只读。
+
+    monorepo 友好：根目录没标记时往下看一层子目录（desktop/ ios/ server/ 这种结构很常见），
+    否则「一个工程里既有 Vue 前端又有 Python 后端」会被漏报成空。
+    行数用抽样估算（最多读 300 个文件再按比例放大），避免几千文件逐个读盘拖慢开局。
+    """
+    stacks: list[str] = []
+    cmds: list[str] = []
+    try:
+        roots = [base]
+        for p in sorted(base.iterdir(), key=lambda x: x.name.lower()):
+            if len(roots) >= 16:
+                break
+            if not p.is_dir() or p.name.startswith(".") or p.name in _SKIP_DIRS:
+                continue
+            # 产物目录（dist-electron-v1.2.39 / build-output 之类）不当工程根看
+            if p.name.lower().startswith(("dist", "build", "out", "release", "coverage")):
+                continue
+            roots.append(p)
+    except Exception:
+        return ""
+    seen_labels: set[str] = set()
+    for root in roots:
+        try:
+            names = {p.name for p in root.iterdir()}
+        except Exception:
+            continue
+        for marker, label, cs in _PROJECT_MARKERS:
+            ok = any(fnmatch.fnmatch(n, marker) for n in names) if marker.startswith("*") else (marker in names)
+            if not ok:
+                continue
+            if label not in seen_labels:
+                seen_labels.add(label)
+                stacks.append(label)
+            for c in cs:
+                if c not in cmds:
+                    cmds.append(c)
+        # 前端工程再细分框架（一眼看出是 Vue 还是 React / Electron）
+        if "package.json" in names:
+            try:
+                pkg = json.loads((root / "package.json").read_text(encoding="utf-8", errors="replace"))
+                deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+                for k, nm in (
+                    ("vue", "Vue"),
+                    ("react", "React"),
+                    ("next", "Next.js"),
+                    ("electron", "Electron"),
+                    ("vite", "Vite"),
+                    ("express", "Express"),
+                    ("fastapi", "FastAPI"),
+                ):
+                    if k in deps and nm not in stacks:
+                        stacks.append(nm)
+                scripts = pkg.get("scripts") or {}
+                for s in ("build", "test", "dev", "start"):
+                    if s in scripts and f"npm run {s}" not in cmds:
+                        cmds.append(f"npm run {s}")
+            except Exception:
+                pass
+    exts: dict[str, int] = {}
+    total_files = 0
+    lines_sampled = 0
+    files_sampled = 0
+    for root, dirs, files in os.walk(base):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in _SKIP_DIRS]
+        for fn in files:
+            if total_files >= 4000:
+                break
+            p = Path(root) / fn
+            sfx = p.suffix.lower()
+            if sfx not in _SYM_FAMILY:
+                continue
+            total_files += 1
+            exts[sfx] = exts.get(sfx, 0) + 1
+            # 只抽样前 300 个文件读行数，再按比例放大（大仓库不必为此扫全部磁盘）
+            if files_sampled < 300:
+                try:
+                    if p.stat().st_size < 400 * 1024:
+                        lines_sampled += len(_ws_read_text(p).splitlines())
+                        files_sampled += 1
+                except Exception:
+                    pass
+        if total_files >= 4000:
+            break
+    total_lines = int(lines_sampled * (total_files / files_sampled)) if files_sampled else 0
+    entries = [e for e in _ENTRY_HINTS if (base / e).is_file()][:6]
+    parts: list[str] = []
+    if stacks:
+        parts.append("技术栈：" + " / ".join(dict.fromkeys(stacks)))
+    if total_files:
+        top = ", ".join(f"{k}×{v}" for k, v in sorted(exts.items(), key=lambda x: -x[1])[:5])
+        parts.append(f"源码规模：{total_files} 个文件，约 {total_lines} 行（{top}）")
+    if entries:
+        parts.append("入口文件：" + "、".join(entries))
+    if cmds:
+        parts.append("建议验证命令：" + "；".join(cmds[:5]))
+    return "\n".join(parts)
+
+
 def _ws_overview(wsrow) -> str:
-    """工作区概览（Kimi Code 开局注入环境信息同款）：目录树前两层 + AGENTS.md 项目指引。
-    模型一上来就知道项目结构，不用浪费工具轮次探索；60s 缓存避免连续对话重复扫盘。"""
+    """工作区概览（Kimi Code 开局注入环境信息同款）：目录树前两层 + 工程画像 + AGENTS.md 项目指引。
+    模型一上来就知道项目结构、技术栈和验证命令，不用浪费工具轮次探索；60s 缓存避免连续对话重复扫盘。"""
     key = str(wsrow["id"])
     hit = _WS_OVERVIEW_CACHE.get(key)
     if hit and time.time() - hit[0] < 60:
@@ -1534,7 +2148,13 @@ def _ws_overview(wsrow) -> str:
             if g:
                 guide = f"\n\n【项目指引 {name}（用户写给 AI 的长期约定，必须遵循）】\n{g}"
             break
-    out = f"\n\n【工作区目录结构（前两层，更深的用 ws_list_dir / ws_glob 看）】\n{tree}{guide}"
+    profile = ""
+    try:
+        profile = _ws_project_profile(base)
+    except Exception:
+        profile = ""
+    prof_txt = f"\n\n【工程画像（开局自动识别，可直接用）】\n{profile}" if profile else ""
+    out = f"\n\n【工作区目录结构（前两层，更深的用 ws_list_dir / ws_glob / ws_symbols 看）】\n{tree}{prof_txt}{guide}"
     _WS_OVERVIEW_CACHE[key] = (time.time(), out)
     return out
 
@@ -1609,6 +2229,93 @@ def _ws_apply_edits(wsrow, args: dict[str, Any]) -> tuple[str | None, str | None
     if newline != "\n":
         content = content.replace("\n", newline)
     return content, None, rel
+
+
+def _ws_read_gate(wsrow, rel: str, read_state: dict[str, float]) -> str:
+    """读后写强制（Claude Code 的 Edit 前置条件同款）：返回空 = 放行，否则是给模型的拦截说明。
+
+    只对已有文件生效（新建不用读）。两道检查：
+    1. 本轮还没 ws_read_file 读过它 → 拦下，防止凭记忆盲改；
+    2. 读过之后 mtime 变了（外部编辑器 / ws_run_command 动过）→ 拦下要求重读，
+       防止基于旧内容算出的 old/new 覆盖掉别人的变化。
+    我方自己的写入会即时登记新 mtime（_ws_mark_read），所以连续编辑不会被误拦。
+    """
+    try:
+        target, err = _ws_resolve(wsrow, rel)
+        if err or target is None or not target.is_file():
+            return ""
+        mtime = target.stat().st_mtime
+    except Exception:
+        return ""
+    seen = read_state.get(rel.replace("\\", "/").lstrip("./"))
+    if seen is None:
+        return (
+            f"还没有读过 {rel}。修改已有文件前必须先用 ws_read_file 读它（大文件用 offset/limit 分段读），"
+            "读过之后再提交这次改动。"
+        )
+    if abs(mtime - seen) > 1e-6:
+        return (
+            f"{rel} 在你上次读取之后被改动过（外部编辑器或命令都可能），直接写会覆盖那些变化。"
+            "请重新 ws_read_file 读一遍，基于新内容重新提交改动。"
+        )
+    return ""
+
+
+def _ws_mark_read(wsrow, rel: str, read_state: dict[str, float]) -> float | None:
+    """读成功 / 我方写入成功后登记文件当前 mtime（读后写闸门的状态来源）。返回登记的 mtime，失败 None。"""
+    try:
+        if not rel:
+            return None
+        target, err = _ws_resolve(wsrow, rel)
+        if not err and target is not None and target.is_file():
+            mt = target.stat().st_mtime
+            read_state[rel.replace("\\", "/").lstrip("./")] = mt
+            return mt
+    except Exception:
+        pass
+    return None
+
+
+def _ws_read_key(rel: str, args: dict[str, Any]) -> str:
+    """重复读短路的缓存键：文件 + 读取区间。"""
+    try:
+        off = max(0, int(args.get("offset") or 0))
+        lim = max(0, int(args.get("limit") or 0))
+    except (TypeError, ValueError):
+        off = lim = 0
+    return f"{rel.replace(chr(92), '/').lstrip('./')}|{off}|{lim}"
+
+
+def _ws_read_shortcircuit(
+    wsrow, args: dict[str, Any], cache: dict[str, tuple[float, int]], seq: int
+) -> dict[str, Any] | None:
+    """重复读短路：同轮内同文件同区间、文件未变、且上次读取还在近期上下文里（≤6 个工具结果，
+    与 micro-compaction 的完整保留窗口对齐）→ 返回占位结果，不再重发几千字文件内容。
+    能力无损：那次读取的原文仍在上下文里；真被压缩掉了，占位文案会引导模型换 offset 重读。"""
+    rel = str(args.get("path") or "")
+    if not rel or wsrow is None:
+        return None
+    key = _ws_read_key(rel, args)
+    hit = cache.get(key)
+    if not hit:
+        return None
+    target, err = _ws_resolve(wsrow, rel)
+    if err or target is None or not target.is_file():
+        return None
+    try:
+        mt = target.stat().st_mtime
+    except Exception:
+        return None
+    if abs(hit[0] - mt) > 1e-6 or seq - hit[1] > 6:
+        return None
+    return {
+        "summary": f"未变化：{rel}",
+        "for_model": (
+            f"{rel} 和你上次读取（同一区间）时完全一致、没有变化，内容就是上文那次读取的结果，直接引用即可，不要重复读取。"
+            "如果上文里已经看不到那次内容（被压缩了），换一个 offset/limit 组合重新读。"
+        ),
+        "label": "工作区 › 读取 " + rel,
+    }
 
 
 def _node_exe() -> str:
@@ -1687,6 +2394,74 @@ def _syntax_error_for(rel: str, content: str) -> str:
     return ""
 
 
+def _ws_diff_lines(
+    old_lines: list[str], new_lines: list[str], cap: int = 240
+) -> tuple[int, int, list[dict], bool]:
+    """行级 diff（写入落盘统计与确认卡预览共用）：返回 (added, removed, diff_lines, truncated)。
+    diff_lines 元素 {t: '+/-/ ', s: 内容, a?: 旧行号, b?: 新行号}；上下文最多留 3 行。"""
+    added = removed = 0
+    diff_lines: list[dict] = []
+
+    def _push(t: str, lines: list[str], a_start: int | None = None, b_start: int | None = None) -> None:
+        """a = 旧文件行号（- 与上下文），b = 新文件行号（+ 与上下文）；AutoClaw 式双行号栏。"""
+        for k, ln in enumerate(lines):
+            if len(diff_lines) < cap:
+                item: dict[str, Any] = {"t": t, "s": ln[:500]}
+                if a_start is not None:
+                    item["a"] = a_start + k
+                if b_start is not None:
+                    item["b"] = b_start + k
+                diff_lines.append(item)
+
+    sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag in ("replace", "delete"):
+            removed += i2 - i1
+        if tag in ("replace", "insert"):
+            added += j2 - j1
+        if tag == "equal":
+            _push(" ", old_lines[i1 : min(i2, i1 + 3)], a_start=i1 + 1, b_start=j1 + 1)
+            if i2 - i1 > 3:
+                _push(" ", ["…"])
+        else:
+            _push("-", old_lines[i1:i2], a_start=i1 + 1)
+            _push("+", new_lines[j1:j2], b_start=j1 + 1)
+    return added, removed, diff_lines, len(diff_lines) >= cap
+
+
+def _ws_preview_diff(wsrow, rel: str, content: str, cap: int = 120) -> dict[str, Any] | None:
+    """确认卡用的「落盘前改动预览」：老文件 vs 即将写入的内容。文件不存在（新建）返回 None。"""
+    try:
+        target, err = _ws_resolve(wsrow, rel)
+        if err or not target.is_file():
+            return None
+        old_text = _ws_read_text(target)
+        added, removed, lines, truncated = _ws_diff_lines(old_text.splitlines(), content.splitlines(), cap)
+        if not added and not removed:
+            return None  # 内容没变，没什么可预览的
+        return {"added": added, "removed": removed, "lines": lines, "truncated": truncated}
+    except Exception:
+        return None  # 预览失败不挡确认流程，退回纯文本预览
+
+
+def _ws_append_content(wsrow, rel: str, chunk: str) -> tuple[str, str | None]:
+    """append=true 的落盘内容：已有内容 + 本次片段（大文件分段写用）。
+    文件不存在时等同新建；已有内容末尾没换行、片段又不以换行开头时补一个换行，
+    避免两段代码粘在同一行。"""
+    target, err = _ws_resolve(wsrow, rel)
+    if err:
+        return "", err
+    if not target.is_file():
+        return chunk, None
+    try:
+        old = _ws_read_text(target)
+    except Exception as exc:  # noqa: BLE001
+        return "", f"读取已有内容失败：{exc}"
+    if old and not old.endswith(("\n", "\r")):
+        old += "\r\n" if "\r\n" in old else "\n"
+    return old + chunk, None
+
+
 def _ws_write_with_diff(wsrow, rel: str, content: str, verb: str) -> dict[str, Any]:
     """落盘 + 行级 diff 统计（ws_write_file / ws_edit_file 共用）：给前端红绿 diff 视图和 +A -R 计数。"""
     target, err = _ws_resolve(wsrow, rel)
@@ -1714,40 +2489,12 @@ def _ws_write_with_diff(wsrow, rel: str, content: str, verb: str) -> dict[str, A
     except Exception as exc:  # noqa: BLE001
         return {"summary": "写入失败", "for_model": f"写入文件失败：{exc}。请告诉用户写入没有生效。", "ok": False}
     new_lines = content.splitlines()
-    added = removed = 0
-    diff_lines: list[dict] = []
-    diff_cap = 240
-
-    def _push(t: str, lines: list[str], a_start: int | None = None, b_start: int | None = None) -> None:
-        """a = 旧文件行号（- 与上下文），b = 新文件行号（+ 与上下文）；AutoClaw 式双行号栏。"""
-        for k, ln in enumerate(lines):
-            if len(diff_lines) < diff_cap:
-                item: dict[str, Any] = {"t": t, "s": ln[:500]}
-                if a_start is not None:
-                    item["a"] = a_start + k
-                if b_start is not None:
-                    item["b"] = b_start + k
-                diff_lines.append(item)
-
     if existed:
-        sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
-        for tag, i1, i2, j1, j2 in sm.get_opcodes():
-            if tag in ("replace", "delete"):
-                removed += i2 - i1
-            if tag in ("replace", "insert"):
-                added += j2 - j1
-            if tag == "equal":
-                # 上下文最多留 3 行，避免大文件没改动的部分刷屏
-                _push(" ", old_lines[i1 : min(i2, i1 + 3)], a_start=i1 + 1, b_start=j1 + 1)
-                if i2 - i1 > 3:
-                    _push(" ", ["…"])
-            else:
-                _push("-", old_lines[i1:i2], a_start=i1 + 1)
-                _push("+", new_lines[j1:j2], b_start=j1 + 1)
+        added, removed, diff_lines, diff_truncated = _ws_diff_lines(old_lines, new_lines)
     else:
-        added = len(new_lines)
-        _push("+", new_lines, b_start=1)
-    diff_truncated = len(diff_lines) >= diff_cap
+        added, removed = len(new_lines), 0
+        diff_lines = [{"t": "+", "s": ln[:500], "b": k + 1} for k, ln in enumerate(new_lines[:240])]
+        diff_truncated = len(new_lines) > 240
     stat = f"+{added} -{removed}" if existed else f"+{added}"
     diff_obj = {"added": added, "removed": removed, "lines": diff_lines, "truncated": diff_truncated}
     syntax = _syntax_error_for(rel, content)
@@ -1768,6 +2515,123 @@ def _ws_write_with_diff(wsrow, rel: str, content: str, verb: str) -> dict[str, A
         "for_model": f"文件已{verb}成功：{rel}（相对工作区 {wsrow['name']}），改动 {stat}，现共 {len(content)} 字。请向用户简要汇报改了什么。",
         "label": "工作区 › " + verb + " " + rel,
         "diff": diff_obj,
+    }
+
+
+def _ws_replace_scan(wsrow, args: dict[str, Any]) -> tuple[list[dict[str, Any]] | None, int, str]:
+    """ws_replace_in_files 的 dry-run：全工作区扫描，返回 (命中文件列表, 总命中数, 错误信息)。
+
+    列表元素 {rel, target, count, new_text, enc}；一个都没命中时列表为空（不是错误）。
+    跳过隐藏/依赖/产物目录、二进制和 >1MB 的文件（与 ws_grep 同一套规矩）。
+    """
+    pattern = str(args.get("pattern") or "")
+    if not pattern:
+        return None, 0, "ws_replace_in_files 需要 pattern 参数（要查找的文本，regex=true 时是正则）。"
+    replacement = args.get("replacement")
+    if not isinstance(replacement, str):
+        return None, 0, "ws_replace_in_files 需要 replacement 参数（替换成什么；可以是空字符串表示删除）。"
+    use_regex = bool(args.get("regex"))
+    flags = re.IGNORECASE if args.get("ignore_case") else 0
+    if use_regex:
+        try:
+            rx = re.compile(pattern, flags)
+        except re.error as exc:
+            return None, 0, f"正则表达式无效：{exc}。请修正后重试（或去掉 regex 按字面量查找）。"
+    else:
+        rx = re.compile(re.escape(pattern), flags)
+    include = str(args.get("include") or "").strip()
+    includes = [s.strip() for s in include.split(",") if s.strip()]
+    ws_root = Path(str(wsrow["path"])).resolve()
+    base = ws_root
+    sub = str(args.get("path") or "").strip()
+    if sub:
+        subp, err = _ws_resolve(wsrow, sub)
+        if err:
+            return None, 0, err
+        if not subp.is_dir():
+            return None, 0, f"{sub} 不是文件夹。path 参数填子目录（留空 = 整个工作区）。"
+        base = subp
+    files: list[dict[str, Any]] = []
+    total = 0
+    for root, dirs, names in os.walk(base):
+        dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__", "dist", "build", "out")]
+        for fn in sorted(names):
+            p = Path(root) / fn
+            if includes and not any(fnmatch.fnmatch(fn, inc) for inc in includes):
+                continue
+            try:
+                if p.stat().st_size > 1024 * 1024:
+                    continue
+                raw = p.read_bytes()
+                if b"\x00" in raw[:4096]:
+                    continue
+            except Exception:
+                continue
+            # 记下原编码：GBK 老文件替换后按原编码写回，不悄悄转码（编译器可能只认 GBK）
+            try:
+                text = raw.decode("utf-8")
+                enc = "utf-8"
+            except UnicodeDecodeError:
+                text = raw.decode("gbk", errors="replace")
+                enc = "gbk"
+            n = len(rx.findall(text))
+            if not n:
+                continue
+            try:
+                new_text = rx.sub(replacement, text) if use_regex else rx.sub(lambda _m: replacement, text)
+            except re.error as exc:
+                return None, 0, f"replacement 无效：{exc}（正则模式下的 \\1 等分组引用必须存在于 pattern 里）。"
+            rel = p.relative_to(ws_root).as_posix()
+            files.append({"rel": rel, "target": p, "count": n, "new_text": new_text, "enc": enc})
+            total += n
+            if len(files) >= 200:
+                return files, total, ""
+    return files, total, ""
+
+
+def _ws_replace_apply(wsrow, files: list[dict[str, Any]]) -> dict[str, Any]:
+    """批量替换落盘：逐文件备份 → 写入（保原换行/编码）→ 语法检查，汇总成功/失败。"""
+    done: list[str] = []
+    failed: list[str] = []
+    syntax_bad: list[str] = []
+    added_sum = removed_sum = 0
+    hits_sum = 0
+    for f in files:
+        rel, target, new_text = f["rel"], f["target"], f["new_text"]
+        try:
+            old_text = _ws_read_text(target)
+            newline_style = "\r\n" if "\r\n" in old_text else "\n"
+            _ws_backup_save(wsrow, rel, target)  # 每个文件都留后悔药（撤销改动可还原）
+            out = new_text
+            if newline_style == "\r\n" and "\r\n" not in out:
+                out = out.replace("\n", "\r\n")
+            target.write_bytes(out.encode(f["enc"], errors="replace"))
+            a, r, _dl, _tr = _ws_diff_lines(old_text.splitlines(), out.splitlines(), cap=0)
+            added_sum += a
+            removed_sum += r
+            hits_sum += f["count"]
+            done.append(f"{rel}（{f['count']} 处）")
+            syn = _syntax_error_for(rel, out)
+            if syn:
+                syntax_bad.append(f"{rel}：{syn.splitlines()[0][:120]}")
+        except Exception as exc:  # noqa: BLE001
+            failed.append(f"{rel}（{exc}）")
+    lines = [f"批量替换完成：{len(done)} 个文件共 {hits_sum} 处（合计 +{added_sum} -{removed_sum} 行）。"]
+    if done:
+        lines.append("已修改：\n" + "\n".join(done[:60]) + (f"\n… 另有 {len(done) - 60} 个文件" if len(done) > 60 else ""))
+    if failed:
+        lines.append("写入失败（未改动）：\n" + "\n".join(failed[:20]))
+    if syntax_bad:
+        lines.append(
+            "【语法检查未通过】以下文件改完有语法错误，请立刻用 ws_read_file 查看、ws_edit_file 修正：\n"
+            + "\n".join(syntax_bad[:20])
+        )
+    lines.append("请向用户简要汇报改了哪些文件、共多少处；如改动涉及逻辑，用 ws_run_command 跑构建/测试验证。")
+    return {
+        "summary": f"批量替换：{len(done)} 个文件 {hits_sum} 处" + (f"，{len(failed)} 个失败" if failed else ""),
+        "for_model": "\n".join(lines),
+        "label": "工作区 › 批量替换",
+        "ok": not failed and not syntax_bad,
     }
 
 
@@ -1914,11 +2778,18 @@ def _ws_perm(wsrow) -> str:
 
 
 def _provider_for_model(cfg: dict[str, Any], model: str) -> dict[str, Any] | None:
-    """找到配置了这个模型的运营商（生图/实时接口要用对应运营商的 Key）。"""
+    """找到配置了这个模型的运营商（生图/实时接口要用对应运营商的 Key）。
+    多个运营商托管同名模型时，优先「当前激活」的那家——默认模型的流量维持原路由，
+    不会因为别家也挂了同名模型就被悄悄改道。"""
+    active_id = str((cfg.get("active") or {}).get("provider") or "")
+    first = None
     for prov in cfg.get("providers") or []:
         if model in (prov.get("models") or []):
-            return prov
-    return None
+            if str(prov.get("id")) == active_id:
+                return prov
+            if first is None:
+                first = prov
+    return first
 
 
 def _image_candidates(cfg: dict[str, Any], prefer_model: str = "") -> list[tuple[dict[str, Any], str]]:
@@ -2036,7 +2907,39 @@ async def generate_images(prov: dict[str, Any], model: str, prompt: str) -> list
     raise RuntimeError(last_detail or "生图失败")
 
 
-async def _run_ws_agent(cfg: dict[str, Any], wsrow, task: str, body: dict[str, Any]) -> str:
+def _agent_path_ok(rel: str, own: list[str] | None) -> bool:
+    """子代理的写入是否落在自己负责的路径内（并行改写时防止互相覆盖）。"""
+    if not own:
+        return True
+    p = (rel or "").replace("\\", "/").strip("/")
+    for o in own:
+        o = (o or "").replace("\\", "/").strip("/")
+        if not o:
+            return True
+        if p == o or p.startswith(o + "/"):
+            return True
+    return False
+
+
+def _agent_paths_overlap(a: list[str], b: list[str]) -> bool:
+    """两组子任务路径是否重叠（含父子目录）；Windows 路径大小写不敏感。"""
+    na = {p.replace("\\", "/").strip("/").lower() for p in a if str(p).strip("/")}
+    nb = {p.replace("\\", "/").strip("/").lower() for p in b if str(p).strip("/")}
+    for x in na:
+        for y in nb:
+            if x == y or x.startswith(y + "/") or y.startswith(x + "/"):
+                return True
+    return False
+
+
+async def _run_ws_agent(
+    cfg: dict[str, Any],
+    wsrow,
+    task: str,
+    body: dict[str, Any],
+    own_paths: list[str] | None = None,
+    label: str = "",
+) -> str:
     """子代理（Kimi Code 的 Agent 同款）：独立上下文里跑一个调研/执行循环，最后汇报结论。
     中间过程（读了哪些文件、搜了什么）不进主对话，只回传最终汇报——主上下文保持干净。
     写入能力跟随工作区权限：full=可写；auto=只能写新文件；ask=只读（写入汇报给主代理执行）。"""
@@ -2063,7 +2966,13 @@ async def _run_ws_agent(cfg: dict[str, Any], wsrow, task: str, body: dict[str, A
             "content": (
                 "你是子代理，在一个代码工作区里独立完成子任务。用 ws_grep/ws_glob 快速定位，用 ws_read_file（大文件用 offset/limit 分段）细读。"
                 "高效地查，不要读无关文件；最后给出简洁、有依据的结论汇报，引用具体文件与行号。"
+                + (f"\n你的任务标签：{label}。" if label else "")
                 + write_rule
+                + (
+                    f"\n你只负责这些路径：{', '.join(own_paths)}（写文件只能写这里面的，别的路径只读）。"
+                    if own_paths
+                    else ""
+                )
                 + f"\n工作区＝用户电脑上的文件夹 {wsrow['path']}，工具 path 一律填相对它的路径。"
             ),
         },
@@ -2087,6 +2996,21 @@ async def _run_ws_agent(cfg: dict[str, Any], wsrow, task: str, body: dict[str, A
             if not isinstance(targs, dict):
                 targs = {}
             if tname in write_names:
+                _wp = str(targs.get("path") or "")
+                if not _agent_path_ok(_wp, own_paths):
+                    result = {
+                        "for_model": f"{_wp} 不在你这个子任务负责的路径内（{', '.join(own_paths or [])}）。"
+                        "不要改它——把需要的改动写进汇报，由负责该路径的子代理或主代理处理。",
+                        "ok": False,
+                    }
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": (tc or {}).get("id") or "call_0",
+                            "content": result["for_model"],
+                        }
+                    )
+                    continue
                 # 子代理内无法弹确认卡：写入按工作区权限档放行或拒绝
                 if allow_write:
                     result = await run_tool(cfg, tname, targs, body)
@@ -2108,9 +3032,76 @@ async def _run_ws_agent(cfg: dict[str, Any], wsrow, task: str, body: dict[str, A
     return "子代理轮次用尽仍未得出结论，请主代理根据已有信息继续。"
 
 
-async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+def _diagnose_build_error(out: str, command: str, cwd: str) -> str:
+    """把常见编译错误翻译成可执行的下一步（通用，不绑定某个 SDK）。
+
+    只输出高置信度的诊断；识别不了就返回空串，交给模型自己读输出。
+    """
+    low = out.lower()
+    hints: list[str] = []
+
+    # makefile 找不到：脚本在子目录，需要先 cd 过去
+    if re.search(
+        r"no such file or directory.*makefile|makefile.*not found|没有找到.*makefile|无法打开.*makefile|"
+        r"no rule to make target|没有规则可制作目标|stop\.\s*$",
+        out, re.I,
+    ):
+        rep = toolchain.detect(cwd, 6.0)
+        if rep.get("build_hint"):
+            hints.append(f"makefile 不在当前目录。工程构建命令是：`{rep['build_hint']}`——用这条重跑。")
+        else:
+            hints.append("makefile 不在当前目录。先用 ws_list_dir / ws_glob 找到 makefile 所在目录，cd 过去再跑 make。")
+
+    # 头文件缺失
+    m = re.search(r"fatal error:\s*([\w./\\-]+):\s*no such file or directory", out, re.I)
+    if m:
+        hints.append(
+            f"缺少头文件 `{m.group(1)}`。先 ws_grep 搜这个文件名看它在 SDK 哪个目录；"
+            "若 SDK 版本不对，检查 makefile 的 INC/include 路径是否指向已装 SDK。"
+        )
+
+    if "implicit declaration of function" in low:
+        hints.append("有函数隐式声明——通常是缺对应头文件或没开 C99。先补 #include 再重编。")
+
+    m = re.search(r"undefined reference to\s+[`']?([\w@]+)", out, re.I)
+    if m:
+        hints.append(
+            f"链接错误：`{m.group(1)}` 没有实现。检查是否漏加 .c/.o 源文件到 makefile 的 SRC/OBJS，"
+            "或链接顺序/库路径不对。"
+        )
+
+    if re.search(r"is not recognized as an internal|command not found|不是内部或外部命令|无法将.{0,40}识别为", out, re.I):
+        rep = toolchain.detect(cwd, 6.0)
+        hints.append("有命令没找到。已自动重新发现工具链并挂上 PATH，直接重跑原命令。" if rep.get("found") else "机器没这条命令对应的工具，toolchain 也没找到，如实告诉用户缺什么。")
+
+    if re.search(r"permission denied|access is denied|拒绝访问", out, re.I):
+        hints.append("权限不足：输出目录被占用或文件只读。检查目标目录权限或换输出路径。")
+
+    return "\n".join(f"- {h}" for h in hints[:3])
+
+
+async def _run_tool_timed(cfg: dict[str, Any], name: str, args: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """run_tool + 真实执行耗时（_secs）：前端时间线用真实耗时，而不是「距下一个事件的间隔」——
+    否则模型憋大文件那几分钟会被记在上一个工具头上（「找到 0 个文件 · 9m」的假象）。"""
+    t0 = time.perf_counter()
+    r = await run_tool(cfg, name, args, body)
+    if isinstance(r, dict):
+        r.setdefault("_secs", round(time.perf_counter() - t0, 1))
+    return r
+
+
+async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
     """执行一次工具调用。返回 {summary, for_model, images?, sources?}：
     for_model 给模型续答用，images/sources 给前端展示用（绝不把 data URL 塞回模型上下文）。"""
+    # 扩展点：用户自定义的 pre_tool 钩子（可拦截本次调用）
+    _hook_cfg = cfg if isinstance(cfg, dict) and cfg.get("hooks") else load_config()
+    _hook_res = extensions.run_hooks(_hook_cfg, "pre_tool", name, {
+        "args": {k: (v[:500] if isinstance(v, str) else v) for k, v in (args or {}).items()},
+        "ws_id": str(body.get("ws_id") or ""),
+    })
+    if _hook_res.get("block"):
+        return {"summary": "钩子拦截", "for_model": f"这次 {name} 调用被用户配置的钩子拦截：{_hook_res.get('reason')}。请遵守这个约束，换一种方式或直接回答。", "ok": False, "_hook_logs": _hook_res["logs"]}
+
     if name.startswith("mcp__"):
         # MCP 扩展工具：mcp__服务器__工具 由 chat_tools 注入，这里反查并转发执行
         resolved = _mcp.resolve_chat_tool(name)
@@ -2208,9 +3199,18 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
                     lines.append("[文件] " + p.name)
         rel = str(args.get("path") or "") or "工作区根目录"
         more = "\n…（还有更多未列出）" if len(es) > 200 else ""
+        # 空工作区是强信号：多半是工作区路径选错了（或文件在别的目录）。
+        # 明说让模型停下来和用户确认，而不是在空目录里反复 glob/grep 空转
+        empty_hint = ""
+        if not es and not str(args.get("path") or "").strip():
+            empty_hint = (
+                "\n\n【注意】工作区根目录是空的（0 项）。如果用户预期这里应该有工程文件，"
+                "十有八九是工作区路径选错了——请先停下来，告诉用户「这个工作区文件夹是空的」，"
+                "让用户确认或重新选择工作区，不要在空目录里继续搜索/读取。"
+            )
         return {
             "summary": f"已列出 {rel}（{len(es)} 项）",
-            "for_model": f"工作区目录 {rel} 的内容（共 {len(es)} 项）：\n" + "\n".join(lines) + more,
+            "for_model": f"工作区目录 {rel} 的内容（共 {len(es)} 项）：\n" + "\n".join(lines) + more + empty_hint,
             "label": "工作区 › 列目录",
         }
     if name == "ws_read_file":
@@ -2289,7 +3289,11 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
         content = args.get("content")
         if not rel or not isinstance(content, str):
             return {"summary": "参数不全", "for_model": "ws_write_file 需要 path 和 content 两个参数（content 是完整文件内容）。"}
-        return _ws_write_with_diff(wsrow, rel, content, "写入")
+        if args.get("append"):
+            content, app_err = _ws_append_content(wsrow, rel, content)
+            if app_err:
+                return {"summary": "追加失败", "for_model": app_err, "ok": False, "label": "工作区 › 追加 " + rel}
+        return _ws_write_with_diff(wsrow, rel, content, "追加" if args.get("append") else "写入")
     if name == "ws_edit_file":
         # 局部修改（Kimi Code 的 Edit 同款）：精确查找替换，确认卡流程与整写一致
         wsrow = _ws_get(str(body.get("ws_id") or ""))
@@ -2299,6 +3303,123 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
         if edit_err or content is None:
             return {"summary": "编辑未生效", "for_model": edit_err or "编辑失败。", "label": "工作区 › 编辑 " + (rel or "?"), "ok": False}
         return _ws_write_with_diff(wsrow, rel, content, "编辑")
+    if name == "ws_replace_in_files":
+        # 跨文件批量替换：到这里一定已过确认卡（或权限放行）；重新扫一遍再落盘，防等待期间文件被改
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区，批量替换中止。", "ok": False}
+        files, _total, scan_err = _ws_replace_scan(wsrow, args)
+        if scan_err:
+            return {"summary": "参数无效", "for_model": scan_err, "label": "工作区 › 批量替换", "ok": False}
+        if not files:
+            return {"summary": "没有匹配", "for_model": "工作区里没有找到要替换的内容（0 处命中）。请确认 pattern 是否正确（默认按字面量查找，正则需传 regex=true）。", "label": "工作区 › 批量替换", "ok": False}
+        return _ws_replace_apply(wsrow, files)
+    if name == "ws_toolchain":
+        # 工具链发现：构建报「找不到命令」时的解药。读构建脚本拿工具名 → PATH/磁盘查找 → 验证 → 挂 PATH
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区，无法探测工具链。", "ok": False}
+        base = Path(str(wsrow["path"]))
+        action = str(args.get("action") or "detect").strip().lower()
+        if action == "relocate":
+            # 构建配置写死了别的机器的绝对路径：软件自动检测+迁移，不让模型手工逐个替换。
+            # dry_run=True 先看报告，确认后 dry_run=False 落盘（自动备份到 .pathbak/）。
+            build_dir = str(args.get("build_dir") or "").strip()
+            if not build_dir:
+                return {"summary": "缺少 build_dir", "for_model": "action=relocate 需要 build_dir（构建配置目录路径）。", "ok": False}
+            try:
+                dry = bool(args.get("dry_run", True))  # 默认只预览，安全第一
+                old_prefix = str(args.get("old_prefix") or "")
+                res = await asyncio.to_thread(
+                    toolchain.relocate_build_paths, build_dir, str(base), old_prefix, dry, True
+                )
+            except Exception as exc:  # noqa: BLE001
+                return {"summary": "路径迁移失败", "for_model": f"路径迁移出错：{exc}", "ok": False}
+            _scan = await asyncio.to_thread(toolchain.scan_stale_paths, build_dir, str(base))
+            return {
+                "summary": res["msg"],
+                "for_model": (
+                    f"路径迁移{'预览' if dry else '完成'}：{res['msg']}\n"
+                    f"构建目录里共检测到 {_scan['total']} 处过期绝对路径，涉及 {len(_scan['files'])} 个文件。\n"
+                    + ("这是预览，没有写文件。确认无误后用 action=relocate, dry_run=false 正式迁移。"
+                       if dry else "已自动备份原文件到 .pathbak/，可随时回滚。现在可以重新编译了。")
+                ),
+                "label": "工具链 › 路径迁移",
+                "ok": res.get("ok", False),
+            }
+        if action == "status":
+            dirs = toolchain.remembered_path(str(base))
+            return {
+                "summary": f"已挂载 {len(dirs)} 个工具目录",
+                "for_model": ("本会话已挂载的工具链目录：\n" + "\n".join(dirs)) if dirs else
+                             "本会话还没挂载任何工具链目录。跑一次 ws_toolchain（action=detect）即可自动发现。",
+                "label": "工具链 › 状态",
+                "dirs": dirs,
+            }
+        if action == "find":
+            names = [str(n).strip() for n in (args.get("names") or []) if str(n).strip()][:12]
+            if not names:
+                return {"summary": "缺少工具名", "for_model": "action=find 需要 names 参数，如 [\"make\"]。", "ok": False}
+            resolved: dict[str, str] = {}
+            for n in names:
+                hit = toolchain.which_tool(n)
+                if hit:
+                    resolved[n] = hit
+            miss = [n for n in names if n not in resolved]
+            if miss:
+                resolved.update(await asyncio.to_thread(toolchain.search_disk, miss))
+            lines: list[str] = []
+            dirs: list[str] = []
+            for n in names:
+                p = resolved.get(n)
+                if not p:
+                    lines.append(f"- {n}：没找到")
+                    continue
+                v = toolchain.probe(p) if n in toolchain._KEY_TOOLS else {"ok": True, "version": ""}
+                ver = f"（{v.get('version')}）" if v.get("version") else ""
+                bad = "" if v.get("ok", True) else f" ⚠ {v.get('error')}"
+                lines.append(f"- {n} → {p}{ver}{bad}")
+                d = str(Path(p).parent)
+                if d not in dirs:
+                    dirs.append(d)
+            if dirs:
+                toolchain.remember_path(str(base), dirs)
+            return {
+                "summary": f"找到 {len(resolved)}/{len(names)} 个工具",
+                "for_model": "查找结果：\n" + "\n".join(lines) + (
+                    "\n\n已加入本会话 PATH：" + os.pathsep.join(dirs) if dirs else ""
+                ),
+                "label": "工具链 › 查找",
+                "dirs": dirs,
+            }
+        # detect：全自动
+        rep = await asyncio.to_thread(toolchain.detect, base)
+        print(
+            f"[工具链] 脚本 {len(rep['scripts'])} 个，需要 {len(rep['required'])} 个工具，"
+            f"找到 {len(rep['found'])}，缺 {len(rep['missing'])}",
+            flush=True,
+        )
+        text = toolchain.format_report(rep)
+        # 多构建配置时，明确告诉模型「源码→配置」映射的用法，避免逐个打开 makefile 猜十几轮
+        _map_hint = ""
+        if rep.get("source_build_map"):
+            _map_hint = (
+                "\n\n【重要】上面「源码→构建配置映射」已列好：用户说编译某份源码（如 8373_dongle）时，"
+                "直接选它对应的构建目录，cd 过去跑 make，不要逐个打开 makefile 猜。若同一源码有多个配置"
+                "（flash/otp），先用用户给的关键词选，选不准就一次问清楚，不要反复试。"
+            )
+        return {
+            "summary": f"工具链：找到 {len(rep['found'])}/{len(rep['required'])}",
+            "for_model": (
+                text + _map_hint
+                + "\n\n这些目录已经自动挂进本会话的 PATH，接下来直接 ws_run_command 跑构建就行"
+                + (f"（建议先试：{rep['build_hint']}）" if rep["build_hint"] else "")
+                + "。如果还缺工具，说明机器上确实没装，如实告诉用户缺哪个、通常装什么 SDK。"
+            ),
+            "label": "工具链 › 发现",
+            "ok": bool(rep["found"]),
+            "report": rep,
+        }
     if name == "ws_run_command":
         # 在工作区目录执行命令（cmd / powershell）。权限跟写入一致：chat_events 层先弹确认卡
         wsrow = _ws_get(str(body.get("ws_id") or ""))
@@ -2324,6 +3445,14 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
             if kind == "powershell"
             else ["cmd", "/c", command]
         )
+        # 工具链 PATH：ws_toolchain 发现过的编译器目录自动前置进来，
+        # 模型不用每次自己 export PATH（交叉编译工程最常踩的坑）
+        _env = toolchain.env_with_path(str(base))
+        # Kimi Code 同款：注入会话/工作区标识，构建脚本可据此区分环境；
+        # 同时关掉交互式提示（make/cmake 在 CI 环境下不会等用户输入卡死）。
+        _env["AIVOICE_SESSION_ID"] = str(body.get("conv_id") or "")
+        _env["AIVOICE_WORKSPACE_ID"] = str(body.get("ws_id") or "")
+        _env["CI"] = "1"
         # 后台任务（Kimi Code 的 run_in_background 同款）：立即返回任务 ID，不阻塞等待；
         # 模型用 ws_task_output 查进度/输出，跑长构建/服务不再受 60s 同步超时限制
         if args.get("background"):
@@ -2332,6 +3461,7 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
                 proc = await asyncio.create_subprocess_exec(
                     *shell_cmd,
                     cwd=str(base),
+                    env=_env,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.STDOUT,
                     creationflags=flags,
@@ -2355,6 +3485,7 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
             proc = await asyncio.create_subprocess_exec(
                 *shell_cmd,
                 cwd=str(base),
+                env=_env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 creationflags=flags,
@@ -2364,22 +3495,64 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), timeout=60)
         except asyncio.TimeoutError:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            # Kimi Code 同款：前台超时不杀进程，转后台继续跑，返回任务 ID 让模型继续跟踪。
+            # 原来直接 kill 导致交叉编译（链接阶段常超 60s）永远失败，模型最后放弃让用户手动编译。
+            tid = uuid.uuid4().hex[:8]
+            _BG_TASKS[tid] = {"proc": proc, "cmd": command, "buf": b"", "done": False, "exit": None, "ts": time.time()}
+            _bg_gc()
+            asyncio.create_task(_bg_reader(_BG_TASKS[tid]))
+            print(f"[命令] 前台超 60s，已转后台 {tid} 继续运行：{command[:60]}", flush=True)
             return {
-                "summary": f"命令超时（60 秒）：{command[:40]}",
-                "for_model": "命令超过 60 秒没跑完，已终止。请拆成更小的步骤执行，或告诉用户需要更长时间。",
-                "label": "工作区 › 命令",
+                "summary": f"命令超过 60 秒，已转后台继续（{tid}）",
+                "for_model": (
+                    f"命令没有失败，只是超过前台 60 秒，已自动转到后台继续执行（任务 ID：{tid}），进程没有被终止。"
+                    "请用 ws_task_output（id 参数填这个任务 ID）查看进度和最终输出、退出码；"
+                    "期间可以继续做别的事，不要告诉用户命令超时或让他手动编译。"
+                ),
+                "label": "工作区 › 后台命令",
+                "cmd": command,
+                "output": "",
+                "exit": None,
             }
         text_out = _dec_bytes(out or b"").strip()
         if len(text_out) > 8000:
             # 头尾保留：编译/测试报错常在末尾，只留头部会漏掉真正的错误行
             text_out = text_out[:6000] + "\n…（中间输出已省略）…\n" + text_out[-2000:]
+        # 「找不到命令」自动补工具链：这条是交叉编译工程的死结，模型常常在这里原地打转。
+        # 与其等它自己想起来调 ws_toolchain，不如当场把工具链找出来挂上 PATH 告诉它。
+        if proc.returncode != 0 and re.search(
+            r"is not recognized as an internal|不是内部或外部命令|command not found|"
+            r"无法将.{0,40}识别为|No such file or directory|make(\.exe)?['\"]?: not found",
+            text_out or "",
+            re.I,
+        ):
+            try:
+                _rep = await asyncio.to_thread(toolchain.detect, base, 6.0)
+                if _rep.get("found"):
+                    print(f"[工具链] 命令找不到，已自动发现 {len(_rep['found'])} 个工具并挂上 PATH", flush=True)
+                    text_out += (
+                        "\n\n--- 工具链自动发现（已把目录挂进本会话 PATH，可直接重跑命令）---\n"
+                        + toolchain.format_report(_rep)
+                    )
+                    if _rep.get("build_hint"):
+                        text_out += f"\n建议下一步：{_rep['build_hint']}"
+                elif _rep.get("required"):
+                    text_out += (
+                        "\n\n--- 工具链自动发现 ---\n"
+                        + toolchain.format_report(_rep)
+                        + "\n机器上确实没找到这些工具，如实告诉用户缺哪个、通常由什么 SDK 提供。"
+                    )
+            except Exception as exc:  # noqa: BLE001
+                print(f"[工具链] 自动发现失败: {exc}", flush=True)
+        # 编译失败自动诊断：把报错翻译成可执行的下一步，而不是让模型猜或放弃。
+        _diag = ""
+        if proc.returncode != 0 and text_out:
+            _diag = _diagnose_build_error(text_out, command, str(base))
+            if _diag:
+                _diag = "\n\n【自动诊断 · 请按建议修正后重跑，不要让用户手动编译】\n" + _diag
         return {
             "summary": f"已执行 {kind}：{command[:36]}（退出码 {proc.returncode}）",
-            "for_model": f"命令（{kind}，在工作区 {wsrow['name']} 目录下执行，退出码 {proc.returncode}）：\n{command}\n\n输出：\n{text_out or '（无输出）'}",
+            "for_model": f"命令（{kind}，在工作区 {wsrow['name']} 目录下执行，退出码 {proc.returncode}）：\n{command}\n\n输出：\n{text_out or '（无输出）'}{_diag}",
             "label": "工作区 › 命令",
             # 命令原文/输出/退出码随事件下发：前端右视图「终端」点击展开（后台 Bash）
             "output": text_out,
@@ -2461,6 +3634,168 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
             ),
             "label": "工作区 › 搜索 " + pattern[:30],
         }
+    if name == "ws_symbols":
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区。", "ok": False}
+        base = Path(str(wsrow["path"])).resolve()
+        sub = str(args.get("path") or "").strip()
+        if sub:
+            subp, err = _ws_resolve(wsrow, sub)
+            if err:
+                return {"summary": "路径无效", "for_model": err, "ok": False}
+            base = subp
+        try:
+            limit = int(args.get("limit") or 300)
+        except (TypeError, ValueError):
+            limit = 300
+        limit = max(10, min(800, limit))
+        incs = [x.strip() for x in str(args.get("include") or "").replace(";", ",").split(",") if x.strip()]
+        query = str(args.get("query") or "").strip().lower()
+        groups: list[str] = []
+        total = 0
+        scanned = 0
+        for root, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__", "dist", "build", "out", "venv", ".venv")]
+            for fn in files:
+                p = Path(root) / fn
+                if p.suffix.lower() not in _SYM_FAMILY:
+                    continue
+                if incs and not any(fnmatch.fnmatch(p.name, pat) for pat in incs):
+                    continue
+                scanned += 1
+                syms = _ws_symbols_of(p)
+                if not syms:
+                    continue
+                rel = p.relative_to(base).as_posix()
+                keep = [(ln, s) for ln, s in syms if not query or query in s.lower()]
+                if not keep:
+                    continue
+                room = limit - total
+                if room <= 0:
+                    break
+                keep = keep[:room]
+                total += len(keep)
+                groups.append(rel + ":\n" + "\n".join(f"  {ln}: {s}" for ln, s in keep))
+            if total >= limit:
+                break
+        head = f"工作区符号索引（扫描 {scanned} 个源码文件，列出 {total} 个定义"
+        head += f"，按名字过滤「{query}」" if query else ""
+        head += "）："
+        body_txt = head + "\n\n" + ("\n\n".join(groups) if groups else "（没有匹配的符号）")
+        if total >= limit:
+            body_txt += f"\n\n…已到 {limit} 条上限，用 query / include / path 缩小范围可看更多。"
+        return {
+            "summary": f"符号索引（{total} 个定义）",
+            "for_model": body_txt,
+            "label": "工作区 › 符号索引" + (f" {query}" if query else ""),
+        }
+    if name in ("ws_definition", "ws_references", "ws_diagnostics"):
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区，无法做语义分析。", "ok": False}
+        base = Path(str(wsrow["path"]))
+        rel = str(args.get("path") or "").strip().replace("\\", "/").lstrip("/")
+        try:
+            if name == "ws_definition":
+                if not rel:
+                    return {"summary": "缺少文件", "for_model": "ws_definition 需要 path / line / character。", "ok": False}
+                target, err = _ws_resolve(wsrow, rel)
+                if err:
+                    return {"summary": "路径越界", "for_model": err, "ok": False}
+                res = await lspclient.definition(base, rel, int(args.get("line") or 1), int(args.get("character") or 1))
+                if not res:
+                    return {"summary": "语义跳转不可用", "for_model": "这个语言没有可用的 language server，或该位置不是已知符号。请改用 ws_grep / ws_symbols 定位。", "ok": False}
+                lines = []
+                for loc in res["locations"][:30]:
+                    p = loc["path"]
+                    try:
+                        disp = str(Path(p).relative_to(base))
+                    except ValueError:
+                        disp = p
+                    lines.append(f"- {disp}:{loc['line']}:{loc['character']}")
+                return {
+                    "summary": f"跳到定义（{len(res['locations'])} 处）",
+                    "for_model": f"【语义定义位置 · {res['server']}】\n" + "\n".join(lines)
+                    + ("\n（只列前 30 处）" if len(res["locations"]) > 30 else ""),
+                    "label": "工作区 › 跳定义",
+                }
+            if name == "ws_references":
+                if not rel:
+                    return {"summary": "缺少文件", "for_model": "ws_references 需要 path / line / character。", "ok": False}
+                target, err = _ws_resolve(wsrow, rel)
+                if err:
+                    return {"summary": "路径越界", "for_model": err, "ok": False}
+                res = await lspclient.references(
+                    base, rel, int(args.get("line") or 1), int(args.get("character") or 1),
+                    include_declaration=bool(args.get("include_declaration")),
+                )
+                if not res:
+                    return {"summary": "语义引用不可用", "for_model": "这个语言没有可用的 language server，或该位置不是已知符号。请改用 ws_grep 搜索。", "ok": False}
+                groups: dict[str, list[int]] = {}
+                for loc in res["locations"][:200]:
+                    p = loc["path"]
+                    try:
+                        disp = str(Path(p).relative_to(base)).replace("\\", "/")
+                    except ValueError:
+                        disp = p
+                    groups.setdefault(disp, []).append(loc["line"])
+                lines = [f"- {f}：第 {', '.join(str(n) for n in sorted(set(ns))[:40])} 行（{len(ns)} 处）" for f, ns in groups.items()]
+                return {
+                    "summary": f"找到 {len(res['locations'])} 处引用",
+                    "for_model": f"【语义引用 · {res['server']}】共 {len(res['locations'])} 处：\n" + "\n".join(lines)
+                    + ("\n（只列前 200 处）" if len(res["locations"]) > 200 else ""),
+                    "label": "工作区 › 找引用",
+                }
+            # ws_diagnostics
+            if not rel:
+                # 整个工作区：找所有支持语言的源码文件逐一诊断（限制 30 个，防止太慢）
+                files: list[str] = []
+                for root, dirs, fs in os.walk(base):
+                    dirs[:] = [d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__", "dist", "build", "out", "venv", ".venv")]
+                    for fn in fs:
+                        if lspclient.lang_of(fn) and len(files) < 30:
+                            files.append((Path(root) / fn).relative_to(base).as_posix())
+                all_errs: list[str] = []
+                for f in files:
+                    r = await lspclient.diagnostics(base, f)
+                    if r and r.get("diagnostics"):
+                        bad = [d for d in r["diagnostics"] if d["severity"] <= 2]
+                        if bad:
+                            all_errs.append(f + ":\n" + "\n".join(
+                                f"  L{d['line']}:{d['character']} [{d['severity']}] {d['message']}" for d in bad[:10]
+                            ))
+                if not all_errs:
+                    return {"summary": "诊断通过（无错误）", "for_model": f"检查了 {len(files)} 个文件，没有发现错误或警告。", "label": "工作区 › 诊断"}
+                return {
+                    "summary": f"诊断发现 {len(all_errs)} 个文件有问题",
+                    "for_model": "【编译/类型诊断 · 必须先修复再汇报】\n" + "\n\n".join(all_errs)[:12000],
+                    "label": "工作区 › 诊断",
+                }
+            target, err = _ws_resolve(wsrow, rel)
+            if err or not target.is_file():
+                return {"summary": "文件不存在", "for_model": f"文件不存在：{rel}", "ok": False}
+            res = await lspclient.diagnostics(base, rel)
+            if not res:
+                return {"summary": "诊断不可用", "for_model": "这个语言没有可用的诊断器。请用 ws_run_command 手动跑构建/测试验证。", "ok": False}
+            ds = res.get("diagnostics") or []
+            if not ds:
+                return {"summary": "诊断通过（无错误）", "for_model": f"{rel} 没有发现错误或警告。", "label": "工作区 › 诊断"}
+            ds.sort(key=lambda d: (d["severity"], d["line"]))
+            txt = "\n".join(
+                f"L{d['line']}:{d['character']} [{'错误' if d['severity']==1 else '警告'}] {d['message']}"
+                + (f" ({d['code']})" if d.get("code") else "")
+                for d in ds[:50]
+            )
+            return {
+                "summary": f"诊断发现 {len(ds)} 个问题",
+                "for_model": f"【{res['server']} 诊断 · 必须先修复再汇报】\n{txt}" + ("\n（只列前 50 条）" if len(ds) > 50 else ""),
+                "label": "工作区 › 诊断",
+            }
+        except (ValueError, TypeError) as exc:
+            return {"summary": "参数错误", "for_model": f"LSP 工具参数错误：{exc}", "ok": False}
+        except Exception as exc:  # noqa: BLE001
+            return {"summary": "语义分析失败", "for_model": f"语义分析失败（{type(exc).__name__}: {exc}）。请改用 ws_grep / ws_run_command。", "ok": False}
     if name == "ws_git":
         # Git 版本快照（Kimi Code 式安全网）：status/diff/log 只读，commit 只提交到本地仓库（不推送）
         wsrow = _ws_get(str(body.get("ws_id") or ""))
@@ -2468,8 +3803,27 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
             return {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区，无法操作 Git。", "ok": False}
         base = Path(str(wsrow["path"]))
         action = str(args.get("action") or "status").strip().lower()
-        if action not in ("status", "diff", "log", "commit"):
+        if action not in ("status", "diff", "log", "commit", "branches", "checkout"):
             action = "status"
+        if action in ("branches", "checkout"):
+            gp = gitpanel.branches(base) if action == "branches" else gitpanel.checkout(
+                base, str(args.get("name") or ""), create=bool(args.get("create"))
+            )
+            if not gp.get("ok"):
+                return {"summary": f"Git {action} 失败", "for_model": f"Git {action} 失败：{gp.get('error')}", "ok": False}
+            if action == "branches":
+                cur = gp.get("current") or ""
+                lines = [("✓ " if b == cur else "  ") + b for b in gp.get("branches", [])]
+                return {
+                    "summary": f"分支列表（{len(lines)} 个）",
+                    "for_model": "当前分支（✓）与全部本地分支：\n" + "\n".join(lines),
+                    "label": "工作区 › Git 分支",
+                }
+            return {
+                "summary": f"已切换到分支 {args.get('name')}",
+                "for_model": f"已切换到分支 {args.get('name')}（未推送远程）。继续下一步。",
+                "label": "工作区 › Git 分支",
+            }
 
         def _git(gargs: list[str]) -> tuple[int, str]:
             try:
@@ -2568,6 +3922,60 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
             return {"summary": "缺少任务描述", "for_model": "ws_agent 需要 task 参数（要调研的问题和期望的汇报）。"}
         report = await _run_ws_agent(cfg, wsrow, task, body)
         return {"summary": "子代理调研完成", "for_model": f"【子代理调研汇报】\n{report}", "label": "工作区 › 子代理"}
+    if name == "ws_agents":
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区，并行子代理无法工作。", "ok": False}
+        raw_tasks = args.get("tasks")
+        if not isinstance(raw_tasks, list) or not (2 <= len(raw_tasks) <= 6):
+            return {"summary": "子任务数量不对", "for_model": "ws_agents 需要 2~6 个子任务（tasks 数组）。请按这个数量重新派发。", "ok": False}
+        specs: list[tuple[str, list[str], str]] = []
+        for idx, t in enumerate(raw_tasks, 1):
+            if not isinstance(t, dict):
+                return {"summary": "子任务格式错误", "for_model": f"第 {idx} 个子任务格式错误，必须是对象。", "ok": False}
+            task = str(t.get("task") or "").strip()
+            if not task:
+                return {"summary": "子任务缺少描述", "for_model": f"第 {idx} 个子任务缺少 task 描述。", "ok": False}
+            paths = [str(p).strip() for p in (t.get("paths") or []) if str(p).strip()]
+            label = str(t.get("label") or "").strip() or f"子任务 {idx}"
+            specs.append((task, paths, label))
+        # 路径重叠检查：重叠会互相覆盖，宁可拒绝让模型重派
+        overlaps: list[str] = []
+        for i in range(len(specs)):
+            for j in range(i + 1, len(specs)):
+                if _agent_paths_overlap(specs[i][1], specs[j][1]):
+                    overlaps.append(f"{specs[i][2]} ↔ {specs[j][2]}")
+        if overlaps:
+            return {
+                "summary": "子任务路径重叠",
+                "for_model": "这些子任务负责的路径重叠，并行写会互相覆盖：" + "；".join(overlaps) + "。请重新划分互不重叠的 paths 后再派发。",
+                "ok": False,
+            }
+
+        async def _one_agent(ai: int, task: str, paths: list[str], label: str):
+            try:
+                report = await _run_ws_agent(cfg, wsrow, task, body, own_paths=paths, label=label)
+                return ai, label, paths, report, ""
+            except Exception as exc:  # noqa: BLE001 — 单个子代理失败不能拖垮整批
+                return ai, label, paths, "", f"{type(exc).__name__}: {exc}"
+
+        results = await asyncio.gather(*(_one_agent(i, *s) for i, s in enumerate(specs, 1)))
+        lines: list[str] = []
+        failed = 0
+        for ai, label, paths, report, err in sorted(results):
+            scope = f"（负责 {', '.join(paths)}）" if paths else "（只读）"
+            if err:
+                failed += 1
+                lines.append(f"### {ai}. {label} {scope}\n【失败】{err}")
+            else:
+                lines.append(f"### {ai}. {label} {scope}\n{_cap_head_tail(report, 3000, 800)}")
+        summary = f"{len(specs) - failed}/{len(specs)} 个子代理完成"
+        return {
+            "summary": summary,
+            "for_model": f"【并行子代理汇报 · {summary}】\n\n" + "\n\n".join(lines)
+            + ("\n\n有子代理失败，请主代理补做或说明。" if failed else ""),
+            "label": f"工作区 › 并行子代理 ×{len(specs)}",
+        }
     if name == "ws_task_output":
         # 查看后台任务输出（Kimi Code 的 TaskOutput 同款）；wait 可等它跑完（最长 120s）
         tid = str(args.get("id") or "").strip()
@@ -2727,20 +4135,130 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
             "summary": f"已读取网页（{len(text)} 字）",
             "for_model": f"以下是网页 {url} 的正文，请据此回答用户的问题或按用户要求处理：\n{text}",
         }
+    if name == "ws_plan":
+        steps = [str(s).strip() for s in (args.get("steps") or []) if str(s).strip()]
+        title = str(args.get("title") or "实施计划").strip()[:80]
+        if not steps:
+            return {"summary": "计划为空", "for_model": "ws_plan 需要 steps（按顺序的执行步骤）。请重新提交。", "ok": False}
+        plan = planmode.build_plan(steps, title)
+        conv_id = str(body.get("conv_id") or "")
+        if conv_id:
+            snap = _snapshot_load(conv_id) or {}
+            snap["plan"] = plan
+            _snapshot_save(conv_id, snap)
+        lines = "\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1))
+        return {
+            "summary": f"计划已提交 · {len(steps)} 步（待批准）",
+            "for_model": (
+                "【计划已提交，等待用户批准】\n" + title + "\n" + lines
+                + "\n\n现在停下，简短告诉用户计划已列出、请他确认要不要执行。"
+                + "在用户明确批准前不要动手（写操作会被拦截）。用户批准后你会收到通知再继续。"
+            ),
+            "label": "计划 › 待批准",
+            "plan": plan,
+        }
+    if name == "use_skill":
+        skill_name = str(args.get("name") or "").strip()
+        pool = body.get("_skills") or []
+        if not pool:
+            # 兜底：直接从 config + 工作区发现（工具脱离 chat_events 单独调用时）
+            try:
+                _wr = _ws_get(str(body.get("ws_id") or ""))
+                _ps = skills_mod.discover_project_skills(str(_wr["path"])) if _wr else []
+                pool = skills_mod.merge_skills(load_config().get("skills") or [], _ps)
+            except Exception:
+                pool = []
+        sk = skills_mod.find_skill(pool, skill_name)
+        if not sk:
+            names = ", ".join(str(s.get("name")) for s in pool[:30]) or "（暂无可用技能）"
+            return {"summary": "技能不存在", "for_model": f"没有找到名为「{skill_name}」的技能。可用技能：{names}", "ok": False}
+        detail = skills_mod.skill_detail(sk)
+        return {
+            "summary": f"已加载技能：{sk['name']}",
+            "for_model": f"【技能指令 · {sk['name']}】以下是完整内容，严格按其中要求执行：\n\n{detail}",
+            "label": f"技能 › {sk['name']}",
+        }
     if name == "save_memory":
-        fact = str(args.get("fact") or args.get("note") or "").strip()[:200]
+        fact = str(args.get("fact") or args.get("note") or args.get("content") or "").strip()[:1000]
         if not fact:
             return {"summary": "缺少内容", "for_model": "缺少要记住的内容，请向用户确认"}
-        cfg = normalize_config(load_config())
-        notes = cfg.setdefault("memory_notes", [])
-        if fact in notes:
-            return {"summary": "记忆已存在", "for_model": "这条记忆之前已经存过，简短告诉用户即可"}
-        notes.append(fact)
-        if len(notes) > 50:
-            del notes[: len(notes) - 50]
-        save_config(cfg)
-        return {"summary": f"已记住：{fact}", "for_model": f"已保存长期记忆「{fact}」，简短确认即可"}
-    return {"summary": f"未知工具 {name}", "for_model": f"工具 {name} 不可用，请直接回答"}
+        scope = str(args.get("scope") or "").strip()
+        if scope not in ("user", "project"):
+            scope = "project" if body.get("ws_id") else "user"
+        kind = str(args.get("kind") or "note").strip()
+        tags = args.get("tags") if isinstance(args.get("tags"), list) else []
+        pinned = bool(args.get("pinned"))
+        m, err = _mem.add(fact, scope=scope, scope_id=str(body.get("ws_id") or "") if scope == "project" else "",
+                          kind=kind, tags=tags, pinned=pinned)
+        if err:
+            return {"summary": "保存失败", "for_model": f"记忆保存失败：{err}"}
+        label = "项目记忆" if scope == "project" else "用户记忆"
+        where = f"（{_ws_get(str(body.get('ws_id') or ''))['name']}）" if scope == "project" and _ws_get(str(body.get("ws_id") or "")) else ""
+        return {"summary": f"已记住：{fact[:40]}", "for_model": f"已保存{label}{where}「{fact}」。简短确认即可。", "label": "记忆 › 已保存"}
+    # 工具名纠错：模型偶尔把 ws_run_command 写成 run_command / ws_run_cmd / Bash 等，
+    # 上游报「找不到工具」后模型就以为系统异常、放弃执行让用户手动。这里做模糊匹配
+    # 给出准确名字并请它重试，而不是让它放弃（Kimi Code 的执行链路不会因为名字写错就断）。
+    _all_tools = list(TOOLS_SPEC) + list(_UI_TOOLS) + list(_WS_TOOLS)
+    _names = [str((t.get("function") or {}).get("name") or "") for t in _all_tools if isinstance(t, dict)]
+    _low = (name or "").lower().strip()
+    # 常见别名（其它 coding agent 的工具名）直接映射到本项目对应工具
+    _aliases = {
+        "bash": "ws_run_command", "shell": "ws_run_command", "exec": "ws_run_command",
+        "terminal": "ws_run_command", "read": "ws_read_file", "write": "ws_write_file",
+        "edit": "ws_edit_file", "grep": "ws_grep", "glob": "ws_glob", "ls": "ws_list_dir",
+    }
+    _guess = _aliases.get(_low, "")
+    if not _guess:
+        for cand in _names:
+            cl = cand.lower()
+            if _low in cl or cl in _low or _low.replace("_", "") == cl.replace("_", ""):
+                _guess = cand
+                break
+    if not _guess and _low:
+        import difflib as _difflib
+        _m = _difflib.get_close_matches(_low, [n.lower() for n in _names], n=1, cutoff=0.5)
+        if _m:
+            _guess = next((n for n in _names if n.lower() == _m[0]), "")
+    _hint = f"你想用的可能是 `{_guess}`，请用正确的名字和相同参数重新调用一次。" if _guess else "请改用现有工具完成，不要让用户手动操作。"
+    return {
+        "summary": f"未知工具 {name}",
+        "for_model": f"工具 `{name}` 不存在（系统正常，只是名字写错了）。{_hint}这不是环境问题，不要放弃或让用户手动编译。",
+        "ok": False,
+    }
+
+
+
+_WRITE_TOOLS_PLAN = {"ws_write_file", "ws_edit_file", "ws_replace_in_files", "ws_run_command", "ws_git", "ws_checkout"}
+
+
+async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """run_tool 外壳：执行工具本体 + 触发 post_tool 钩子（pre 钩子在 _run_tool_inner 里）。"""
+    # 计划模式只读闸门：模型在计划模式下尝试写操作 → 直接拒绝，不执行、不弹卡
+    if body.get("_plan_active") and name in _WRITE_TOOLS_PLAN:
+        _is_git_read = name == "ws_git" and str(args.get("action") or "status") in ("status", "diff", "log", "branches")
+        if not _is_git_read:
+            return {
+                "summary": "计划模式禁止写入",
+                "for_model": "当前处于计划模式（用户要求先规划别动手），写操作已被系统拦截。"
+                "请只用只读工具探索，想清楚后调用 ws_plan 提交计划，等用户批准再执行。"
+                "不要重试这个写操作。",
+                "ok": False,
+                "label": "计划 › 只读拦截",
+            }
+    result = await _run_tool_inner(cfg, name, args, body)
+    if isinstance(result, dict):
+        try:
+            hook_cfg = cfg if isinstance(cfg, dict) and cfg.get("hooks") else load_config()
+            hr = extensions.run_hooks(hook_cfg, "post_tool", name, {
+                "ws_id": str(body.get("ws_id") or ""),
+                "summary": str(result.get("summary") or "")[:500],
+                "ok": bool(result.get("ok", True)),
+            })
+            if hr["logs"]:
+                result["_hook_logs"] = hr["logs"]
+        except Exception:
+            pass  # 钩子失败绝不影响工具本体
+    return result
 
 
 # ---------------------------------------------------------------- 配置接口
@@ -2767,6 +4285,9 @@ IMPORT_FIELDS = (
     "search_mode",
     "memory_notes",
     "skills",
+    "mcp_servers",  # 之前漏了：导入配置会把所有 MCP 服务器丢掉
+    "hooks",
+    "commands",
     "jobs",
     "providers",
     "active",
@@ -3169,7 +4690,7 @@ SNAPSHOT_TTL = 3600  # 秒，1 小时内接上有效
 
 
 def _est_tokens(content: Any) -> int:
-    """粗估一条消息的 token：中文约 0.75 token/字，图片按 1200 计。宁大勿小。"""
+    """粗估一条消息的 token：中文约 0.75 token/字，图片读压缩管线算好的估算值。"""
     if isinstance(content, list):
         n = 0
         for p in content:
@@ -3177,14 +4698,18 @@ def _est_tokens(content: Any) -> int:
                 if p.get("type") == "text":
                     n += int(len(str(p.get("text") or "")) * 0.75) + 8
                 elif p.get("type") == "image_url":
-                    n += 1200
+                    iu = p.get("image_url") or {}
+                    n += iu["_vt"] if isinstance(iu.get("_vt"), int) else 1200
         return n
     return int(len(str(content or "")) * 0.75) + 8
 
 
-def _pick_failover_model(prov: dict[str, Any]) -> str:
-    """降级时挑一个模型：优先非工具类（search/ocr/rerank 之类的不能用）。"""
+def _pick_failover_model(prov: dict[str, Any], want: str = "") -> str:
+    """降级时挑一个模型：候选运营商恰好托管用户选的那个模型就继续用它（不悄悄换模型）；
+    否则优先非工具类（search/ocr/rerank 之类的不能用）的第一个。"""
     models = prov.get("models") or []
+    if want and want in models:
+        return want
     for m in models:
         low = str(m or "").lower()
         if any(w in low for w in CAP_BLOCK):
@@ -3193,16 +4718,71 @@ def _pick_failover_model(prov: dict[str, Any]) -> str:
     return str(models[0]) if models else ""
 
 
+def _model_can_see(cfg: dict[str, Any], model: str) -> bool:
+    """模型能否看图：用户在模型元数据里显式配过 caps 就以它为准，否则按名字推断。"""
+    if not model:
+        return False
+    for prov in cfg.get("providers") or []:
+        if model in (prov.get("models") or []):
+            meta = provider_model_meta(prov).get(model) or {}
+            if meta.get("custom"):
+                return "vision" in (meta.get("caps") or [])
+            break
+    return "vision" in infer_caps(model)
+
+
+def _slim_history_images(valid: list[dict[str, Any]]) -> None:
+    """历史图片瘦身（原地修改）：只有最近一组图片值得随请求重发（用户大概率还在讨论它）。
+
+    更早的图片每轮重发 = 白烧上行带宽 + 把整轮请求钉死在更贵的视觉模型上；
+    换成文本占位，模型知道「这里曾经发过图」即可，需要细看会让用户重发。
+    """
+    last_img_idx = -1
+    for i, m in enumerate(valid):
+        if isinstance(m.get("content"), list) and any(
+            isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"]
+        ):
+            last_img_idx = i
+    for i, m in enumerate(valid):
+        if i >= last_img_idx or not isinstance(m.get("content"), list):
+            continue
+        n_img = sum(1 for p in m["content"] if isinstance(p, dict) and p.get("type") == "image_url")
+        if not n_img:
+            continue
+        kept_parts = [p for p in m["content"] if isinstance(p, dict) and p.get("type") == "text"]
+        kept_parts.append({
+            "type": "text",
+            "text": f"（此处此前发送过 {n_img} 张图片，图片内容不再随历史重发；如需再分析请让用户重新发送）",
+        })
+        m["content"] = kept_parts
+
+
 async def chat_events(body: dict[str, Any]):
     """真正的生成逻辑：产出事件流（status/sources/delta/error/done）。
 
     与 HTTP 连接解耦，因此客户端断开（切后台）后仍会在服务端继续生成。
     """
     cfg = load_config()
+    conv_id = str(body.get("conv_id") or "")
     history = body.get("messages") or []
     if not isinstance(history, list) or not history:
         yield {"error": "缺少消息内容"}
         return
+
+    # 自定义斜杠命令：/review 这类最后一条用户消息展开成预定义提示词。
+    # 复制一份再改，不动调用方传进来的 body.messages（前端还会拿它显示原文）。
+    for _i in range(len(history) - 1, -1, -1):
+        _item = history[_i]
+        if not isinstance(_item, dict) or _item.get("role") != "user":
+            continue
+        _c = _item.get("content")
+        if isinstance(_c, str) and _c.strip().startswith("/"):
+            expanded, cmd_name = extensions.expand_command(cfg, _c)
+            if cmd_name:
+                history = [dict(m) for m in history]
+                history[_i] = {**history[_i], "content": expanded}
+                yield {"command": cmd_name}
+        break
 
     # 先整理有效消息，再按模型上下文动态裁剪（替换原来写死的 history[-40:]）
     valid: list[dict[str, Any]] = []
@@ -3218,22 +4798,45 @@ async def chat_events(body: dict[str, Any]):
         elif isinstance(content, str) and content.strip():
             valid.append({"role": role, "content": content})
 
+    _slim_history_images(valid)
     has_image = any(
         isinstance(m["content"], list)
         and any(isinstance(p, dict) and p.get("type") == "image_url" for p in m["content"])
         for m in valid
     )
-    model_name = (cfg.get("vision_model") or "step-1o-turbo-vision") if has_image else (cfg.get("model") or "gpt-4o-mini")
-    # 单条消息临时指定模型（前端模型快切）：只覆盖本次，不写回配置
+    # 单条消息临时指定模型（前端模型快切）：只覆盖本次，不写回配置。
+    # 原来带图时 override 被直接忽略，前端快切到 sensenova 看图会被静默换成
+    # vision_model，用户还以为在用自己选的模型。现在带图也尊重显式选择，
+    # 只有选中的模型确实不会看图时才回退。
     override = str(body.get("model") or "").strip()
-    if override and not has_image:
-        model_name = override
+    default_model = cfg.get("model") or "gpt-4o-mini"
+    vision_model = cfg.get("vision_model") or "step-1o-turbo-vision"
+    if has_image:
+        chosen = override or vision_model
+        model_name = chosen if chosen and _model_can_see(cfg, chosen) else vision_model
+    else:
+        model_name = override or default_model
+
+    # 服务端兜底压缩：按目标模型的最优分辨率自适应（Claude 1568/Gemini 2048/通用 1024），
+    # 前端已压过一轮的图会命中哈希缓存、几乎零开销。
+    # 处理过的图缓存 _vt（视觉 token）和 _vh（内容哈希），供预算计算和跨轮去重。
+    if has_image:
+        _side = vision_image.optimal_side(model_name)
+        for _v in valid:
+            _img_notes = vision_image.prepare_message_images(_v["content"], max_side=_side)
+            if _img_notes:
+                print(f"[图像] {model_name}@{_side}px: {'; '.join(_img_notes)}", flush=True)
+        _dedupe = vision_image.dedupe_history_images(valid)
+        if _dedupe:
+            print(f"[图像] 跨轮去重: {'; '.join(_dedupe)}", flush=True)
 
     # 上下文预算：窗口的一半留给本轮历史，其余给系统提示/搜索资料/输出
     prov = _provider_for_model(cfg, model_name)
-    # 看图必须走「配置了 vision_model 的那家运营商」：原来不管视觉模型属于谁，
-    # 都用顶层 base_url/key 发请求，结果 step-1o-turbo-vision 被发到日日新 → 404 model not found。
-    chat_cfg = prov if has_image and prov else cfg
+    # 请求必须发到「模型所属的那家运营商」：原来只有看图才按模型路由，普通对话一律发顶层默认
+    # 运营商——快切到 Kimi/Claude 时请求先打到默认运营商白挨一次 400，再 failover 到别家、
+    # 用的还可能不是用户选的模型（降级逻辑挑候选运营商的第一个模型）。每条消息白付一次失败往返。
+    # 看图同理：vision 模型属于谁就用谁的 base_url/key（step-1o-turbo-vision 曾被发到日日新 404）。
+    chat_cfg = prov or cfg
     pid = str((prov or {}).get("id") or "")
     prov_caps = _caps_of(cfg, pid, model_name)
     ctx_tokens = DEFAULT_CTX
@@ -3264,7 +4867,7 @@ async def chat_events(body: dict[str, Any]):
     dropped = valid[: len(valid) - len(kept)]
     history_summary = ""
     if dropped:
-        history_summary = await _summarize_history(cfg, dropped)
+        history_summary = await _summarize_history(cfg, dropped, conv_id)
 
     messages: list[dict[str, Any]] = []
     system_prompt = (cfg.get("system_prompt") or "").strip()
@@ -3284,7 +4887,6 @@ async def chat_events(body: dict[str, Any]):
         messages.insert(0, {"role": "system", "content": fmt_rule.strip()})
     # 会话级 agent 进度快照：用户回「继续」或断线重开时，把上次做到哪注入，
     # 而不是让模型从压缩摘要里猜。只在有快照时注入，正常首轮零开销。
-    conv_id = str(body.get("conv_id") or "")
     snap = _snapshot_load(conv_id) if conv_id else None
     # 「继续」意图识别：已收尾的快照只在用户明确说「继续/接着」这类短句时注入，
     # 普通消息不打扰（中断未收尾的快照维持原行为，照常注入）。重启后说「继续」
@@ -3303,6 +4905,68 @@ async def chat_events(body: dict[str, Any]):
     _is_continue = len(_last_user_text.strip()) <= 24 and bool(
         re.search(r"继续|接着|然后呢|说下去|continue|go\s*on", _last_user_text, re.I)
     )
+
+    # ---- 计划模式：判断进入 / 批准 / 否决 / 保持 / 退出 ----
+    _plan_active = False
+    if conv_id:
+        _prev_plan = planmode.plan_from_snapshot(snap)
+        _approve = bool(re.search(r"^(批准|同意|可以|就这么办|执行吧?|开始吧?|ok|go)\b|[，,。\s]*(批准|执行吧|就这么办)$", _last_user_text.strip(), re.I))
+        _reject = bool(re.search(r"^(否决|不要|取消计划|重新计划|换方案|不执行)", _last_user_text.strip(), re.I))
+        # 显式退出：用户说「退出计划/别规划了」就立刻恢复可写，避免被只读锁死
+        if _prev_plan and re.search(r"退出计划|结束计划|别规划了|不用计划|取消计划模式", _last_user_text):
+            _s0 = dict(snap or {})
+            _s0.pop("plan", None)
+            _snapshot_save(conv_id, _s0)
+            snap = _s0
+            _prev_plan = None
+            print("[计划] 用户退出计划模式", flush=True)
+        # 陈旧计划自动失效：等批准等了半小时还没动静，说明用户早换话题了，
+        # 继续只读只会把后续所有任务都卡住（这是之前一个隐性死锁）
+        if _prev_plan and _prev_plan.get("status") == "waiting" and time.time() - float(_prev_plan.get("ts") or 0) > 1800:
+            _s0 = dict(snap or {})
+            _s0.pop("plan", None)
+            _snapshot_save(conv_id, _s0)
+            snap = _s0
+            _prev_plan = None
+            print("[计划] 计划超过 30 分钟未批准，已自动失效", flush=True)
+        if _prev_plan and _prev_plan.get("status") == "waiting":
+            if _approve:
+                _prev_plan["status"] = "approved"
+                _prev_plan["approved_ts"] = time.time()
+                _s2 = dict(snap or {})
+                _s2["plan"] = _prev_plan
+                _snapshot_save(conv_id, _s2)
+                snap = _s2
+                if messages and messages[0]["role"] == "system":
+                    messages[0]["content"] += "\n\n" + planmode.plan_approved_text(_prev_plan)
+                print(f"[计划] 用户批准计划（{len(_prev_plan.get('steps') or [])} 步）", flush=True)
+            elif _reject:
+                _prev_plan["status"] = "rejected"
+                _s2 = dict(snap or {})
+                _s2["plan"] = _prev_plan
+                _snapshot_save(conv_id, _s2)
+                snap = _s2
+                if messages and messages[0]["role"] == "system":
+                    messages[0]["content"] += "\n\n" + planmode.plan_rejected_text(_prev_plan)
+                print("[计划] 用户否决计划", flush=True)
+            else:
+                _plan_active = True  # 保持只读，等用户表态
+        elif _prev_plan and _prev_plan.get("status") == "draft":
+            # 已进计划模式但还没提交计划（模型没调 ws_plan）：继续只读，逼它先把计划交出来
+            _plan_active = True
+        elif planmode.is_plan_intent(_last_user_text):
+            _plan_active = True
+            _s3 = dict(snap or {})
+            _s3["plan"] = {"title": "计划模式", "steps": [], "status": "draft", "ts": time.time()}
+            _snapshot_save(conv_id, _s3)
+            snap = _s3
+    elif planmode.is_plan_intent(_last_user_text):
+        _plan_active = True
+    if _plan_active and messages and messages[0]["role"] == "system":
+        messages[0]["content"] += "\n\n" + planmode.plan_system_prompt()
+        body["_plan_active"] = True
+        print("[计划] 进入计划模式（只读）", flush=True)
+
     if snap and not (snap.get("finished") and not _is_continue):
         snap_lines: list[str] = []
         snap_todo = snap.get("todo") or []
@@ -3333,25 +4997,47 @@ async def chat_events(body: dict[str, Any]):
     if history_summary:
         messages.append({"role": "system", "content": "【前情摘要】以下是更早对话的压缩摘要（原文已超出上下文预算，细节以此为准）：\n" + history_summary})
     messages.extend(kept)
-    # 长期记忆：用户让记住的偏好/事实，注入 system prompt
-    mem_notes = cfg.get("memory_notes") or []
-    if mem_notes and messages and messages[0]["role"] == "system":
-        messages[0]["content"] += (
-            "\n\n【用户长期记忆】以下是用户明确让你记住的偏好与事实，回答时遵循：\n- " + "\n- ".join(mem_notes[-20:])
-        )
-    # 已启用的技能插件（插件中心）：整段追加到 system prompt，让 AI 长期遵循某种规范/风格/流程
-    skills = [
-        s for s in (cfg.get("skills") or [])
-        if isinstance(s, dict) and s.get("enabled") and str(s.get("content") or "").strip()
-    ]
-    if skills and messages and messages[0]["role"] == "system":
-        blocks = []
-        for s in skills:
-            sname = str(s.get("name") or "未命名技能").strip()
-            sdesc = str(s.get("desc") or "").strip()
-            sbody = str(s.get("content") or "").strip()
-            blocks.append(f"【技能 · {sname}】{('（' + sdesc + '）') if sdesc else ''}\n{sbody}")
-        messages[0]["content"] += "\n\n以下是用户启用的工作技能，回答时必须遵循：\n\n" + "\n\n".join(blocks)
+    # MCP 作用域：绑定工作区时，把项目 .mcp.json 里的服务器并入本次会话的 MCP 管理器。
+    # 注意 _mcp 是进程级单例，切换工作区后的下一次请求会用该工作区的合并配置重配——
+    # 天然实现"项目级 MCP 只在绑定该项目时生效"，不会污染别的对话（它们下次请求会重配回来）。
+    _ws_id_inject = str(body.get("ws_id") or "")
+    try:
+        _cfg_for_mcp = load_config()
+        _ws_for_mcp = _ws_get(_ws_id_inject)
+        _proj_mcp = mcpconfig.discover_project_mcp(str(_ws_for_mcp["path"])) if _ws_for_mcp else []
+        if _proj_mcp:
+            _merged_mcp = mcpconfig.merge_mcp(
+                _cfg_for_mcp.get("mcp_servers") or [], _proj_mcp, _cfg_for_mcp.get("mcp_disabled") or []
+            )
+            _mcp.configure({**_cfg_for_mcp, "mcp_servers": _merged_mcp})
+        elif not _ws_id_inject:
+            _mcp.configure(_cfg_for_mcp)
+    except Exception as _exc:  # noqa: BLE001
+        print(f"[MCP] 作用域配置失败（忽略）: {_exc}", flush=True)
+
+    # 分层长期记忆：用户级 + 当前工作区的项目级（置顶优先、有预算、不再全文硬塞）
+    try:
+        mem_text = _mem.inject_text(_ws_id_inject, budget=6000)
+        if mem_text and messages and messages[0]["role"] == "system":
+            messages[0]["content"] += "\n\n" + mem_text
+    except Exception as _exc:  # noqa: BLE001
+        print(f"[记忆] 注入失败（忽略）: {_exc}", flush=True)
+    # 技能（渐进式披露）：只把名字+简介放进 system prompt，正文按需用 use_skill 加载。
+    # 同时自动发现工作区目录里的 SKILL.md（.aivoice/skills/、skills/、.claude/skills/）。
+    _all_skills: list[dict[str, Any]] = []
+    try:
+        _wsrow_for_skills = _ws_get(_ws_id_inject)
+        if _wsrow_for_skills:
+            _proj_skills = skills_mod.discover_project_skills(str(_wsrow_for_skills["path"]))
+        else:
+            _proj_skills = []
+        _merged = skills_mod.merge_skills(cfg.get("skills") or [], _proj_skills)
+        body["_skills"] = _merged  # 给 use_skill 工具用（同轮内可见，不落库）
+        _skills_meta = skills_mod.meta_prompt(_merged)
+        if _skills_meta and messages and messages[0]["role"] == "system":
+            messages[0]["content"] += "\n\n" + _skills_meta
+    except Exception as _exc:  # noqa: BLE001
+        print(f"[技能] 发现/注入失败（忽略）: {_exc}", flush=True)
     # 已接入的 MCP 服务器清单：让模型「看得见」有哪些外部工具服务器存在。
     # 工具本体只在开了工具模式（或绑定了工作区）时才注入；文件沙盒类 MCP 在绑定工作区的
     # 会话会被刻意过滤（防模型把项目文件写进沙盒）——模型可能看得见却调不了，如实说明即可。
@@ -3449,6 +5135,8 @@ async def chat_events(body: dict[str, Any]):
     think_level = resolve_thinking(cfg, model_name, body.get("thinking"))
     think_params = thinking_params(model_name, think_level)
     payload.update(think_params)
+    # _vt 只是内部估算缓存，不能发到上游
+    vision_image.strip_internal_fields(payload["messages"])
     # 工具清单：常开，不再有「工具模式」开关——关了它就只是聊天机器人。
     # 能力自适应：若这个模型被探到不支持原生 function calling，就不发 tools，
     # 改用文本工具协议（TEXT_TOOL_SYSTEM），照样能读文件/改代码/跑命令。
@@ -3541,6 +5229,7 @@ async def chat_events(body: dict[str, Any]):
         volatile_time = ""
 
     agent_prefix = ""  # 绑定工作区时置为 AGENT_SYSTEM，最终拼在 system 消息最前面
+    ws_overview_txt = ""  # 目录树易变（写文件就变），单独存着，最后拼到系统消息末尾
     if body.get("ws_id"):
         _wsrow = _ws_get(str(body.get("ws_id")))
         if _wsrow:
@@ -3555,6 +5244,7 @@ async def chat_events(body: dict[str, Any]):
             sysmsg += (
                 f"\n\n【工作区】当前会话绑定了工作区「{_wsrow['name']}」＝用户电脑上的文件夹 {_wsrow['path']}。"
                 "要读写这个项目的任何文件，一律使用 ws_list_dir / ws_read_file / ws_write_file / ws_edit_file / ws_grep / ws_glob（path 填相对该文件夹的路径）。"
+                "同一个改动要落到很多文件（改名/换 API/统一文案）时用 ws_replace_in_files 一次批量替换，不要逐文件反复编辑。"
                 "它们是本会话唯一的文件读写通道；不要用其他文件类工具读写项目文件——那会把内容写进服务端的临时沙盒目录，用户在电脑项目里根本看不到。"
                 "改代码的固定流程：先 ws_read_file 读原文件；只改局部时用 ws_edit_file 提交改动片段（old 逐字符照抄原文），新建文件或整文件重写才用 ws_write_file。"
                 "工作纪律（对齐专业编程助手）：① 改之前一定先读，不凭记忆改代码；② 一次改一小处，改完用 ws_run_command 跑编译/测试验证，通过再进行下一步；"
@@ -3562,8 +5252,8 @@ async def chat_events(body: dict[str, Any]):
                 "⑤ 找代码先用 ws_grep/ws_glob 定位再精读；大范围调研（跨多文件的梳理）派 ws_agent 子代理，避免中间过程占满对话；"
                 "⑥ 用户问的是与代码/项目无关的普通问题（问候、闲聊、算数、常识问答）时直接回答，不要读文件、列目录或翻项目。"
                 f"当前写入权限：{_perm_txt}。无论哪种权限，写完都要如实汇报改了哪个文件、改了什么。"
-                + _ws_overview(_wsrow)
             )
+            ws_overview_txt = _ws_overview(_wsrow)
 
     # 选择题提示对所有会话生效（不只是工作区）：问答式的「帮我选一个」也走同一张卡。
     # 这段是稳定内容，放系统消息里吃提示缓存。
@@ -3573,6 +5263,9 @@ async def chat_events(body: dict[str, Any]):
             "调用 ask_choice 弹出方案卡（推荐项放第一位并标 recommended，最多 6 项）。"
             "不要在正文里列一堆选项让用户自己挑，也不要替他决定；等他选完或自定义回答后再按结果继续。"
         )
+    # 目录树拼在系统消息最末尾：它是前缀里最易变的部分（AI 写文件就会变），
+    # 放最后能把缓存失效范围压到最小——前面的系统提示和历史全部照旧命中
+    sysmsg += ws_overview_txt
 
     if messages and messages[0]["role"] == "system":
         # 代理人格排在最前：用户自己的 system_prompt 通常是聊天口吻，排在前面会把 agent 行为准则压住。
@@ -3619,6 +5312,9 @@ async def chat_events(body: dict[str, Any]):
     continue_rounds = 0  # 输出撞 max_tokens 后的自动续写次数（Kimi Code 式断点续写）
     wrote_files = False  # 本轮是否真的改动过工作区文件（用于验证闭环）
     ran_command = False  # 改动后是否跑过命令验证
+    ws_read_state: dict[str, float] = {}  # 读后写强制：本轮读过/写过的文件 → mtime（外部改动会被闸门拦下）
+    ws_read_cache: dict[str, tuple[float, int]] = {}  # 重复读短路：文件|区间 → (mtime, 读取时的工具序号)
+    tool_seq = 0  # 本轮已处理的工具结果数（短路窗口对齐 micro-compaction 的完整保留范围）
     verify_nudged = False  # 是否已经催过一次「改完要验证」
     empty_retried = False  # 空回复是否已经自动重试过
     agent_notes: list[str] = []  # 本轮关键动作（改了哪些文件/跑了什么命令），落进会话快照供「继续」接上
@@ -3626,6 +5322,7 @@ async def chat_events(body: dict[str, Any]):
     agent_dirty = False  # 本轮是否动过文件还没验证
     tool_fail_counts: dict[str, int] = {}  # 同一工具连续失败次数（结构化重试用）
     last_failed_sig = ""  # 上一次失败的工具+参数签名，防原样重试
+    empty_search_streak = 0  # 连续空搜索次数（换词乱搜熔断）
 
     def _checkpoint() -> None:
         """随时落盘进度：每轮工具执行后调一次，中途断网/崩溃也能从上一轮恢复。"""
@@ -3682,13 +5379,15 @@ async def chat_events(body: dict[str, Any]):
         except Exception as exc:  # noqa: BLE001
             print(f"[usage] 记账失败: {exc}", flush=True)
 
-    tried = {str((cfg.get("active") or {}).get("provider") or "")}
+    tried = {str((cfg.get("active") or {}).get("provider") or ""), pid}  # 首发用的运营商也在内，别降级回它
     failovers: list[dict[str, Any]] = [
         p for p in (cfg.get("providers") or [])
         if str(p.get("id")) not in tried and (p.get("models") or [])
     ]
     cur_root = root
     cur_headers = auth_headers(chat_cfg)
+    _loop_fixes = 0  # 死循环纠偏次数（最多 2 次，之后直接收尾）
+    _tool_loop = loopguard.ToolLoopGuard(limit=3)  # 同一工具同样参数连续 3 次 → 判卡死
     try:
         client = http_client()
         while True:  # 工具调用会触发多轮请求：模型要工具 → 执行 → 结果回投 → 续答
@@ -3770,7 +5469,7 @@ async def chat_events(body: dict[str, Any]):
                 if can_failover:
                     while failovers:
                         cand = failovers.pop(0)
-                        fb_model = _pick_failover_model(cand)
+                        fb_model = _pick_failover_model(cand, want=model_name)
                         if fb_model:
                             break
                         cand = None
@@ -3841,6 +5540,12 @@ async def chat_events(body: dict[str, Any]):
             in_fake = False
             prep_chars = 0  # 工具参数已生成的字符数（长写入的进度反馈）
             prep_last = 0.0
+            prep_start = 0.0  # 本段参数开始生成的时间（算生成速度）
+            prep_path = ""  # 已解析出的目标路径（路径通常先于 content 到达，缓存住）
+            loop_hit: dict[str, Any] | None = None  # 本轮检测到的复读（退化输出）
+            _loop_scan_at = 0  # 上次做复读检测时的正文长度（每 ~120 字扫一次，别每块都扫）
+            reason_acc = ""  # 思考链累积（只用于复读检测，不参与回投）
+            _reason_scan_at = 0
             try:
                 async for line in res.aiter_lines():
                     if not line or not line.startswith("data:"):
@@ -3871,6 +5576,20 @@ async def chat_events(body: dict[str, Any]):
                             reasoning_notified = True
                             yield {"status": "reasoning"}
                         yield {"reasoning": reason_piece}
+                        # 思考链也会退化复读（截图里那种「反复念叨同一句」就常发生在思考里），
+                        # 它同样烧 token、同样让界面一直刷，所以一并兜住
+                        if len(reason_acc) < 12000:
+                            reason_acc += reason_piece
+                        if len(reason_acc) - _reason_scan_at >= 300:
+                            _reason_scan_at = len(reason_acc)
+                            _rl = loopguard.detect(reason_acc)
+                            if _rl:
+                                loop_hit = dict(_rl, kind="reasoning")
+                                print(
+                                    f"[循环] 思考链重复（×{_rl['count']}，「{_rl['unit'][:24]}…」），已截断",
+                                    flush=True,
+                                )
+                                break
                     piece = delta.get("content") or ""
                     if piece:
                         now = time.perf_counter()
@@ -3902,6 +5621,18 @@ async def chat_events(body: dict[str, Any]):
                                 emit, fake_hold = fake_hold[:-_FAKE_HOLD], fake_hold[-_FAKE_HOLD:]
                                 round_content += emit
                                 yield {"delta": emit}
+                        # 死循环兜底：模型退化复读时立刻截断，不再白烧 token 和用户时间
+                        if piece and len(round_content) - _loop_scan_at >= 120:
+                            _loop_scan_at = len(round_content)
+                            _lp = loopguard.detect(round_content)
+                            if _lp:
+                                loop_hit = _lp
+                                print(
+                                    f"[循环] 检测到重复输出（{_lp['kind']} ×{_lp['count']}，"
+                                    f"「{_lp['unit'][:30]}…」），已截断本轮流式",
+                                    flush=True,
+                                )
+                                break
                     for part in delta.get("tool_calls") or []:
                         try:
                             slot_idx = int(part.get("index") or 0)
@@ -3915,13 +5646,27 @@ async def chat_events(body: dict[str, Any]):
                             slot["name"] += fn["name"]
                         if fn.get("arguments"):
                             slot["arguments"] += fn["arguments"]
-                            # 长写入的进度反馈：参数（文件内容）生成期间每秒报一次，
-                            # 界面显示「正在写入 xxx（已生成 5.2k 字）」，不再像卡死
+                            # 长写入的进度反馈：参数（文件内容）生成期间持续上报，
+                            # 界面边收边滚动预览「文件正在长出来」，不再像卡死
                             prep_chars += len(fn["arguments"])
                             now_p = time.perf_counter()
-                            if now_p - prep_last > 1.0:
+                            if not prep_start:
+                                prep_start = now_p
+                            is_write = slot["name"] in _PREVIEW_ARG_KEYS
+                            # 写文件参数刷新快一点（0.4s），普通工具 1s 足够
+                            if now_p - prep_last > (0.4 if is_write else 1.0):
                                 prep_last = now_p
-                                yield {"status": "tool_prep", "name": slot["name"], "chars": prep_chars}
+                                ev: dict[str, Any] = {"status": "tool_prep", "name": slot["name"], "chars": prep_chars}
+                                if is_write:
+                                    prog = _arg_write_progress(slot["name"], slot["arguments"])
+                                    if prog.get("path"):
+                                        prep_path = str(prog["path"])
+                                    if prep_path:
+                                        prog["path"] = prep_path
+                                    if prog:
+                                        ev.update(prog)
+                                        ev["cps"] = int(prep_chars / max(0.3, now_p - prep_start))
+                                yield ev
                     fr = (obj.get("choices") or [{}])[0].get("finish_reason")
                     if fr:
                         finish_reason = str(fr)
@@ -3938,6 +5683,36 @@ async def chat_events(body: dict[str, Any]):
                 round_content += fake_hold
                 yield {"delta": fake_hold}
             fake_hold = ""
+            if loop_hit:
+                # 退化复读：先裁剪重复段（前端整段替换，不让用户看到几十遍复读）
+                trimmed = loopguard.trim_tail(round_content, loop_hit["unit"], loop_hit["count"])
+                round_content = trimmed
+                yield {"status": "loop", "reset": True, "text": trimmed}
+                if not tool_slots:
+                    if _loop_fixes < 2:
+                        _loop_fixes += 1
+                        if trimmed:
+                            payload["messages"].append({"role": "assistant", "content": trimmed})
+                        payload["messages"].append(
+                            {
+                                "role": "user",
+                                "content": loopguard.loop_nudge(loop_hit["unit"], loop_hit["kind"]),
+                            }
+                        )
+                        # 用同一组采样参数重试很容易又掉进同一个复读坑：稍微提一点温度换条路。
+                        # 只动本次请求的 payload，不改用户配置。
+                        if isinstance(payload.get("temperature"), (int, float)):
+                            payload["temperature"] = round(min(1.0, float(payload["temperature"]) + 0.15), 2)
+                        print(
+                            f"[循环] 第 {_loop_fixes} 次纠偏：重复段已裁剪，要求直接动手"
+                            f"（temp={payload.get('temperature')}）",
+                            flush=True,
+                        )
+                        continue
+                    # 纠偏两次还在复读 → 收尾，别让用户干等，也别继续烧 token
+                    print("[循环] 纠偏次数用完，直接收尾", flush=True)
+                    break
+                # 有工具调用就正常执行（复读只裁正文，不丢这一步的实际动作）
             if finish_reason == "length":
                 print("[chat] 输出达到 max_tokens 上限，本轮内容/工具参数可能被截断", flush=True)
             if in_fake and not tool_slots:
@@ -4046,7 +5821,52 @@ async def chat_events(body: dict[str, Any]):
                         ],
                     }
                 )
+                # 工具复读兜底：同一工具 + 完全相同的参数连续 3 次 → 判定卡死（写失败反复重试 /
+                # 同一条命令反复跑同一结果）。不再执行，直接把「你卡住了」告诉模型。
+                _sig = "|".join(
+                    f"{s['name']}:{hashlib.md5((s['arguments'] or '').encode()).hexdigest()}"
+                    for _, s in sorted(tool_slots.items())
+                )
+                if _tool_loop.feed("+".join(s["name"] for _, s in sorted(tool_slots.items())), _sig):
+                    print("[循环] 检测到同一工具调用连续重复，已拦截本轮", flush=True)
+                    _tool_loop.reset()
+                    for i, s in sorted(tool_slots.items()):
+                        payload["messages"].append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": s["id"] or f"call_{i}",
+                                "content": json.dumps(
+                                    {
+                                        "ok": False,
+                                        "summary": "重复调用已拦截",
+                                        "for_model": (
+                                            f"你连续 3 次用完全相同的参数调用了 {s['name']}，结果不会变。"
+                                            "这条路已经走不通了：换个做法（改参数、换工具、或读报错定位真因），"
+                                            "或者直接告诉用户卡在哪一步、需要什么信息。不要再重复同一个调用。"
+                                        ),
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            }
+                        )
+                    yield {"status": "tool_loop"}
+                    continue
                 agent_par: dict[int, dict[str, Any]] | None = None  # 同轮并行子代理的预算结果
+                # 同轮多个只读工具并行执行（Claude Code 的 parallel tool calls 同款）：
+                # 读不同文件/多处搜索互不依赖，asyncio.gather 一起跑，省掉一轮轮串行等待
+                ro_par: dict[int, dict[str, Any]] = {}
+                _RO_PAR = ("ws_read_file", "ws_list_dir", "ws_grep", "ws_glob", "ws_task_output")
+                ro_slots = [(ri, s) for ri, s in sorted(tool_slots.items()) if s["name"] in _RO_PAR]
+                if len(ro_slots) > 1:
+                    async def _one_ro(ri: int, s: dict[str, str]):
+                        try:
+                            a = json.loads(s["arguments"]) if s["arguments"].strip() else {}
+                        except Exception:
+                            a = {}
+                        return ri, await _run_tool_timed(cfg, s["name"], a if isinstance(a, dict) else {}, body)
+                    for ri, r in await asyncio.gather(*(_one_ro(ri, s) for ri, s in ro_slots)):
+                        ro_par[ri] = r
+                    print(f"[工具] 并行执行 {len(ro_slots)} 个只读调用", flush=True)
                 for i, slot in sorted(tool_slots.items()):
                     name = slot["name"] or "unknown"
                     # 同轮多个子代理并行执行（Kimi Code 的并行 Agent）：调研/改写互不依赖，一起跑
@@ -4059,7 +5879,7 @@ async def chat_events(body: dict[str, Any]):
                                     a = json.loads(s["arguments"]) if s["arguments"].strip() else {}
                                 except Exception:
                                     a = {}
-                                return ai, await run_tool(cfg, "ws_agent", a if isinstance(a, dict) else {}, body)
+                                return ai, await _run_tool_timed(cfg, "ws_agent", a if isinstance(a, dict) else {}, body)
                             for ai, r in await asyncio.gather(*(_one_agent(ai, s) for ai, s in agent_slots)):
                                 agent_par[ai] = r
                     # MCP 工具名 mcp__服务器__工具 太长，界面上显示成 服务器 › 工具
@@ -4070,6 +5890,13 @@ async def chat_events(body: dict[str, Any]):
                         args = {}
                     if not isinstance(args, dict):
                         args = {}
+                    tool_seq += 1
+                    # 重复读短路：同轮同文件同区间、未变化 → 占位结果，不重发文件内容
+                    _rd_stub = (
+                        _ws_read_shortcircuit(_ws_get(str(body.get("ws_id") or "")), args, ws_read_cache, tool_seq)
+                        if name == "ws_read_file" and i not in ro_par
+                        else None
+                    )
                     yield {
                         "tool": {
                             "name": name,
@@ -4080,6 +5907,10 @@ async def chat_events(body: dict[str, Any]):
                     }
                     if agent_par is not None and i in agent_par:
                         result = agent_par[i]  # 并行子代理已算好
+                    elif i in ro_par:
+                        result = ro_par[i]  # 并行只读调用已算好
+                    elif _rd_stub is not None:
+                        result = _rd_stub  # 重复读短路：内容就是上文那份
                     elif name in ("ws_write_file", "ws_edit_file"):
                         # 写操作确认卡：先弹卡等用户批准，批准了才真正执行（人在环）
                         wsrow = _ws_get(str(body.get("ws_id") or ""))
@@ -4087,14 +5918,28 @@ async def chat_events(body: dict[str, Any]):
                         if name == "ws_write_file":
                             content_arg = args.get("content")
                             arg_err = "" if rel_arg and isinstance(content_arg, str) else "ws_write_file 需要 path（相对路径）和 content（完整新内容）两个参数。"
+                            # 追加写：确认卡和 diff 都按「已有内容 + 本次片段」算，用户看到的是真实落盘结果
+                            if not arg_err and args.get("append") and wsrow:
+                                content_arg, _app_err = _ws_append_content(wsrow, rel_arg, content_arg)  # type: ignore[arg-type]
+                                if _app_err:
+                                    arg_err = _app_err
                         else:
                             # 编辑：先按 edits 试算出改后的完整内容（old 找不到/有歧义在这里就报错，不弹卡）
                             content_arg, arg_err, rel_arg2 = _ws_apply_edits(wsrow, args) if wsrow else (None, "没有工作区", rel_arg)
                             rel_arg = rel_arg or rel_arg2
+                        # 读后写闸门：没读过 / 读后被外部改动的已有文件，不弹卡直接拦（改了也白改）
+                        _gate_msg = (
+                            _ws_read_gate(wsrow, rel_arg, ws_read_state)
+                            # 追加写是纯新增，不存在「凭记忆盲改」的风险，不拦
+                            if (wsrow and not arg_err and isinstance(content_arg, str) and not args.get("append"))
+                            else ""
+                        )
                         if not wsrow:
                             result = {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区，写入中止。请告诉用户：点输入栏的「工作区」按钮，选择或新建一个工作区（从已开放的文件夹里挑），然后再试。"}
                         elif arg_err or not isinstance(content_arg, str):
                             result = {"summary": "参数不全" if name == "ws_write_file" else "编辑未生效", "for_model": arg_err, "ok": False}
+                        elif _gate_msg:
+                            result = {"summary": "先读再改", "for_model": _gate_msg, "label": "工作区 › 编辑 " + rel_arg, "ok": False}
                         else:
                             exists, old_size = _ws_file_stat(wsrow, rel_arg)
                             # 权限规则（allow/ask/deny，首条命中生效）优先于三档默认
@@ -4113,17 +5958,21 @@ async def chat_events(body: dict[str, Any]):
                                 ev = asyncio.Event()
                                 _pending_confirm = {"ev": ev, "ok": False}
                                 _PENDING_CONFIRMS[cid] = _pending_confirm
-                                yield {
-                                    "confirm": {
-                                        "id": cid,
-                                        "ws": wsrow["name"],
-                                        "path": rel_arg,
-                                        "exists": exists,
-                                        "old_size": old_size,
-                                        "chars": len(content_arg),
-                                        "preview": str(content_arg)[:1500],
-                                    }
+                                # 落盘前改动预览：批准前就看到红绿 diff，不再只对着一大段新文本猜
+                                _pv = _ws_preview_diff(wsrow, rel_arg, content_arg)
+                                _card: dict[str, Any] = {
+                                    "id": cid,
+                                    "conv_id": conv_id,  # 与选择卡一致：按对话隔离
+                                    "ws": wsrow["name"],
+                                    "path": rel_arg,
+                                    "exists": exists,
+                                    "old_size": old_size,
+                                    "chars": len(content_arg),
+                                    "preview": str(content_arg)[:1500],
                                 }
+                                if _pv:
+                                    _card["diff"] = _pv
+                                yield {"confirm": _card}
                                 approved = False
                                 try:
                                     await asyncio.wait_for(ev.wait(), timeout=300)
@@ -4134,13 +5983,72 @@ async def chat_events(body: dict[str, Any]):
                                 if not approved:
                                     result = {"summary": "用户未批准写入", "for_model": "用户拒绝（或超时未确认）了这次文件写入。不要重复尝试同样的写入；先问清楚用户想怎么改。", "ok": False}
                                 else:
-                                    result = await run_tool(cfg, name, args, body)
+                                    result = await _run_tool_timed(cfg, name, args, body)
                             else:
                                 # 权限放行（自动审核的新建文件 / 完全访问）：直接落盘，工具内部的越界检查照常生效
                                 print(f"[工具] ws_write_file 权限放行（{perm}）：{rel_arg}", flush=True)
-                                result = await run_tool(cfg, name, args, body)
+                                result = await _run_tool_timed(cfg, name, args, body)
                                 if perm == "auto":
                                     result["for_model"] = (result.get("for_model") or "") + "\n（自动审核模式：新建文件已直接写入；之后覆盖已有文件仍会先请用户确认。）"
+                    elif name == "ws_replace_in_files":
+                        # 跨文件批量替换：先 dry-run 扫描出命中清单，一张汇总确认卡统揽；批准后重新扫描落盘
+                        wsrow_r = _ws_get(str(body.get("ws_id") or ""))
+                        if not wsrow_r:
+                            result = {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区，批量替换中止。请告诉用户先绑定工作区。", "ok": False}
+                        else:
+                            files_r, total_r, err_r = _ws_replace_scan(wsrow_r, args)
+                            if err_r:
+                                result = {"summary": "参数无效", "for_model": err_r, "label": "工作区 › 批量替换", "ok": False}
+                            elif not files_r:
+                                result = {"summary": "没有匹配", "for_model": "工作区里没有找到要替换的内容（0 处命中）。请确认 pattern 是否正确（默认按字面量查找，正则需传 regex=true）。", "label": "工作区 › 批量替换", "ok": False}
+                            else:
+                                rule_r = _ws_rule_action(wsrow_r, name, str(args.get("pattern") or "")[:200])
+                                perm_r = _ws_perm(wsrow_r)
+                                # 批量替换改的全是已有文件：ask/auto 都要确认，只有 full 或规则 allow 直写
+                                need_r = perm_r != "full"
+                                if rule_r == "allow":
+                                    need_r = False
+                                elif rule_r == "ask":
+                                    need_r = True
+                                if rule_r == "deny":
+                                    result = {"summary": "规则拒绝", "for_model": "权限规则拒绝了这次批量替换。不要重试；如实告诉用户是规则拦截，请到工作区设置里调整规则。", "ok": False}
+                                elif need_r:
+                                    pv_lines = [f"{f['rel']}（{f['count']} 处）" for f in files_r[:60]]
+                                    if len(files_r) > 60:
+                                        pv_lines.append(f"… 另有 {len(files_r) - 60} 个文件")
+                                    pat_r = str(args.get("pattern") or "")
+                                    print(f"[工具] ws_replace_in_files 弹确认卡：{pat_r[:40]} → {len(files_r)} 个文件 {total_r} 处（权限 {perm_r}）", flush=True)
+                                    cid = uuid.uuid4().hex[:12]
+                                    ev = asyncio.Event()
+                                    _pending_confirm = {"ev": ev, "ok": False}
+                                    _PENDING_CONFIRMS[cid] = _pending_confirm
+                                    yield {
+                                        "confirm": {
+                                            "id": cid,
+                                            "conv_id": conv_id,
+                                            "ws": wsrow_r["name"],
+                                            "path": f"{len(files_r)} 个文件",
+                                            "exists": True,
+                                            "old_size": 0,
+                                            "chars": total_r,
+                                            "preview": f"查找：{pat_r[:120]}\n替换为：{str(args.get('replacement') or '')[:120]}\n\n" + "\n".join(pv_lines),
+                                            "batch": True,
+                                        }
+                                    }
+                                    approved = False
+                                    try:
+                                        await asyncio.wait_for(ev.wait(), timeout=300)
+                                        approved = bool(_pending_confirm.get("ok"))
+                                    except asyncio.TimeoutError:
+                                        approved = False
+                                    _PENDING_CONFIRMS.pop(cid, None)
+                                    if not approved:
+                                        result = {"summary": "用户未批准批量替换", "for_model": "用户拒绝（或超时未确认）了这次批量替换。不要重复尝试；先问清楚用户想怎么改（也可以缩小 include/path 范围再试）。", "ok": False}
+                                    else:
+                                        result = await _run_tool_timed(cfg, name, args, body)
+                                else:
+                                    print(f"[工具] ws_replace_in_files 权限放行（{perm_r}）", flush=True)
+                                    result = await _run_tool_timed(cfg, name, args, body)
                     elif name == "ws_run_command":
                         # 命令执行权限跟写入一致：ask=弹确认卡展示命令全文；auto/full=放行；规则可覆盖
                         wsrow_c = _ws_get(str(body.get("ws_id") or ""))
@@ -4158,7 +6066,7 @@ async def chat_events(body: dict[str, Any]):
                             _PENDING_CONFIRMS[cid] = _pending_confirm
                             # wsrow_c 是 sqlite3.Row（没有 .get），用下标取值
                             ws_c_name = str(wsrow_c["name"]) if wsrow_c else ""
-                            yield {"confirm": {"id": cid, "ws": ws_c_name, "cmd": f"{kind_c}: {command_c}", "preview": command_c[:500]}}
+                            yield {"confirm": {"id": cid, "conv_id": conv_id, "ws": ws_c_name, "cmd": f"{kind_c}: {command_c}", "preview": command_c[:500]}}
                             approved = False
                             try:
                                 await asyncio.wait_for(ev.wait(), timeout=300)
@@ -4169,10 +6077,10 @@ async def chat_events(body: dict[str, Any]):
                             if not approved:
                                 result = {"summary": "用户未批准执行", "for_model": "用户拒绝（或超时未确认）了这条命令。不要重复尝试同样的命令；先问清楚用户想怎么改。", "ok": False}
                             else:
-                                result = await run_tool(cfg, name, args, body)
+                                result = await _run_tool_timed(cfg, name, args, body)
                         else:
                             print(f"[工具] ws_run_command 权限放行（{perm_c}）", flush=True)
-                            result = await run_tool(cfg, name, args, body)
+                            result = await _run_tool_timed(cfg, name, args, body)
                     elif name == "ask_choice":
                         # 方案选择卡：挂起等用户拍板，跟写文件确认卡走同一套 SSE 下发 / HTTP 应答管道
                         raw_opts = args.get("options")
@@ -4212,6 +6120,7 @@ async def chat_events(body: dict[str, Any]):
                             yield {
                                 "choice": {
                                     "id": cid,
+                                    "conv_id": conv_id,  # 前端按对话隔离，防止 A 的卡串到 B
                                     "question": question,
                                     "options": opts,
                                     "context": str(args.get("context") or "")[:600],
@@ -4248,7 +6157,7 @@ async def chat_events(body: dict[str, Any]):
                                     human = "用户取消了选择，没有给出答案。"
                                 result = {"summary": human[:120], "for_model": human, "ok": True, "choice": chosen}
                     else:
-                        result = await run_tool(cfg, name, args, body)
+                        result = await _run_tool_timed(cfg, name, args, body)
                     # 大结果落盘可恢复：超长 for_model 写进工作区隐藏目录，上下文只留预览+路径
                     if isinstance(result, dict) and result.get("for_model"):
                         # 防止无限 spill：读 spill 目录里的文件时不再二次落盘
@@ -4263,12 +6172,28 @@ async def chat_events(body: dict[str, Any]):
                     # 验证闭环：只统计「真的落盘了」的改动（被用户拒绝/参数不全的不算）
                     if name in ("ws_write_file", "ws_edit_file") and isinstance(result, dict) and result.get("diff"):
                         wrote_files = True
+                    # 读后写闸门的状态登记：读成功 / 我方写落盘都记下当前 mtime，
+                    # 之后编辑同一文件免重读；外部改动（mtime 变化）才会被闸门拦下
+                    if isinstance(result, dict) and name in ("ws_read_file", "ws_write_file", "ws_edit_file"):
+                        _mk_ok = (
+                            str(result.get("summary") or "").startswith("已读取")
+                            if name == "ws_read_file"
+                            else bool(result.get("diff"))
+                        )
+                        if _mk_ok:
+                            _mk_ws = _ws_get(str(body.get("ws_id") or ""))
+                            if _mk_ws:
+                                _mk_mt = _ws_mark_read(_mk_ws, str(args.get("path") or ""), ws_read_state)
+                                if _mk_mt and name == "ws_read_file":
+                                    ws_read_cache[_ws_read_key(str(args.get("path") or ""), args)] = (_mk_mt, tool_seq)
+                    if name == "ws_replace_in_files" and isinstance(result, dict) and result.get("ok") is not False and "没有匹配" not in str(result.get("summary") or ""):
+                        wrote_files = True
                     if name == "ws_run_command" and isinstance(result, dict) and result.get("ok") is not False:
                         ran_command = True
                     # 收集进度快照：改文件/跑命令/联网/读网页/画图/清单等关键动作（含结果摘要），
                     # 普通对话（没绑工作区）也一样能留下「做到哪」的记录，重启后「继续」接得上
                     if name in (
-                        "ws_write_file", "ws_edit_file", "ws_run_command",
+                        "ws_write_file", "ws_edit_file", "ws_run_command", "ws_replace_in_files",
                         "web_search", "read_url", "generate_image", "todo_write", "manage_reminders",
                     ) and isinstance(result, dict):
                         _brief = str(result.get("summary") or "")[:120]
@@ -4299,6 +6224,33 @@ async def chat_events(body: dict[str, Any]):
                         # 成功一次就清零该工具的失败计数
                         tool_fail_counts.pop(name, None)
                         last_failed_sig = ""
+
+                    # 空结果熔断：搜索类工具连续 N 次 0 命中，说明关键词方向错了。
+                    # 不熔断的话模型会「换个词再搜」一路试十几次，用户看到的就是查阅 16 次、
+                    # 思考十几分钟还在原地打转（搜 8373 → 8355 → vendor → dongle …）。
+                    if name in ("ws_grep", "ws_glob", "ws_search", "web_search", "ws_symbols"):
+                        _summary = str(result.get("summary") or "")
+                        _empty = bool(
+                            re.search(r"0\s*处|0\s*个|没有找到|无匹配|未找到|0\s*results?|no\s+matches?", _summary, re.I)
+                        ) or (
+                            isinstance(result.get("for_model"), str)
+                            and "0 处" in result["for_model"]
+                            and len(result["for_model"]) < 400
+                        )
+                        if _empty:
+                            empty_search_streak += 1
+                            if empty_search_streak >= 3:
+                                _stop = (
+                                    "\n\n【自动诊断：连续搜索无结果】你已连续 3 次搜索都没有命中，"
+                                    "说明关键词或目录方向不对，继续换词搜只会浪费时间。"
+                                    "请停下来：用 ws_list_dir 看清真实目录结构，或 ws_read_file 直接读用户给的明确路径，"
+                                    "必要时问用户确认路径；不要再发同类搜索。"
+                                )
+                                result["for_model"] = str(result.get("for_model") or "") + _stop
+                                print(f"[工具] 连续 {empty_search_streak} 次空搜索，已注入换招提示", flush=True)
+                                empty_search_streak = 0
+                        else:
+                            empty_search_streak = 0
                     print(f"[工具] {name} → {str(result.get('summary') or '')[:90]}", flush=True)
                     payload["messages"].append(
                         {
@@ -4313,6 +6265,7 @@ async def chat_events(body: dict[str, Any]):
                         "label": mcp_label or result.get("label", ""),
                         "status": "done",
                         "summary": result.get("summary", ""),
+                        "secs": result.get("_secs"),
                         "images": result.get("images"),
                         "sources": result.get("sources"),
                     }
@@ -4368,11 +6321,16 @@ async def chat_events(body: dict[str, Any]):
                     continue
                 break
             # 只说不做：模型给了方案/代码片段却没调用任何工具 → 明确要求它动手，再跑一轮
+            # 普通对话（没绑工作区）必须额外判断「答案看起来不完整」才推：模型已经给出
+            # 完整代码/长回答时还要推倒重生成，用户看到的就是「答案出来了 → 卡住 →
+            # 又涌出一大堆重复内容」，还白烧几倍 token、容易把上游打出 429
+            _rc = round_content.strip()
+            _answer_incomplete = len(_rc) < 600 and "```" not in _rc
             if (
                 nudge_count < 2
                 and tool_rounds == 0
-                and round_content.strip()
-                and (_looks_like_code_task(last_user) or snap)
+                and _rc
+                and ((_looks_like_code_task(last_user) and (body.get("ws_id") or _answer_incomplete)) or snap)
                 and not _asks_back(round_content)
             ):
                 nudge_count += 1
@@ -4399,7 +6357,8 @@ async def chat_events(body: dict[str, Any]):
                     )
                     payload["messages"].append({"role": "user", "content": msg})
                 print(f"[工具] 模型只给了方案没动手，已自动要求其执行（第 {nudge_count} 次，{'工作区' if in_ws else '普通对话'}）", flush=True)
-                yield {"status": "nudge"}
+                # reset：让前端清掉已流出的半成品文字，重生成的新答案干净替换，不与旧文本拼接
+                yield {"status": "nudge", "reset": True}
                 continue
             break
     except httpx.HTTPError as exc:
@@ -4494,7 +6453,9 @@ _DSML_PARAM_RE = re.compile(
 _FAKE_TOOLS = {
     "web_search", "generate_image", "manage_reminders", "read_url", "search_knowledge",
     "save_memory", "ws_list_dir", "ws_read_file", "ws_write_file", "ws_edit_file", "ws_run_command",
-    "ws_grep", "ws_glob", "ws_agent", "ws_task_output", "todo_write",
+    "ws_grep", "ws_glob", "ws_agent", "ws_agents", "ws_task_output", "ws_replace_in_files",
+    "todo_write", "ws_symbols", "ws_git", "ask_choice", "use_skill", "save_memory",
+    "ws_definition", "ws_references", "ws_diagnostics", "ws_plan", "ws_toolchain",
 }
 
 
@@ -5124,6 +7085,72 @@ async def mcp_status():
     return JSONResponse([_mcp_view(s) for s in _mcp.servers.values()], headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/mcp/discovered")
+async def mcp_discovered(ws_id: str = ""):
+    """发现工作区 .mcp.json / .aivoice/mcp.json 里的项目级 MCP 服务器（只读，不改全局配置）。"""
+    wsrow = _ws_get(ws_id)
+    if not wsrow:
+        return JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+    items = mcpconfig.discover_project_mcp(str(wsrow["path"]))
+    return JSONResponse({"ok": True, "items": items})
+
+
+@app.get("/api/mcp/all")
+async def mcp_all(ws_id: str = ""):
+    """统一视图：用户级 + 当前工作区发现的项目级（项目同名覆盖用户）。带 scope/source/enabled。"""
+    cfg = load_config()
+    wsrow = _ws_get(ws_id)
+    proj = mcpconfig.discover_project_mcp(str(wsrow["path"])) if wsrow else []
+    merged = mcpconfig.merge_mcp(cfg.get("mcp_servers") or [], proj, cfg.get("mcp_disabled") or [])
+    return JSONResponse({"ok": True, "items": merged})
+
+
+@app.post("/api/mcp/validate")
+async def mcp_validate(req: Request):
+    """保存前校验一条 MCP 定义，前端可实时给出错误提示。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    ok, err = mcpconfig.validate_entry(body)
+    return JSONResponse({"ok": ok, "error": err})
+
+
+@app.post("/api/mcp/servers/{name}/scope")
+async def mcp_set_scope(name: str, req: Request):
+    """把用户级服务器切到 project 作用域（写入项目 .mcp.json）或切回 user。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    ws_id = str(body.get("ws_id") or "")
+    wsrow = _ws_get(ws_id)
+    if not wsrow:
+        return JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+    cfg = load_config()
+    srv = next((s for s in (cfg.get("mcp_servers") or []) if str(s.get("name")) == name), None)
+    if not srv:
+        return JSONResponse({"ok": False, "error": "用户级没有这个服务器"}, status_code=404)
+    scope = str(body.get("scope") or "project")
+    base = Path(str(wsrow["path"]))
+    f = base / ".mcp.json"
+    try:
+        obj = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else {}
+    except (ValueError, OSError):
+        obj = {}
+    container = obj.setdefault("mcpServers", {})
+    if scope == "project":
+        container[name] = {k: v for k, v in srv.items() if k in ("command", "args", "env", "url", "headers") and v}
+        cfg["mcp_servers"] = [s for s in cfg["mcp_servers"] if str(s.get("name")) != name]
+    else:
+        container.pop(name, None)
+        cfg.setdefault("mcp_servers", []).append(srv)
+    f.write_text(json.dumps(obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    save_config(cfg)
+    _mcp.configure(cfg)
+    return JSONResponse({"ok": True, "scope": scope})
+
+
 @app.get("/api/mcp/presets")
 async def mcp_presets():
     return JSONResponse(_mcp_presets(), headers={"Cache-Control": "no-store"})
@@ -5260,38 +7287,14 @@ def _skill_urls(u: str) -> list[str]:
     return out or [u]
 
 
-def _parse_skill_md(text: str) -> dict[str, str]:
-    """解析 SKILL.md：frontmatter 的 name/description + 正文；无 frontmatter 回退首个 # 标题。"""
-    raw = str(text or "").replace("\r\n", "\n").strip()
-    if not raw:
-        raise ValueError("内容为空")
-    name = ""
-    desc = ""
-    body = raw
-    m = re.match(r"^---\s*\n(.*?)\n---\s*\n?", raw, re.S)
-    if m:
-        for line in m.group(1).split("\n"):
-            t = line.strip()
-            km = re.match(r"^name\s*:\s*(.+)$", t)
-            if km and not name:
-                name = km.group(1).strip().strip("\"'")
-            dm = re.match(r"^description\s*:\s*(.+)$", t)
-            if dm and not desc:
-                desc = dm.group(1).strip().strip("\"'")
-        body = raw[m.end() :].strip()
-    if not name:
-        h1 = re.search(r"^#\s+(.+)$", body, re.M)
-        if h1:
-            name = h1.group(1).strip()
-    name = name.strip()[:40]
-    if not name:
-        raise ValueError("没认出技能名（需要 frontmatter 的 name 字段或正文首个 # 标题）")
-    content = body.strip()
-    if not content:
-        raise ValueError("技能正文为空")
-    if len(content) > 20000:
-        raise ValueError(f"技能正文超过 20000 字（当前 {len(content)}），请精简后导入")
-    return {"name": name, "desc": desc[:120], "content": content}
+def _parse_skill_md(text: str) -> dict[str, Any]:
+    """解析 SKILL.md：完整 YAML frontmatter（name/description/allowed-tools/version + 多行块）。
+    委托给 skills 模块；返回字段兼容旧调用方（name/desc/content），额外带 allowed_tools/version。"""
+    sk = skills_mod.skill_from_md(text, source="import")
+    return {
+        "name": sk["name"], "desc": sk["desc"], "content": sk["content"],
+        "allowed_tools": sk["allowed_tools"], "version": sk["version"],
+    }
 
 
 async def _fetch_url_text(url: str) -> str:
@@ -5390,13 +7393,17 @@ async def skills_import(req: Request):
     if target is None:
         sid = "sk" + secrets.token_urlsafe(6).replace("-", "_").replace("=", "")[:10]
         skills.append(
-            {"id": sid, "name": parsed["name"], "desc": parsed["desc"], "content": parsed["content"], "enabled": True, "ts": int(time.time())}
+            {"id": sid, "name": parsed["name"], "desc": parsed["desc"], "content": parsed["content"],
+             "allowed_tools": parsed.get("allowed_tools") or [], "version": parsed.get("version") or "",
+             "enabled": True, "ts": int(time.time())}
         )
         updated = False
     else:
         sid = str(target.get("id"))
         target["desc"] = parsed["desc"]
         target["content"] = parsed["content"]
+        target["allowed_tools"] = parsed.get("allowed_tools") or []
+        target["version"] = parsed.get("version") or ""
         target["ts"] = int(time.time())
         updated = True
     cfg["skills"] = skills
@@ -5463,6 +7470,33 @@ async def skills_list():
     return JSONResponse(_skills_norm(cfg), headers={"Cache-Control": "no-store"})
 
 
+@app.get("/api/skills/discovered")
+async def skills_discovered(ws_id: str = ""):
+    """列出工作区目录里自动发现的技能（.aivoice/skills/、skills/、.claude/skills/）。"""
+    wsrow = _ws_get(ws_id)
+    if not wsrow:
+        return JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+    try:
+        items = skills_mod.discover_project_skills(str(wsrow["path"]))
+        return JSONResponse({"ok": True, "items": [{"name": s["name"], "desc": s["desc"], "path": s["path"],
+                                                   "allowed_tools": s["allowed_tools"], "version": s["version"]} for s in items]})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.get("/api/skills/all")
+async def skills_all(ws_id: str = ""):
+    """用户技能 + 项目发现技能的合并视图（模型实际看到的清单）。"""
+    cfg = load_config()
+    wsrow = _ws_get(ws_id)
+    proj = skills_mod.discover_project_skills(str(wsrow["path"])) if wsrow else []
+    merged = skills_mod.merge_skills(_skills_norm(cfg), proj)
+    return JSONResponse({"ok": True, "items": [
+        {"name": s["name"], "desc": s.get("desc", ""), "scope": s.get("scope", ""),
+         "path": s.get("path", ""), "enabled": s.get("enabled", True)} for s in merged
+    ]})
+
+
 @app.post("/api/skills")
 async def skills_save(req: Request):
     """新增/更新一个技能插件。body: {id?, name, desc?, content, enabled?}"""
@@ -5520,6 +7554,102 @@ async def skills_delete(sid: str):
     if len(kept) == len(skills):
         return JSONResponse({"ok": False, "error": "技能不存在"}, status_code=404)
     cfg["skills"] = kept
+    save_config(cfg)
+    return JSONResponse({"ok": True})
+
+
+# ---------------------------------------------------------------- 扩展点（Hooks / 自定义斜杠命令）
+
+def _ext_id_from(body: dict[str, Any]) -> str:
+    return str(body.get("id") or "").strip()
+
+
+@app.get("/api/hooks")
+async def hooks_list():
+    cfg = load_config()
+    return JSONResponse(extensions.norm_hooks(cfg), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/hooks")
+async def hooks_save(req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
+    cfg = load_config()
+    ok, hid, err = extensions.save_hook(cfg, body, _ext_id_from(body))
+    if not ok:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    save_config(cfg)
+    return JSONResponse({"ok": True, "id": hid})
+
+
+@app.post("/api/hooks/{hid}/toggle")
+async def hooks_toggle(hid: str):
+    cfg = load_config()
+    target = next((h for h in extensions.norm_hooks(cfg) if h.get("id") == hid), None)
+    if target is None:
+        return JSONResponse({"ok": False, "error": "钩子不存在"}, status_code=404)
+    target["enabled"] = not (target.get("enabled") is True)
+    save_config(cfg)
+    return JSONResponse({"ok": True, "enabled": target["enabled"]})
+
+
+@app.delete("/api/hooks/{hid}")
+async def hooks_delete(hid: str):
+    cfg = load_config()
+    hooks = extensions.norm_hooks(cfg)
+    kept = [h for h in hooks if h.get("id") != hid]
+    if len(kept) == len(hooks):
+        return JSONResponse({"ok": False, "error": "钩子不存在"}, status_code=404)
+    cfg["hooks"] = kept
+    save_config(cfg)
+    return JSONResponse({"ok": True})
+
+
+@app.get("/api/commands")
+async def commands_list():
+    cfg = load_config()
+    return JSONResponse(extensions.norm_commands(cfg), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/commands")
+async def commands_save(req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    if not isinstance(body, dict):
+        return JSONResponse({"ok": False, "error": "请求体必须是 JSON 对象"}, status_code=400)
+    cfg = load_config()
+    ok, cid, err = extensions.save_command(cfg, body, _ext_id_from(body))
+    if not ok:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    save_config(cfg)
+    return JSONResponse({"ok": True, "id": cid})
+
+
+@app.post("/api/commands/{cid}/toggle")
+async def commands_toggle(cid: str):
+    cfg = load_config()
+    target = next((c for c in extensions.norm_commands(cfg) if c.get("id") == cid), None)
+    if target is None:
+        return JSONResponse({"ok": False, "error": "命令不存在"}, status_code=404)
+    target["enabled"] = not (target.get("enabled") is True)
+    save_config(cfg)
+    return JSONResponse({"ok": True, "enabled": target["enabled"]})
+
+
+@app.delete("/api/commands/{cid}")
+async def commands_delete(cid: str):
+    cfg = load_config()
+    cmds = extensions.norm_commands(cfg)
+    kept = [c for c in cmds if c.get("id") != cid]
+    if len(kept) == len(cmds):
+        return JSONResponse({"ok": False, "error": "命令不存在"}, status_code=404)
+    cfg["commands"] = kept
     save_config(cfg)
     return JSONResponse({"ok": True})
 
@@ -6073,6 +8203,14 @@ async def _job_loop() -> None:
 @app.on_event("startup")
 async def _start_job_loop() -> None:
     _init_db()  # 会话同步数据库
+    try:
+        _legacy = load_config().get("memory_notes") or []
+        if _legacy:
+            _n = _mem.migrate_legacy(_legacy)
+            if _n:
+                print(f"[记忆] 已迁移 {_n} 条旧记忆到分层记忆系统", flush=True)
+    except Exception as _exc:  # noqa: BLE001
+        print(f"[记忆] 迁移旧记忆失败（忽略）: {_exc}", flush=True)
     _kb_init()  # 第二大脑资料库（kb.db，FTS5 全文索引）
     _fs_init()  # 文件访问码（扫码开放文件夹）
     _ensure_vapid(load_config())  # 首次启动生成 Web Push 密钥对
@@ -6177,6 +8315,7 @@ async def delete_job(job_id: str):
 # ---------------------------------------------------------------- 会话云同步（SQLite）
 DB_PATH = DATA_DIR / "sessions.db"
 _db_lock = threading.Lock()
+_mem = memory_mod.MemoryStore(DB_PATH)
 
 
 def _init_db() -> None:
@@ -6441,11 +8580,83 @@ async def sync_convs(req: Request):
     return JSONResponse({"ok": True, "convs": out_convs, "deleted_ids": out_deleted, "now": now})
 
 
-# ---------------------------------------------------------------- 长期记忆
+# ---------------------------------------------------------------- 分层记忆（user / project）
+@app.get("/api/memories")
+async def memories_list(scope: str = "", ws_id: str = ""):
+    try:
+        if scope == "user":
+            items = _mem.list("user", "")
+        elif scope == "project":
+            items = _mem.list("project", ws_id)
+        else:
+            items = _mem.all_scopes()
+        return JSONResponse({"ok": True, "items": items}, headers={"Cache-Control": "no-store"})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
+
+
+@app.post("/api/memories")
+async def memories_add(req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    m, err = _mem.add(
+        str(body.get("content") or body.get("fact") or ""),
+        scope=str(body.get("scope") or "user"),
+        scope_id=str(body.get("scope_id") or body.get("ws_id") or ""),
+        kind=str(body.get("kind") or "note"),
+        tags=body.get("tags") or [],
+        pinned=bool(body.get("pinned")),
+        mid=str(body.get("id") or ""),
+        dedupe=bool(body.get("dedupe", True)),
+    )
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    return JSONResponse({"ok": True, "item": m})
+
+
+@app.patch("/api/memories/{mid}")
+async def memories_update(mid: str, req: Request):
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    m, err = _mem.update(mid, **body)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    if not m:
+        return JSONResponse({"ok": False, "error": "记忆不存在"}, status_code=404)
+    return JSONResponse({"ok": True, "item": m})
+
+
+@app.post("/api/memories/{mid}/pin")
+async def memories_pin(mid: str):
+    m = _mem.toggle_pin(mid)
+    if not m:
+        return JSONResponse({"ok": False, "error": "记忆不存在"}, status_code=404)
+    return JSONResponse({"ok": True, "item": m})
+
+
+@app.delete("/api/memories/{mid}")
+async def memories_delete(mid: str):
+    return JSONResponse({"ok": _mem.delete(mid)})
+
+
+@app.post("/api/memories/migrate")
+async def memories_migrate():
+    """把 config.json 里旧的 memory_notes 迁进结构化记忆（幂等）。"""
+    cfg = load_config()
+    notes = cfg.get("memory_notes") or []
+    added = _mem.migrate_legacy(notes)
+    return JSONResponse({"ok": True, "added": added, "total_notes": len(notes)})
+
+
+# 旧接口保留兼容（前端旧版还在用）
 @app.get("/api/memory")
 async def get_memory():
-    cfg = normalize_config(load_config())
-    return JSONResponse({"ok": True, "notes": cfg.get("memory_notes") or []}, headers={"Cache-Control": "no-store"})
+    items = _mem.list("user", "")
+    return JSONResponse({"ok": True, "notes": [m["content"] for m in items]}, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/memory")
@@ -6454,28 +8665,22 @@ async def add_memory(req: Request):
         body = await req.json()
     except Exception:
         return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
-    note = str(body.get("note") or "").strip()[:200]
+    note = str(body.get("note") or "").strip()[:1000]
     if not note:
         return JSONResponse({"ok": False, "error": "内容为空"}, status_code=400)
-    cfg = normalize_config(load_config())
-    notes = cfg.setdefault("memory_notes", [])
-    if note not in notes:
-        notes.append(note)
-        if len(notes) > 50:
-            del notes[: len(notes) - 50]
-        save_config(cfg)
-    return JSONResponse({"ok": True, "notes": notes})
+    m, err = _mem.add(note, scope="user", kind="preference")
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    return JSONResponse({"ok": True, "notes": [x["content"] for x in _mem.list("user", "")]})
 
 
 @app.delete("/api/memory/{idx}")
 async def del_memory(idx: int):
-    cfg = normalize_config(load_config())
-    notes = cfg.get("memory_notes") or []
-    if idx < 0 or idx >= len(notes):
+    items = _mem.list("user", "")
+    if idx < 0 or idx >= len(items):
         return JSONResponse({"ok": False, "error": "序号不存在"}, status_code=404)
-    notes.pop(idx)
-    save_config(cfg)
-    return JSONResponse({"ok": True, "notes": notes})
+    _mem.delete(items[idx]["id"])
+    return JSONResponse({"ok": True, "notes": [x["content"] for x in _mem.list("user", "")]})
 
 
 # ---------------------------------------------------------------- 流式 ASR 中继
@@ -8731,7 +10936,9 @@ async def fs_list(path: str = ""):
 TREE_SKIP_DIRS = {
     "node_modules", ".git", "__pycache__", ".venv", "venv", "env", ".idea", ".vscode",
     "dist", "build", "out", "output", "target", "obj", "bin", "Debug", "Release",
-    "x64", "x86", ".gradle", ".cache", "site-packages", "vendor", "DerivedData",
+    "x64", "x86", ".gradle", ".cache", "site-packages", "DerivedData",
+    # 注意：vendor 不跳过——嵌入式工程里 vendor/<sdk> 就是源码本体（如 demo/vendor/8373_dongle），
+    # 跳掉会让 demo 展开后一片空白。node_modules 那种真依赖目录才在名单里。
 }
 TREE_MAX_ENTRIES = 600
 TREE_MAX_DEPTH = 8
@@ -8789,6 +10996,316 @@ async def ws_revert(req: Request):
     except Exception as exc:  # noqa: BLE001
         return JSONResponse({"ok": False, "error": f"还原失败：{exc}"}, status_code=500)
     return JSONResponse({"ok": True, "size": len(data), "left": _ws_backup_count(wsrow, rel)})
+
+
+@app.post("/api/ws/reveal")
+async def ws_reveal(req: Request):
+    """在系统文件管理器里打开工作区文件/文件夹所在位置（前端右键菜单「在文件夹中显示」）。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    wsrow = _ws_get(str(body.get("ws_id") or "").strip())
+    if not wsrow:
+        return JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+    rel = str(body.get("path") or "").strip()
+    if rel:
+        target, err = _ws_resolve(wsrow, rel)
+        if err:
+            return JSONResponse({"ok": False, "error": err}, status_code=400)
+    else:
+        target = Path(str(wsrow["path"]))
+    if not target.exists():
+        return JSONResponse({"ok": False, "error": "路径不存在（可能已被移动或删除）"}, status_code=404)
+    try:
+        if os.name == "nt":
+            if target.is_dir():
+                os.startfile(str(target))  # noqa: S606
+            else:
+                # /select, 让资源管理器直接选中这个文件
+                subprocess.Popen(["explorer", f"/select,{target}"], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            import webbrowser
+
+            webbrowser.open(str(target if target.is_dir() else target.parent))
+        return JSONResponse({"ok": True})
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": f"打开失败：{exc}"}, status_code=500)
+
+
+# ---------------- 文件树操作（界面里的新建/重命名/删除，VSCode 资源管理器同款） ----------------
+_WS_TRASH_DIR = DATA_DIR / "ws_trash"
+
+
+def _ws_fs_target(wsrow, rel: str) -> tuple[Path | None, str]:
+    """把相对路径解析成工作区内的绝对路径；顺带挡掉「删除/重命名工作区根目录」这种操作。"""
+    rel = (rel or "").strip().replace("\\", "/").strip("/")
+    if not rel:
+        return None, "不能对工作区根目录执行这个操作"
+    target, err = _ws_resolve(wsrow, rel)
+    if err:
+        return None, err
+    base = Path(str(wsrow["path"])).resolve()
+    if target == base:
+        return None, "不能对工作区根目录执行这个操作"
+    return target, ""
+
+
+def _ws_bad_name(name: str) -> str:
+    """文件名合法性检查（Windows 规则最严，按它来）。返回错误文案，空串 = 合法。"""
+    n = (name or "").strip()
+    if not n:
+        return "名字不能为空"
+    if n in (".", ".."):
+        return "名字不能是 . 或 .."
+    if any(ch in n for ch in '\\/:*?"<>|'):
+        return "名字里不能包含 \\ / : * ? \" < > |"
+    if n.endswith((".", " ")):
+        return "名字不能以点或空格结尾"
+    if len(n) > 120:
+        return "名字太长（最多 120 个字符）"
+    return ""
+
+
+@app.post("/api/ws/fs/mkdir")
+async def ws_fs_mkdir(req: Request):
+    """新建文件夹（界面「新建文件夹」）。已存在则报错，不静默复用。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    wsrow = _ws_get(str(body.get("ws_id") or "").strip())
+    if not wsrow:
+        return JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+    rel = str(body.get("path") or "").strip()
+    target, err = _ws_resolve(wsrow, rel)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    if target.exists():
+        return JSONResponse({"ok": False, "error": "同名文件或文件夹已存在"}, status_code=409)
+    try:
+        target.mkdir(parents=True)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": f"创建失败：{exc}"}, status_code=500)
+    return JSONResponse({"ok": True, "path": rel.strip("/")})
+
+
+@app.post("/api/ws/fs/newfile")
+async def ws_fs_newfile(req: Request):
+    """新建空文件（界面「新建文件」）。已存在则报错。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    wsrow = _ws_get(str(body.get("ws_id") or "").strip())
+    if not wsrow:
+        return JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+    rel = str(body.get("path") or "").strip()
+    target, err = _ws_resolve(wsrow, rel)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    if target.exists():
+        return JSONResponse({"ok": False, "error": "同名文件已存在"}, status_code=409)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"")
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": f"创建失败：{exc}"}, status_code=500)
+    return JSONResponse({"ok": True, "path": rel.strip("/")})
+
+
+@app.post("/api/ws/fs/rename")
+async def ws_fs_rename(req: Request):
+    """重命名文件/文件夹（只在同一层改名，不支持移动）。返回新路径，前端据此更新选中态。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    wsrow = _ws_get(str(body.get("ws_id") or "").strip())
+    if not wsrow:
+        return JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+    src, err = _ws_fs_target(wsrow, str(body.get("path") or ""))
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    name = str(body.get("name") or "").strip()
+    bad = _ws_bad_name(name)
+    if bad:
+        return JSONResponse({"ok": False, "error": bad}, status_code=400)
+    if not src.exists():
+        return JSONResponse({"ok": False, "error": "文件不存在（可能已被移动或删除）"}, status_code=404)
+    dst = src.with_name(name)
+    if dst.exists() and dst != src:
+        return JSONResponse({"ok": False, "error": "同名文件或文件夹已存在"}, status_code=409)
+    try:
+        src.rename(dst)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": f"重命名失败：{exc}"}, status_code=500)
+    base = Path(str(wsrow["path"])).resolve()
+    return JSONResponse({"ok": True, "path": dst.relative_to(base).as_posix()})
+
+
+@app.post("/api/ws/fs/delete")
+async def ws_fs_delete(req: Request):
+    """删除文件/文件夹：不真删，挪到数据目录的 ws_trash 里（可从磁盘找回），避免手滑丢代码。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    wsrow = _ws_get(str(body.get("ws_id") or "").strip())
+    if not wsrow:
+        return JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+    rel = str(body.get("path") or "").strip()
+    src, err = _ws_fs_target(wsrow, rel)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    if not src.exists():
+        return JSONResponse({"ok": False, "error": "文件不存在（可能已被移动或删除）"}, status_code=404)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    dest_dir = _WS_TRASH_DIR / str(wsrow["id"]) / f"{stamp}-{uuid.uuid4().hex[:6]}"
+    try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dest_dir / src.name))
+        (dest_dir / "origin.txt").write_text(f"{rel}\n{stamp}", encoding="utf-8")
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"ok": False, "error": f"删除失败：{exc}"}, status_code=500)
+    print(f"[文件] 已删除 {rel} → {dest_dir}", flush=True)
+    return JSONResponse({"ok": True, "trash": str(dest_dir), "path": rel})
+
+
+# ------------------------------------------------- 源代码管理（Git）面板接口
+# 和「变更」页不同：这里读的是真实 git 状态/diff，用户自己掌控暂存/提交/分支/丢弃。
+# 全部走 gitpanel 封装；AI 的 ws_git 快照和这里的操作互不干扰（都能看到同一份提交历史）。
+
+def _git_ws(wsid: str) -> tuple[Path | None, JSONResponse | None]:
+    wsrow = _ws_get(str(wsid or "").strip())
+    if not wsrow:
+        return None, JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+    return Path(str(wsrow["path"])), None
+
+
+@app.get("/api/ws/{wsid}/git/status")
+async def ws_git_status(wsid: str):
+    base, err = _git_ws(wsid)
+    if err:
+        return err
+    return JSONResponse(gitpanel.status(base))
+
+
+@app.get("/api/ws/{wsid}/git/diff")
+async def ws_git_diff(wsid: str, path: str = Query(...), staged: bool = False):
+    base, err = _git_ws(wsid)
+    if err:
+        return err
+    return JSONResponse(gitpanel.diff(base, path, staged=staged))
+
+
+@app.post("/api/ws/{wsid}/git/stage")
+async def ws_git_stage(wsid: str, req: Request):
+    base, err = _git_ws(wsid)
+    if err:
+        return err
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    return JSONResponse(gitpanel.stage(base, body.get("paths") or [], all_files=bool(body.get("all"))))
+
+
+@app.post("/api/ws/{wsid}/git/unstage")
+async def ws_git_unstage(wsid: str, req: Request):
+    base, err = _git_ws(wsid)
+    if err:
+        return err
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    return JSONResponse(gitpanel.unstage(base, body.get("paths") or []))
+
+
+@app.post("/api/ws/{wsid}/git/discard")
+async def ws_git_discard(wsid: str, req: Request):
+    base, err = _git_ws(wsid)
+    if err:
+        return err
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    return JSONResponse(gitpanel.discard(base, body.get("paths") or []))
+
+
+@app.post("/api/ws/{wsid}/git/commit")
+async def ws_git_commit(wsid: str, req: Request):
+    base, err = _git_ws(wsid)
+    if err:
+        return err
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    return JSONResponse(gitpanel.commit(base, str(body.get("message") or ""), staged_only=bool(body.get("staged_only"))))
+
+
+@app.get("/api/ws/{wsid}/git/branches")
+async def ws_git_branches(wsid: str):
+    base, err = _git_ws(wsid)
+    if err:
+        return err
+    return JSONResponse(gitpanel.branches(base))
+
+
+@app.post("/api/ws/{wsid}/git/checkout")
+async def ws_git_checkout(wsid: str, req: Request):
+    base, err = _git_ws(wsid)
+    if err:
+        return err
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    return JSONResponse(gitpanel.checkout(base, str(body.get("name") or ""), create=bool(body.get("create"))))
+
+
+@app.get("/api/ws/{wsid}/git/log")
+async def ws_git_log(wsid: str, limit: int = 20):
+    base, err = _git_ws(wsid)
+    if err:
+        return err
+    return JSONResponse(gitpanel.log(base, limit))
+
+
+@app.get("/api/ws/{wsid}/tree/children")
+async def ws_tree_children(wsid: str, path: str = ""):
+    """单层目录列举（懒加载）：只返回该目录的直接子项，不递归、不截断。
+    解决大工程文件树展开为空的问题——根目录先只列一层，展开哪个目录再拉哪个。"""
+    wsrow = _ws_get(wsid)
+    if not wsrow:
+        return JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+    target, err = _ws_resolve(wsrow, path)
+    if err:
+        return JSONResponse({"ok": False, "error": err}, status_code=400)
+    if not target.is_dir():
+        return JSONResponse({"ok": False, "error": "不是文件夹"}, status_code=400)
+    prefix = str(path).strip().replace("\\", "/").strip("/")
+    out: list[dict[str, Any]] = []
+    try:
+        entries = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+    except OSError as exc:
+        return JSONResponse({"ok": False, "error": f"读取目录失败：{exc}"}, status_code=400)
+    for p in entries:
+        if p.name.startswith(".") or p.name in TREE_SKIP_DIRS:
+            continue
+        r = f"{prefix}/{p.name}" if prefix else p.name
+        if p.is_dir():
+            out.append({"p": r, "d": True, "n": p.name})
+        else:
+            try:
+                size = p.stat().st_size
+            except OSError:
+                size = 0
+            out.append({"p": r, "d": False, "n": p.name, "s": size})
+    return JSONResponse({"ok": True, "path": prefix, "entries": out})
 
 
 @app.get("/api/ws/{wsid}/tree")

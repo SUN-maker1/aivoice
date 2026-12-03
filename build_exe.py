@@ -41,6 +41,13 @@ def main() -> int:
     svc = service_dir()
     check((DIST_DESKTOP / "index.html").exists(), f"电脑端界面未构建：{DIST_DESKTOP}，先在 desktop/ 执行 npm run build")
     check((svc / "web" / "dist" / "index.html").exists(), f"手机端界面未构建：{svc / 'web' / 'dist'}")
+    # LSP 依赖缺失时自动准备（首次打包 / 新电脑），保证语义分析离线可用
+    lsp_dir = svc / "tools" / "lsp-packages"
+    if not (lsp_dir / "node_modules" / "pyright" / "dist").exists():
+        print("[打包] 正在准备 LSP 依赖（pyright）…", flush=True)
+        lsp_dir.mkdir(parents=True, exist_ok=True)
+        r = subprocess.run(["npm", "install", "--no-save", "--no-audit", "--no-fund", "pyright@1.1.390"], cwd=str(lsp_dir))
+        check((lsp_dir / "node_modules" / "pyright" / "dist").exists(), "LSP 依赖 pyright 安装失败，请手动在 ios/tools/lsp-packages 执行 npm install pyright")
     check((HERE / "app.ico").exists(), "缺少 app.ico（运行 make_icon.py 生成）")
 
     import webview  # noqa: E402  只为拿到它的安装位置（hook 目录）
@@ -61,10 +68,22 @@ def main() -> int:
         "--paths", str(svc),
         "--hidden-import", "websearch",
         "--hidden-import", "mcpclient",
+        # 新增模块：PyInstaller 静态分析探测不到 import（或函数内懒加载），必须显式声明
+        "--hidden-import", "gitpanel",
+        "--hidden-import", "extensions",
+        "--hidden-import", "memory",
+        "--hidden-import", "skills",
+        "--hidden-import", "mcpconfig",
+        "--hidden-import", "lspclient",
+        "--hidden-import", "planmode",
+        "--hidden-import", "loopguard",
+        "--hidden-import", "toolchain",
         # 静态资源：手机端网页、旧版回退、电脑端界面 —— 相对 main.py 所在目录（_internal）
         "--add-data", f"{svc / 'web' / 'dist'}{sep}web/dist",
         "--add-data", f"{svc / 'static'}{sep}static",
         "--add-data", f"{DIST_DESKTOP}{sep}desktop/dist",
+        # LSP 语言服务器依赖（pyright 等）：随包携带，换电脑离线也能做语义分析
+        "--add-data", f"{svc / 'tools' / 'lsp-packages'}{sep}tools/lsp-packages",
         # 窗口壳：pywebview 自带 PyInstaller hook；平台后端按名字动态导入，整包收进来
         "--additional-hooks-dir", str(webview_dir / "__pyinstaller"),
         "--collect-submodules", "webview",

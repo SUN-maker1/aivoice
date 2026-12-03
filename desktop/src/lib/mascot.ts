@@ -1,5 +1,5 @@
 import { reactive } from 'vue'
-import { activeConv, live, state, toast, ui } from './state'
+import { activeConv, liveFor, state, toast, ui } from './state'
 import { ttsBusy } from './tts'
 
 /**
@@ -172,6 +172,7 @@ export function tick() {
   }
 
   // live.error 在新一轮发送时才清空：只在「刚出现」时触发一次难过
+  const live = liveFor(state.activeId)
   if (live.error && live.error !== prevErr) cry()
   prevErr = live.error
 

@@ -194,6 +194,7 @@ async function sendImageGen(conv: Conv, prompt: string, model: string) {
   live.active = false
   live.note = ''
   live.runningTool = null
+  live.prep = null
   live.thinking = false
   state.streaming = false
   conv.ts = Date.now()
@@ -263,6 +264,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   live.error = ''
   live.note = ''
   live.runningTool = null
+  live.prep = null
   live.thinking = true
   live.streaming = true
   live.reasoningStart = null
@@ -324,14 +326,21 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   let heldText = ''
   let lastReasoningAt = 0
   let contentStarted = false
+  /* 正文一旦开始显示，后续再来的工具 running 事件只记进 activity 时间线，
+     不再把 live 行切回「正在修改/执行命令」——否则正文都出来了又弹回操作状态 */
+  let bodyRevealed = false
 
   const reveal = (piece: string) => {
     if (!piece) return
+    bodyRevealed = true
     shown += piece
     live.text = shown
     live.thinking = false
     live.note = ''
     live.runningTool = null
+    live.prep = null
+    live.bashRunning = false
+    live.editRunning = false
     // 正文开始 = 思考结束：把思考耗时定格（首个正文片段时算一次）
     if (live.reasoningStart && live.reasoningDur === null) {
       live.reasoningDur = Math.max(1, Math.round((Date.now() - live.reasoningStart) / 1000))
@@ -537,10 +546,47 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             continue
           }
           if (obj.status === 'nudge') {
-            // 模型只给了方案没动手，服务端已要求它直接执行
+            // 模型只给了方案没动手，服务端已要求它直接执行；
+            // reset：清掉已流出的半成品文字，等下重生成的完整答案干净替换（不与旧文本拼接）
+            if (obj.reset) {
+              full = ''
+              shown = ''
+              heldText = ''
+              speakBuf = ''
+              live.text = ''
+              contentStarted = false
+            }
             live.thinking = false
             live.note = '直接开始执行…'
             scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'loop') {
+            // 模型退化复读（同一句话/同一段代码刷几十遍）：服务端已截断本轮流式并裁掉重复段。
+            // 这里把已流出的文本整段替换成裁剪后的版本，不让用户对着满屏复读干等。
+            if (obj.reset) {
+              full = ''
+              shown = ''
+              heldText = ''
+              speakBuf = ''
+              live.text = ''
+              contentStarted = false
+            }
+            if (typeof obj.text === 'string' && obj.text) {
+              full = obj.text
+              contentStarted = true
+            }
+            live.thinking = false
+            live.note = '检测到重复输出，已截断重试…'
+            paint()
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'tool_loop') {
+            // 同一工具 + 同样参数连续重复：服务端已拦截，提示模型换路子
+            live.thinking = false
+            live.note = '同一个操作反复无效，已让它换个做法…'
+            paint()
             continue
           }
           if (obj.status === 'retry_empty') {
@@ -571,11 +617,25 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             continue
           }
           if (obj.status === 'tool_prep') {
-            // 长写入/长参数生成中：蓝点运行行显示已生成字数（状态行不重复）
+            // 长写入参数生成中：模型正在一段段吐出文件内容，实时下发到界面边生成边预览
             live.thinking = false
             const nm = String(obj.name || '')
-            const label = RUN_LABEL[nm] || `正在调用 ${nm}`
-            live.runningTool = { kind: actKind(nm, nm), label }
+            const path = String(obj.path || '')
+            const tail = typeof obj.tail === 'string' ? obj.tail : ''
+            if (tail) {
+              live.prep = {
+                kind: String(obj.kind || 'file'),
+                path,
+                lines: Number(obj.lines || 0),
+                chars: Number(obj.chars || 0),
+                tail,
+                cps: Number(obj.cps || 0),
+                at: Date.now(),
+              }
+            }
+            const verb = RUN_LABEL[nm] || `正在调用 ${nm}`
+            const prevAt: number | undefined = (live.runningTool as { at?: number } | null)?.at
+            live.runningTool = { kind: actKind(nm, nm), label: path ? `${verb} ${path}` : verb, at: prevAt || Date.now() }
             live.note = ''
             scrollToBottom(false)
             continue
@@ -605,7 +665,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
 
           // AI 请求写工作区文件：弹确认卡等用户批准，服务端挂起等待应答（最长 300s）
           if (obj.confirm && typeof obj.confirm === 'object') {
-            state.pendingConfirm = obj.confirm
+            state.pendingConfirm = { ...obj.confirm, convId: obj.confirm.conv_id || conv.id }
             live.thinking = false
             live.note = 'AI 想写入文件，等你批准…'
             scrollToBottom(false)
@@ -614,7 +674,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
 
           // AI 给出多个方案让用户拍板：服务端挂起等应答，界面在输入窗上方弹卡
           if (obj.choice && typeof obj.choice === 'object') {
-            state.pendingChoice = obj.choice
+            state.pendingChoice = { ...obj.choice, convId: obj.choice.conv_id || conv.id }
             live.thinking = false
             live.note = '等你选一个方案，再继续做…'
             scrollToBottom(false)
@@ -652,8 +712,14 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           if (obj.tool) {
             const t = obj.tool
             live.thinking = false
-            if (t.name === 'ws_run_command') live.bashRunning = t.status === 'running'
-            if (t.name === 'ws_write_file') live.editRunning = t.status === 'running'
+            /* 正文已显示后，迟到的工具 running 事件只记时间线，不回弹 UI 状态 */
+            if (!bodyRevealed) {
+              if (t.name === 'ws_run_command') live.bashRunning = t.status === 'running'
+              if (t.name === 'ws_write_file') live.editRunning = t.status === 'running'
+            } else if (t.status !== 'running') {
+              live.bashRunning = false
+              live.editRunning = false
+            }
             if (t.status === 'running' && reasoningFull.length > segStartLen) {
               // 只要有新思考就切段（不再限 5 秒/1.5 秒时间窗）：否则隔久了的思考
               // 不会进时间线，用户就少了一段可下拉看的「思考过程」
@@ -671,7 +737,11 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               logs.push({ label: t.summary || t.cmd, cmd: t.cmd, out: t.output || '', exit: t.exit, ts: Date.now() })
               if (logs.length > 50) logs.splice(0, logs.length - 50)
             }
-            if (t.status === 'running') {
+            if (t.status === 'running' && bodyRevealed) {
+              // 正文已出：迟到的工具「运行中」只记时间线，不回弹到 live 行
+              live.runningTool = null
+              live.note = ''
+            } else if (t.status === 'running') {
               // 运行行（Kimi 式蓝点慢闪）：友好的动作名 + 目标（文件路径/命令）
               let runTarget = ''
               try {
@@ -688,6 +758,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               live.note = ''
             } else {
               live.runningTool = null
+              live.prep = null
               // 活动历史：完成的每次工具调用追加一行（不覆盖），渲染成 ✓ 列表
               live.activity.push({
                 kind: actKind(t.name, t.label || t.name),
@@ -788,6 +859,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     live.thinking = false
     live.note = ''
     live.runningTool = null
+    live.prep = null
     if (full.trim()) {
       const am: Msg = { role: 'assistant', content: full, ts: Date.now(), elapsed: Date.now() - t0 }
       if (sources) am.sources = sources
@@ -840,6 +912,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       live.text = full
       live.note = ''
       live.runningTool = null
+      live.prep = null
       live.thinking = false
       state.activeTask = null
     } else {
@@ -847,6 +920,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       live.text = full
       live.note = ''
       live.runningTool = null
+      live.prep = null
       live.error = msg
       conv.messages.push({ role: 'assistant', content: full, error: msg, sources: sources || undefined, wsFiles: wsFiles || undefined, ts: Date.now() })
     }

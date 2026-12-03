@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, ref, watch, onUnmounted, nextTick } from 'vue'
+import { Teleport } from 'vue'
 import { mdToHtml, createStreamMarkdownRenderer, escapeHtml, extractCodeBlocks } from '../lib/md'
 import { highlightLines, langOf } from '../lib/codehl'
 import { speak } from '../lib/tts'
-import { toast, activeConv, ui, type Source, type Usage } from '../lib/state'
+import { toast, activeConv, activeWorkspace, ui, type Source, type Usage } from '../lib/state'
+import { apiHeaders, withToken } from '../lib/api'
 import { setPanelTab } from '../lib/shell'
 
 const props = withDefaults(
@@ -27,7 +29,7 @@ const props = withDefaults(
   /** AI 干活时维护的任务清单 */
   todo?: { text: string; done: boolean }[] | null
   /** 工具活动历史（已完成的一次调用一条） */
-  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[]
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[]
   actions?: boolean
   index?: number
   /** 多版本回答分支：数量/当前指针/各版本预览文本 */
@@ -40,12 +42,18 @@ const props = withDefaults(
   usage?: Usage | null
   /** 本次回答总耗时（毫秒，前端从发送计到落库） */
   elapsed?: number
+  /** 首字延迟（毫秒） */
+  ttft?: number
+  /** 输出速度（tokens/s） */
+  tps?: number
   /** 流式进行中的秒数（每秒跳动，回答开始前+输出中显示） */
   liveSec?: number
   /** AI 正在写文件（「编辑中…」行 + 右侧蓝点） */
   editRunning?: boolean
-  /** 正在执行中的工具（时间线末尾的蓝点慢闪运行行） */
-  runningTool?: { kind: string; label: string } | null
+  /** 正在执行中的工具（时间线末尾的蓝点慢闪运行行）；at = 开始时间戳 */
+  runningTool?: { kind: string; label: string; at?: number } | null
+  /** 长文件写入的实时预览（模型正在生成 content，边生成边显示） */
+  prep?: { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number } | null
   /** 思考分段：两次工具调用之间的思考各一段（操作时间线里的「思考过程 · Ns」行） */
   thinkSegs?: { sec: number; at: number; text?: string; tl?: number }[]
 }>(), {
@@ -62,6 +70,17 @@ const emit = defineEmits<{
   (e: 'edit', index: number, content: string, images?: string[]): void
   (e: 'switchBranch', idx: number): void
 }>()
+
+/* 图片点击放大：用户发的图/AI 生成的图都能点开看大图（独立于 HTML 预览的 previewSrc） */
+const imgPreview = ref('')
+function openImgPreview(src: string) { imgPreview.value = src }
+function closeImgPreview() { imgPreview.value = '' }
+function onImgPreviewKey(e: KeyboardEvent) { if (e.key === 'Escape') closeImgPreview() }
+watch(imgPreview, (v) => {
+  if (v) window.addEventListener('keydown', onImgPreviewKey)
+  else window.removeEventListener('keydown', onImgPreviewKey)
+})
+onUnmounted(() => window.removeEventListener('keydown', onImgPreviewKey))
 
 /* 封杀模型把伪 XML / DSML 工具调用写进正文：后端已拦截并还原执行，这里是显示层兜底。
    两类格式都要剥：
@@ -105,7 +124,20 @@ function thinkSegLines(row: { segText?: string }) {
     .filter((s) => s && !/^(thinking|thought|思考)$/i.test(s))
 }
 /* 行有没有可展开的内容：没有就只是状态行（不再展开出一句重复的话） */
+/* 运行中的写入行：第一次出现时自动展开看实时内容；用户手动收起后就不再自动顶开
+   （每次 prep 更新都重设 open=true 的话，用户刚收起又被弹开，也是一种「跳」） */
+const autoOpenedRows = ref(new Set<number>())
+function rowOpenAttr(row: OpsRow): Record<string, boolean> {
+  if (!(row.running && props.prep && props.prep.tail)) return {}
+  if (autoOpenedRows.value.has(row.at)) return {}
+  autoOpenedRows.value.add(row.at)
+  return { open: true }
+}
+
 function hasDetail(row: OpsRow): boolean {
+  if (row.children && row.children.length) return true
+  // 正在生成的写入：详情就是实时内容预览（跟着长），写完自动换成红绿 diff
+  if (row.running && props.prep && props.prep.tail) return true
   if (row.kind === '命令') return !!(row.cmd || row.out)
   if (row.kind === '修改') return !!(row.diff && row.diff.length)
   if (row.kind === '思考') return thinkSegLines(row).length > 0
@@ -141,6 +173,10 @@ type OpsRow = {
   running?: boolean
   /** 合并了 N 条同类事件（时间线去重：连续思考/同类工具只留一行） */
   count?: number
+  /** 同类查阅（读取/搜索）合并组：每个文件一行，展开可见 */
+  children?: { target: string; meta: string; dur: number; ok?: boolean }[]
+  /** 服务端实测的工具执行耗时（秒）：有它就不用「距下一事件的间隔」冒充时长 */
+  realDur?: number
 }
 /* 第一段思考在置顶大块里，时间线从第二段开始（Kimi 式） */
 const rowSegs = computed(() => {
@@ -155,6 +191,8 @@ const opsRows = computed<OpsRow[]>(() => {
   const rows: OpsRow[] = []
   for (const a of props.activity || []) {
     if (a.kind === '清单') continue
+    // 列目录是纯探路动作，对用户没有信息量，不进时间线（读取/搜索/修改才值得看）
+    if ((a.label || '').includes('列目录')) continue
     const p = actParts(a.label || '')
     // +N -N 计数只挂修改行：读取行同路径匹配到写入记录会错挂计数
     const wf =
@@ -168,6 +206,7 @@ const opsRows = computed<OpsRow[]>(() => {
       label: a.label || '',
       meta: /^[+\-\d\s]+$/.test(p.tail) ? '' : p.tail,
       dur: 0,
+      realDur: typeof a.secs === 'number' ? Math.max(1, Math.round(a.secs)) : undefined,
       at: a.ts || 0,
       cmd: a.cmd,
       out: a.out,
@@ -184,9 +223,14 @@ const opsRows = computed<OpsRow[]>(() => {
     rows.push({ kind: '思考', verb: '', target: '思考过程', label: '思考过程', meta: '', dur: sg.sec, at: sg.at, segText: sg.text, tl: sg.tl ?? 0, ok: true })
   }
   rows.sort((x, y) => (x.at || 0) - (y.at || 0))
-  // 时长：到下一个操作的间隔；最后一个在流式中随 liveSec 每秒重算
+  // 时长：有服务端实测耗时（realDur）就用实测——「距下一个事件的间隔」会把模型憋大文件的
+  // 几分钟记到上一个工具头上（「找到 0 个文件 · 9m」的假象）；没有实测的行才退回间隔估算
   for (let i = 0; i < rows.length; i++) {
     if (rows[i].kind === '思考' && rows[i].dur) continue
+    if (rows[i].realDur != null) {
+      rows[i].dur = rows[i].realDur!
+      continue
+    }
     const nextAt = i + 1 < rows.length ? rows[i + 1].at : 0
     const endAt = nextAt || (props.streaming ? Date.now() : props.ts || Date.now())
     const base = rows[i].at || props.ts || Date.now()
@@ -217,6 +261,23 @@ function mergeAdjacent(rows: OpsRow[]): OpsRow[] {
         prev.out = r.out
         prev.exit = r.exit
       }
+      continue
+    }
+    // 连续的同类查阅（读不同文件/多处搜索）归成一组：一行汇总「读取 4 个文件」，展开看每个文件
+    if (
+      prev &&
+      !prev.running &&
+      !r.running &&
+      prev.kind === '查阅' &&
+      r.kind === '查阅' &&
+      prev.verb === r.verb
+    ) {
+      if (!prev.children) prev.children = [{ target: prev.target, meta: prev.meta, dur: prev.dur, ok: prev.ok }]
+      prev.children.push({ target: r.target, meta: r.meta, dur: r.dur, ok: r.ok })
+      prev.count = prev.children.length
+      prev.dur += r.dur
+      prev.target = prev.verb === '已读取' ? `${prev.count} 个文件` : `${prev.count} 处`
+      if (r.ok === false) prev.ok = false
       continue
     }
     out.push({ ...r })
@@ -270,7 +331,7 @@ function summarize(rows: OpsRow[]): string {
    文本块 → 操作组（一行汇总，可展开）→ 文本块 → …… 流式时逐条出现，不再一次性全堆在顶部 */
 type MsgBlock =
   | { kind: 'text'; html: string }
-  | { kind: 'ops'; rows: OpsRow[]; summary: string; active?: boolean }
+  | { kind: 'ops'; rows: OpsRow[]; summary: string; active?: boolean; key: string }
 const chunkCache = new Map<string, string>()
 function renderChunk(text: string, key: string): string {
   // 抽样哈希进键：多版本回答切换时同位置不同内容不会串缓存
@@ -283,6 +344,10 @@ function renderChunk(text: string, key: string): string {
     chunkCache.set(k, html)
   }
   return html
+}
+/* 模型在两次工具调用之间常输出「…」「。」「...」这类碎文本：它们不该把时间线切成碎片组 */
+function isTrivialText(s: string): boolean {
+  return s.replace(/[\s.…。·、，,！!？?：:;；-]/g, '') === ''
 }
 /* AutoClaw 式修改卡：整段一次高亮（保住跨行注释/字符串状态），按内容缓存避免每秒重算 */
 const hlCache = new Map<string, string[]>()
@@ -301,24 +366,36 @@ const blocks = computed<MsgBlock[]>(() => {
   const rows = opsRows.value
   const raw = props.content || ''
   const out: MsgBlock[] = []
+  // 追加一个操作组：上一块也是操作组（中间没有实质文本）就并进去，避免「…」碎文本切出一串小组
+  const pushOps = (grp: OpsRow[], active = false) => {
+    const last = out[out.length - 1]
+    if (last && last.kind === 'ops' && !active) {
+      last.rows.push(...grp)
+      last.summary = summarize(last.rows)
+      return
+    }
+    out.push({ kind: 'ops', rows: grp, summary: summarize(grp), active, key: `${grp[0]?.at || 0}:${grp[0]?.kind || ''}` })
+  }
   let prev = 0
   let i = 0
   while (i < rows.length) {
     const tl = Math.min(Math.max(rows[i].tl ?? 0, prev), raw.length)
     const head = stripFakeToolText(raw.slice(prev, tl))
-    if (head.trim()) out.push({ kind: 'text', html: renderChunk(raw.slice(prev, tl), `${prev}:${tl}`) })
+    if (head.trim() && !isTrivialText(head)) {
+      out.push({ kind: 'text', html: renderChunk(raw.slice(prev, tl), `${prev}:${tl}`) })
+    }
     const grp: OpsRow[] = [rows[i]]
     i++
     while (i < rows.length && (rows[i].tl ?? 0) <= tl) {
       grp.push(rows[i])
       i++
     }
-    out.push({ kind: 'ops', rows: grp, summary: summarize(grp) })
+    pushOps(grp)
     prev = tl
   }
   const tail = raw.slice(prev)
   const tailClean = stripFakeToolText(tail)
-  if (tailClean.trim()) {
+  if (tailClean.trim() && !isTrivialText(tailClean)) {
     out.push({ kind: 'text', html: props.streaming ? renderStream(tailClean) : renderChunk(tail, `${prev}:end`) })
   }
   // 正在执行的工具：追加到末尾操作组（Kimi 式蓝点慢闪运行行）
@@ -328,9 +405,14 @@ const blocks = computed<MsgBlock[]>(() => {
       verb: '',
       target: props.runningTool.label,
       label: props.runningTool.label,
+      // 写入进行中也用红绿 +A -R 表达进度（WorkBuddy 同款「修改中 main.py +8 -0」），
+      // 不再显示「N 行 · M 字」这种字数统计
       meta: '',
+      added: props.prep && props.prep.kind !== 'cmd' && props.prep.lines ? props.prep.lines : undefined,
+      removed: props.prep && props.prep.kind !== 'cmd' && props.prep.lines ? 0 : undefined,
       dur: 0,
-      at: Date.now(),
+      // 稳定的开始时间：blocks 每秒重算，用 Date.now() 会让运行行永远显示 1s
+      at: props.runningTool.at || Date.now(),
       running: true,
     }
     const last = out[out.length - 1]
@@ -339,7 +421,7 @@ const blocks = computed<MsgBlock[]>(() => {
       last.summary = summarize(last.rows)
       last.active = true // 这组正在干活 → summary 文字扫光，高亮就落在这条操作上
     } else {
-      out.push({ kind: 'ops', rows: [r], summary: summarize([r]), active: true })
+      out.push({ kind: 'ops', rows: [r], summary: summarize([r]), active: true, key: `${r.at}:${r.kind}` })
     }
   } else if (
     props.streaming &&
@@ -368,12 +450,41 @@ const blocks = computed<MsgBlock[]>(() => {
       last.summary = summarize(last.rows)
       last.active = true
     } else {
-      out.push({ kind: 'ops', rows: [r], summary: summarize([r]), active: true })
+      out.push({ kind: 'ops', rows: [r], summary: summarize([r]), active: true, key: `${r.at}:${r.kind}` })
     }
   }
   return out
 })
 const cleanNote = computed(() => (props.note || '').replace(/[…]+$/, '').trim())
+
+/* 操作组展开状态（Kimi Code 式）：
+   - 正在干活的组自动展开；进入下一步、组关闭后就保持关闭，不再自动弹开
+   - 完成的组永远只是一行汇总，由用户手动点开/收起（按稳定 key 记忆，块位置变化不影响） */
+const grpUserOpen = ref(new Set<string>())
+const grpUserClosed = ref(new Set<string>())
+function isGrpOpen(blk: { active?: boolean; key: string }): boolean {
+  if (grpUserOpen.value.has(blk.key)) return true
+  if (grpUserClosed.value.has(blk.key)) return false
+  // 流式期间所有操作组保持展开：旧逻辑只有「当前活跃组」展开，
+  // 而 active 会随着思考/正文/工具交替来回切换 → 组被反复展开又收回（页面上下乱跳）。
+  // 这里改成 WorkBuddy 式：干活过程中一直摊开，等回答结束再统一收成一行汇总。
+  return props.streaming || !!blk.active
+}
+function onGrpToggle(blk: { active?: boolean; key: string }, e: Event) {
+  const open = (e.target as HTMLDetailsElement).open
+  if (open === isGrpOpen(blk)) return // 程序性开合的回声，不是用户操作
+  const so = new Set(grpUserOpen.value)
+  const sc = new Set(grpUserClosed.value)
+  if (open) {
+    so.add(blk.key)
+    sc.delete(blk.key)
+  } else {
+    so.delete(blk.key)
+    if (blk.active) sc.add(blk.key) // 用户手动收起了正在干活的组：尊重，不再自动展开
+  }
+  grpUserOpen.value = so
+  grpUserClosed.value = sc
+}
 
 /* ===== 实时状态行（AutoClaw 式）：亮字标签 + 输出预览暗字，长文向左滚动、亮带左→右扫过 =====
    思考期间它是唯一的「正在思考」指示：置顶思考块此间隐藏（结束时以「思考过程 · Ns」出现），
@@ -456,6 +567,27 @@ const showWorkLive = computed(() => {
   // 思考态（含刚发送、首字未出的空档）由这里显示「正在思考」；其余状态照旧跟 note 走
   return !!(wlLabel.value || wlPreview.value)
 })
+
+/* ===== 长文件写入的实时预览 =====
+   模型生成 ws_write_file 的 content 参数时，内容是一段段流过来的，可能持续几十秒。
+   旧版这里只有一行「正在写入 xxx」在闪，用户体感就是卡死；现在把已生成的部分
+   实时滚出来，文件肉眼可见地长出来（行数/字数/速度同时在跳）。 */
+const prepBody = ref<HTMLElement | null>(null)
+const PREP_LINES = 14
+const prepTail = computed(() => {
+  const raw = (props.prep?.tail || '').replace(/\r\n/g, '\n')
+  if (!raw) return ''
+  const lines = raw.split('\n')
+  return lines.slice(-PREP_LINES).join('\n')
+})
+watch(
+  () => props.prep?.chars,
+  () => {
+    const el = prepBody.value
+    if (el) el.scrollTop = el.scrollHeight
+  },
+)
+
 
 
 /* 工具种类 → 线性图标（24 viewBox，13px 渲染）；思考用置顶思考块同款灯泡 */
@@ -688,6 +820,47 @@ watch(
 const showAllFiles = ref(false)
 /* 汇总计数：优先用写入统计；没有（纯读取）就显示读取数、隐藏计数区 */
 const writtenCount = computed(() => (props.wsFiles || []).filter((f) => f.written).length)
+const writtenFiles = computed(() => (props.wsFiles || []).filter((f) => f.written))
+
+/* 文件行右键菜单：在文件夹中显示 / 复制路径（Kimi Code 同款） */
+const fileMenu = ref<{ x: number; y: number; path: string } | null>(null)
+function onFileMenu(e: MouseEvent, f: { path: string }) {
+  e.preventDefault()
+  fileMenu.value = { x: e.clientX, y: e.clientY, path: f.path }
+}
+function closeFileMenu() {
+  fileMenu.value = null
+}
+async function revealFile() {
+  const m = fileMenu.value
+  closeFileMenu()
+  const ws = activeWorkspace()
+  if (!m || !ws) return
+  try {
+    const r = await fetch(withToken('/api/ws/reveal'), {
+      method: 'POST',
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ ws_id: ws.id, path: m.path }),
+    })
+    const j = await r.json()
+    if (!j?.ok) toast(j?.error || '打开失败')
+  } catch {
+    toast('打开失败')
+  }
+}
+async function copyFilePath() {
+  const m = fileMenu.value
+  closeFileMenu()
+  if (!m) return
+  const ws = activeWorkspace()
+  const full = ws ? ws.path.replace(/[\\/]+$/, '') + '\\' + m.path.replace(/\//g, '\\') : m.path
+  try {
+    await navigator.clipboard.writeText(full)
+    toast('已复制路径')
+  } catch {
+    toast(full, 4000)
+  }
+}
 const anyCounts = computed(() =>
   (props.wsFiles || []).some((f) => f.written && (f.added != null || f.removed != null)),
 )
@@ -762,6 +935,7 @@ const usageTitle = computed(() => {
     v-if="role === 'user'"
     class="msg user"
     :class="{ pressing }"
+    :data-midx="index"
     @pointerdown="onDown"
     @pointermove="onMove"
     @pointerup="onUp"
@@ -774,7 +948,7 @@ const usageTitle = computed(() => {
         <span v-for="(f, i) in files" :key="i" class="file-chip">📄 {{ f.name }} · {{ f.chars }} 字</span>
       </div>
       <div v-if="images && images.length" class="ub-imgs">
-        <img v-for="(u, i) in images" :key="i" :src="u" alt="" />
+        <img v-for="(u, i) in images" :key="i" :src="u" alt="点击放大" class="zoomable" @click="openImgPreview(u)" />
       </div>
       <template v-if="content">{{ content }}</template>
     </div>
@@ -794,6 +968,7 @@ const usageTitle = computed(() => {
     v-else
     class="msg assistant"
     :class="{ pressing }"
+    :data-midx="index"
     @pointerdown="onDown"
     @pointermove="onMove"
     @pointerup="onUp"
@@ -817,15 +992,26 @@ const usageTitle = computed(() => {
         </div>
       </details>
 
-      <!-- 交错时间线：文本段与操作流水按发生顺序交替；操作逐行展示，可展开看详情 -->
-      <template v-for="(blk, bi) in blocks" :key="bi">
+      <!-- 交错时间线：文本段与操作流水按发生顺序交替。
+           Kimi Code 式分组：正在干活的组展开逐行显示；做完的组收成一行汇总（点开可回看） -->
+      <template v-for="(blk, bi) in blocks" :key="blk.kind === 'ops' ? blk.key : 't' + bi">
         <div v-if="blk.kind === 'text'" class="md" v-html="blk.html"></div>
-        <!-- WorkBuddy 式流水：图标 + 灰字 + 右侧箭头，正在干活的那一行扫光 -->
-        <div v-else class="ops" :class="{ active: blk.active }">
+        <details
+          v-else
+          class="ops"
+          :class="{ active: blk.active }"
+          :open="isGrpOpen(blk)"
+          @toggle="onGrpToggle(blk, $event)"
+        >
+          <summary class="ops-sum">
+            <span class="ops-sum-t" :class="{ 'st-shimmer': blk.active }">{{ blk.summary }}</span>
+            <svg class="ops-sum-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+          </summary>
           <div class="ops-body">
             <details
               v-for="(row, i) in blk.rows"
               :key="i"
+              v-bind="rowOpenAttr(row)"
               class="op-row"
               :class="[
                 `k-${row.kind}`,
@@ -844,8 +1030,8 @@ const usageTitle = computed(() => {
                 </span>
                 <span v-if="displayVerb(row.kind, row.verb, rowDoing(row))" class="op-verb">{{ displayVerb(row.kind, row.verb, rowDoing(row)) }}</span>
                 <span class="op-target" :class="{ 'st-shimmer': rowDoing(row) }" :title="row.target">{{ row.target }}</span>
-                <span v-if="row.count && row.count > 1" class="op-count">×{{ row.count }}</span>
-                <span v-if="row.added != null || row.removed != null" class="op-diff"><i v-if="row.added" class="d-add">+{{ row.added }}</i><i v-if="row.removed" class="d-rem">-{{ row.removed }}</i></span>
+                <span v-if="row.count && row.count > 1 && !row.children" class="op-count">×{{ row.count }}</span>
+                <span v-if="row.added != null || row.removed != null" class="op-diff"><i class="d-add">+{{ row.added || 0 }}</i><i class="d-rem">-{{ row.removed || 0 }}</i></span>
                 <span v-if="row.meta" class="op-meta">· {{ row.meta }}</span>
                 <span v-if="rowDoing(row)" class="op-doing" aria-hidden="true"><i></i></span>
                 <span v-if="rowDoing(row)" class="op-dur">· {{ fmtDur(runSecs(row)) }}</span>
@@ -854,10 +1040,31 @@ const usageTitle = computed(() => {
                 <svg v-if="hasDetail(row)" class="op-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
               </summary>
               <div v-if="hasDetail(row)" class="op-detail">
-                <template v-if="row.kind === '命令'">
+                <template v-if="row.children && row.children.length">
+                  <div v-for="(ch, j) in row.children" :key="j" class="od-child" :class="{ fail: ch.ok === false }">
+                    <span class="od-child-t" :title="ch.target">{{ ch.target }}</span>
+                    <span v-if="ch.meta" class="od-child-m">· {{ ch.meta }}</span>
+                    <span class="od-child-d">· {{ fmtDur(ch.dur) }}</span>
+                  </div>
+                </template>
+                <template v-else-if="row.kind === '命令'">
                   <div class="od-cap">命令{{ row.exit != null ? ` · 退出码 ${row.exit}` : '' }}</div>
                   <pre v-if="row.cmd" class="od-pre">{{ row.cmd }}</pre>
                   <pre class="od-pre">{{ row.out || '（无输出）' }}</pre>
+                </template>
+                <template v-else-if="row.running && prep && prep.tail">
+                  <div class="ac-diff">
+                    <div class="ac-diff-head">
+                      <template v-if="prep.kind === 'cmd'">
+                        <span class="ac-path">命令</span>
+                      </template>
+                      <template v-else>
+                        <span class="ac-path" :title="prep.path || '新文件'">{{ prep.path || '新文件' }}</span>
+                        <span class="op-diff"><i class="d-add">+{{ prep.lines || 0 }}</i><i class="d-rem">-0</i></span>
+                      </template>
+                    </div>
+                    <pre ref="prepBody" class="wp-body"><code>{{ prepTail }}</code></pre>
+                  </div>
                 </template>
                 <template v-else-if="row.kind === '修改' && row.diff && row.diff.length">
                   <div class="ac-diff">
@@ -882,7 +1089,7 @@ const usageTitle = computed(() => {
               </div>
             </details>
           </div>
-        </div>
+        </details>
       </template>
 
       <!-- AutoClaw 式实时状态行：收起 = 亮字标签 + 预览滚动扫光；点开下拉看完整实时输出 -->
@@ -902,11 +1109,11 @@ const usageTitle = computed(() => {
       </details>
 
       <div v-if="images && images.length" class="ub-imgs ai-imgs">
-        <img v-for="(u, i) in images" :key="i" :src="u" alt="生成的图片" />
+        <img v-for="(u, i) in images" :key="i" :src="u" alt="生成的图片，点击放大" class="zoomable" @click="openImgPreview(u)" />
       </div>
 
-      <!-- AI 读/写过的工作区文件：Kimi Code 式汇总卡——点文件行在右侧面板看改动 -->
-      <details v-if="wsFiles && wsFiles.length" class="ws-card" open>
+      <!-- AI 修改过的工作区文件：最终交付才展示（流式过程中不挂卡，时间线里已有逐条记录） -->
+      <details v-if="wsFiles && wsFiles.length && writtenCount && !streaming" class="ws-card" open>
         <summary>
           <span class="wc-ico" aria-hidden="true">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" /></svg>
@@ -917,8 +1124,14 @@ const usageTitle = computed(() => {
           <svg class="wc-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
         </summary>
         <div class="wc-body">
-          <template v-for="(f, fi) in wsFiles" :key="f.path">
-            <button v-if="fi < 3 || showAllFiles" class="ws-file" :title="f.path" @click="openWsFile(f.path)">
+          <template v-for="(f, fi) in writtenFiles" :key="f.path">
+            <button
+              v-if="fi < 3 || showAllFiles"
+              class="ws-file"
+              :title="f.path + '（右键：在文件夹中显示）'"
+              @click="openWsFile(f.path)"
+              @contextmenu="onFileMenu($event, f)"
+            >
               <span class="wf-name">{{ baseName(f.path) }}</span>
               <span v-if="dirName(f.path)" class="wf-dir">{{ dirName(f.path) }}</span>
               <span v-if="f.written && (f.added != null || f.removed != null)" class="wf-diff">
@@ -926,9 +1139,19 @@ const usageTitle = computed(() => {
               </span>
             </button>
           </template>
-          <button v-if="wsFiles.length > 3" class="wc-more" @click="showAllFiles = !showAllFiles">{{ showAllFiles ? '收起' : `还有 ${wsFiles.length - 3} 个文件` }}</button>
+          <button v-if="writtenCount > 3" class="wc-more" @click="showAllFiles = !showAllFiles">{{ showAllFiles ? '收起' : `还有 ${writtenCount - 3} 个文件` }}</button>
         </div>
       </details>
+
+      <!-- 文件行右键菜单 -->
+      <Teleport to="body">
+        <div v-if="fileMenu" class="wf-menu-bd" @pointerdown="closeFileMenu" @contextmenu.prevent="closeFileMenu">
+          <div class="wf-menu" :style="{ left: fileMenu.x + 'px', top: fileMenu.y + 'px' }" @pointerdown.stop>
+            <button @click="revealFile">在文件夹中显示</button>
+            <button @click="copyFilePath">复制路径</button>
+          </div>
+        </div>
+      </Teleport>
 
       <div v-if="actions && hasText" class="msg-actions">
         <button v-if="htmlBlocks.length" class="pv-open" aria-label="预览" @click="openPreview">▶ 预览</button>
@@ -948,6 +1171,8 @@ const usageTitle = computed(() => {
         <span>↑{{ fmtTok(usage.prompt) }} ↓{{ fmtTok(usage.completion) }}</span>
         <span v-if="usage.cost != null">¥{{ fmtCost(usage.cost) }}</span>
         <span v-else>未计价</span>
+        <span v-if="ttft">首字 {{ (ttft / 1000).toFixed(1) }}s</span>
+        <span v-if="tps">{{ tps }} tok/s</span>
         <span v-if="elapsed">耗时 {{ (elapsed / 1000).toFixed(1) }}s</span>
       </div>
 
@@ -1029,6 +1254,15 @@ const usageTitle = computed(() => {
       </div>
     </Transition>
   </Teleport>
+
+  <Teleport to="body">
+    <Transition name="pv">
+      <div v-if="imgPreview" class="img-lb" @click.self="closeImgPreview">
+        <img :src="imgPreview" alt="图片预览" @click.self="closeImgPreview" />
+        <button class="img-lb-close" @click="closeImgPreview" title="关闭（Esc）">×</button>
+      </div>
+    </Transition>
+  </Teleport>
   </div>
 </template>
 
@@ -1090,11 +1324,41 @@ const usageTitle = computed(() => {
 .ops {
   margin: 7px 0 8px;
 }
+/* 组汇总行（Kimi Code 式「读取了 2 个文件 · 编辑了 5 处 · 23s」）：做完的组只显示这一行 */
+.ops > summary.ops-sum {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px 3px 0;
+  font-size: 12px;
+  color: var(--txt-faint);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  border-radius: 6px;
+}
+.ops > summary.ops-sum::-webkit-details-marker {
+  display: none;
+}
+.ops > summary.ops-sum:hover {
+  color: var(--txt-dim);
+}
+.ops-sum-chev {
+  flex: none;
+  transition: transform 0.15s var(--ease);
+}
+.ops[open] > summary.ops-sum .ops-sum-chev {
+  transform: rotate(180deg);
+}
+.ops.active > summary.ops-sum {
+  color: var(--txt-dim);
+}
 .ops-body {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 1px;
+  margin-top: 2px;
 }
 .op-row {
   border-radius: 6px;
@@ -1223,6 +1487,32 @@ const usageTitle = computed(() => {
 .op-row .op-detail {
   margin: 2px 0 6px 20px;
   padding: 6px 0;
+}
+/* 查阅合并组的展开明细：一行一个文件 */
+.od-child {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 2px 0;
+  font-size: 12px;
+  color: var(--txt-dim);
+  min-width: 0;
+}
+.od-child-t {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  color: var(--accent-text);
+}
+.od-child-m,
+.od-child-d {
+  flex: none;
+  color: var(--txt-faint);
+  font-size: 11px;
+}
+.od-child.fail .od-child-t {
+  color: var(--danger);
 }
 /* 思考行的下拉详情限高滚动，长思考流不会把消息撑开 */
 .op-row.think .op-detail {
@@ -1361,6 +1651,34 @@ const usageTitle = computed(() => {
   border-radius: 10px;
   background: var(--surface);
   overflow: hidden;
+}
+/* 文件行右键菜单（在文件夹中显示 / 复制路径） */
+.wf-menu-bd {
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+}
+.wf-menu {
+  position: fixed;
+  min-width: 150px;
+  padding: 5px;
+  background: var(--sheet);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+}
+.wf-menu button {
+  text-align: left;
+  padding: 7px 12px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  color: var(--txt-dim);
+}
+.wf-menu button:hover {
+  background: rgba(var(--accent-rgb), 0.12);
+  color: var(--txt);
 }
 .ws-card > summary {
   display: flex;
@@ -1685,6 +2003,24 @@ const usageTitle = computed(() => {
   border-left: 2px solid var(--line-strong);
   max-height: 260px;
   overflow-y: auto;
+}
+/* 运行中的写入行：详情里直接滚出正在生成的内容（不再单独占一张卡，避免上下跳） */
+.wp-body {
+  margin: 0;
+  padding: 8px 10px;
+  height: 172px;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.62;
+  color: var(--txt-dim);
+  white-space: pre;
+  tab-size: 2;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 30px);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 30px);
+}
+.wp-body code {
+  font-family: inherit;
 }
 /* ===== 实时状态行（AutoClaw 式）：文字上滚动亮带（左→右）+ 长预览向左跑马灯 =====
    亮带靠 @property 注册的变量插值，2.2s 一轮：前半程从左扫到右，后半程歇一拍再循环。 */
@@ -2179,4 +2515,39 @@ const usageTitle = computed(() => {
   color: var(--accent);
   font-weight: 700;
 }
+/* 图片点击放大 */
+.zoomable { cursor: zoom-in; }
+.img-lb {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.86);
+  padding: 5vmin;
+  outline: none;
+}
+.img-lb img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 8px;
+  box-shadow: 0 12px 48px rgba(0, 0, 0, 0.6);
+}
+.img-lb-close {
+  position: absolute;
+  top: 18px;
+  right: 22px;
+  width: 38px;
+  height: 38px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font-size: 26px;
+  line-height: 1;
+  cursor: pointer;
+}
+.img-lb-close:hover { background: rgba(255, 255, 255, 0.22); }
 </style>

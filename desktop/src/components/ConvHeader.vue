@@ -21,7 +21,7 @@ const wsName = computed(() => {
 
 /* ---------------- 新对话 ---------------- */
 function onNew() {
-  if (state.streaming) state.abort?.abort()
+  // 不中止当前生成：老对话在后台继续跑，新对话并行开聊
   const ff = state.folderFilter
   newConv(ff && ff !== '__ungrouped__' ? ff : undefined)
 }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
-import { state, live, ui, activeConv, toast, sendQueue, WS_PERM_OPTS, type WsPerm } from '../lib/state'
+import { state, ui, activeConv, toast, sendQueue, liveFor, WS_PERM_OPTS, type WsPerm } from '../lib/state'
 import { sendMessage, scrollToBottom } from '../lib/chat'
 import { setPanelTab } from '../lib/shell'
 import { openToolSheet, setWsPerm } from '../lib/api'
@@ -26,7 +26,26 @@ const modelOpen = ref(false)
 const modelBtn = ref<HTMLElement | null>(null)
 
 /* ---------------- 空会话首屏：吉祥物 + 快捷建议（Kimi Code 式） ---------------- */
-const isEmpty = computed(() => !(activeConv()?.messages?.length) && !live.active)
+const live = computed(() => liveFor(state.activeId))
+const isEmpty = computed(() => !(activeConv()?.messages?.length) && !live.value.active)
+
+/* 首字延迟 / 输出速度（DeepSeek Harness 式）：流式中用实时估算，空闲时显示上次回答的定格值 */
+const perfStats = computed(() => {
+  const lv = live.value
+  if (lv.active) {
+    if (lv.ttftMs == null) return '等待首字…'
+    const tps = Math.round(lv.tps || 0)
+    return `首字 ${(lv.ttftMs / 1000).toFixed(1)}s · ${tps > 0 ? `${tps} tok/s` : '生成中…'}`
+  }
+  const msgs = activeConv()?.messages || []
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const m = msgs[i]
+    if (m.role === 'assistant' && m.tps) {
+      return `上次回答：首字 ${((m.ttft || 0) / 1000).toFixed(1)}s · ${m.tps} tok/s`
+    }
+  }
+  return ''
+})
 /* 小助手的表情走全局情绪总线：标题栏/关于面板/输入卡三处同步，
    打字=思考、跑工具=干活、报错=难过、忙完或被点=开心、久不动=犯困 */
 watch(text, () => setTyping(!!text.value.trim()), { immediate: true })
@@ -135,7 +154,7 @@ function doSend() {
   nextTick(autoResize)
   if (state.streaming) {
     // 流式中：排队不覆盖，当前回答一结束自动发出；队列本身有提示，不再弹 toast
-    sendQueue.push({ text: t, images, files })
+    sendQueue.push({ text: t, images, files, convId: activeConv()?.id })
     return
   }
   sendMessage(t, { images, files })
@@ -173,7 +192,7 @@ const lastTodo = computed<TaskItem[] | null>(() => {
 /** 流式中只显示本轮的实时清单；结束后保留最后一轮的清单，直到下一条消息发出 */
 const taskTodo = computed<TaskItem[] | null>(() => {
   // 只显示当前对话自己的任务清单：别的对话在跑时不串台
-  if (state.streaming && state.streamingConvId === activeConv()?.id) return live.todo?.length ? live.todo : null
+  if (state.streaming) return live.value.todo?.length ? live.value.todo : null
   return lastTodo.value
 })
 const taskDone = computed(() => (taskTodo.value || []).filter((t) => t.done).length)
@@ -211,7 +230,7 @@ const lastBash = computed<BashAct[]>(() => {
 /** 流式中显示本轮实时命令；结束后保留最后一轮的，跟任务清单同一策略 */
 const bashActs = computed<BashAct[]>(() => {
   // 同上：流式命令列表只属于发起它的那个对话，切走不串台
-  if (state.streaming && state.streamingConvId === activeConv()?.id) return live.activity.filter((a) => a.kind === '命令').map((a) => ({ label: a.label, ok: a.ok }))
+  if (state.streaming) return live.value.activity.filter((a) => a.kind === '命令').map((a) => ({ label: a.label, ok: a.ok }))
   return lastBash.value
 })
 const bashOpen = ref(false)
@@ -602,6 +621,11 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- 速度指标（DeepSeek Harness 式）：流式中实时跳动，结束后定格为上次回答的数据 -->
+    <div v-if="perfStats" class="cp-perf">
+      <span class="cp-perf-dot" :class="{ live: live.active }"></span>{{ perfStats }}
+    </div>
+
     <!-- 空会话：输入卡下方一行轻量建议（点一下直接开工） -->
     <div v-if="isEmpty" class="cp-suggest">
       <button v-for="s in suggestions" :key="s.label" class="sugg" @click="pickSugg(s)">
@@ -726,6 +750,36 @@ onUnmounted(() => {
   padding: 6px 10px 9px 12px;
 }
 /* 建议行：输入卡下方，胶囊样式，低对比不抢焦点 */
+/* 速度指标行：输入卡正下方，低调灰字；流式中小圆点呼吸 */
+.cp-perf {
+  max-width: 800px;
+  margin: 6px auto 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--txt-faint);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.cp-perf-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--txt-faint);
+  opacity: 0.5;
+}
+.cp-perf-dot.live {
+  background: var(--accent);
+  opacity: 1;
+  animation: cpPerfPulse 1.2s ease-in-out infinite;
+}
+@keyframes cpPerfPulse {
+  50% {
+    opacity: 0.3;
+  }
+}
 .cp-suggest {
   max-width: 800px;
   margin: 12px auto 0;

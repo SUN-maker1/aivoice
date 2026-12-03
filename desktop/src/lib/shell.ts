@@ -2,7 +2,7 @@ import { reactive } from 'vue'
 
 /** 桌面壳层状态：三栏布局的开合 + 命令面板。与业务 state 分离，只管「界面长什么样」。 */
 
-export type PanelTab = 'files' | 'changes' | 'terminal'
+export type PanelTab = 'files' | 'changes' | 'git' | 'terminal'
 
 /** 中心视图页面：chat = 对话（默认），remote = 远程控制（AutoClaw 式整页） */
 export type CenterPage = 'chat' | 'remote'
@@ -24,13 +24,13 @@ function load(): {
 } {
   try {
     const j = JSON.parse(localStorage.getItem(LS) || '{}')
-    const tab: PanelTab = j.tab === 'changes' || j.tab === 'terminal' ? j.tab : 'files'
+    const tab: PanelTab = j.tab === 'changes' || j.tab === 'git' || j.tab === 'terminal' ? j.tab : 'files'
     const panelW = Math.min(760, Math.max(320, Math.round(Number(j.panelW) || 352)))
     const sbW = Math.min(SB_W_MAX, Math.max(SB_W_MIN, Math.round(Number(j.sbW) || SB_W_DEFAULT)))
     const page: CenterPage = j.page === 'remote' ? 'remote' : 'chat'
     const out = { sidebar: j.sidebar !== false, panel: j.panel === true, tab, panelW, sbW, page }
     // 深链：#panel=files|changes|phone 直接展开右面板对应页（手机配对链接 / 截图 / 分享都能用）
-    const m = /^#panel=(files|changes|terminal)$/.exec(location.hash)
+    const m = /^#panel=(files|changes|git|terminal)$/.exec(location.hash)
     if (m) {
       out.panel = true
       out.tab = m[1] as PanelTab

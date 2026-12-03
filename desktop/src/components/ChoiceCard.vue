@@ -9,10 +9,14 @@ import Icon from './Icon.vue'
  * 用户点选后继续跑，也可以自己写一段回答。卡片贴在输入窗上方，服务端同时挂起等应答。
  * 单击选中 / 双击直接采用 / 自定义输入后点「继续」。
  */
-/* 只有发起等待的那个对话是当前对话时才弹卡：防止 A 对话的选择卡串到 B 对话 */
-const data = computed(() =>
-  state.pendingChoice && state.streamingConvId === activeConv()?.id ? state.pendingChoice : null,
-)
+/* 只有发起等待的那个对话是当前对话时才弹卡：防止 A 对话的选择卡串到 B 对话。
+ * 旧判断是「当前对话在流式列表里」——多个对话同时流式时就会误显示别人的卡；
+ * 现在严格比对 card.convId（服务端随事件下发）。老事件没带 convId 时按保守策略不显示。 */
+const data = computed(() => {
+  const card = state.pendingChoice
+  const cur = activeConv()?.id || ''
+  return card && cur && card.convId === cur ? card : null
+})
 const picked = ref('')
 const customOpen = ref(false)
 const custom = ref('')

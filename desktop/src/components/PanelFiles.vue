@@ -1,14 +1,25 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { state, activeConv } from '../lib/state'
-import { wsTree, wsFile, openCodeViewer, openWsSheet, type WsTreeEntry } from '../lib/api'
+import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { state, activeConv, toast } from '../lib/state'
+import {
+  wsTreeChildren,
+  wsFile,
+  openCodeViewer,
+  openWsSheet,
+  wsMkdir,
+  wsNewFile,
+  wsRename,
+  wsDelete,
+  wsReveal,
+  type WsTreeEntry,
+} from '../lib/api'
 import { highlightLines, langOf } from '../lib/codehl'
 import Icon from './Icon.vue'
 
 /**
- * 右面板「文件」页：两个状态（WorkBuddy 式，不再树+预览挤成两半）
- *   浏览：整个文件树（点文件进入阅读）
- *   阅读：整页只读预览，顶栏「← 返回」回列表，⤢ 进全屏代码阅读器
+ * 右面板「文件」页（VSCode 资源管理器式）：
+ *   - 浏览：缩进引导线 + 类型图标 + 悬停操作 + 右键菜单（新建/重命名/删除/在文件夹中显示）
+ *   - 阅读：整页只读预览，顶栏「← 返回」回列表，⤢ 进全屏代码阅读器
  */
 interface Node {
   p: string
@@ -32,6 +43,10 @@ const loading = ref(false)
 const treeErr = ref('')
 let loadSeq = 0
 
+/* 懒加载：flat 只存已加载的节点；expanded 存展开的目录；loaded 存已拉过子项的目录。
+   展开未加载的目录时才请求 /tree/children，避免大工程一次性扫全被 600 条截断。 */
+const loaded = ref(new Set<string>())
+
 async function loadTree() {
   const w = ws.value
   const seq = ++loadSeq
@@ -42,23 +57,63 @@ async function loadTree() {
   loading.value = true
   treeErr.value = ''
   try {
-    const entries: WsTreeEntry[] = await wsTree(w.id)
+    const entries: WsTreeEntry[] = await wsTreeChildren(w.id, '')
     if (seq !== loadSeq) return
-    const out: Node[] = []
-    for (const e of entries) {
-      if (e.cut) {
-        out.push({ p: '', name: '…（条目太多，已截断）', dir: false, depth: 0, cut: true })
-        continue
-      }
-      const depth = e.p.split('/').length - 1
-      out.push({ p: e.p, name: e.n || e.p.split('/').pop() || e.p, dir: e.d, depth, size: e.s })
-      if (e.d && depth === 0) expanded.value.add(e.p)
+    // 刷新时保留用户已展开的目录：按路径层级逐级恢复（父先加载，子才找得到）
+    const prevExpanded = expanded.value.size ? [...expanded.value] : null
+    flat.value = entries.map((e) => ({
+      p: e.p, name: e.n || e.p.split('/').pop() || e.p, dir: e.d, depth: 0, size: e.s,
+    }))
+    loaded.value = new Set(['']) // 根目录已加载
+    expanded.value = new Set(prevExpanded || flat.value.filter((n) => n.dir).map((n) => n.p))
+    if (!prevExpanded) {
+      // 首次进入：顶层目录默认展开，必须同步把它们的子项拉下来，
+      // 否则箭头是打开的但下面一片空白，看起来像「有文件却没展开」。
+      for (const n of flat.value) if (n.dir) await ensureChildren(n)
     }
-    flat.value = out
+    if (prevExpanded) {
+      const paths = [...new Set(prevExpanded.map((p) => p.split('/')))].sort((a, b) => a.length - b.length)
+      const restore = async (seq2: number) => {
+        for (const parts of paths) {
+          if (seq2 !== loadSeq) return
+          for (let i = 1; i <= parts.length; i++) {
+            const pp = parts.slice(0, i).join('/')
+            if (loaded.value.has(pp)) continue
+            const node = flat.value.find((n) => n.p === pp)
+            if (node?.dir) {
+              await ensureChildren(node)
+              if (seq2 !== loadSeq) return
+            }
+          }
+        }
+      }
+      void restore(seq)
+    }
   } catch (e: any) {
     if (seq === loadSeq) treeErr.value = e?.message || String(e)
   } finally {
     if (seq === loadSeq) loading.value = false
+  }
+}
+
+/** 展开某目录时懒加载它的直接子项；返回后由 visible 自动显示。 */
+async function ensureChildren(n: Node): Promise<void> {
+  if (!n.dir || loaded.value.has(n.p)) return
+  const w = ws.value
+  if (!w) return
+  loaded.value.add(n.p) // 先标记，防重复请求
+  try {
+    const entries = await wsTreeChildren(w.id, n.p)
+    // 在 flat 中该节点之后插入子项（按深度排序的先序位置）
+    const idx = flat.value.findIndex((x) => x.p === n.p)
+    if (idx >= 0) {
+      const kids: Node[] = entries.map((e) => ({
+        p: e.p, name: e.n || e.p.split('/').pop() || e.p, dir: e.d, depth: n.depth + 1, size: e.s,
+      }))
+      flat.value.splice(idx + 1, 0, ...kids)
+    }
+  } catch (e: any) {
+    treeErr.value = e?.message || String(e)
   }
 }
 
@@ -81,7 +136,10 @@ const visible = computed<Node[]>(() => {
 function toggleDir(n: Node) {
   const s = new Set(expanded.value)
   if (s.has(n.p)) s.delete(n.p)
-  else s.add(n.p)
+  else {
+    s.add(n.p)
+    void ensureChildren(n) // 展开时按需拉子项
+  }
   expanded.value = s
 }
 
@@ -175,18 +233,233 @@ watch(
 )
 onMounted(() => void loadTree())
 
-/* 文件类型色点 */
-const EXT_COLOR: Record<string, string> = {
-  ts: '#519aba', tsx: '#519aba', js: '#cbcb41', jsx: '#cbcb41', mjs: '#cbcb41', cjs: '#cbcb41',
-  json: '#cbcb41', vue: '#41b883', html: '#e37933', htm: '#e37933', xml: '#e37933', svg: '#a074c4',
-  css: '#519aba', scss: '#c6538c', less: '#519aba', py: '#3572a5', md: '#519aba', sh: '#89e051',
-  bat: '#89e051', c: '#8c8c8c', h: '#8c8c8c', cpp: '#f34b7d', java: '#b07219', go: '#00add8',
-  rs: '#dea584', swift: '#f05138', yml: '#cb171e', yaml: '#cb171e', sql: '#e38c00', txt: '#6e7681',
-  pdf: '#d13333', zip: '#afb42b',
+/* ---------------- 文件类型图标（VSCode 观感：字母徽标 + 类型色） ---------------- */
+const FILE_ICON: Record<string, { t: string; c: string }> = {
+  ts: { t: 'TS', c: '#519aba' },
+  tsx: { t: 'TS', c: '#519aba' },
+  js: { t: 'JS', c: '#cbcb41' },
+  jsx: { t: 'JS', c: '#cbcb41' },
+  mjs: { t: 'JS', c: '#cbcb41' },
+  cjs: { t: 'JS', c: '#cbcb41' },
+  json: { t: '{}', c: '#cbcb41' },
+  vue: { t: 'V', c: '#41b883' },
+  html: { t: '<>', c: '#e37933' },
+  htm: { t: '<>', c: '#e37933' },
+  xml: { t: '<>', c: '#e37933' },
+  svg: { t: 'SV', c: '#a074c4' },
+  css: { t: '#', c: '#519aba' },
+  scss: { t: '#', c: '#c6538c' },
+  less: { t: '#', c: '#519aba' },
+  py: { t: 'PY', c: '#3572a5' },
+  md: { t: 'MD', c: '#519aba' },
+  sh: { t: '$', c: '#89e051' },
+  bat: { t: '$', c: '#89e051' },
+  ps1: { t: 'PS', c: '#4a7fb5' },
+  c: { t: 'C', c: '#5998c5' },
+  h: { t: 'h', c: '#a074c4' },
+  cpp: { t: 'C+', c: '#f34b7d' },
+  cc: { t: 'C+', c: '#f34b7d' },
+  hpp: { t: 'h+', c: '#a074c4' },
+  s: { t: 'AS', c: '#6e7681' },
+  asm: { t: 'AS', c: '#6e7681' },
+  java: { t: 'J', c: '#b07219' },
+  go: { t: 'GO', c: '#00add8' },
+  rs: { t: 'RS', c: '#dea584' },
+  swift: { t: 'SW', c: '#f05138' },
+  yml: { t: 'Y', c: '#cb171e' },
+  yaml: { t: 'Y', c: '#cb171e' },
+  toml: { t: 'T', c: '#9c6a3f' },
+  ini: { t: 'I', c: '#8c8c8c' },
+  sql: { t: 'DB', c: '#e38c00' },
+  txt: { t: 'TX', c: '#6e7681' },
+  pdf: { t: 'PD', c: '#d13333' },
+  zip: { t: 'Z', c: '#afb42b' },
+  xlsx: { t: 'X', c: '#21a366' },
+  xls: { t: 'X', c: '#21a366' },
+  docx: { t: 'W', c: '#2b579a' },
+  doc: { t: 'W', c: '#2b579a' },
+  pptx: { t: 'P', c: '#d24726' },
+  png: { t: 'I', c: '#a074c4' },
+  jpg: { t: 'I', c: '#a074c4' },
+  jpeg: { t: 'I', c: '#a074c4' },
+  gif: { t: 'I', c: '#a074c4' },
+  ico: { t: 'I', c: '#a074c4' },
+  bin: { t: 'B', c: '#6e7681' },
+  hex: { t: 'HX', c: '#6e7681' },
+  lib: { t: 'L', c: '#6e7681' },
+  a: { t: 'L', c: '#6e7681' },
+  o: { t: 'O', c: '#6e7681' },
+  makefile: { t: 'MK', c: '#e37933' },
+  mk: { t: 'MK', c: '#e37933' },
+  gitignore: { t: 'G', c: '#e37933' },
+  lock: { t: 'L', c: '#8c8c8c' },
 }
-function dotColor(name: string) {
-  return EXT_COLOR[(name.split('.').pop() || '').toLowerCase()] || '#6e7681'
+function fileIcon(name: string) {
+  const lower = name.toLowerCase()
+  const base = lower.split('/').pop() || lower
+  if (FILE_ICON[base]) return FILE_ICON[base]
+  const ext = base.includes('.') ? base.split('.').pop() || '' : ''
+  return FILE_ICON[ext] || { t: (base[0] || '·').toUpperCase(), c: '#6e7681' }
 }
+
+/* ---------------- 右键菜单 / 重命名 / 新建 / 删除 ---------------- */
+const menu = ref<{ x: number; y: number; node: Node | null } | null>(null)
+const renaming = ref<{ p: string; name: string } | null>(null)
+const creating = ref<{ parent: string; dir: boolean; name: string } | null>(null)
+const confirmNode = ref<Node | null>(null)
+const busy = ref(false)
+
+function openMenu(e: MouseEvent, node: Node | null) {
+  e.preventDefault()
+  e.stopPropagation()
+  // 菜单别贴边溢出
+  const x = Math.min(e.clientX, window.innerWidth - 200)
+  const y = Math.min(e.clientY, window.innerHeight - 280)
+  menu.value = { x, y, node }
+  if (node && node.dir) expanded.value.add(node.p)
+}
+function closeMenu() {
+  menu.value = null
+}
+
+function startRename(n: Node) {
+  closeMenu()
+  renaming.value = { p: n.p, name: n.name }
+  nextTick(() => {
+    const el = document.querySelector<HTMLInputElement>('.pf-rename-input')
+    if (!el) return
+    el.focus()
+    const dot = n.dir ? -1 : n.name.lastIndexOf('.')
+    el.setSelectionRange(0, dot > 0 ? dot : n.name.length)
+  })
+}
+
+async function commitRename() {
+  const r = renaming.value
+  const w = ws.value
+  if (!r || !w) return
+  const name = r.name.trim()
+  if (!name || name === r.p.split('/').pop()) {
+    renaming.value = null
+    return
+  }
+  busy.value = true
+  try {
+    const res = await wsRename(w.id, r.p, name)
+    const newPath = res.path || ''
+    // 展开态与当前阅读的文件跟着改名
+    const s = new Set<string>()
+    for (const p of expanded.value) {
+      if (p === r.p) s.add(newPath)
+      else if (p.startsWith(r.p + '/')) s.add(newPath + p.slice(r.p.length))
+      else s.add(p)
+    }
+    expanded.value = s
+    if (sel.value === r.p) sel.value = newPath
+    renaming.value = null
+    await loadTree()
+  } catch (e: any) {
+    toast(e?.message || '重命名失败', 4000)
+  } finally {
+    busy.value = false
+  }
+}
+
+function startCreate(dir: boolean, parentNode?: Node | null) {
+  closeMenu()
+  const parent = parentNode ? parentNode.p : ''
+  if (parent) expanded.value.add(parent)
+  creating.value = { parent, dir, name: '' }
+  nextTick(() => document.querySelector<HTMLInputElement>('.pf-create-input')?.focus())
+}
+
+async function commitCreate() {
+  const c = creating.value
+  const w = ws.value
+  if (!c || !w) return
+  const name = c.name.trim()
+  if (!name) {
+    creating.value = null
+    return
+  }
+  const path = c.parent ? `${c.parent}/${name}` : name
+  busy.value = true
+  try {
+    if (c.dir) await wsMkdir(w.id, path)
+    else await wsNewFile(w.id, path)
+    if (c.parent) expanded.value.add(c.parent)
+    creating.value = null
+    await loadTree()
+  } catch (e: any) {
+    toast(e?.message || '创建失败', 4000)
+  } finally {
+    busy.value = false
+  }
+}
+
+function askDelete(n: Node) {
+  closeMenu()
+  confirmNode.value = n
+}
+
+async function doDelete() {
+  const n = confirmNode.value
+  const w = ws.value
+  if (!n || !w) return
+  busy.value = true
+  try {
+    await wsDelete(w.id, n.p)
+    confirmNode.value = null
+    if (sel.value === n.p) backToList()
+    await loadTree()
+    toast(`已删除 ${n.name}（数据目录 ws_trash 里可找回）`, 4000)
+  } catch (e: any) {
+    toast(e?.message || '删除失败', 4000)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function reveal(n: Node) {
+  closeMenu()
+  const w = ws.value
+  if (!w) return
+  try {
+    await wsReveal(w.id, n.p)
+  } catch (e: any) {
+    toast(e?.message || '打开失败', 3000)
+  }
+}
+
+async function copyPath(n: Node) {
+  closeMenu()
+  try {
+    await navigator.clipboard.writeText(n.p)
+    toast('已复制相对路径', 1800)
+  } catch {
+    toast('复制失败', 2000)
+  }
+}
+
+function collapseAll() {
+  expanded.value = new Set()
+}
+
+/* 菜单/输入框的全局收尾：点别处关闭、Esc 取消 */
+function onGlobalDown() {
+  if (menu.value) closeMenu()
+}
+function onKey(e: KeyboardEvent) {
+  if (e.key !== 'Escape') return
+  if (menu.value) closeMenu()
+  else if (renaming.value) renaming.value = null
+  else if (creating.value) creating.value = null
+  else if (confirmNode.value) confirmNode.value = null
+}
+onMounted(() => {
+  window.addEventListener('pointerdown', onGlobalDown)
+  window.addEventListener('keydown', onKey)
+})
 </script>
 
 <template>
@@ -196,25 +469,88 @@ function dotColor(name: string) {
       <div v-if="!sel" class="pf-tree">
         <div class="pf-tree-head">
           <span class="pf-ws" :title="ws.path"><Icon name="folder" :size="13" />{{ ws.name }}</span>
-          <button class="pf-mini" title="刷新" @click="loadTree"><Icon name="refresh" :size="13" /></button>
+          <span class="pf-acts">
+            <button class="pf-mini" title="新建文件" @click="startCreate(false)"><Icon name="plus" :size="14" /></button>
+            <button class="pf-mini" title="新建文件夹" @click="startCreate(true)"><Icon name="folder-plus" :size="14" /></button>
+            <button class="pf-mini" title="全部折叠" @click="collapseAll"><Icon name="collapse" :size="14" /></button>
+            <button class="pf-mini" title="刷新" @click="loadTree"><Icon name="refresh" :size="13" /></button>
+          </span>
         </div>
-        <div class="pf-list">
+        <div class="pf-list" @contextmenu.self.prevent="openMenu($event, null)">
           <div v-if="loading" class="pf-note">读取文件树…</div>
           <div v-else-if="treeErr" class="pf-note err">{{ treeErr }}</div>
           <div v-else-if="!visible.length" class="pf-note">空文件夹</div>
-          <button
-            v-for="n in visible"
-            :key="n.p || '__cut'"
-            class="pf-node"
-            :class="{ dir: n.dir, cut: n.cut }"
-            :style="{ paddingLeft: 8 + n.depth * 12 + 'px' }"
-            :disabled="n.cut"
-            @click="openFile(n)"
-          >
-            <Icon v-if="n.dir" name="chevron-right" :size="11" class="chev" :class="{ open: expanded.has(n.p) }" />
-            <span v-else class="dot" :style="{ background: dotColor(n.name) }"></span>
-            <span class="n">{{ n.name }}</span>
-          </button>
+
+          <!-- 根目录新建输入 -->
+          <div v-if="creating && creating.parent === ''" class="pf-row creating" :style="{ paddingLeft: '8px' }">
+            <span class="chev-sp"></span>
+            <span class="pf-ic dir"><Icon :name="creating.dir ? 'folder' : 'file'" :size="13" /></span>
+            <input
+              v-model="creating.name"
+              class="pf-create-input"
+              :placeholder="creating.dir ? '新文件夹名，回车确认' : '新文件名，回车确认'"
+              @keydown.enter.prevent="commitCreate"
+              @keydown.esc.prevent="creating = null"
+              @blur="commitCreate"
+            />
+          </div>
+
+          <template v-for="n in visible" :key="n.p || '__cut'">
+            <div
+              v-if="!n.cut"
+              class="pf-row"
+              :class="{ dir: n.dir, on: n.p === sel }"
+              :style="{ paddingLeft: 8 + n.depth * 12 + 'px' }"
+              :title="n.p"
+              @click="openFile(n)"
+              @contextmenu="openMenu($event, n)"
+            >
+              <!-- 缩进引导线（VSCode 同款） -->
+              <span
+                v-for="d in n.depth"
+                :key="d"
+                class="pf-guide"
+                :style="{ left: 8 + (d - 1) * 12 + 6 + 'px' }"
+              ></span>
+              <Icon v-if="n.dir" name="chevron-right" :size="11" class="chev" :class="{ open: expanded.has(n.p) }" />
+              <span v-else class="chev-sp"></span>
+              <span v-if="n.dir" class="pf-ic dir"><Icon name="folder" :size="13" /></span>
+              <span v-else class="pf-ic" :style="{ color: fileIcon(n.name).c }">{{ fileIcon(n.name).t }}</span>
+
+              <input
+                v-if="renaming && renaming.p === n.p"
+                v-model="renaming.name"
+                class="pf-rename-input"
+                @click.stop
+                @keydown.enter.prevent="commitRename"
+                @keydown.esc.prevent="renaming = null"
+                @blur="commitRename"
+              />
+              <span v-else class="n">{{ n.name }}</span>
+
+              <button class="pf-row-act" title="更多操作" @click.stop="openMenu($event, n)">
+                <Icon name="more" :size="13" />
+              </button>
+            </div>
+
+            <!-- 该文件夹下的新建输入 -->
+            <div
+              v-if="creating && creating.parent === n.p && n.dir"
+              class="pf-row creating"
+              :style="{ paddingLeft: 8 + (n.depth + 1) * 12 + 'px' }"
+            >
+              <span class="chev-sp"></span>
+              <span class="pf-ic dir"><Icon :name="creating.dir ? 'folder' : 'file'" :size="13" /></span>
+              <input
+                v-model="creating.name"
+                class="pf-create-input"
+                :placeholder="creating.dir ? '新文件夹名，回车确认' : '新文件名，回车确认'"
+                @keydown.enter.prevent="commitCreate"
+                @keydown.esc.prevent="creating = null"
+                @blur="commitCreate"
+              />
+            </div>
+          </template>
         </div>
       </div>
 
@@ -222,7 +558,7 @@ function dotColor(name: string) {
       <div v-else class="pf-view">
         <div class="pf-view-head">
           <button class="pf-mini" title="返回文件列表" @click="backToList"><Icon name="back" :size="14" /></button>
-          <span class="dot" :style="{ background: dotColor(selName) }"></span>
+          <span class="pf-ic" :style="{ color: fileIcon(selName).c }">{{ fileIcon(selName).t }}</span>
           <span class="pf-name" :title="sel">{{ sel }}</span>
           <span v-if="!fileLoading && !fileErr" class="pf-meta">{{ lang === 'txt' ? '纯文本' : lang.toUpperCase() }} · {{ lineTotal }} 行</span>
           <button class="pf-mini" :class="{ on: wrap }" :title="wrap ? '关闭软换行（改横向滚动）' : '开启软换行（长行自动折行）'" @click="toggleWrap"><Icon name="wrap" :size="13" /></button>
@@ -249,6 +585,47 @@ function dotColor(name: string) {
       <p>添加一个文件夹作为工作区，这里会显示它的文件树，AI 也能读写里面的文件。</p>
       <button class="pf-btn" @click="openWsSheet(true)">添加工作区</button>
     </div>
+
+    <!-- 右键菜单 / 删除确认 -->
+    <Teleport to="body">
+      <div v-if="menu" class="pf-menu-bd" @pointerdown="closeMenu" @contextmenu.prevent="closeMenu">
+        <div class="pf-menu" :style="{ left: menu.x + 'px', top: menu.y + 'px' }" @pointerdown.stop>
+          <template v-if="menu.node">
+            <button @click="openFile(menu.node!)">
+              <Icon :name="menu.node!.dir ? 'folder' : 'file'" :size="13" />{{ menu.node!.dir ? '展开 / 收起' : '打开' }}
+            </button>
+            <button @click="reveal(menu.node!)"><Icon name="external" :size="13" />在文件夹中显示</button>
+            <div class="sep"></div>
+            <button @click="startRename(menu.node!)"><Icon name="edit" :size="13" />重命名</button>
+            <button @click="copyPath(menu.node!)"><Icon name="copy" :size="13" />复制相对路径</button>
+            <template v-if="menu.node!.dir">
+              <div class="sep"></div>
+              <button @click="startCreate(false, menu.node)"><Icon name="plus" :size="13" />在此新建文件</button>
+              <button @click="startCreate(true, menu.node)"><Icon name="folder-plus" :size="13" />在此新建文件夹</button>
+            </template>
+            <div class="sep"></div>
+            <button class="danger" @click="askDelete(menu.node!)"><Icon name="trash" :size="13" />删除</button>
+          </template>
+          <template v-else>
+            <button @click="startCreate(false)"><Icon name="plus" :size="13" />新建文件</button>
+            <button @click="startCreate(true)"><Icon name="folder-plus" :size="13" />新建文件夹</button>
+            <div class="sep"></div>
+            <button @click="loadTree(); closeMenu()"><Icon name="refresh" :size="13" />刷新</button>
+          </template>
+        </div>
+      </div>
+
+      <div v-if="confirmNode" class="pf-confirm-bd" @pointerdown.self="confirmNode = null">
+        <div class="pf-confirm">
+          <b>删除「{{ confirmNode.name }}」？</b>
+          <p>{{ confirmNode.dir ? '这个文件夹及其内容' : '这个文件' }}会被移到数据目录的 ws_trash（不会直接销毁），需要时可以找回。</p>
+          <div class="pf-confirm-acts">
+            <button class="ghost" @click="confirmNode = null">取消</button>
+            <button class="danger" :disabled="busy" @click="doDelete">删除</button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
   </div>
 </template>
 
@@ -276,6 +653,11 @@ function dotColor(name: string) {
   align-items: center;
   justify-content: space-between;
   padding: 0 6px 0 12px;
+}
+.pf-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
 }
 .pf-ws {
   display: inline-flex;
@@ -317,47 +699,211 @@ function dotColor(name: string) {
   padding: 0 6px 8px;
   scrollbar-width: thin;
 }
-.pf-node {
+
+/* 一行：缩进引导线 + 箭头 + 类型图标 + 名字 + 悬停操作 */
+.pf-row {
+  position: relative;
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding-right: 8px;
-  border-radius: 6px;
+  gap: 5px;
+  height: 24px;
+  padding-right: 4px;
+  border-radius: 5px;
   text-align: left;
   font-size: 12.5px;
   color: var(--txt-dim);
-  font-family: var(--font-mono);
+  cursor: pointer;
+  user-select: none;
 }
-.pf-node:hover:not(:disabled) {
+.pf-row:hover {
   background: rgba(var(--w-rgb), 0.06);
   color: var(--txt);
 }
-.pf-node.cut {
-  color: var(--txt-faint);
-  font-style: italic;
+.pf-row.on {
+  background: rgba(var(--w-rgb), 0.09);
+  color: var(--txt);
 }
-.pf-node .chev {
-  color: var(--txt-faint);
-  transition: transform 0.15s;
+.pf-guide {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(var(--w-rgb), 0.13);
+  pointer-events: none;
 }
-.pf-node .chev.open {
+.pf-row .chev {
+  flex: none;
+  color: var(--txt-faint);
+  transition: transform 0.13s var(--ease);
+}
+.pf-row .chev.open {
   transform: rotate(90deg);
 }
-.pf-node .dot {
+.chev-sp {
   flex: none;
-  width: 7px;
-  height: 7px;
-  border-radius: 2px;
-  margin: 0 2px;
+  width: 11px;
 }
-.pf-node .n {
+/* 类型徽标：小号等宽字母，颜色跟文件类型（VSCode 图标观感） */
+.pf-ic {
+  flex: none;
+  width: 16px;
+  overflow: hidden;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1;
+  opacity: 0.95;
+}
+.pf-ic.dir {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #7f9cc0;
+  opacity: 0.85;
+}
+.pf-row .n {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-family: var(--font-mono);
+}
+.pf-row-act {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--txt-faint);
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.pf-row:hover .pf-row-act {
+  opacity: 1;
+}
+.pf-row-act:hover {
+  background: rgba(var(--w-rgb), 0.12);
+  color: var(--txt);
+}
+.pf-rename-input,
+.pf-create-input {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--accent);
+  background: var(--bg);
+  color: var(--txt);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  outline: none;
+}
+.pf-row.creating {
+  cursor: default;
+}
+.pf-row.creating:hover {
+  background: transparent;
+}
+
+/* 右键菜单 */
+.pf-menu-bd {
+  position: fixed;
+  inset: 0;
+  z-index: 900;
+}
+.pf-menu {
+  position: fixed;
+  min-width: 180px;
+  padding: 4px;
+  border-radius: 9px;
+  border: 1px solid var(--line-strong);
+  background: var(--sheet, #161616);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5);
+}
+.pf-menu button {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--txt-dim);
+  text-align: left;
+}
+.pf-menu button:hover {
+  background: rgba(var(--w-rgb), 0.08);
+  color: var(--txt);
+}
+.pf-menu button.danger {
+  color: var(--danger);
+}
+.pf-menu button.danger:hover {
+  background: rgba(var(--danger-rgb), 0.14);
+}
+.pf-menu .sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line);
+}
+
+/* 删除确认 */
+.pf-confirm-bd {
+  position: fixed;
+  inset: 0;
+  z-index: 950;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.5);
+}
+.pf-confirm {
+  width: 320px;
+  padding: 18px;
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--sheet, #161616);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
+}
+.pf-confirm b {
+  display: block;
+  font-size: 13.5px;
+  color: var(--txt);
+  margin-bottom: 6px;
+}
+.pf-confirm p {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--txt-faint);
+}
+.pf-confirm-acts {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+.pf-confirm-acts button {
+  height: 30px;
+  padding: 0 14px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 600;
+}
+.pf-confirm-acts .ghost {
+  color: var(--txt-dim);
+  background: rgba(var(--w-rgb), 0.07);
+}
+.pf-confirm-acts .danger {
+  color: #fff;
+  background: var(--danger);
 }
 
 /* 预览（阅读态占满） */
@@ -378,12 +924,6 @@ function dotColor(name: string) {
   padding: 0 6px 0 8px;
   border-bottom: 1px solid var(--line);
   color: var(--txt-dim);
-}
-.pf-view-head .dot {
-  flex: none;
-  width: 7px;
-  height: 7px;
-  border-radius: 2px;
 }
 .pf-name {
   flex: 1;

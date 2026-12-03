@@ -1,0 +1,104 @@
+// 临时：生成带自检探针的页面副本（手动驱动 rAF，验证真实浏览器里逐帧运行）
+const fs = require('fs');
+const src = fs.readFileSync('deepseek-snake.html', 'utf8');
+
+// 1) 在游戏脚本之前拦截 rAF：只排队不自动调度，方便手动驱动
+const pre = `<script>
+window.__pending = [];
+window.__frames = 0;
+window.requestAnimationFrame = function (cb) { window.__pending.push(cb); return 1; };
+window.cancelAnimationFrame = function () { };
+<\/script>
+`;
+
+// 2) 游戏脚本之后：启动 + 手动跑帧 + 采样
+const post = `<script>
+const __errs = [];
+window.addEventListener('error', e => __errs.push('ERR: ' + (e.message || e.type)));
+window.addEventListener('unhandledrejection', e => __errs.push('REJ: ' + e.reason));
+
+function drive(frames, dtMs) {
+  for (let i = 0; i < frames; i++) {
+    const q = window.__pending;
+    window.__pending = [];
+    const ts = window.__ts = (window.__ts || 0) + dtMs;
+    for (let k = 0; k < q.length; k++) { try { q[k](ts); window.__frames++; } catch (e) { __errs.push('FRAME: ' + e.message); } }
+  }
+}
+function press(key, type) {
+  window.dispatchEvent(new KeyboardEvent(type || 'keydown', { key }));
+}
+
+setTimeout(() => {
+  try {
+    // 开局前先渲染几帧菜单界面
+    drive(20, 16);
+    const menuPix = sample();
+
+    document.getElementById('ovBtn').click();   // 开始游戏
+    drive(30, 16);
+
+    // 模拟操作：方向 + 冲刺 + 减速，跑 480 帧（约 7.7 秒游戏时间）
+    const dirs = ['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft'];
+    for (let round = 0; round < 24; round++) {
+      press(dirs[round % 4]);
+      if (round === 4) press(' ', 'keydown');
+      if (round === 8) press(' ', 'keyup');
+      if (round === 12) press('Shift');
+      drive(20, 16);
+    }
+
+    const c = document.getElementById('game');
+    const g = c.getContext('2d');
+    const d = g.getImageData(0, 0, c.width, c.height).data;
+    let lit = 0, bright = 0, colorful = 0;
+    for (let p = 0; p < d.length; p += 4) {
+      const r = d[p], gg = d[p + 1], b = d[p + 2];
+      if (r + gg + b > 40) lit++;
+      if (gg > 170 && b > 170) bright++;
+      if (Math.max(r, gg, b) - Math.min(r, gg, b) > 60) colorful++;
+    }
+
+    const data = {
+      frames: window.__frames,
+      errors: __errs.slice(0, 6),
+      score: document.getElementById('score').textContent,
+      best: document.getElementById('best').textContent,
+      len: document.getElementById('len').textContent,
+      level: document.getElementById('level').textContent,
+      energy: document.getElementById('energyText').textContent,
+      energyBarWidth: document.getElementById('energyFill').style.width,
+      overlayHidden: document.getElementById('overlay').classList.contains('hide'),
+      ovTitle: document.getElementById('ovTitle').textContent,
+      buffBadges: document.getElementById('buffs').children.length,
+      pxLit: lit, pxBright: bright, pxColorful: colorful, menuPix: menuPix,
+      canvasW: c.width, stageW: Math.round(document.getElementById('stage').getBoundingClientRect().width)
+    };
+    const pre2 = document.createElement('pre');
+    pre2.id = 'probe';
+    pre2.textContent = 'PROBE_JSON:' + JSON.stringify(data);
+    document.body.appendChild(pre2);
+    document.title = 'PROBEDONE';
+  } catch (e) {
+    const pre2 = document.createElement('pre');
+    pre2.id = 'probe';
+    pre2.textContent = 'PROBE_JSON:' + JSON.stringify({ fatal: e.message, stack: String(e.stack).slice(0, 300), errors: __errs });
+    document.body.appendChild(pre2);
+  }
+}, 120);
+
+function sample() {
+  const c = document.getElementById('game');
+  const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+  let n = 0;
+  for (let p = 0; p < d.length; p += 4) if (d[p] + d[p + 1] + d[p + 2] > 40) n++;
+  return n;
+}
+<\/script>
+`;
+
+let out = src.replace('<script>\n"use strict";', pre + '<script>\n"use strict";');
+if (out === src) { console.log('注入点未命中'); process.exit(1); }
+out = out.replace('</body>', post + '</body>');
+fs.writeFileSync('_probe.html', out);
+console.log('已生成 _probe.html');

@@ -101,6 +101,28 @@ const backendDir = path.join(resourcesBase, isPackaged ? 'backend' : 'AI语音�
 const backendExe = path.join(backendDir, 'AI语音助手.exe');
 const dataDir = path.join(app.getPath('appData'), 'AIVoice');
 
+// ---------------- localStorage 跨端口持久化 ----------------
+// 后端每次启动用随机空闲端口，而 localStorage 按「协议+主机+端口」隔离：
+// 端口一变，上次的 localStorage 就是空的——主题、音效、搜索模式等本机偏好每次重启全丢。
+// 这里把快照落到数据目录：preload 启动时同步取回注入（早于页面脚本），
+// 页面运行期间由 preload 轮询变更回写（contextIsolation 下无法 monkey-patch 页面的 localStorage）。
+const lsFile = path.join(dataDir, 'desktop-localstorage.json');
+ipcMain.on('aivoice:ls-load', (e) => {
+  try {
+    e.returnValue = JSON.parse(fs.readFileSync(lsFile, 'utf8'));
+  } catch {
+    e.returnValue = {};
+  }
+});
+ipcMain.on('aivoice:ls-save', (_e, obj) => {
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(lsFile, JSON.stringify(obj || {}));
+  } catch {
+    /* 写不进去不影响使用，下次再存 */
+  }
+});
+
 let win = null;
 let backend = null;
 let backendPort = 0;
@@ -358,9 +380,13 @@ function findFreePort() {
 }
 
 function startBackend(p) {
+  // 把 Electron 自带的 node 路径传给后端：LSP 语言服务器（pyright 等）是 JS，
+  // 换电脑没装 Node 时用这个执行打包内的 pyright，保证语义分析离线可用。
+  const backendEnv = { ...process.env, AIVOICE_NODE: process.execPath };
   backend = spawn(backendExe, ['--no-window', '--port', String(p)], {
     cwd: backendDir,
     windowsHide: true,
+    env: backendEnv,
     stdio: 'ignore', // desktop.py 检测到 stdout 为 None 会把日志落到 %APPDATA%\AIVoice\desktop.log
   });
   backend.on('exit', () => {

@@ -381,6 +381,7 @@ onUnmounted(() => {
         :note="live.note"
         :thinking="live.thinking"
         :running-tool="live.runningTool"
+        :prep="live.prep"
         :usage="live.streaming ? null : live.usage"
         :live-sec="live.elapsedSec"
         :streaming="live.streaming"
@@ -427,7 +428,7 @@ onUnmounted(() => {
   <ToastHost />
 
   <!-- AI 写文件确认卡：批准前服务端一直挂着等待，写入不会发生 -->
-  <div v-if="state.pendingConfirm" class="confirm-wrap">
+  <div v-if="state.pendingConfirm && state.pendingConfirm.convId === state.activeId" class="confirm-wrap">
     <div class="confirm-card">
       <div class="cf-head">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /><path d="M12 18v-6M9.5 14.5L12 12l2.5 2.5" /></svg>
@@ -460,7 +461,7 @@ onUnmounted(() => {
   </div>
 
   <!-- 方案选择卡：电脑端给出多个方案，手机也能直接拍板，选完电脑继续干活 -->
-  <div v-if="state.pendingChoice" class="confirm-wrap">
+  <div v-if="state.pendingChoice && state.pendingChoice.convId === state.activeId" class="confirm-wrap">
     <div class="confirm-card choice-card">
       <div class="cf-head">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2" /><circle cx="18" cy="12" r="2" /><circle cx="6" cy="19" r="2" /><path d="M8 5h4a4 4 0 0 1 4 4v1M8 19h4a4 4 0 0 0 4-4v-1" /></svg>

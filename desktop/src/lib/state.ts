@@ -1,4 +1,4 @@
-import { reactive } from 'vue'
+import { reactive, watch } from 'vue'
 
 export interface Source {
   index: number
@@ -41,12 +41,16 @@ export interface Msg {
   /** AI 干活时维护的任务清单（todo_write 工具同步） */
   todo?: { text: string; done: boolean }[]
   /** 工具活动历史（聚合摘要用） */
-  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[]
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[]
   /** 思考分段（两次工具调用之间的思考各一段） */
   thinkSegs?: { sec: number; at: number; text?: string; tl?: number }[]
   usage?: Usage
   /** 本轮回答总耗时（毫秒，前端从发送计到落库） */
   elapsed?: number
+  /** 首字延迟（毫秒，发送到第一个 token 到达） */
+  ttft?: number
+  /** 输出速度（tokens/s，按 completion tokens / 生成时长） */
+  tps?: number
 }
 
 /** 工具活动的分类（聚合摘要「查阅 N 项 · 修改 N 文件 · 工具 N 次」用） */
@@ -100,6 +104,8 @@ export function wsPermLabel(p?: WsPerm): string {
 /** AI 请求写文件时弹的确认卡（人在环：批准了才真正落盘） */
 export interface ConfirmCard {
   id: string
+  /** 发起这个确认卡的对话 id：切到别的对话时不能显示这张卡 */
+  convId?: string
   ws: string
   /** 命令确认卡（ws_run_command）：cmd 非空 = 执行命令而非写文件 */
   cmd?: string
@@ -108,6 +114,10 @@ export interface ConfirmCard {
   old_size?: number
   chars?: number
   preview: string
+  /** 批量替换卡（ws_replace_in_files）：preview 是逐文件命中清单 */
+  batch?: boolean
+  /** 落盘前改动预览（服务端算好的行级 diff，批准前就能看到改了哪几行） */
+  diff?: { added: number; removed: number; lines: { t: string; s: string; a?: number; b?: number }[]; truncated?: boolean }
 }
 
 /** 方案选择卡里的一个候选方案 */
@@ -121,6 +131,8 @@ export interface ChoiceOption {
 /** 服务端下发、等用户拍板的选择题（输入窗上方弹卡，选完继续跑） */
 export interface ChoiceCardData {
   id: string
+  /** 发起这个选择卡的对话 id：切到别的对话时不能显示这张卡 */
+  convId?: string
   question: string
   options: ChoiceOption[]
   context?: string
@@ -203,8 +215,8 @@ export const state = reactive({
   convs: [] as Conv[],
   activeId: '' as string,
   streaming: false,
-  /** 正在生成回答的对话 id（侧边栏对该对话显示「工作中」转圈；切走对话也不丢） */
-  streamingConvId: '' as string,
+  /** 正在生成回答的对话 id 列表（并行生成：多个对话可同时工作；侧边栏转圈看它） */
+  streamingConvIds: [] as string[],
   speakOn: true,
   // 回答完成的提示音效（气泡音），设置里可关（默认开）
   soundOn: localStorage.getItem('aivoice.sound') !== '0',
@@ -296,46 +308,111 @@ export const ui = reactive({
   skills: false,
   // 打开设置页时指定的初始页签（如 'mcp'），用一次就清
   settingsTab: '' as string,
+  // Ctrl+F 对话内搜索条
+  findOpen: false,
 })
 
-/** 正在流式输出的那条回答（还没落库） */
-export const live = reactive({
-  active: false,
-  text: '',
-  reasoning: '',
-  sources: null as Source[] | null,
-  error: '',
-  note: '',
-  thinking: false,
-  streaming: false,
-  usage: null as Usage | null,
+/** 单个对话的流式状态（正在生成的那条回答，还没落库）。每个对话一份，多对话可并行生成。 */
+export interface LiveState {
+  active: boolean
+  text: string
+  reasoning: string
+  sources: Source[] | null
+  error: string
+  note: string
+  thinking: boolean
+  streaming: boolean
+  usage: Usage | null
   /** 流式进行中的秒数（每秒跳动，回答结束后归零） */
-  elapsedSec: 0,
+  elapsedSec: number
+  /** 首字延迟（毫秒）：第一个 token（思考或正文）到达时定格；null = 还没出字 */
+  ttftMs: number | null
+  /** 输出速度估算（tokens/s，流式中每秒刷新） */
+  tps: number
   /** 思考开始的时间戳（首个 reasoning 事件）；null = 还没开始思考 */
-  reasoningStart: null as number | null,
+  reasoningStart: number | null
   /** 思考耗时秒数（正文开始时定格） */
-  reasoningDur: null as number | null,
+  reasoningDur: number | null
   /** 流式中思考的实时秒数（每秒跳动） */
-  reasoningSec: 0,
+  reasoningSec: number
   /** AI 干活时维护的任务清单 */
-  todo: null as { text: string; done: boolean }[] | null,
-  /** 工具活动历史（不覆盖，逐条追加；ts=发生时间，命令类带 cmd/out/exit 供时间线展开） */
-  activity: [] as { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[],
+  todo: { text: string; done: boolean }[] | null
+  /** 工具活动历史（不覆盖，逐条追加；ts=发生时间，secs=真实执行耗时，命令类带 cmd/out/exit 供时间线展开） */
+  activity: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[]
   /** 思考分段：两次工具调用之间的思考各算一段（时间线里的「思考过程 · Ns」行） */
-  thinkSegs: [] as { sec: number; at: number; text?: string; tl?: number }[],
+  thinkSegs: { sec: number; at: number; text?: string; tl?: number }[]
   /** 本轮已读/写的工作区文件（含 diff 行级数据，时间线里的修改行靠它下拉展开） */
-  wsFiles: null as { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[] | null,
+  wsFiles: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[] | null
   /** 有 bash 命令正在执行（后台 Bash 芯片的「运行中」态） */
-  bashRunning: false,
+  bashRunning: boolean
   /** 有文件正在被 AI 编辑（消息区「编辑中…」行 + 蓝点） */
-  editRunning: false,
-  /** 正在执行中的工具（时间线末尾的「蓝点慢闪」运行行） */
-  runningTool: null as { kind: string; label: string } | null,
-})
+  editRunning: boolean
+  /** 正在执行中的工具（时间线末尾的「蓝点慢闪」运行行）；at = 开始时间（tool_prep 刷新 label 时保持不动） */
+  runningTool: { kind: string; label: string; at?: number } | null
+  /** 长文件写入的实时预览：模型正在生成 content 参数，边生成边显示（path/lines/chars/tail/cps） */
+  prep: { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number } | null
+}
 
-/** 流式中的排队消息：答完当前回答后自动逐条发出（ZCode 式插队队列） */
+function makeLive(): LiveState {
+  return {
+    active: false,
+    text: '',
+    reasoning: '',
+    sources: null,
+    error: '',
+    note: '',
+    thinking: false,
+    streaming: false,
+    usage: null,
+    elapsedSec: 0,
+    ttftMs: null,
+    tps: 0,
+    reasoningStart: null,
+    reasoningDur: null,
+    reasoningSec: 0,
+    todo: null,
+    activity: [],
+    thinkSegs: [],
+    wsFiles: null,
+    bashRunning: false,
+    editRunning: false,
+    runningTool: null,
+    prep: null,
+  }
+}
+
+/** 每个对话各自的流式状态（并行生成的关键：A 对话在输出，B 对话可以同时发消息） */
+export const lives = reactive<Record<string, LiveState>>({})
+const EMPTY_LIVE: LiveState = makeLive()
+
+export function liveFor(convId: string): LiveState {
+  if (!convId) return EMPTY_LIVE
+  let lv = lives[convId]
+  if (!lv) {
+    lv = reactive(makeLive()) as LiveState
+    lives[convId] = lv
+  }
+  return lv
+}
+
+/** 每个对话各自的停止控制器（state.abort 始终指向「当前对话」的那个，供停止按钮用） */
+export const aborts: Record<string, AbortController> = {}
+
+/** 把 state.streaming / state.abort 同步成「当前对话」的流式状态：
+ *  UI 语义 = 当前对话在不在生成；别的对话在后台生成不影响这里。 */
+export function refreshStreamFlags() {
+  const id = state.activeId
+  state.streaming = !!(id && lives[id] && lives[id].streaming)
+  state.abort = (id && aborts[id]) || null
+}
+watch(
+  () => state.activeId,
+  () => refreshStreamFlags(),
+)
+
+/** 流式中的排队消息：答完当前回答后自动逐条发出（ZCode 式插队队列）；convId 归属对话，并行生成时各排各的 */
 export const sendQueue = reactive<
-  { text: string; images?: string[]; files?: { name: string; chars: number; truncated?: boolean; text: string }[] }[]
+  { text: string; images?: string[]; files?: { name: string; chars: number; truncated?: boolean; text: string }[]; convId?: string }[]
 >([])
 
 /** 跨模块回调，避免循环依赖 */
@@ -464,7 +541,8 @@ export async function syncToServer() {
     }
     // 按更新时间合并：服务端版本只有比本地新（或本地没有）才采纳。
     // 否则"发送后 3s 的旧快照"的慢响应会在回答刚生成完时把它冲掉。
-    if (!state.streaming) {
+    // 任何一个对话在生成中都不合并（并行生成时防止旧快照冲掉正在写的对话）
+    if (!state.streamingConvIds.length) {
       const local = new Map(state.convs.map((c) => [c.id, c]))
       for (const sc of j.convs) {
         const lc = local.get(sc.id)

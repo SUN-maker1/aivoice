@@ -660,6 +660,14 @@ export async function wsTree(wsid: string): Promise<WsTreeEntry[]> {
   return Array.isArray(body.entries) ? body.entries : []
 }
 
+/** 单层目录列举（懒加载）：展开某个文件夹时才拉它的直接子项，避开大工程的 600 条截断。 */
+export async function wsTreeChildren(wsid: string, path: string): Promise<WsTreeEntry[]> {
+  const q = path ? '?path=' + encodeURIComponent(path) : ''
+  const { res, body } = await jsonFetch('/api/ws/' + encodeURIComponent(wsid) + '/tree/children' + q)
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '读取目录失败')
+  return Array.isArray(body.entries) ? body.entries : []
+}
+
 export async function wsFile(wsid: string, path: string) {
   const { res, body } = await jsonFetch(
     '/api/ws/' + encodeURIComponent(wsid) + '/file?path=' + encodeURIComponent(path),
@@ -1117,4 +1125,213 @@ export async function refreshPrices(providerId: string) {
     '/api/billing/prices/refresh',
     { provider_id: providerId },
   )
+}
+
+/* ---------------- 源代码管理（真 Git） ----------------
+ * 与「变更」页不同：这里读工作区的真实 git 状态，由用户自己暂存/提交/切分支。 */
+export interface GitEntry {
+  path: string
+  code: string
+  added: number
+  removed: number
+}
+export interface GitStatus {
+  ok: boolean
+  error?: string
+  branch: string
+  ahead_behind?: string
+  groups: Record<'unstaged' | 'staged' | 'untracked', GitEntry[]>
+  summary?: string
+}
+export interface GitDiff {
+  ok: boolean
+  error?: string
+  text: string
+  path: string
+  staged: boolean
+}
+export interface GitBranchInfo {
+  ok: boolean
+  error?: string
+  branches: string[]
+  current: string
+}
+export interface GitLogItem {
+  hash: string
+  author: string
+  date: string
+  subject: string
+}
+
+export async function gitStatus(wsId: string): Promise<GitStatus> {
+  try {
+    const { body } = await jsonFetch(`/api/ws/${encodeURIComponent(wsId)}/git/status`)
+    return body as GitStatus
+  } catch (e: any) {
+    return { ok: false, branch: '', groups: { unstaged: [], staged: [], untracked: [] }, error: String(e?.message || e) }
+  }
+}
+export async function gitDiff(wsId: string, path: string, staged = false): Promise<GitDiff> {
+  try {
+    const { body } = await jsonFetch(`/api/ws/${encodeURIComponent(wsId)}/git/diff?path=${encodeURIComponent(path)}&staged=${staged ? 1 : 0}`)
+    return body as GitDiff
+  } catch (e: any) {
+    return { ok: false, text: '', path, staged, error: String(e?.message || e) }
+  }
+}
+export function gitStage(wsId: string, paths: string[], all = false) {
+  return postJson<{ ok: boolean; error?: string }>(`/api/ws/${encodeURIComponent(wsId)}/git/stage`, { paths, all })
+}
+export function gitUnstage(wsId: string, paths: string[]) {
+  return postJson<{ ok: boolean; error?: string }>(`/api/ws/${encodeURIComponent(wsId)}/git/unstage`, { paths })
+}
+export function gitDiscard(wsId: string, paths: string[]) {
+  return postJson<{ ok: boolean; error?: string }>(`/api/ws/${encodeURIComponent(wsId)}/git/discard`, { paths })
+}
+export function gitCommit(wsId: string, message: string, stagedOnly = false) {
+  return postJson<{ ok: boolean; error?: string; commit?: string }>(`/api/ws/${encodeURIComponent(wsId)}/git/commit`, { message, staged_only: stagedOnly })
+}
+export async function gitBranches(wsId: string): Promise<GitBranchInfo> {
+  try {
+    const { body } = await jsonFetch(`/api/ws/${encodeURIComponent(wsId)}/git/branches`)
+    return body as GitBranchInfo
+  } catch {
+    return { ok: false, branches: [], current: '' }
+  }
+}
+export function gitCheckout(wsId: string, name: string, create = false) {
+  return postJson<{ ok: boolean; error?: string }>(`/api/ws/${encodeURIComponent(wsId)}/git/checkout`, { name, create })
+}
+export async function gitLog(wsId: string, limit = 20): Promise<{ ok: boolean; error?: string; items: GitLogItem[] }> {
+  try {
+    const { body } = await jsonFetch(`/api/ws/${encodeURIComponent(wsId)}/git/log?limit=${limit}`)
+    return body as { ok: boolean; error?: string; items: GitLogItem[] }
+  } catch {
+    return { ok: false, items: [] }
+  }
+}
+
+/* ---------------- 扩展点：Hooks / 自定义斜杠命令 ---------------- */
+export interface Hook {
+  id: string
+  name: string
+  event: 'pre_tool' | 'post_tool'
+  matcher: string
+  command: string
+  timeout: number
+  enabled: boolean
+  ts?: number
+}
+export interface SlashCommand {
+  id: string
+  name: string
+  desc: string
+  content: string
+  enabled: boolean
+  ts?: number
+}
+
+export async function loadHooks(): Promise<Hook[]> {
+  try {
+    const { body } = await jsonFetch('/api/hooks')
+    return Array.isArray(body) ? body as Hook[] : []
+  } catch { return [] }
+}
+export function saveHookApi(payload: Partial<Hook> & { name: string; command: string }) {
+  return postJson<{ ok: boolean; id?: string; error?: string }>('/api/hooks', payload)
+}
+export function toggleHookApi(id: string) {
+  return postJson<{ ok: boolean; enabled?: boolean }>(`/api/hooks/${encodeURIComponent(id)}/toggle`, {})
+}
+export function deleteHookApi(id: string) {
+  return fetch(`/api/hooks/${encodeURIComponent(id)}`, { method: 'DELETE', headers: apiHeaders() }).then(r => r.json())
+}
+export async function loadCommands(): Promise<SlashCommand[]> {
+  try {
+    const { body } = await jsonFetch('/api/commands')
+    return Array.isArray(body) ? body as SlashCommand[] : []
+  } catch { return [] }
+}
+export function saveCommandApi(payload: Partial<SlashCommand> & { name: string; content: string }) {
+  return postJson<{ ok: boolean; id?: string; error?: string }>('/api/commands', payload)
+}
+export function toggleCommandApi(id: string) {
+  return postJson<{ ok: boolean; enabled?: boolean }>(`/api/commands/${encodeURIComponent(id)}/toggle`, {})
+}
+export function deleteCommandApi(id: string) {
+  return fetch(`/api/commands/${encodeURIComponent(id)}`, { method: 'DELETE', headers: apiHeaders() }).then(r => r.json())
+}
+
+/* ---------------- 分层记忆（user / project） ---------------- */
+export interface MemoryItem {
+  id: string
+  scope: 'user' | 'project'
+  scope_id: string
+  kind: string
+  content: string
+  tags: string[]
+  pinned: boolean
+  hits: number
+  ts: number
+  updated: number
+}
+export const MEMORY_KINDS = [
+  { id: 'fact', label: '事实' }, { id: 'preference', label: '偏好' },
+  { id: 'decision', label: '决定' }, { id: 'person', label: '人物' },
+  { id: 'project', label: '项目约定' }, { id: 'note', label: '其他' },
+]
+
+export async function loadMemories(scope = '', wsId = ''): Promise<MemoryItem[]> {
+  try {
+    const q = new URLSearchParams()
+    if (scope) q.set('scope', scope)
+    if (wsId) q.set('ws_id', wsId)
+    const { body } = await jsonFetch(`/api/memories?${q}`)
+    return body?.items || []
+  } catch { return [] }
+}
+export function saveMemoryApi(payload: Partial<MemoryItem> & { content: string }) {
+  return postJson<{ ok: boolean; item?: MemoryItem; error?: string }>('/api/memories', payload)
+}
+export function updateMemoryApi(id: string, patch: Partial<MemoryItem>) {
+  return fetch(`/api/memories/${encodeURIComponent(id)}`, {
+    method: 'PATCH', headers: apiHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(patch),
+  }).then(r => r.json())
+}
+export function pinMemoryApi(id: string) {
+  return postJson<{ ok: boolean; item?: MemoryItem }>(`/api/memories/${encodeURIComponent(id)}/pin`, {})
+}
+export function deleteMemoryApi(id: string) {
+  return fetch(`/api/memories/${encodeURIComponent(id)}`, { method: 'DELETE', headers: apiHeaders() }).then(r => r.json())
+}
+export function migrateMemoriesApi() {
+  return postJson<{ ok: boolean; added: number; error?: string }>('/api/memories/migrate', {})
+}
+
+/* ---------------- 技能发现 / MCP 作用域 ---------------- */
+export interface DiscoveredSkill { name: string; desc: string; path: string; allowed_tools: string[]; version: string }
+export async function loadDiscoveredSkills(wsId: string): Promise<DiscoveredSkill[]> {
+  try {
+    const { body } = await jsonFetch(`/api/skills/discovered?ws_id=${encodeURIComponent(wsId)}`)
+    return body?.items || []
+  } catch { return [] }
+}
+export interface McpEntry { name: string; scope?: string; source?: string; enabled?: boolean; command?: string; args?: string[]; url?: string }
+export async function loadMcpAll(wsId: string): Promise<McpEntry[]> {
+  try {
+    const { body } = await jsonFetch(`/api/mcp/all?ws_id=${encodeURIComponent(wsId)}`)
+    return body?.items || []
+  } catch { return [] }
+}
+export async function loadDiscoveredMcp(wsId: string): Promise<McpEntry[]> {
+  try {
+    const { body } = await jsonFetch(`/api/mcp/discovered?ws_id=${encodeURIComponent(wsId)}`)
+    return body?.items || []
+  } catch { return [] }
+}
+export function validateMcpApi(entry: McpEntry) {
+  return postJson<{ ok: boolean; error?: string }>('/api/mcp/validate', entry)
+}
+export function setMcpScopeApi(name: string, scope: 'user' | 'project', wsId: string) {
+  return postJson<{ ok: boolean; error?: string }>(`/api/mcp/servers/${encodeURIComponent(name)}/scope`, { scope, ws_id: wsId })
 }

@@ -1,0 +1,30 @@
+################################################################################
+# Automatically-generated file. Do not edit!
+################################################################################
+
+# Add inputs and outputs from these tool invocations to the build variables 
+S_UPPER_SRCS += \
+D:/firstone/B85m_driver_dongle/chip/B80/boot/cstartup_flash.S \
+D:/firstone/B85m_driver_dongle/chip/B80/boot/cstartup_otp.S 
+
+OBJS += \
+./boot/cstartup_flash.o \
+./boot/cstartup_otp.o 
+
+
+# Each subdirectory must supply rules for building sources it contributes
+boot/cstartup_flash.o: D:/firstone/B85m_driver_dongle/chip/B80/boot/cstartup_flash.S
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 CC/Assembler'
+	tc32-elf-gcc -DMCU_STARTUP_OTP -DMCU_CORE_B80=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+boot/cstartup_otp.o: D:/firstone/B85m_driver_dongle/chip/B80/boot/cstartup_otp.S
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 CC/Assembler'
+	tc32-elf-gcc -DMCU_STARTUP_OTP -DMCU_CORE_B80=1 -DBLC_PM_DEEP_RETENTION_MODE_EN=0 -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\chip\B80\drivers" -I"D:\project\RG30_01AB_20250618_V1.04_v2\telink_8271m_8271k_8355d_three_mode_sdk-test_2.4.2_driver_main\firmware\B85m_driver_dongle\common" -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+

@@ -1,0 +1,767 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#05060c">
+<title>DeepSeek EasyData 贪吃蛇 · NEON</title>
+<style>
+:root{
+  --cyan:#00f0ff;
+  --magenta:#ff2bd6;
+  --lime:#7dff3a;
+  --amber:#ffd23f;
+  --violet:#8b5cff;
+  --red:#ff3b5c;
+  --bg:#05060c;
+  --panel:rgba(11,16,28,.74);
+  --line:rgba(0,240,255,.16);
+  --font:"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+html,body{height:100%;}
+body{
+  margin:0;
+  background:var(--bg);
+  color:#dff6ff;
+  font-family:var(--font);
+  overflow-x:hidden;
+  min-height:100vh;
+}
+/* ---------- 背景 ---------- */
+.bg-grid{
+  position:fixed;inset:0;z-index:0;pointer-events:none;
+  background-image:
+    linear-gradient(rgba(0,240,255,.055) 1px,transparent 1px),
+    linear-gradient(90deg,rgba(0,240,255,.055) 1px,transparent 1px);
+  background-size:44px 44px;
+  mask-image:radial-gradient(circle at 50% 30%,#000 0%,transparent 78%);
+  -webkit-mask-image:radial-gradient(circle at 50% 30%,#000 0%,transparent 78%);
+}
+.bg-glow{
+  position:fixed;inset:0;z-index:0;pointer-events:none;
+  background:
+    radial-gradient(600px 420px at 12% 8%,rgba(255,43,214,.16),transparent 70%),
+    radial-gradient(700px 500px at 88% 12%,rgba(0,240,255,.14),transparent 70%),
+    radial-gradient(800px 600px at 50% 108%,rgba(139,92,255,.16),transparent 72%);
+}
+/* ---------- 布局 ---------- */
+.app{
+  position:relative;z-index:1;
+  max-width:1180px;margin:0 auto;
+  padding:16px 16px 28px;
+  display:flex;flex-direction:column;gap:14px;
+}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:12px;}
+.brand{display:flex;align-items:center;gap:12px;min-width:0;}
+.logo{
+  width:46px;height:46px;flex:0 0 auto;border-radius:13px;
+  display:grid;place-items:center;
+  font-weight:800;font-size:15px;letter-spacing:.5px;
+  color:#04121a;
+  background:linear-gradient(135deg,var(--cyan),var(--lime) 55%,var(--magenta));
+  box-shadow:0 0 18px rgba(0,240,255,.55),0 0 42px rgba(255,43,214,.28);
+}
+.brand-text{min-width:0;}
+.brand-text h1{
+  margin:0;font-size:19px;line-height:1.15;font-weight:800;letter-spacing:.4px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.brand-text h1 span{
+  background:linear-gradient(90deg,var(--cyan),var(--magenta));
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+}
+.brand-text p{
+  margin:3px 0 0;font-size:10.5px;letter-spacing:2.4px;text-transform:uppercase;
+  color:rgba(0,240,255,.62);
+}
+.top-actions{display:flex;gap:8px;flex:0 0 auto;}
+.icon-btn{
+  width:38px;height:38px;border-radius:11px;cursor:pointer;
+  background:rgba(0,240,255,.06);
+  border:1px solid rgba(0,240,255,.28);
+  color:#bff4ff;font-size:16px;font-family:var(--font);
+  display:grid;place-items:center;
+  transition:.18s;
+}
+.icon-btn:hover{background:rgba(0,240,255,.16);box-shadow:0 0 16px rgba(0,240,255,.4);transform:translateY(-1px);}
+.icon-btn.off{opacity:.42;border-color:rgba(255,255,255,.14);}
+/* ---------- HUD ---------- */
+.hud{display:flex;gap:8px;flex-wrap:wrap;}
+.chip{
+  flex:1 1 0;min-width:74px;
+  padding:8px 10px;border-radius:12px;
+  background:linear-gradient(180deg,rgba(0,240,255,.09),rgba(0,240,255,.02));
+  border:1px solid rgba(0,240,255,.2);
+  display:flex;flex-direction:column;gap:2px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.06);
+}
+.chip .k{font-size:10px;letter-spacing:1.6px;color:rgba(180,235,255,.6);text-transform:uppercase;}
+.chip b{font-size:19px;font-weight:800;font-variant-numeric:tabular-nums;color:#eafcff;text-shadow:0 0 12px rgba(0,240,255,.6);}
+.chip.combo b{color:var(--amber);text-shadow:0 0 14px rgba(255,210,63,.75);}
+.chip.combo.hot{border-color:rgba(255,210,63,.6);box-shadow:0 0 18px rgba(255,210,63,.28),inset 0 1px 0 rgba(255,255,255,.08);}
+/* ---------- 舞台 ---------- */
+.stage{display:grid;grid-template-columns:minmax(0,1fr) 258px;gap:14px;align-items:start;}
+.canvas-wrap{
+  position:relative;width:100%;aspect-ratio:1/1;
+  border-radius:20px;overflow:hidden;
+  background:radial-gradient(circle at 50% 45%,#0a1220 0%,#05070e 70%);
+  border:1px solid rgba(0,240,255,.26);
+  box-shadow:
+    0 0 0 1px rgba(0,0,0,.6),
+    0 0 34px rgba(0,240,255,.18),
+    0 0 90px rgba(139,92,255,.12),
+    inset 0 0 60px rgba(0,240,255,.06);
+  touch-action:none;
+}
+#game{display:block;width:100%;height:100%;}
+.scanlines{
+  position:absolute;inset:0;pointer-events:none;z-index:3;opacity:.22;
+  background:repeating-linear-gradient(0deg,rgba(0,0,0,.55) 0px,rgba(0,0,0,.55) 1px,transparent 1px,transparent 3px);
+  mix-blend-mode:overlay;
+}
+.vignette{
+  position:absolute;inset:0;pointer-events:none;z-index:3;
+  background:radial-gradient(circle at 50% 50%,transparent 52%,rgba(0,0,0,.62) 100%);
+}
+/* ---------- 覆盖层 ---------- */
+.overlay{
+  position:absolute;inset:0;z-index:5;
+  display:flex;align-items:center;justify-content:center;
+  padding:16px;
+  background:rgba(4,6,12,.8);
+  backdrop-filter:blur(7px);-webkit-backdrop-filter:blur(7px);
+  overflow-y:auto;
+  transition:opacity .2s;
+}
+.overlay.hidden{display:none;}
+.screen{width:100%;max-width:520px;text-align:center;animation:pop .26s cubic-bezier(.2,1.4,.4,1);}
+@keyframes pop{from{opacity:0;transform:scale(.94) translateY(8px);}to{opacity:1;transform:none;}}
+.screen h2{
+  margin:0 0 4px;font-size:26px;font-weight:800;letter-spacing:1px;
+  background:linear-gradient(90deg,var(--cyan),var(--lime),var(--magenta));
+  -webkit-background-clip:text;background-clip:text;color:transparent;
+  filter:drop-shadow(0 0 14px rgba(0,240,255,.45));
+}
+.screen .sub{margin:0 0 16px;font-size:12px;letter-spacing:2px;color:rgba(180,235,255,.55);text-transform:uppercase;}
+.screen .lead{font-size:13px;line-height:1.7;color:rgba(210,240,255,.78);margin:0 0 16px;}
+.mode-grid{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin-bottom:16px;}
+.mode-card{
+  cursor:pointer;text-align:left;font-family:var(--font);
+  padding:10px 11px;border-radius:13px;
+  background:rgba(0,240,255,.045);
+  border:1px solid rgba(0,240,255,.18);
+  color:#dff6ff;transition:.16s;
+}
+.mode-card:hover{background:rgba(0,240,255,.12);border-color:rgba(0,240,255,.45);transform:translateY(-2px);}
+.mode-card.active{
+  background:linear-gradient(135deg,rgba(0,240,255,.2),rgba(255,43,214,.14));
+  border-color:rgba(0,240,255,.7);
+  box-shadow:0 0 20px rgba(0,240,255,.3),inset 0 0 18px rgba(0,240,255,.1);
+}
+.mode-card .mc-top{display:flex;align-items:center;gap:6px;font-weight:700;font-size:13.5px;}
+.mode-card .mc-top i{font-style:normal;font-size:15px;}
+.mode-card .mc-desc{margin-top:3px;font-size:10.5px;line-height:1.45;color:rgba(180,225,245,.62);}
+.btn{
+  cursor:pointer;font-family:var(--font);font-weight:800;letter-spacing:1.2px;
+  padding:13px 26px;border-radius:13px;font-size:14px;
+  color:#04121a;border:0;
+  background:linear-gradient(135deg,var(--cyan),var(--lime));
+  box-shadow:0 0 22px rgba(0,240,255,.5),0 6px 20px rgba(0,0,0,.4);
+  transition:.16s;
+}
+.btn:hover{transform:translateY(-2px);box-shadow:0 0 32px rgba(0,240,255,.75),0 8px 24px rgba(0,0,0,.45);}
+.btn:active{transform:translateY(0) scale(.98);}
+.btn.ghost{
+  background:transparent;color:#bff4ff;
+  border:1px solid rgba(0,240,255,.4);
+  box-shadow:none;
+}
+.btn.ghost:hover{background:rgba(0,240,255,.1);box-shadow:0 0 18px rgba(0,240,255,.3);}
+.btn-row{display:flex;gap:10px;justify-content:center;flex-wrap:wrap;}
+.stat-grid{display:grid;grid-template-columns:1fr 1fr;gap:9px;margin:14px 0 18px;}
+.stat{
+  padding:10px;border-radius:12px;background:rgba(0,240,255,.05);
+  border:1px solid rgba(0,240,255,.16);
+}
+.stat .k{font-size:10px;letter-spacing:1.5px;color:rgba(180,235,255,.55);}
+.stat .v{font-size:22px;font-weight:800;font-variant-numeric:tabular-nums;color:#eafcff;text-shadow:0 0 14px rgba(0,240,255,.55);}
+.stat .v.gold{color:var(--amber);text-shadow:0 0 16px rgba(255,210,63,.7);}
+.kbd-list{display:grid;gap:7px;text-align:left;margin:0 0 16px;}
+.kbd-row{display:flex;align-items:center;gap:9px;font-size:12px;color:rgba(210,240,255,.8);}
+.kbd-row span:last-child{color:rgba(180,225,245,.6);}
+kbd{
+  display:inline-block;min-width:26px;padding:3px 7px;border-radius:6px;
+  background:rgba(0,240,255,.1);border:1px solid rgba(0,240,255,.3);
+  font-family:ui-monospace,Consolas,monospace;font-size:11px;color:#bff4ff;text-align:center;
+}
+/* ---------- 侧栏 ---------- */
+.side{display:flex;flex-direction:column;gap:12px;}
+.panel{
+  padding:12px;border-radius:15px;
+  background:var(--panel);
+  border:1px solid rgba(0,240,255,.16);
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.05);
+}
+.panel h3{
+  margin:0 0 9px;font-size:10.5px;letter-spacing:2px;text-transform:uppercase;
+  color:rgba(0,240,255,.7);font-weight:700;
+  display:flex;align-items:center;gap:6px;
+}
+.panel h3::before{content:"";width:3px;height:11px;border-radius:2px;background:var(--cyan);box-shadow:0 0 8px var(--cyan);}
+.buff-list{display:flex;flex-direction:column;gap:7px;min-height:34px;}
+.buff-empty{font-size:11.5px;color:rgba(180,225,245,.4);line-height:1.5;}
+.buff{
+  display:flex;align-items:center;gap:8px;font-size:12px;
+  padding:6px 8px;border-radius:9px;
+  background:rgba(255,255,255,.04);
+  border:1px solid rgba(255,255,255,.08);
+  animation:pop .2s ease;
+}
+.buff .bi{font-size:14px;width:18px;text-align:center;}
+.buff .bn{flex:1;font-weight:600;}
+.buff .bt{font-variant-numeric:tabular-nums;font-size:11px;color:rgba(200,235,255,.6);}
+.buff .bar{position:absolute;left:0;bottom:0;height:2px;background:currentColor;border-radius:2px;}
+.buff{position:relative;overflow:hidden;}
+.legend{display:flex;flex-direction:column;gap:6px;}
+.legend-item{display:flex;align-items:center;gap:8px;font-size:11.5px;color:rgba(210,240,255,.72);}
+.legend-item i{font-style:normal;width:20px;height:20px;border-radius:6px;display:grid;place-items:center;font-size:11px;background:rgba(255,255,255,.06);}
+.legend-item b{font-weight:600;color:#dff6ff;}
+.legend-item em{font-style:normal;color:rgba(180,225,245,.45);font-size:10.5px;margin-left:auto;}
+/* ---------- 触屏方向键 ---------- */
+.dpad{
+  display:none;
+  grid-template-columns:repeat(3,64px);
+  grid-template-rows:repeat(3,64px);
+  gap:8px;justify-content:center;margin:4px auto 0;
+}
+.dpad button{
+  border-radius:16px;cursor:pointer;
+  background:rgba(0,240,255,.07);
+  border:1px solid rgba(0,240,255,.3);
+  color:#bff4ff;font-size:20px;font-family:var(--font);
+  display:grid;place-items:center;
+  transition:.1s;
+  user-select:none;
+}
+.dpad button:active{background:rgba(0,240,255,.3);box-shadow:0 0 22px rgba(0,240,255,.6);transform:scale(.94);}
+.dpad .up{grid-area:1/2;}
+.dpad .left{grid-area:2/1;}
+.dpad .mid{grid-area:2/2;background:rgba(255,43,214,.1);border-color:rgba(255,43,214,.35);font-size:13px;letter-spacing:1px;}
+.dpad .right{grid-area:2/3;}
+.dpad .down{grid-area:3/2;}
+/* ---------- 提示条 ---------- */
+.toast{
+  position:absolute;left:50%;top:14px;transform:translate(-50%,-16px);
+  z-index:6;pointer-events:none;
+  padding:8px 16px;border-radius:999px;
+  font-size:12.5px;font-weight:700;letter-spacing:1px;white-space:nowrap;
+  background:rgba(8,12,22,.92);
+  border:1px solid rgba(255,210,63,.55);
+  color:var(--amber);
+  box-shadow:0 0 24px rgba(255,210,63,.35);
+  opacity:0;transition:.28s;
+}
+.toast.show{opacity:1;transform:translate(-50%,0);}
+/* ---------- 响应式 ---------- */
+@media (max-width:900px){
+  .stage{grid-template-columns:minmax(0,1fr);}
+  .side{display:grid;grid-template-columns:1fr 1fr;gap:10px;}
+  .side .panel.legend-panel{grid-column:1/-1;}
+}
+@media (max-width:560px){
+  .app{padding:10px 10px 20px;gap:10px;}
+  .brand-text h1{font-size:16px;}
+  .brand-text p{font-size:9px;letter-spacing:1.6px;}
+  .logo{width:40px;height:40px;border-radius:11px;font-size:13px;}
+  .chip{padding:6px 8px;min-width:60px;}
+  .chip b{font-size:16px;}
+  .chip .k{font-size:9px;letter-spacing:1px;}
+  .side{grid-template-columns:1fr;}
+  .screen h2{font-size:21px;}
+  .mode-grid{grid-template-columns:1fr;}
+  .dpad{display:grid;}
+  .canvas-wrap{border-radius:16px;}
+}
+@media (pointer:coarse){
+  .dpad{display:grid;}
+}
+</style>
+</head>
+<body>
+<div class="bg-grid"></div>
+<div class="bg-glow"></div>
+
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">DS</div>
+      <div class="brand-text">
+        <h1>DeepSeek <span>EasyData</span></h1>
+        <p>Neon Snake · 霓虹贪吃蛇</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <button class="icon-btn" id="btnSound" title="音效开关">🔊</button>
+      <button class="icon-btn" id="btnHelp" title="操作说明">?</button>
+    </div>
+  </header>
+
+  <section class="hud">
+    <div class="chip"><span class="k">得分</span><b id="hudScore">0</b></div>
+    <div class="chip"><span class="k">最高</span><b id="hudBest">0</b></div>
+    <div class="chip"><span class="k">长度</span><b id="hudLen">3</b></div>
+    <div class="chip"><span class="k">等级</span><b id="hudLevel">1</b></div>
+    <div class="chip combo" id="hudComboWrap"><span class="k">连击</span><b id="hudCombo">×1</b></div>
+  </section>
+
+  <main class="stage">
+    <div class="canvas-wrap" id="canvasWrap">
+      <canvas id="game"></canvas>
+      <div class="scanlines"></div>
+      <div class="vignette"></div>
+      <div class="toast" id="toast"></div>
+      <div class="overlay" id="overlay"></div>
+    </div>
+
+    <aside class="side">
+      <div class="panel">
+        <h3>状态增益</h3>
+        <div class="buff-list" id="buffList">
+          <div class="buff-empty">暂无增益 · 吃下发光方块触发</div>
+        </div>
+      </div>
+      <div class="panel legend-panel">
+        <h3>道具图鉴</h3>
+        <div class="legend" id="legend"></div>
+      </div>
+    </aside>
+  </main>
+
+  <div class="dpad" id="dpad">
+    <button class="up" data-dir="up">▲</button>
+    <button class="left" data-dir="left">◀</button>
+    <button class="mid" data-dir="pause">II</button>
+    <button class="right" data-dir="right">▶</button>
+    <button class="down" data-dir="down">▼</button>
+  </div>
+</div>
+
+<script>
+'use strict';
+/* ============================================================
+   DeepSeek EasyData 贪吃蛇 · NEON
+   ============================================================ */
+const COLS = 26, ROWS = 26;
+const DIRS = { up:{x:0,y:-1}, down:{x:0,y:1}, left:{x:-1,y:0}, right:{x:1,y:0} };
+const OPPOSITE = { up:'down', down:'up', left:'right', right:'left' };
+
+const MODES = {
+  classic:{ name:'经典', icon:'🎯', desc:'撞墙即死，速度随等级提升', speed:150, wrap:false, maze:false, immortal:false, mult:1 },
+  wrap:   { name:'穿墙', icon:'🌀', desc:'撞墙从对面穿出，节奏更快', speed:132, wrap:true,  maze:false, immortal:false, mult:1.1 },
+  maze:   { name:'迷宫', icon:'🧱', desc:'随机障碍物，考验走位', speed:158, wrap:false, maze:true,  immortal:false, mult:1.2 },
+  rush:   { name:'极速', icon:'🔥', desc:'开局高速，得分 1.5 倍', speed:92,  wrap:false, maze:false, immortal:false, mult:1.5 },
+  zen:    { name:'禅意', icon:'🌙', desc:'不会死亡，纯粹放松刷分', speed:168, wrap:true,  maze:false, immortal:true,  mult:0.8 },
+};
+
+const ITEM_DEFS = {
+  speed:  { icon:'⚡', name:'超频', color:'#ffd23f', desc:'速度翻倍 · 得分×2', dur:6000 },
+  slow:   { icon:'🐢', name:'降频', color:'#7dff3a', desc:'速度减半 · 更好操作', dur:7000 },
+  double: { icon:'✨', name:'双倍', color:'#ff2bd6', desc:'所有得分翻倍', dur:8000 },
+  shield: { icon:'🛡', name:'护盾', color:'#00f0ff', desc:'抵挡一次致命碰撞', dur:0 },
+  magnet: { icon:'🧲', name:'磁吸', color:'#8b5cff', desc:'自动吸引附近食物', dur:8000 },
+  ghost:  { icon:'👻', name:'幽灵', color:'#c9d6ff', desc:'可穿过自己身体', dur:7000 },
+  gem:    { icon:'💎', name:'宝石', color:'#5ce1ff', desc:'立即 +60 分', dur:0 },
+  trim:   { icon:'✂️', name:'瘦身', color:'#ff8a3d', desc:'长度 -3 · +30 分', dur:0 },
+};
+const ITEM_KEYS = Object.keys(ITEM_DEFS);
+
+/* ---------------- 工具 ---------------- */
+const clamp = (v,a,b)=> v<a?a:(v>b?b:v);
+const rand  = (a,b)=> a + Math.random()*(b-a);
+const randInt = (a,b)=> Math.floor(rand(a,b+1));
+const pick = arr => arr[Math.floor(Math.random()*arr.length)];
+const lerp = (a,b,t)=> a+(b-a)*t;
+const easeOut = t => 1-Math.pow(1-t,3);
+
+/* ---------------- 音效引擎（WebAudio 合成，无外部资源） ---------------- */
+const SFX = {
+  ctx:null, on:true, master:null,
+  init(){
+    if(!this.ctx){
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if(!AC) return;
+      try{
+        this.ctx = new AC();
+        this.master = this.ctx.createGain();
+        this.master.gain.value = 0.5;
+        this.master.connect(this.ctx.destination);
+      }catch(e){ this.ctx = null; }
+    }
+    if(this.ctx && this.ctx.state === 'suspended') this.ctx.resume();
+  },
+  blip(freq, dur, type, vol, slideTo){
+    if(!this.on || !this.ctx) return;
+    const t = this.ctx.currentTime;
+    const o = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    o.type = type || 'sine';
+    o.frequency.setValueAtTime(freq, t);
+    if(slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(20,slideTo), t+dur);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol || 0.14, t+0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, t+dur);
+    o.connect(g); g.connect(this.master);
+    o.start(t); o.stop(t+dur+0.02);
+  },
+  noise(dur, vol, filterFreq){
+    if(!this.on || !this.ctx) return;
+    const t = this.ctx.currentTime;
+    const len = Math.floor(this.ctx.sampleRate * dur);
+    const buf = this.ctx.createBuffer(1, len, this.ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for(let i=0;i<len;i++) d[i] = (Math.random()*2-1) * (1 - i/len);
+    const src = this.ctx.createBufferSource(); src.buffer = buf;
+    const f = this.ctx.createBiquadFilter(); f.type='lowpass'; f.frequency.value = filterFreq || 1400;
+    const g = this.ctx.createGain(); g.gain.value = vol || 0.16;
+    src.connect(f); f.connect(g); g.connect(this.master);
+    src.start(t);
+  },
+  eat(combo){
+    const base = 520 + Math.min(combo,8)*70;
+    this.blip(base, 0.09, 'triangle', 0.13);
+    setTimeout(()=> this.blip(base*1.5, 0.08, 'sine', 0.09), 45);
+  },
+  gold(){ this.blip(880,0.1,'square',0.1); setTimeout(()=>this.blip(1320,0.14,'square',0.09),70); },
+  item(){ this.blip(300,0.16,'sawtooth',0.09,900); },
+  level(){ [523,659,784,1046].forEach((f,i)=> setTimeout(()=>this.blip(f,0.12,'triangle',0.1), i*70)); },
+  die(){ this.noise(0.5,0.22,900); this.blip(220,0.5,'sawtooth',0.14,55); },
+  shield(){ this.blip(700,0.2,'sine',0.12,1400); },
+  turn(){ this.blip(240,0.035,'square',0.035); },
+  ui(){ this.blip(660,0.05,'sine',0.06); },
+};
+
+/* ---------------- 粒子 / 特效 ---------------- */
+const FX = {
+  parts:[], floats:[], rings:[],
+  shake:0, flash:0, flashColor:'#ffffff',
+  burst(x, y, color, count, power){
+    count = count || 14; power = power || 1;
+    for(let i=0;i<count;i++){
+      const a = Math.random()*Math.PI*2;
+      const sp = rand(0.6, 3.4) * power;
+      this.parts.push({
+        x, y, vx:Math.cos(a)*sp, vy:Math.sin(a)*sp,
+        life:1, decay:rand(0.012,0.03), size:rand(1.4,3.6),
+        color, glow:true
+      });
+    }
+  },
+  trail(x, y, color){
+    this.parts.push({
+      x, y, vx:rand(-0.12,0.12), vy:rand(-0.12,0.12),
+      life:0.55, decay:0.028, size:rand(1,2.4), color, glow:true
+    });
+  },
+  float(x, y, text, color, size){
+    this.floats.push({ x, y, text, color, size:size||13, life:1, decay:0.014, vy:-0.55 });
+  },
+  ring(x, y, color, maxR){
+    this.rings.push({ x, y, r:0, maxR:maxR||3, color, life:1, decay:0.035 });
+  },
+  update(dt){
+    for(let i=this.parts.length-1;i>=0;i--){
+      const p = this.parts[i];
+      p.x += p.vx*dt*0.06; p.y += p.vy*dt*0.06;
+      p.vx *= 0.965; p.vy *= 0.965;
+      p.life -= p.decay*dt*0.06;
+      if(p.life <= 0) this.parts.splice(i,1);
+    }
+    for(let i=this.floats.length-1;i>=0;i--){
+      const f = this.floats[i];
+      f.y += f.vy*dt*0.06; f.vy *= 0.985;
+      f.life -= f.decay*dt*0.06;
+      if(f.life <= 0) this.floats.splice(i,1);
+    }
+    for(let i=this.rings.length-1;i>=0;i--){
+      const r = this.rings[i];
+      r.r = lerp(r.r, r.maxR, 0.12);
+      r.life -= r.decay*dt*0.06;
+      if(r.life <= 0) this.rings.splice(i,1);
+    }
+    this.shake *= Math.pow(0.9, dt*0.06);
+    if(this.shake < 0.05) this.shake = 0;
+    this.flash *= Math.pow(0.88, dt*0.06);
+    if(this.flash < 0.01) this.flash = 0;
+  },
+  clear(){ this.parts.length = 0; this.floats.length = 0; this.rings.length = 0; this.shake = 0; this.flash = 0; }
+};
+/* ---------------- 画布与状态 ---------------- */
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const wrapEl = document.getElementById('canvasWrap');
+const overlay = document.getElementById('overlay');
+const toastEl = document.getElementById('toast');
+
+const S = {
+  mode:'classic', running:false, paused:false, over:false, started:false,
+  snake:[], dir:'right', queue:[], grow:0,
+  score:0, best:0, level:1, combo:1, comboTimer:0, eaten:0,
+  food:null, items:[], buffs:{}, maze:[],
+  acc:0, time:0, cell:20, dpr:1, boardPx:520,
+  shield:0, magnet:0, ghost:0, speedMul:1, scoreMul:1,
+  lastTurn:0, deathAt:0, itemTimer:9000, tickCount:0
+};
+
+try{ S.best = parseInt(localStorage.getItem('ds_snake_best')||'0',10) || 0; }catch(e){ S.best = 0; }
+
+function resize(){
+  const rect = wrapEl.getBoundingClientRect();
+  const size = Math.max(160, Math.min(rect.width, rect.height || rect.width));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  S.dpr = dpr;
+  S.boardPx = size;
+  S.cell = size / COLS;
+  canvas.width = Math.floor(size * dpr);
+  canvas.height = Math.floor(size * dpr);
+  canvas.style.width = size + 'px';
+  canvas.style.height = size + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+/* ---------------- 提示 ---------------- */
+let toastTimer = 0;
+function toast(msg){
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(()=> toastEl.classList.remove('show'), 1500);
+}
+
+/* ---------------- 棋盘工具 ---------------- */
+const inBounds = (x,y)=> x>=0 && y>=0 && x<COLS && y<ROWS;
+const key = (x,y)=> y*COLS + x;
+
+function isWall(x,y){
+  return S.maze.some(w=> w.x===x && w.y===y);
+}
+function isSnake(x,y,skipTail){
+  const n = S.snake.length - (skipTail ? 1 : 0);
+  for(let i=0;i<n;i++) if(S.snake[i].x===x && S.snake[i].y===y) return true;
+  return false;
+}
+function occupied(x,y){
+  if(isWall(x,y)) return true;
+  if(isSnake(x,y,false)) return true;
+  if(S.food && S.food.x===x && S.food.y===y) return true;
+  if(S.items.some(it=> it.x===x && it.y===y)) return true;
+  return false;
+}
+function freeCell(){
+  for(let i=0;i<600;i++){
+    const x = randInt(0,COLS-1), y = randInt(0,ROWS-1);
+    if(!occupied(x,y)) return {x,y};
+  }
+  for(let y=0;y<ROWS;y++) for(let x=0;x<COLS;x++) if(!occupied(x,y)) return {x,y};
+  return null;
+}
+
+/* ---------------- 生成物 ---------------- */
+function spawnFood(){
+  const c = freeCell();
+  if(!c) return;
+  const gold = Math.random() < 0.2;
+  S.food = { x:c.x, y:c.y, gold, born:performance.now(), phase:Math.random()*6.28 };
+}
+function spawnItem(){
+  if(S.items.length >= 2) return;
+  const c = freeCell();
+  if(!c) return;
+  const k = pick(ITEM_KEYS);
+  S.items.push({ x:c.x, y:c.y, key:k, born:performance.now(), phase:Math.random()*6.28 });
+}
+
+/* ---------------- 增益 ---------------- */
+function addBuff(k){
+  const def = ITEM_DEFS[k];
+  if(def.dur > 0){
+    S.buffs[k] = (S.buffs[k] || 0) + def.dur;
+  }
+  if(k === 'shield') S.shield = Math.min(S.shield + 1, 3);
+  if(k === 'speed') S.speedMul = 0.55;
+  if(k === 'slow') S.speedMul = 1.75;
+  if(k === 'double') S.scoreMul = 2;
+  if(k === 'magnet') S.magnet = 1;
+  if(k === 'ghost') S.ghost = 1;
+}
+function clearBuff(k){
+  if(k === 'speed' || k === 'slow') S.speedMul = 1;
+  if(k === 'double') S.scoreMul = 1;
+  if(k === 'magnet') S.magnet = 0;
+  if(k === 'ghost') S.ghost = 0;
+}
+function applyItem(it){
+  const def = ITEM_DEFS[it.key];
+  const px = (it.x+0.5)*S.cell, py = (it.y+0.5)*S.cell;
+  SFX.item();
+  FX.burst(px, py, def.color, 22, 1.3);
+  FX.ring(px, py, def.color, 4);
+  FX.float(px, py-6, def.name, def.color, 14);
+  FX.flash = 0.22; FX.flashColor = def.color;
+
+  if(it.key === 'gem'){
+    addScore(60, px, py, '💎 +60');
+  } else if(it.key === 'trim'){
+    const cut = Math.min(3, Math.max(0, S.snake.length - 3));
+    for(let i=0;i<cut;i++){
+      const t = S.snake.pop();
+      if(t) FX.burst((t.x+0.5)*S.cell, (t.y+0.5)*S.cell, def.color, 5, 0.7);
+    }
+    addScore(30, px, py, '✂️ +30');
+  } else {
+    addBuff(it.key);
+    toast(def.icon + ' ' + def.name + ' · ' + def.desc);
+  }
+  renderBuffs();
+}
+
+/* ---------------- 得分 ---------------- */
+function addScore(base, px, py, label){
+  const gain = Math.round(base * S.combo * S.scoreMul * MODES[S.mode].mult);
+  S.score += gain;
+  if(px !== undefined) FX.float(px, py, label || ('+' + gain), '#ffd23f', 15);
+  if(S.score > S.best){
+    S.best = S.score;
+    try{ localStorage.setItem('ds_snake_best', String(S.best)); }catch(e){}
+  }
+  updateHUD();
+  return gain;
+}
+
+/* ---------------- 死亡 ---------------- */
+function die(reason){
+  if(S.over) return;
+  if(S.shield > 0 && !MODES[S.mode].immortal){
+    S.shield--;
+    SFX.shield();
+    FX.flash = 0.5; FX.flashColor = '#00f0ff';
+    FX.shake = 9;
+    const h = S.snake[0];
+    FX.ring((h.x+0.5)*S.cell, (h.y+0.5)*S.cell, '#00f0ff', 6);
+    toast('🛡 护盾抵挡了一次撞击');
+    renderBuffs();
+    return;
+  }
+  if(MODES[S.mode].immortal){
+    const h = S.snake[0];
+    FX.burst((h.x+0.5)*S.cell, (h.y+0.5)*S.cell, '#8b5cff', 16, 1.2);
+    FX.shake = 6;
+    return;
+  }
+  S.over = true;
+  S.running = false;
+  S.deathAt = performance.now();
+  SFX.die();
+  FX.shake = 16;
+  FX.flash = 0.7; FX.flashColor = '#ff3b5c';
+  for(const seg of S.snake){
+    FX.burst((seg.x+0.5)*S.cell, (seg.y+0.5)*S.cell, Math.random()<0.5?'#ff3b5c':'#ff2bd6', 6, 1.1);
+  }
+  setTimeout(()=> showGameOver(reason), 620);
+}
+
+/* ---------------- 转向 ---------------- */
+function turn(d){
+  if(!S.running || S.paused) return;
+  const last = S.queue.length ? S.queue[S.queue.length-1] : S.dir;
+  if(d === last || d === OPPOSITE[last]) return;
+  if(S.queue.length >= 2) return;
+  S.queue.push(d);
+  SFX.turn();
+}
+
+/* ---------------- 单步推进 ---------------- */
+function step(){
+  if(S.queue.length) S.dir = S.queue.shift();
+  const head = S.snake[0];
+  const d = DIRS[S.dir];
+  let nx = head.x + d.x, ny = head.y + d.y;
+
+  if(MODES[S.mode].wrap){
+    nx = (nx + COLS) % COLS;
+    ny = (ny + ROWS) % ROWS;
+  } else if(!inBounds(nx, ny)){
+    die('撞到了边界');
+    if(S.over) return;
+  }
+
+  if(isWall(nx, ny)){
+    die('撞上了障碍物');
+    if(S.over) return;
+  }
+  if(isSnake(nx, ny, S.grow <= 0) && !S.ghost){
+    die('咬到了自己');
+    if(S.over) return;
+  }
+
+  S.snake.unshift({ x:nx, y:ny });
+  const px = (nx+0.5)*S.cell, py = (ny+0.5)*S.cell;
+
+  if(S.grow > 0) S.grow--;
+  else {
+    const tail = S.snake.pop();
+    if(tail && Math.random() < 0.35) FX.trail((tail.x+0.5)*S.cell, (tail.y+0.5)*S.cell, 'rgba(0,240,255,.5)');
+  }
+
+  // 吃食物
+  if(S.food && S.food.x === nx && S.food.y === ny){
+    const gold = S.food.gold;
+    S.combo = S.comboTimer > 0 ? Math.min(S.combo + 1, 9) : 1;
+    S.comboTimer = 2600;
+    S.eaten++;
+    S.grow += gold ? 3 : 1;
+    const base = gold ? 50 : 10;
+    addScore(base, px, py, (gold?'★ +':'+') + Math.round(base*S.combo*S.scoreMul*MODES[S.mode].mult));
+    if(gold){ SFX.gold(); FX.shake = 5; FX.flash = 0.2; FX.flashColor = '#ffd23f'; FX.burst(px,py,'#ffd23f',26,1.5); FX.ring(px,py,'#ffd23f',5); }
+    else { SFX.eat(S.combo); FX.burst(px, py, '#7dff3a', 12, 1); }
+    if(S.combo >= 3) FX.float(px, py-16, '连击 ×' + S.combo, '#ff2bd6', 13);
+    spawnFood();
+    if(S.eaten % 5 === 0){
+      S.level++;
+      SFX.level();
+      FX.flash = 0.3; FX.flashColor = '#8b5cff';
+      toast('等级提升 · LV ' + S.level);
+    }
+    updateHUD();
+  }
+
+  // 吃道具
+  for(let i=S.items.length-1;i>=0;i--){
+    const it = S.items[i];
+    if(it.x === nx && it.y === ny){
+      S.items.splice(i,1);
+      applyItem(it);
+      updateHUD();
+    }
+  }
+
+  // 磁吸
+  if(S.magnet && S.food){
+    const dx = nx - S.food.x, dy = ny - S.food.y;
+    if(Math.abs(dx) + Math.abs(dy) <= 4 && Math.random() < 0.5){
+      const ox = S.food.x, oy = S.food.y;
+      if(Math.abs(dx) > Math.abs(dy)) S.food.x += Math.sign(dx);
+      else S.food.y += Math.sign(dy);
+      if(!occupied(S.food.x, S.food.y) || (S.food.x===nx && S.food.y===ny)){
+        FX.trail((ox+0.5)*S.cell, (oy+0.5)*S.cell, '#8b5cff');
+      } else { S.food.x = ox; S.food.y = oy; }
+    }
+  }
+
+  S.tickCount++;
+  updateHUD();
+}
+/*__P3__*/
+</script>
+</body>
+</html>

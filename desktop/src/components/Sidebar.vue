@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { state, saveStore, newConv, type Conv, type Workspace } from '../lib/state'
-import { openSettings, openWsSheet, openSkills, loadWorkspaces, pairDevices } from '../lib/api'
+import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
+import { state, saveStore, newConv, toast, type Conv, type Workspace } from '../lib/state'
+import { openSettings, openWsSheet, openSkills, loadWorkspaces, pairDevices, apiHeaders, withToken } from '../lib/api'
 import { shell, openPalette, toggleRemotePage, setSbW, SB_W_DEFAULT } from '../lib/shell'
 import Icon from './Icon.vue'
 
@@ -64,6 +64,95 @@ async function pollPhones() {
 
 /* ---------------- 工作区树 ---------------- */
 const wsCollapsed = ref(new Set<string>())
+
+/* 工作区右键菜单：打开所在文件夹 / 新建对话 / 管理 */
+const wsMenu = ref<{ x: number; y: number; ws: Workspace } | null>(null)
+function onWsMenu(e: MouseEvent, w: Workspace) {
+  e.preventDefault()
+  wsMenu.value = { x: e.clientX, y: e.clientY, ws: w }
+}
+function closeWsMenu() {
+  wsMenu.value = null
+}
+async function revealWs() {
+  const m = wsMenu.value
+  closeWsMenu()
+  if (!m) return
+  try {
+    const r = await fetch(withToken('/api/ws/reveal'), {
+      method: 'POST',
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ ws_id: m.ws.id }),
+    })
+    const j = await r.json()
+    if (!j?.ok) toast(j?.error || '打开失败')
+  } catch {
+    toast('打开失败')
+  }
+}
+function newConvFromMenu() {
+  const m = wsMenu.value
+  closeWsMenu()
+  if (m) newConv(undefined, m.ws)
+}
+function manageWs() {
+  closeWsMenu()
+  openWsSheet(true)
+}
+/* ---------------- 对话右键菜单（重命名 / 收藏 / 删除） ---------------- */
+const convMenu = ref<{ x: number; y: number; c: Conv } | null>(null)
+function onConvMenu(e: MouseEvent, c: Conv) {
+  e.preventDefault()
+  e.stopPropagation()
+  convMenu.value = {
+    x: Math.min(e.clientX, window.innerWidth - 190),
+    y: Math.min(e.clientY, window.innerHeight - 150),
+    c,
+  }
+}
+function closeConvMenu() {
+  convMenu.value = null
+}
+
+/* 行内重命名（VSCode 式：不动弹窗，直接在原位改） */
+const renamingConv = ref<{ id: string; title: string } | null>(null)
+function startRenameConv() {
+  const m = convMenu.value
+  closeConvMenu()
+  if (!m) return
+  renamingConv.value = { id: m.c.id, title: m.c.title || '' }
+  nextTick(() => {
+    const el = document.querySelector<HTMLInputElement>('.sb-rename')
+    el?.focus()
+    el?.select()
+  })
+}
+function commitRenameConv() {
+  const r = renamingConv.value
+  if (!r) return
+  const c = state.convs.find((x) => x.id === r.id)
+  const t = r.title.trim()
+  if (c && t && t !== c.title) {
+    c.title = t
+    saveStore()
+  }
+  renamingConv.value = null
+}
+function starFromMenu() {
+  const m = convMenu.value
+  closeConvMenu()
+  if (!m) return
+  const c = state.convs.find((x) => x.id === m.c.id)
+  if (!c) return
+  c.starred = !c.starred
+  saveStore()
+}
+function delFromMenu() {
+  const m = convMenu.value
+  closeConvMenu()
+  if (m) del(m.c.id)
+}
+
 function toggleWs(id: string) {
   const s = new Set(wsCollapsed.value)
   if (s.has(id)) s.delete(id)
@@ -170,8 +259,8 @@ function star(id: string, e: Event) {
   saveStore()
 }
 
-function del(id: string, e: Event) {
-  e.stopPropagation()
+function del(id: string, e?: Event) {
+  e?.stopPropagation()
   state.deletedIds.push(id)
   state.convs = state.convs.filter((x) => x.id !== id)
   if (state.activeId === id) state.activeId = state.convs[0]?.id || ''
@@ -227,7 +316,9 @@ function onPhone() {
           <div
             class="sb-ws"
             :class="{ act: activeWs === w.id }"
+            :title="w.path + '（右键：打开所在文件夹）'"
             @click="toggleWs(w.id)"
+            @contextmenu="onWsMenu($event, w)"
           >
             <Icon class="chev" :class="{ open: !wsCollapsed.has(w.id) }" name="chevron-right" :size="12" />
             <Icon name="folder" :size="15" />
@@ -242,10 +333,20 @@ function onPhone() {
               class="sb-item sub"
               :class="{ act: c.id === state.activeId }"
               @click="pick(c.id)"
+              @contextmenu="onConvMenu($event, c)"
             >
-              <span class="t">{{ c.title || '新对话' }}</span>
+              <input
+                v-if="renamingConv && renamingConv.id === c.id"
+                v-model="renamingConv.title"
+                class="sb-rename"
+                @click.stop
+                @keydown.enter.prevent="commitRenameConv"
+                @keydown.esc.prevent="renamingConv = null"
+                @blur="commitRenameConv"
+              />
+              <span v-else class="t">{{ c.title || '新对话' }}</span>
               <span v-if="c.starred" class="star-mini" title="已收藏"><Icon name="star-filled" :size="11" /></span>
-              <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
+              <span v-if="state.streamingConvIds.includes(c.id)" class="sb-spin" title="正在处理"></span>
               <span v-else class="sb-time">{{ relTime(c.ts) }}</span>
             <span class="acts">
                 <button :title="c.starred ? '取消收藏' : '收藏'" @click="star(c.id, $event)"><Icon :name="c.starred ? 'star-filled' : 'star'" :size="13" /></button>
@@ -266,10 +367,20 @@ function onPhone() {
           class="sb-item"
           :class="{ act: c.id === state.activeId }"
           @click="pick(c.id)"
+          @contextmenu="onConvMenu($event, c)"
         >
-<span class="t">{{ c.title || '新对话' }}</span>
+          <input
+            v-if="renamingConv && renamingConv.id === c.id"
+            v-model="renamingConv.title"
+            class="sb-rename"
+            @click.stop
+            @keydown.enter.prevent="commitRenameConv"
+            @keydown.esc.prevent="renamingConv = null"
+            @blur="commitRenameConv"
+          />
+          <span v-else class="t">{{ c.title || '新对话' }}</span>
           <span v-if="c.folder" class="tag">{{ c.folder }}</span>
-          <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
+          <span v-if="state.streamingConvIds.includes(c.id)" class="sb-spin" title="正在处理"></span>
           <span v-else class="sb-time">{{ relTime(c.ts) }}</span>
             <span class="acts">
             <button title="取消收藏" @click="star(c.id, $event)"><Icon name="star-filled" :size="13" /></button>
@@ -309,9 +420,19 @@ function onPhone() {
               class="sb-item"
               :class="{ act: c.id === state.activeId, 'in-group': groups.length > 1 }"
               @click="pick(c.id)"
+              @contextmenu="onConvMenu($event, c)"
             >
-              <span class="t">{{ c.title || '新对话' }}</span>
-              <span v-if="c.id === state.streamingConvId" class="sb-spin" title="正在处理"></span>
+              <input
+                v-if="renamingConv && renamingConv.id === c.id"
+                v-model="renamingConv.title"
+                class="sb-rename"
+                @click.stop
+                @keydown.enter.prevent="commitRenameConv"
+                @keydown.esc.prevent="renamingConv = null"
+                @blur="commitRenameConv"
+              />
+              <span v-else class="t">{{ c.title || '新对话' }}</span>
+              <span v-if="state.streamingConvIds.includes(c.id)" class="sb-spin" title="正在处理"></span>
               <span v-else class="sb-time">{{ relTime(c.ts) }}</span>
               <span class="acts">
                 <button title="收藏" @click="star(c.id, $event)"><Icon name="star" :size="13" /></button>
@@ -333,6 +454,28 @@ function onPhone() {
       </button>
     </div>
   </aside>
+
+  <!-- 对话右键菜单 -->
+  <Teleport to="body">
+    <div v-if="convMenu" class="ws-menu-bd" @pointerdown="closeConvMenu" @contextmenu.prevent="closeConvMenu">
+      <div class="ws-menu" :style="{ left: convMenu.x + 'px', top: convMenu.y + 'px' }" @pointerdown.stop>
+        <button @click="startRenameConv">重命名</button>
+        <button @click="starFromMenu">{{ convMenu.c.starred ? '取消收藏' : '收藏' }}</button>
+        <button class="danger" @click="delFromMenu">删除对话</button>
+      </div>
+    </div>
+  </Teleport>
+
+  <!-- 工作区右键菜单 -->
+  <Teleport to="body">
+    <div v-if="wsMenu" class="ws-menu-bd" @pointerdown="closeWsMenu" @contextmenu.prevent="closeWsMenu">
+      <div class="ws-menu" :style="{ left: wsMenu.x + 'px', top: wsMenu.y + 'px' }" @pointerdown.stop>
+        <button @click="revealWs">打开所在文件夹</button>
+        <button @click="newConvFromMenu">在此工作区新建对话</button>
+        <button @click="manageWs">管理工作区…</button>
+      </div>
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -635,9 +778,56 @@ function onPhone() {
   user-select: none;
   position: relative;
 }
-/* 工作区二级对话：顶格（与分区标题同一条竖线，不额外缩进） */
+/* 工作区二级对话：缩进两格，一眼看出从属于上面的工作区 */
 .sb-item.sub {
-  padding-left: 10px;
+  padding-left: 30px;
+}
+/* 工作区右键菜单 */
+.ws-menu-bd {
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+}
+.ws-menu {
+  position: fixed;
+  min-width: 170px;
+  padding: 5px;
+  background: var(--sheet);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+}
+.ws-menu button {
+  text-align: left;
+  padding: 7px 12px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  color: var(--txt-dim);
+}
+.ws-menu button:hover {
+  background: rgba(var(--accent-rgb), 0.12);
+  color: var(--txt);
+}
+.ws-menu button.danger {
+  color: var(--danger);
+}
+.ws-menu button.danger:hover {
+  background: rgba(var(--danger-rgb), 0.14);
+}
+/* 侧栏里的行内重命名输入（VSCode 式，原位改） */
+.sb-rename {
+  flex: 1;
+  min-width: 0;
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid var(--accent);
+  background: var(--bg);
+  color: var(--txt);
+  font-size: 12.5px;
+  outline: none;
 }
 .sb-item:hover {
   background: rgba(var(--w-rgb), 0.06);

@@ -45,7 +45,9 @@ const props = withDefaults(
   /** AI 正在写文件（「编辑中…」行 + 右侧蓝点） */
   editRunning?: boolean
   /** 正在执行中的工具（时间线末尾的蓝点慢闪运行行） */
-  runningTool?: { kind: string; label: string } | null
+  runningTool?: { kind: string; label: string; at?: number } | null
+  /** 长文件写入的实时预览（模型正在生成 content，边生成边显示） */
+  prep?: { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number } | null
   /** 思考分段：两次工具调用之间的思考各一段（操作时间线里的「思考过程 · Ns」行） */
   thinkSegs?: { sec: number; at: number; text?: string; tl?: number }[]
 }>(), {
@@ -56,6 +58,17 @@ const props = withDefaults(
   reasoningDur: null,
   reasoningSec: 0,
 })
+
+/* 图片点击放大（独立于 HTML 预览的 previewSrc） */
+const imgPreview = ref('')
+function openImgPreview(src: string) { imgPreview.value = src }
+function closeImgPreview() { imgPreview.value = '' }
+function onImgPreviewKey(e: KeyboardEvent) { if (e.key === 'Escape') closeImgPreview() }
+watch(imgPreview, (v) => {
+  if (v) window.addEventListener('keydown', onImgPreviewKey)
+  else window.removeEventListener('keydown', onImgPreviewKey)
+})
+onUnmounted(() => window.removeEventListener('keydown', onImgPreviewKey))
 
 const emit = defineEmits<{
   (e: 'regenerate'): void
@@ -105,7 +118,19 @@ function thinkSegLines(row: { segText?: string }) {
     .filter((s) => s && !/^(thinking|thought|思考)$/i.test(s))
 }
 /* 行有没有可展开的内容：没有就只是状态行（不再展开出一句重复的话） */
+/* 运行中的写入行：第一次出现时自动展开看实时内容；用户手动收起后就不再自动顶开
+   （每次 prep 更新都重设 open=true 的话，用户刚收起又被弹开，也是一种「跳」） */
+const autoOpenedRows = ref(new Set<number>())
+function rowOpenAttr(row: OpsRow): Record<string, boolean> {
+  if (!(row.running && props.prep && props.prep.tail)) return {}
+  if (autoOpenedRows.value.has(row.at)) return {}
+  autoOpenedRows.value.add(row.at)
+  return { open: true }
+}
+
 function hasDetail(row: OpsRow): boolean {
+  // 正在生成的写入：详情就是实时内容预览（写完自动换成红绿 diff）
+  if (row.running && props.prep && props.prep.tail) return true
   if (row.kind === '命令') return !!(row.cmd || row.out)
   if (row.kind === '修改') return !!(row.diff && row.diff.length)
   if (row.kind === '思考') return thinkSegLines(row).length > 0
@@ -329,6 +354,9 @@ const blocks = computed<MsgBlock[]>(() => {
       target: props.runningTool.label,
       label: props.runningTool.label,
       meta: '',
+      // 写入进行中也用红绿 +A -R 表达进度（不再显示「N 行 · M 字」）
+      added: props.prep && props.prep.kind !== 'cmd' && props.prep.lines ? props.prep.lines : undefined,
+      removed: props.prep && props.prep.kind !== 'cmd' && props.prep.lines ? 0 : undefined,
       dur: 0,
       at: Date.now(),
       running: true,
@@ -456,6 +484,25 @@ const showWorkLive = computed(() => {
   // 思考态（含刚发送、首字未出的空档）由这里显示「正在思考」；其余状态照旧跟 note 走
   return !!(wlLabel.value || wlPreview.value)
 })
+
+/* ===== 长文件写入的实时预览 =====
+   模型生成 ws_write_file 的 content 参数时，内容一段段流过来，可能持续几十秒。
+   把已生成的部分实时滚出来，文件肉眼可见地长出来（行数/字数/速度同时在跳）。 */
+const prepBody = ref<HTMLElement | null>(null)
+const PREP_LINES = 14
+const prepTail = computed(() => {
+  const raw = (props.prep?.tail || '').replace(/\r\n/g, '\n')
+  if (!raw) return ''
+  return raw.split('\n').slice(-PREP_LINES).join('\n')
+})
+watch(
+  () => props.prep?.chars,
+  () => {
+    const el = prepBody.value
+    if (el) el.scrollTop = el.scrollHeight
+  },
+)
+
 
 
 /* 工具种类 → 线性图标（24 viewBox，13px 渲染）；思考用置顶思考块同款灯泡 */
@@ -774,7 +821,7 @@ const usageTitle = computed(() => {
         <span v-for="(f, i) in files" :key="i" class="file-chip">📄 {{ f.name }} · {{ f.chars }} 字</span>
       </div>
       <div v-if="images && images.length" class="ub-imgs">
-        <img v-for="(u, i) in images" :key="i" :src="u" alt="" />
+        <img v-for="(u, i) in images" :key="i" :src="u" alt="点击放大" class="zoomable" @click="openImgPreview(u)" />
       </div>
       <template v-if="content">{{ content }}</template>
     </div>
@@ -826,6 +873,7 @@ const usageTitle = computed(() => {
             <details
               v-for="(row, i) in blk.rows"
               :key="i"
+              v-bind="rowOpenAttr(row)"
               class="op-row"
               :class="[
                 `k-${row.kind}`,
@@ -845,7 +893,7 @@ const usageTitle = computed(() => {
                 <span v-if="displayVerb(row.kind, row.verb, rowDoing(row))" class="op-verb">{{ displayVerb(row.kind, row.verb, rowDoing(row)) }}</span>
                 <span class="op-target" :class="{ 'st-shimmer': rowDoing(row) }" :title="row.target">{{ row.target }}</span>
                 <span v-if="row.count && row.count > 1" class="op-count">×{{ row.count }}</span>
-                <span v-if="row.added != null || row.removed != null" class="op-diff"><i v-if="row.added" class="d-add">+{{ row.added }}</i><i v-if="row.removed" class="d-rem">-{{ row.removed }}</i></span>
+                <span v-if="row.added != null || row.removed != null" class="op-diff"><i class="d-add">+{{ row.added || 0 }}</i><i class="d-rem">-{{ row.removed || 0 }}</i></span>
                 <span v-if="row.meta" class="op-meta">· {{ row.meta }}</span>
                 <span v-if="rowDoing(row)" class="op-doing" aria-hidden="true"><i></i></span>
                 <span v-if="rowDoing(row)" class="op-dur">· {{ fmtDur(runSecs(row)) }}</span>
@@ -858,6 +906,20 @@ const usageTitle = computed(() => {
                   <div class="od-cap">命令{{ row.exit != null ? ` · 退出码 ${row.exit}` : '' }}</div>
                   <pre v-if="row.cmd" class="od-pre">{{ row.cmd }}</pre>
                   <pre class="od-pre">{{ row.out || '（无输出）' }}</pre>
+                </template>
+                <template v-else-if="row.running && prep && prep.tail">
+                  <div class="ac-diff">
+                    <div class="ac-diff-head">
+                      <template v-if="prep.kind === 'cmd'">
+                        <span class="ac-path">命令</span>
+                      </template>
+                      <template v-else>
+                        <span class="ac-path" :title="prep.path || '新文件'">{{ prep.path || '新文件' }}</span>
+                        <span class="op-diff"><i class="d-add">+{{ prep.lines || 0 }}</i><i class="d-rem">-0</i></span>
+                      </template>
+                    </div>
+                    <pre ref="prepBody" class="wp-body"><code>{{ prepTail }}</code></pre>
+                  </div>
                 </template>
                 <template v-else-if="row.kind === '修改' && row.diff && row.diff.length">
                   <div class="ac-diff">
@@ -902,7 +964,7 @@ const usageTitle = computed(() => {
       </details>
 
       <div v-if="images && images.length" class="ub-imgs ai-imgs">
-        <img v-for="(u, i) in images" :key="i" :src="u" alt="生成的图片" />
+        <img v-for="(u, i) in images" :key="i" :src="u" alt="生成的图片，点击放大" class="zoomable" @click="openImgPreview(u)" />
       </div>
 
       <!-- AI 读/写过的工作区文件：Kimi Code 式汇总卡——点文件行在右侧面板看改动 -->
@@ -1026,6 +1088,15 @@ const usageTitle = computed(() => {
           </div>
           <iframe v-if="previewSrc" :key="refreshKey" class="pv-frame" :srcdoc="previewSrc" sandbox="allow-scripts allow-modals allow-forms allow-popups"></iframe>
         </div>
+      </div>
+    </Transition>
+  </Teleport>
+
+  <Teleport to="body">
+    <Transition name="pv">
+      <div v-if="imgPreview" class="img-lb" @click.self="closeImgPreview">
+        <img :src="imgPreview" alt="图片预览" @click.self="closeImgPreview" />
+        <button class="img-lb-close" @click="closeImgPreview" title="关闭（Esc）">×</button>
       </div>
     </Transition>
   </Teleport>
@@ -1686,6 +1757,24 @@ const usageTitle = computed(() => {
   max-height: 260px;
   overflow-y: auto;
 }
+/* 运行中的写入行：详情里直接滚出正在生成的内容（不再单独占一张卡，避免上下跳） */
+.wp-body {
+  margin: 0;
+  padding: 8px 10px;
+  height: 168px;
+  overflow: hidden;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.62;
+  color: var(--txt-dim);
+  white-space: pre;
+  tab-size: 2;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 30px);
+  mask-image: linear-gradient(to bottom, transparent 0, #000 30px);
+}
+.wp-body code {
+  font-family: inherit;
+}
 /* ===== 实时状态行（AutoClaw 式）：文字上滚动亮带（左→右）+ 长预览向左跑马灯 =====
    亮带靠 @property 注册的变量插值，2.2s 一轮：前半程从左扫到右，后半程歇一拍再循环。 */
 @property --st-start {
@@ -2179,4 +2268,37 @@ const usageTitle = computed(() => {
   color: var(--accent);
   font-weight: 700;
 }
+.zoomable { cursor: zoom-in; }
+.img-lb {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.86);
+  padding: 5vmin;
+}
+.img-lb img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+  border-radius: 8px;
+  box-shadow: 0 12px 48px rgba(0, 0, 0, 0.6);
+}
+.img-lb-close {
+  position: absolute;
+  top: 18px;
+  right: 22px;
+  width: 38px;
+  height: 38px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font-size: 26px;
+  line-height: 1;
+  cursor: pointer;
+}
+.img-lb-close:hover { background: rgba(255, 255, 255, 0.22); }
 </style>

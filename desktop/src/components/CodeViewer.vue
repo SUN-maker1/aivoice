@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { codeView, state } from '../lib/state'
-import { closeCodeViewer, openCodeViewer, wsTree, type WsTreeEntry } from '../lib/api'
+import { closeCodeViewer, openCodeViewer, wsTreeChildren, type WsTreeEntry } from '../lib/api'
 import { highlightLines, langOf } from '../lib/codehl'
 
 /* VS Code「Dark Modern」风格只读代码阅读器（配色对齐官方 dark_modern.json）：
@@ -26,29 +26,43 @@ const treeErr = ref('')
 const treeLoading = ref(false)
 const expanded = ref(new Set<string>())
 
+/* 懒加载：与右面板文件树一致，展开目录时才拉子项，避免大工程 600 条截断导致空文件夹。 */
+const loaded = ref(new Set<string>())
+
 async function loadTree() {
   if (!codeView.wsId) return
   treeLoading.value = true
   treeErr.value = ''
   flat.value = []
   expanded.value = new Set()
+  loaded.value = new Set()
   try {
-    const entries: WsTreeEntry[] = await wsTree(codeView.wsId)
-    const out: TNode[] = []
-    for (const e of entries) {
-      if (e.cut) {
-        out.push({ p: '', name: '…（条目太多，已截断）', dir: false, depth: 0, cut: true })
-        continue
-      }
-      const depth = e.p.split('/').length - 1
-      out.push({ p: e.p, name: e.n || e.p.split('/').pop() || e.p, dir: e.d, depth, size: e.s })
-      if (e.d && depth === 0) expanded.value.add(e.p) // 一级目录默认展开
-    }
-    flat.value = out
+    const entries: WsTreeEntry[] = await wsTreeChildren(codeView.wsId, '')
+    flat.value = entries.map((e) => ({
+      p: e.p, name: e.n || e.p.split('/').pop() || e.p, dir: e.d, depth: 0, size: e.s,
+    }))
+    loaded.value = new Set([''])
+    expanded.value = new Set(flat.value.filter((n) => n.dir).map((n) => n.p))
   } catch (e: any) {
     treeErr.value = e?.message || String(e)
   } finally {
     treeLoading.value = false
+  }
+}
+
+async function ensureChildren(n: TNode) {
+  if (!n.dir || loaded.value.has(n.p) || !codeView.wsId) return
+  loaded.value.add(n.p)
+  try {
+    const entries = await wsTreeChildren(codeView.wsId, n.p)
+    const idx = flat.value.findIndex((x) => x.p === n.p)
+    if (idx >= 0) {
+      flat.value.splice(idx + 1, 0, ...entries.map((e: WsTreeEntry) => ({
+        p: e.p, name: e.n || e.p.split('/').pop() || e.p, dir: e.d, depth: n.depth + 1, size: e.s,
+      })))
+    }
+  } catch (e: any) {
+    treeErr.value = e?.message || String(e)
   }
 }
 
@@ -80,7 +94,7 @@ const visible = computed<TNode[]>(() => {
 function toggleDir(n: TNode) {
   const s = new Set(expanded.value)
   if (s.has(n.p)) s.delete(n.p)
-  else s.add(n.p)
+  else { s.add(n.p); void ensureChildren(n) }
   expanded.value = s
 }
 
@@ -135,12 +149,85 @@ const end = computed(() => Math.min(lines.value.length, start.value + Math.ceil(
 const slice = computed(() => lines.value.slice(start.value, end.value))
 const padTop = computed(() => start.value * LINE_H)
 
+/* ---------------- 文件内查找（Ctrl+F，VSCode 式精确匹配） ---------------- */
+interface FindHit { line: number; start: number; len: number }
+const findOpen = ref(false)
+const findQ = ref('')
+const findCase = ref(false)
+const findCur = ref(0)
+const findInput = ref<HTMLInputElement | null>(null)
+const srcLines = computed(() => (codeView.text || '').split('\n'))
+
+const findHits = computed<FindHit[]>(() => {
+  const raw = findQ.value
+  if (!raw) return []
+  const q = findCase.value ? raw : raw.toLowerCase()
+  const out: FindHit[] = []
+  srcLines.value.forEach((line0, li) => {
+    const line = findCase.value ? line0 : line0.toLowerCase()
+    let from = 0
+    while (from <= line.length - q.length) {
+      const at = line.indexOf(q, from)
+      if (at < 0) break
+      out.push({ line: li, start: at, len: raw.length })
+      from = at + Math.max(1, raw.length)
+      if (out.length >= 5000) return
+    }
+  })
+  return out
+})
+
+/** 命中行的渲染：按命中段切分原文，各段单独高亮，命中段包 <mark>。 */
+function renderLineWithFind(idx: number): string {
+  const rawHtml = lines.value[idx] || ' '
+  if (!findQ.value || !findHits.value.length) return rawHtml
+  const src = srcLines.value[idx] ?? ''
+  const hits = findHits.value.filter((h) => h.line === idx)
+  if (!hits.length) return rawHtml
+  const parts: string[] = []
+  let pos = 0
+  for (const h of hits) {
+    if (h.start > pos) parts.push(highlightLines(src.slice(pos, h.start), lang.value)[0] || '')
+    const sel = src.slice(h.start, h.start + h.len)
+    const globalIdx = findHits.value.indexOf(h)
+    parts.push('<mark class="cv-hit' + (globalIdx === findCur.value ? ' on' : '') + '">' + (highlightLines(sel, lang.value)[0] || sel) + '</mark>')
+    pos = h.start + h.len
+  }
+  if (pos < src.length) parts.push(highlightLines(src.slice(pos), lang.value)[0] || '')
+  return parts.join('')
+}
+
+function openFind() {
+  findOpen.value = true
+  nextTick(() => { findInput.value?.focus(); findInput.value?.select() })
+}
+function closeFind() {
+  findOpen.value = false
+  findQ.value = ''
+  findCur.value = 0
+}
+function jumpHit(n: number) {
+  const list = findHits.value
+  if (!list.length) return
+  findCur.value = ((n % list.length) + list.length) % list.length
+  const hit = list[findCur.value]
+  const top = Math.max(0, (hit.line - Math.floor(viewH.value / LINE_H / 2)) * LINE_H)
+  if (scroller.value) scroller.value.scrollTop = top
+  scrollTop.value = top
+}
+
+watch(findQ, () => { findCur.value = 0; if (findHits.value.length) jumpHit(0) })
+const onGlobalFind = () => { if (codeView.open) openFind() }
+window.addEventListener('aivoice-code-find', onGlobalFind)
+onUnmounted(() => window.removeEventListener('aivoice-code-find', onGlobalFind))
+
 /* 换文件回到顶部 */
 watch(
   () => codeView.path,
   () => {
     if (scroller.value) scroller.value.scrollTop = 0
     scrollTop.value = 0
+    closeFind()
   },
 )
 
@@ -199,6 +286,21 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
       </div>
     </div>
 
+    <!-- 文件内查找栏（Ctrl+F） -->
+    <div v-if="findOpen" class="cv-find" @keydown.esc.prevent.stop="closeFind">
+      <svg class="cv-fi" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7" /><path d="M20 20l-4-4" /></svg>
+      <input ref="findInput" v-model="findQ" type="text" placeholder="在本文件中查找…" autocomplete="off" spellcheck="false"
+        @keydown.enter.prevent="jumpHit(findCur + (findHits.length ? 1 : 0))"
+        @keydown.shift.enter.prevent="jumpHit(findCur - 1)" />
+      <span class="cv-fc" :class="{ none: findQ && !findHits.length }">
+        {{ findHits.length ? `${findCur + 1}/${findHits.length}` : findQ ? '0/0' : '' }}
+      </span>
+      <button class="cv-fb" :class="{ on: findCase }" title="区分大小写" @click="findCase = !findCase">Aa</button>
+      <button class="cv-fb" title="上一个（Shift+Enter）" :disabled="!findHits.length" @click="jumpHit(findCur - 1)">↑</button>
+      <button class="cv-fb" title="下一个（Enter）" :disabled="!findHits.length" @click="jumpHit(findCur + 1)">↓</button>
+      <button class="cv-fb" title="关闭（Esc）" @click="closeFind">✕</button>
+    </div>
+
     <div class="cv-main">
       <!-- 资源管理器侧栏（#181818） -->
       <div class="cv-tree" :class="{ open: codeView.tree }">
@@ -239,9 +341,9 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
           <div v-if="lineCut" class="cv-notice">文件较长，仅显示前 {{ MAX_LINES }} 行</div>
           <div v-else-if="codeView.truncated" class="cv-notice">文件过大，只加载了前 300 KB</div>
           <div class="cv-virtual" :style="{ height: lines.length * LINE_H + 'px' }">
-            <div v-for="(h, i) in slice" :key="start + i" class="cv-line" :style="{ top: padTop + i * LINE_H + 'px' }">
+            <div v-for="(_, i) in slice" :key="start + i" class="cv-line" :style="{ top: padTop + i * LINE_H + 'px' }">
               <span class="cv-ln">{{ start + i + 1 }}</span>
-              <span class="cv-lc" v-html="h || ' '"></span>
+              <span class="cv-lc" v-html="renderLineWithFind(start + i)"></span>
             </div>
           </div>
         </template>
@@ -606,5 +708,65 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* 文件内查找栏 */
+.cv-find {
+  flex: none;
+  position: absolute;
+  top: calc(52px + var(--safe-t));
+  right: 18px;
+  z-index: 95;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: 34px;
+  padding: 0 5px 0 10px;
+  border: 1px solid #3c3c3c;
+  border-radius: 8px;
+  background: #252526;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, .45);
+}
+.cv-fi { color: #858585; flex: none; }
+.cv-find input {
+  width: 190px;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  background: none;
+  color: #cccccc;
+  font-size: 12.5px;
+  font-family: -apple-system, 'Segoe UI', sans-serif;
+}
+.cv-find input::placeholder { color: #6e6e6e; }
+.cv-fc {
+  flex: none;
+  min-width: 38px;
+  text-align: center;
+  font-size: 11px;
+  color: #9d9d9d;
+  font-variant-numeric: tabular-nums;
+}
+.cv-fc.none { color: #f14c4c; }
+.cv-fb {
+  flex: none;
+  min-width: 24px;
+  height: 24px;
+  border-radius: 5px;
+  color: #9d9d9d;
+  font-size: 12px;
+  font-family: -apple-system, 'Segoe UI', sans-serif;
+}
+.cv-fb:hover:not(:disabled) { background: #2a2d2e; color: #cccccc; }
+.cv-fb.on { background: #094771; color: #ffffff; }
+.cv-fb:disabled { opacity: .35; }
+:deep(.cv-hit) {
+  background: rgba(234, 92, 0, .35);
+  color: inherit;
+  border-radius: 2px;
+}
+:deep(.cv-hit.on) {
+  background: #e5c07b;
+  color: #1f1f1f;
+  outline: 1px solid #d19a66;
 }
 </style>

@@ -100,6 +100,8 @@ export function wsPermLabel(p?: WsPerm): string {
 /** AI 请求写文件时弹的确认卡（人在环：批准了才真正落盘） */
 export interface ConfirmCard {
   id: string
+  /** 发起这个确认卡的对话 id：切到别的对话时不能显示这张卡 */
+  convId?: string
   ws: string
   /** 命令确认卡（ws_run_command）：cmd 非空 = 执行命令而非写文件 */
   cmd?: string
@@ -121,6 +123,8 @@ export interface ChoiceOption {
 /** 服务端下发、等用户拍板的选择题（输入窗上方弹卡，选完继续跑） */
 export interface ChoiceCardData {
   id: string
+  /** 发起这个选择卡的对话 id：切到别的对话时不能显示这张卡 */
+  convId?: string
   question: string
   options: ChoiceOption[]
   context?: string
@@ -330,7 +334,9 @@ export const live = reactive({
   /** 有文件正在被 AI 编辑（消息区「编辑中…」行 + 蓝点） */
   editRunning: false,
   /** 正在执行中的工具（时间线末尾的「蓝点慢闪」运行行） */
-  runningTool: null as { kind: string; label: string } | null,
+  runningTool: null as { kind: string; label: string; at?: number } | null,
+  /** 长文件写入的实时预览：模型正在生成 content 参数，边生成边显示（path/lines/chars/tail/cps） */
+  prep: null as { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number } | null,
 })
 
 /** 流式中的排队消息：答完当前回答后自动逐条发出（ZCode 式插队队列） */

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { state, live, ui, codeView, loadStore, saveStore, newConv, activeConv, syncToServer, toast } from './lib/state'
+import { state, ui, codeView, loadStore, saveStore, newConv, activeConv, syncToServer, toast, liveFor } from './lib/state'
 import { loadConfig, closeAll, saveToken, openWsSheet, startPairHeartbeat, openSettings, answerConfirm } from './lib/api'
 import { sendMessage, scrollToBottom, updateJumpLatest, isProgrammaticScroll } from './lib/chat'
 import { ensureTtsCtx } from './lib/tts'
@@ -32,6 +32,7 @@ import ToastHost from './components/ToastHost.vue'
 import EditSheet from './components/EditSheet.vue'
 import CodeBlock from './components/CodeBlock.vue'
 import RemotePage from './components/RemotePage.vue'
+import FindBar from './components/FindBar.vue'
 
 /**
  * 桌面壳层：侧栏 ｜ 对话区（头部 / 消息流 / 输入卡） ｜ 右面板
@@ -41,11 +42,18 @@ import RemotePage from './components/RemotePage.vue'
 const conv = computed(() => activeConv())
 const messages = computed(() => conv.value?.messages || [])
 const hasMessages = computed(() => messages.value.length > 0)
+/** 当前对话的流式状态（每个对话一份，别的对话在后台并行生成不影响这里） */
+const live = computed(() => liveFor(state.activeId))
 /** 空会话：欢迎 + 输入框居中成一组（WorkBuddy 式），头部也减到最简 */
-const isEmpty = computed(() => !hasMessages.value && !live.active)
+const isEmpty = computed(() => !hasMessages.value && !live.value.active)
 /* 流式状态只属于发起它的那个对话：切到别的对话时，实时输出/确认卡/选择卡不再跟着显示 */
-const liveHere = computed(() => live.active && state.streamingConvId === (activeConv()?.id || ''))
-const cardHere = computed(() => !!state.pendingConfirm && state.streamingConvId === (activeConv()?.id || ''))
+const liveHere = computed(() => live.value.active && state.streamingConvIds.includes(state.activeId))
+/* 确认卡按发起对话严格隔离：streamingConvIds 里可能有多个对话同时流式，
+ * 只用它判断会把 A 的确认卡显示在 B 上。convId 由服务端随 confirm 事件下发。 */
+const cardHere = computed(() => {
+  const card = state.pendingConfirm
+  return !!card && !!state.activeId && card.convId === state.activeId
+})
 
 /* ---------------- 访问口令弹窗 ---------------- */
 const tokenInput = ref('')
@@ -158,11 +166,11 @@ function switchBranch(userIdx: number, idx: number) {
 /* 切后台断流后自动续跑 */
 function tryResumeStream() {
   const info = state.resumeTask
-  if (!info || !info.taskId || state.streaming) return
+  if (!info || !info.taskId || liveFor(info.convId).streaming) return
   if (document.visibilityState === 'hidden') return
   state.resumeTask = null
   if (info.convId !== state.activeId) return
-  setTimeout(() => sendMessage('', { resume: true, taskId: info.taskId }), 200)
+  setTimeout(() => sendMessage('', { resume: true, taskId: info.taskId, convId: info.convId }), 200)
 }
 
 /* AI 写文件 / 执行命令确认卡 */
@@ -170,7 +178,7 @@ function approveConfirm() {
   const c = state.pendingConfirm
   if (!c) return
   void answerConfirm(c.id, true)
-  if (live.active) live.note = c.cmd ? '已批准，正在执行命令…' : '已批准，正在写入文件…'
+  if (live.value.active) live.value.note = c.cmd ? '已批准，正在执行命令…' : '已批准，正在写入文件…'
 }
 function denyConfirm() {
   const c = state.pendingConfirm
@@ -203,7 +211,7 @@ function anyOverlay() {
   )
 }
 function newChat() {
-  if (state.streaming) state.abort?.abort()
+  // 不中止当前生成：别的对话在后台继续跑，新对话可以并行开聊
   const ff = state.folderFilter
   newConv(ff && ff !== '__ungrouped__' ? ff : undefined)
 }
@@ -232,6 +240,16 @@ function onKeydown(e: KeyboardEvent) {
     togglePanel()
     return
   }
+  if (mod && !e.shiftKey && !e.altKey && (k === 'f' || k === 'F')) {
+    e.preventDefault()
+    // 代码阅读器打开时交给它自己的查找栏（通过事件触发），否则搜对话
+    if (codeView.open) {
+      window.dispatchEvent(new CustomEvent('aivoice-code-find'))
+    } else if (shell.page !== 'remote' && !ui.tokenPrompt) {
+      ui.findOpen = true
+    }
+    return
+  }
   if (mod && !e.shiftKey && !e.altKey && k === ',') {
     e.preventDefault()
     openSettings(false)
@@ -241,6 +259,11 @@ function onKeydown(e: KeyboardEvent) {
     if (palette.open) {
       e.preventDefault()
       closePalette()
+      return
+    }
+    if (ui.findOpen) {
+      e.preventDefault()
+      ui.findOpen = false
     }
     return
   }
@@ -381,6 +404,8 @@ onUnmounted(() => {
           :activity="m.activity"
           :usage="m.usage"
           :elapsed="m.elapsed"
+          :ttft="m.ttft"
+          :tps="m.tps"
           :actions="m.role === 'assistant' && !!m.content"
           :index="i"
           :branch-count="branchInfo(i)?.count || 0"
@@ -407,6 +432,7 @@ onUnmounted(() => {
           :note="live.note"
           :thinking="live.thinking"
           :running-tool="live.runningTool"
+          :prep="live.prep"
           :usage="live.streaming ? null : live.usage"
           :live-sec="live.elapsedSec"
           :streaming="live.streaming"
@@ -419,6 +445,7 @@ onUnmounted(() => {
     <!-- 中视图面板：不再盖全窗的弹窗，而是占据中间列（「手机连接」页同款体验） -->
     <SkillSheet class="as-page" />
     <CommandPalette class="as-page" />
+    <FindBar />
     </div>
     <RightPanel />
     </div>
@@ -466,12 +493,16 @@ onUnmounted(() => {
     <div class="confirm-card">
       <div class="cf-head">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /><path d="M12 18v-6M9.5 14.5L12 12l2.5 2.5" /></svg>
-        <b>{{ state.pendingConfirm.cmd ? 'AI 请求执行命令' : 'AI 请求写入文件' }}</b>
+        <b>{{ state.pendingConfirm.cmd ? 'AI 请求执行命令' : state.pendingConfirm.batch ? 'AI 请求批量替换' : 'AI 请求写入文件' }}</b>
       </div>
       <div class="cf-row"><span>工作区</span><i>{{ state.pendingConfirm.ws }}</i></div>
       <template v-if="state.pendingConfirm.cmd">
         <div class="cf-row"><span>命令</span><i class="cf-path">{{ state.pendingConfirm.cmd }}</i></div>
         <CodeBlock :text="state.pendingConfirm.preview" path="命令" :max-h="220" />
+      </template>
+      <template v-else-if="state.pendingConfirm.batch">
+        <div class="cf-row"><span>范围</span><i>{{ state.pendingConfirm.path }} · 共 {{ state.pendingConfirm.chars }} 处替换</i></div>
+        <CodeBlock :text="state.pendingConfirm.preview" path="命中清单" :max-h="260" />
       </template>
       <template v-else>
         <div class="cf-row"><span>文件</span><i class="cf-path">{{ state.pendingConfirm.path }}</i></div>
@@ -479,11 +510,25 @@ onUnmounted(() => {
           <span>方式</span>
           <i>{{ state.pendingConfirm.exists ? `覆盖已有文件（原 ${state.pendingConfirm.old_size} 字节）` : '新建文件' }} · {{ state.pendingConfirm.chars }} 字</i>
         </div>
-        <CodeBlock :text="state.pendingConfirm.preview" :path="state.pendingConfirm.path" :max-h="220" />
+        <!-- 落盘前改动预览：服务端算好的行级 diff，批准前就看到改了哪几行；没有 diff（新建/内容未变）退回全文预览 -->
+        <template v-if="state.pendingConfirm.diff">
+          <div class="cf-diff-head">
+            <span>改动预览</span>
+            <span class="cf-diff-stat"><i v-if="state.pendingConfirm.diff.added" class="d-add">+{{ state.pendingConfirm.diff.added }}</i><i v-if="state.pendingConfirm.diff.removed" class="d-rem">-{{ state.pendingConfirm.diff.removed }}</i></span>
+          </div>
+          <div class="cf-diff">
+            <div v-for="(ln, j) in state.pendingConfirm.diff.lines" :key="j" class="dl" :class="{ add: ln.t === '+', del: ln.t === '-', ctx: ln.t === ' ' }">
+              <span class="dl-sign">{{ ln.t === '+' ? '+' : ln.t === '-' ? '-' : '' }}</span>
+              <span class="dl-code">{{ ln.s }}</span>
+            </div>
+            <div v-if="state.pendingConfirm.diff.truncated" class="dl more">… 改动较多已截断，批准后可在「变更」面板看完整 diff</div>
+          </div>
+        </template>
+        <CodeBlock v-else :text="state.pendingConfirm.preview" :path="state.pendingConfirm.path" :max-h="220" />
       </template>
             <div class="cf-btns">
         <button class="cf-deny" @click="denyConfirm">拒绝</button>
-        <button class="cf-ok" @click="approveConfirm">{{ state.pendingConfirm.cmd ? '批准执行' : '批准写入' }}</button>
+        <button class="cf-ok" @click="approveConfirm">{{ state.pendingConfirm.cmd ? '批准执行' : state.pendingConfirm.batch ? '批准替换' : '批准写入' }}</button>
       </div>
     </div>
   </div>
@@ -552,6 +597,21 @@ onUnmounted(() => {
   color: var(--danger);
 }
 
+/* Ctrl+F 搜索跳转后的消息闪烁高亮（MessageRow 根元素带父级 scope，可直接命中） */
+.msg.find-flash {
+  animation: findflash 1.4s ease;
+  border-radius: var(--radius);
+}
+@keyframes findflash {
+  0%,
+  100% {
+    background: transparent;
+  }
+  18% {
+    background: rgba(var(--accent-rgb), 0.18);
+  }
+}
+
 /* 写文件确认卡：居中对话框 */
 .confirm-wrap {
   position: fixed;
@@ -618,6 +678,72 @@ onUnmounted(() => {
   direction: rtl;
   text-align: left;
   font-family: var(--font-mono);
+}
+/* 确认卡改动预览（行级 diff）：批准前就看到改了哪几行 */
+.cf-diff-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 10px 0 4px;
+  font-size: 12px;
+  color: var(--txt-faint);
+}
+.cf-diff-stat i {
+  font-style: normal;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  margin-left: 6px;
+}
+.d-add {
+  color: #3fb950;
+}
+.d-rem {
+  color: #f85149;
+}
+.cf-diff {
+  max-height: 260px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  padding: 6px 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  scrollbar-width: thin;
+}
+.cf-diff .dl {
+  display: flex;
+  padding: 0 10px;
+  white-space: pre;
+}
+.cf-diff .dl-sign {
+  flex: none;
+  width: 14px;
+  color: var(--txt-faint);
+  user-select: none;
+}
+.cf-diff .dl-code {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.cf-diff .dl.add {
+  background: rgba(63, 185, 80, 0.12);
+  color: #3fb950;
+}
+.cf-diff .dl.del {
+  background: rgba(248, 81, 73, 0.1);
+  color: #f85149;
+}
+.cf-diff .dl.ctx {
+  color: var(--txt-faint);
+}
+.cf-diff .dl.more {
+  padding: 4px 10px;
+  color: var(--txt-faint);
+  font-size: 11px;
 }
 .cf-hint {
   margin: 10px 0 0;

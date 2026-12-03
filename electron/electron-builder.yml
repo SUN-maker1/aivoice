@@ -14,6 +14,12 @@ extraResources:
     to: backend
 asar: true
 compression: maximum
+# Electron 默认打包 55 种语言（41MB），实际只用中英文。
+# 只保留 en-US + zh-CN：安装包从 ~118MB 降到 ~78MB，直接塞进 Gitee
+# 单附件 100MB 限制，不再需要分卷/合并脚本，用户下载和自更新都简单很多。
+electronLanguages:
+  - en-US
+  - zh-CN
 # electron-updater 的 feed：指向公开发布仓库（源码仓保持私有）
 # 构建时会生成 latest.yml + blockmap，发布时与安装包一起传上去
 publish:

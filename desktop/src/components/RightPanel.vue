@@ -5,9 +5,10 @@ import { shell, closePanel, persistShell, setPanelW } from '../lib/shell'
 import Icon from './Icon.vue'
 import PanelFiles from './PanelFiles.vue'
 import PanelChanges from './PanelChanges.vue'
+import PanelGit from './PanelGit.vue'
 import PanelBash from './PanelBash.vue'
 
-/** 右面板：文件（工作区树 + 预览）/ 变更（本对话 AI 读写过的文件 + 本轮改动 diff 视图） */
+/** 右面板：文件 / 变更（本对话 AI 读写过）/ 源代码管理（真 git）/ 终端 */
 
 const changeCount = computed(() => {
   const c = activeConv()
@@ -17,7 +18,7 @@ const changeCount = computed(() => {
   return set.size
 })
 
-function setTab(t: 'files' | 'changes' | 'terminal') {
+function setTab(t: 'files' | 'changes' | 'git' | 'terminal') {
   shell.tab = t
   persistShell()
 }
@@ -66,6 +67,9 @@ function resetW() {
           <Icon name="diff" :size="14" /><span>变更</span>
           <em v-if="changeCount">{{ changeCount }}</em>
         </button>
+        <button :class="{ on: shell.tab === 'git' }" @click="setTab('git')" title="源代码管理（真 Git 状态 / 提交 / 分支）">
+          <Icon name="bolt" :size="14" /><span>源代码</span>
+        </button>
         <button :class="{ on: shell.tab === 'terminal' }" @click="setTab('terminal')">
           <Icon name="terminal" :size="14" /><span>终端</span>
         </button>
@@ -75,6 +79,7 @@ function resetW() {
     <div class="rp-body">
       <PanelFiles v-if="shell.tab === 'files'" />
       <PanelChanges v-else-if="shell.tab === 'changes'" />
+      <PanelGit v-else-if="shell.tab === 'git'" />
       <PanelBash v-else />
     </div>
   </aside>

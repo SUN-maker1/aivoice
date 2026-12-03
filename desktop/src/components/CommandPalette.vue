@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { state, theme, setTheme, newConv, saveStore } from '../lib/state'
+import { state, theme, setTheme, newConv, saveStore, type Conv } from '../lib/state'
 import { openSettings, openWsSheet } from '../lib/api'
 import { shell, palette, closePalette, toggleSidebar, togglePanel } from '../lib/shell'
 import Icon from './Icon.vue'
@@ -40,13 +40,27 @@ const cmdMatches = computed(() => {
   return commands.value.filter((c) => norm(c.label).includes(k) || norm(c.id).includes(k))
 })
 
-const convMatches = computed(() => {
+const convMatches = computed<{ conv: Conv; snippet: string }[]>(() => {
   const k = q.value.trim().toLowerCase()
   const all = [...state.convs].sort((a, b) => (b.ts || 0) - (a.ts || 0))
-  if (!k) return all.slice(0, 8)
-  return all
-    .filter((c) => (c.title || '').toLowerCase().includes(k) || c.messages.some((m) => (m.content || '').toLowerCase().includes(k)))
-    .slice(0, 12)
+  if (!k) return all.slice(0, 8).map((conv) => ({ conv, snippet: '' }))
+  const out: { conv: Conv; snippet: string }[] = []
+  for (const conv of all) {
+    if (out.length >= 12) break
+    if ((conv.title || '').toLowerCase().includes(k)) {
+      out.push({ conv, snippet: '' })
+      continue
+    }
+    // 正文命中：截一段命中位置前后的上下文当副标题，看得出为什么匹配
+    const hit = conv.messages.find((m) => (m.content || '').toLowerCase().includes(k))
+    if (hit) {
+      const t = (hit.content || '').replace(/\s+/g, ' ').trim()
+      const at = t.toLowerCase().indexOf(k)
+      const from = Math.max(0, at - 24)
+      out.push({ conv, snippet: (from > 0 ? '…' : '') + t.slice(from, from + 72) + (from + 72 < t.length ? '…' : '') })
+    }
+  }
+  return out
 })
 
 const total = computed(() => cmdMatches.value.length + convMatches.value.length)
@@ -69,7 +83,7 @@ function run() {
     cmd.run()
   } else {
     const conv = convMatches.value[selIdx.value - c]
-    if (conv) pick(conv.id)
+    if (conv) pick(conv.conv.id)
   }
 }
 
@@ -136,16 +150,19 @@ watch(
             </template>
             <div class="cpal-sec">{{ q ? '对话' : '最近对话' }}</div>
             <button
-              v-for="(c, i) in convMatches"
-              :key="c.id"
+              v-for="(item, i) in convMatches"
+              :key="item.conv.id"
               class="cpal-item"
               :class="{ sel: selIdx === cmdMatches.length + i }"
               @mouseenter="selIdx = cmdMatches.length + i"
-              @click="pick(c.id)"
+              @click="pick(item.conv.id)"
             >
-              <Icon :name="c.starred ? 'star-filled' : c.ws ? 'folder' : 'message'" :size="15" class="i" :class="{ star: c.starred }" />
-              <span class="t">{{ c.title || '新对话' }}</span>
-              <small>{{ dayLabel(c.ts) }}</small>
+              <Icon :name="item.conv.starred ? 'star-filled' : item.conv.ws ? 'folder' : 'message'" :size="15" class="i" :class="{ star: item.conv.starred }" />
+              <span class="t">
+                <span class="t1">{{ item.conv.title || '新对话' }}</span>
+                <span v-if="item.snippet" class="t2">{{ item.snippet }}</span>
+              </span>
+              <small>{{ dayLabel(item.conv.ts) }}</small>
             </button>
             <div v-if="!total" class="cpal-empty">没有匹配「{{ q }}」的对话或命令</div>
           </div>
@@ -237,8 +254,8 @@ watch(
   align-items: center;
   gap: 10px;
   width: 100%;
-  height: 36px;
-  padding: 0 10px;
+  min-height: 36px;
+  padding: 4px 10px;
   border-radius: 8px;
   color: var(--txt-dim);
   font-size: 13.5px;
@@ -246,6 +263,7 @@ watch(
 }
 .cpal-item .i {
   color: var(--txt-faint);
+  flex: none;
 }
 .cpal-item .i.star {
   color: #e8b339;
@@ -253,9 +271,21 @@ watch(
 .cpal-item .t {
   flex: 1;
   min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.cpal-item .t1 {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.cpal-item .t2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  color: var(--txt-faint);
 }
 .cpal-item small {
   flex: none;
