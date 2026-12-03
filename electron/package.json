@@ -1,6 +1,6 @@
 {
   "name": "aivoice-shell",
-  "version": "1.2.38",
+  "version": "1.2.39",
   "description": "SCODE · Electron 壳（拉起 PyInstaller 后端 + 桌面窗口）",
   "main": "main.cjs",
   "author": "GT029604",
