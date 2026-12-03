@@ -45,3 +45,6 @@ gitee-token.txt
 
 # ---- 本机 AI 工作记录，不入库 ----
 .workbuddy-ai/
+
+# ---- 补丁脚本的本机备份 ----
+.backup/

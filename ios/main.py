@@ -22,9 +22,11 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -1196,6 +1198,21 @@ _WS_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "ws_git",
+            "description": "查看/保存工作区的 Git 版本快照（工作区是 git 仓库时可用）。action=status 看未提交改动清单；action=diff 看改动统计；action=log 看最近提交；action=commit 把当前全部改动提交成一个本地版本快照（不推送远程）。每完成一组验证通过的改动就提交一次快照，用户随时可回退。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["status", "diff", "log", "commit"], "description": "要做的 Git 操作"},
+                    "message": {"type": "string", "description": "action=commit 时的提交说明，一句话，如：修复登录超时"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "ws_agent",
             "description": "派一个子代理独立完成一个子任务（Kimi Code 的 Agent 同款）：它有自己的上下文，在工作区里读文件/搜索/按需写文件，最后汇报结论。适合大范围代码调研（「找出所有用到 X 的地方并总结」）或独立的批量改写；同轮可以派多个子代理并行干活。写入能力跟随工作区权限（完全访问=可写，自动审核=只能新建，默认权限=只读、改动汇报给主代理执行）。task 里写清要做什么、期望汇报什么。",
             "parameters": {
@@ -1292,6 +1309,7 @@ AGENT_SYSTEM = """你是 SCODE，一个直接运行在用户电脑上的编程�
 9. 写完立刻看语法检查结果：服务端会在写入后自动做一次语法检查，报错就当场改，别把坏文件留到最后。
 10. 收尾必须可验证：给出「改了什么 + 用什么命令验证 + 实际结果」；没验证就说明原因，不要假装跑过。
 11. 多种合理方案或产品取舍必须让用户拍板：调用 ask_choice 弹方案卡，推荐项放第一位；用户选完再按他的选择执行，别替他决定，也别在正文里列一堆方案让他自己挑。
+12. 阶段成果留版本点：每完成一组验证通过的改动（或用户确认的一个阶段），调用 ws_git（action=commit，message 一句话）提交一次本地快照，给用户随时回退的底气；工作区不是 git 仓库时，先征得用户同意再用 ws_run_command 执行 git init。
 
 【输出风格】
 - 先做事，再汇报；不要复述计划，不要「好的，我来帮你」这类寒暄。
@@ -1323,6 +1341,7 @@ TEXT_TOOL_SYSTEM = """
 - ws_edit_file {"path":"...","edits":[{"old":"原文片段","new":"改后片段"}]}   局部改（old 必须逐字符一致且唯一）
 - ws_write_file {"path":"...","content":"完整内容"}                          新建或整文件重写
 - ws_run_command {"kind":"cmd","command":"..."}   跑命令验证（kind 可为 cmd / powershell）
+- ws_git {"action":"commit","message":"说明"}     Git 快照（action 可为 status / diff / log / commit）
 - todo_write {"items":[{"text":"步骤","done":false}]}   维护任务清单
 - ask_choice {"question":"...","options":[{"id":"a","title":"方案名","detail":"说明","recommended":true}]}   多方案时弹卡让用户拍板（推荐项放第一个）
 - web_search {"query":"..."}                  联网搜索
@@ -1403,6 +1422,18 @@ def _cap_head_tail(s: str, head: int = 14000, tail: int = 4000) -> str:
     if len(s) <= head + tail + 60:
         return s
     return s[:head] + f"\n\n…（中间省略 {len(s) - head - tail} 字）…\n\n" + s[-tail:]
+
+
+def _dec_bytes(data: bytes) -> str:
+    """命令输出/文件内容的容错解码：先按 UTF-8 严格解，失败退 GBK。
+    中文 Windows 的 cmd（dir/pip 等）输出是 GBK：此前统一按 UTF-8 errors=replace 解，
+    中文会变成一串问号，模型看到乱码就没法继续干活——这是「编译报错读不懂」的隐形杀手。"""
+    if not data:
+        return ""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return data.decode("gbk", errors="replace")
 
 
 # 大工具结果落盘（Claude Code 式）：超长结果写进工作区内隐藏目录，上下文只留预览+路径，
@@ -1580,8 +1611,62 @@ def _ws_apply_edits(wsrow, args: dict[str, Any]) -> tuple[str | None, str | None
     return content, None, rel
 
 
+def _node_exe() -> str:
+    """找一个可用的 node：PATH 优先，其次工程自带 tools/node（打包离线场景）。找不到返回空。"""
+    cands = [shutil.which("node"), str(Path(__file__).resolve().parent / "tools" / "node" / "node.exe")]
+    for c in cands:
+        if c and Path(c).is_file():
+            return c
+    return ""
+
+
+def _js_syntax_check(content: str, ext: str) -> str:
+    """node --check 做廉价 JS 语法检查（思路同 Python compile）：模型写坏 JS 当场看到报错。
+    .js 里写 ESM（import/export）会被 CJS 规则误报「outside a module」，换 .mjs 再查一次。"""
+    node = _node_exe()
+    if not node:
+        return ""
+
+    def _check(suffix: str) -> tuple[int, str] | None:
+        try:
+            with tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False, encoding="utf-8") as f:
+                f.write(content)
+                tmp = f.name
+        except Exception:
+            return None
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run([node, "--check", tmp], capture_output=True, timeout=10, creationflags=flags)
+            return proc.returncode, (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        except Exception:
+            return None
+        finally:
+            with contextlib.suppress(Exception):
+                Path(tmp).unlink()
+
+    got = _check(ext)
+    if got is None or got[0] == 0:
+        return ""
+    _code, err = got
+    if ext == ".js" and "module" in err.lower():
+        got2 = _check(".mjs")
+        if got2 is None or got2[0] == 0:
+            return ""
+        _code, err = got2
+    loc, msg = "", ""
+    for ln in [x for x in err.splitlines() if x.strip()]:
+        m = re.match(r"^(.*?):(\d+)$", ln.strip())
+        if m and not msg:
+            loc = f"（第 {m.group(2)} 行）"
+            continue
+        if re.match(r"^\w*Error\b", ln.strip()):
+            msg = ln.strip()
+            break
+    return f"JS 语法错误{loc}：{msg or (err[:180] or 'node --check 报错')}"
+
+
 def _syntax_error_for(rel: str, content: str) -> str:
-    """写入后立刻做一次廉价语法检查（Python compile / JSON loads）。
+    """写入后立刻做一次廉价语法检查（Python compile / JSON loads / node --check）。
     模型下一轮就能看到真实报错，而不是等整套构建跑完才知道写坏了。"""
     ext = Path(rel).suffix.lower()
     if ext == ".py":
@@ -1597,6 +1682,8 @@ def _syntax_error_for(rel: str, content: str) -> str:
             json.loads(content)
         except json.JSONDecodeError as exc:
             return f"{exc.msg}（第 {exc.lineno} 行第 {exc.colno} 列）"
+    elif ext in (".js", ".mjs", ".cjs"):
+        return _js_syntax_check(content, ext)
     return ""
 
 
@@ -2286,7 +2373,7 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
                 "for_model": "命令超过 60 秒没跑完，已终止。请拆成更小的步骤执行，或告诉用户需要更长时间。",
                 "label": "工作区 › 命令",
             }
-        text_out = (out or b"").decode("utf-8", errors="replace").strip()
+        text_out = _dec_bytes(out or b"").strip()
         if len(text_out) > 8000:
             # 头尾保留：编译/测试报错常在末尾，只留头部会漏掉真正的错误行
             text_out = text_out[:6000] + "\n…（中间输出已省略）…\n" + text_out[-2000:]
@@ -2354,7 +2441,7 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
                 raw = p.read_bytes()
                 if b"\x00" in raw[:4096]:
                     continue
-                text = raw.decode("utf-8", errors="replace")
+                text = _dec_bytes(raw)
             except Exception:
                 continue
             rel = p.relative_to(base).as_posix()
@@ -2373,6 +2460,104 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
                 else f"工作区里没有找到 /{pattern}/。可以换个关键词或放宽正则再试。"
             ),
             "label": "工作区 › 搜索 " + pattern[:30],
+        }
+    if name == "ws_git":
+        # Git 版本快照（Kimi Code 式安全网）：status/diff/log 只读，commit 只提交到本地仓库（不推送）
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区，无法操作 Git。", "ok": False}
+        base = Path(str(wsrow["path"]))
+        action = str(args.get("action") or "status").strip().lower()
+        if action not in ("status", "diff", "log", "commit"):
+            action = "status"
+
+        def _git(gargs: list[str]) -> tuple[int, str]:
+            try:
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                proc = subprocess.run(
+                    ["git", "-C", str(base), *gargs],
+                    capture_output=True,
+                    timeout=30,
+                    creationflags=flags,
+                )
+            except FileNotFoundError:
+                return -2, "电脑上没有 git 命令（安装 Git 后可用）。"
+            except Exception as exc:  # noqa: BLE001
+                return -1, f"git 执行失败：{exc}"
+            return proc.returncode, _dec_bytes((proc.stdout or b"") + (proc.stderr or b"")).strip()
+
+        def _not_repo(out_s: str) -> bool:
+            o = (out_s or "").lower()
+            return "not a git repository" in o or "safe.repository" in o or "does not have a commits" in o
+
+        if action == "commit":
+            msg = str(args.get("message") or "").strip()[:200]
+            if not msg:
+                return {"summary": "缺少提交说明", "for_model": "ws_git commit 需要 message 参数（一句话说明这次提交做了什么）。", "ok": False}
+            rc, st = _git(["status", "--porcelain"])
+            if rc == -2 or _not_repo(st):
+                return {"summary": "不是 git 仓库", "for_model": "这个工作区还不是 git 仓库（没有 .git）。先征得用户同意，再用 ws_run_command 执行 git init 初始化，然后重新提交快照。", "ok": False}
+            if rc != 0:
+                return {"summary": "git status 失败", "for_model": f"git status 失败：\n{st[:1200]}", "ok": False}
+            if not st.strip():
+                return {"summary": "没有可提交的改动", "for_model": "工作区当前没有未提交的改动，不需要新快照。"}
+            rc, out = _git(["add", "-A"])
+            if rc != 0:
+                return {"summary": "git add 失败", "for_model": f"git add -A 失败：\n{out[:1500]}", "ok": False}
+            rc, out = _git(["commit", "-m", msg])
+            identity_note = ""
+            if rc != 0 and ("identity" in out.lower() or "user.name" in out.lower() or "tell me who you are" in out.lower()):
+                # 仓库没配 Git 身份：自动补一个仓库级身份再提交一次，不让快照卡死
+                _git(["config", "user.name", "AI 助手"])
+                _git(["config", "user.email", "ai@aivoice.local"])
+                rc, out = _git(["commit", "-m", msg])
+                identity_note = "\n（仓库原本没配 Git 身份，已自动用「AI 助手 <ai@aivoice.local>」提交；如需署你的名字：git config user.name 你的名字）"
+            if rc != 0:
+                return {"summary": "git commit 失败", "for_model": f"git commit 失败：\n{out[:1500]}", "ok": False}
+            _rc, last = _git(["log", "--oneline", "-1"])
+            return {
+                "summary": f"Git 快照已提交：{msg[:40]}",
+                "for_model": f"Git 快照已提交（只提交到本地仓库，不推送远程）：\n{last}{identity_note}\n之后用户随时可以回退到这个版本。继续下一步。",
+                "label": "工作区 › Git 快照",
+            }
+        if action == "diff":
+            rc, unst = _git(["diff", "--stat"])
+            if rc == -2 or _not_repo(unst):
+                return {"summary": "不是 git 仓库", "for_model": "这个工作区还不是 git 仓库，没有版本历史可用。", "ok": False}
+            _rc, staged = _git(["diff", "--cached", "--stat"])
+            body_out = "\n".join(x for x in (staged, unst) if x.strip())
+            return {
+                "summary": "未提交改动统计" + ("（无改动）" if not body_out else ""),
+                "for_model": ("当前未提交的改动统计（git diff --stat）：\n" + _cap_head_tail(body_out, 2500, 500)) if body_out else "工作区当前没有未提交的改动。",
+                "label": "工作区 › Git diff",
+            }
+        if action == "log":
+            rc, out = _git(["log", "--oneline", "-10"])
+            if rc == -2 or _not_repo(out):
+                return {"summary": "不是 git 仓库", "for_model": "这个工作区还不是 git 仓库，没有提交历史。", "ok": False}
+            if rc != 0 or not out:
+                return {"summary": "暂无提交", "for_model": "这个仓库还没有任何提交（空仓库）。先做改动，再用 ws_git commit 提交首个快照。"}
+            return {
+                "summary": "最近提交",
+                "for_model": "最近 10 次提交（git log --oneline）：\n" + _cap_head_tail(out, 2500, 500),
+                "label": "工作区 › Git log",
+            }
+        # action == "status"
+        rc, out = _git(["status", "--porcelain", "--branch"])
+        if rc == -2 or _not_repo(out):
+            return {"summary": "不是 git 仓库", "for_model": "这个工作区还不是 git 仓库（没有 .git）。可以先征得用户同意，再用 ws_run_command 执行 git init。", "ok": False}
+        if rc != 0:
+            return {"summary": "git status 失败", "for_model": f"git status 失败：\n{out[:1200]}", "ok": False}
+        branch = ""
+        files = [ln for ln in out.splitlines() if ln.strip() and not ln.startswith("## ")]
+        for ln in out.splitlines():
+            if ln.startswith("## "):
+                branch = ln[3:]
+                break
+        return {
+            "summary": f"Git 状态：{len(files)} 处改动" + (f"（{branch.split('...')[0].strip()}）" if branch else ""),
+            "for_model": (f"当前 Git 状态（{branch or '分支未知'}）：\n" + _cap_head_tail("\n".join(files), 2500, 500)) if files else (f"工作区很干净，没有未提交改动。{('分支：' + branch) if branch else ''}"),
+            "label": "工作区 › Git 状态",
         }
     if name == "ws_agent":
         wsrow = _ws_get(str(body.get("ws_id") or ""))
@@ -2397,7 +2582,7 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
             deadline = time.time() + wait
             while not t["done"] and time.time() < deadline:
                 await asyncio.sleep(0.5)
-        out = t["buf"].decode("utf-8", errors="replace")
+        out = _dec_bytes(t["buf"])
         status = f"已完成（退出码 {t['exit']}）" if t["done"] else "仍在运行"
         return {
             "summary": f"后台任务 {tid} {status}",
@@ -3926,7 +4111,8 @@ async def chat_events(body: dict[str, Any]):
                                 print(f"[工具] ws_write_file 弹确认卡：{rel_arg}（工作区 {wsrow['name']}，权限 {perm}）", flush=True)
                                 cid = uuid.uuid4().hex[:12]
                                 ev = asyncio.Event()
-                                _PENDING_CONFIRMS[cid] = {"ev": ev, "ok": False}
+                                _pending_confirm = {"ev": ev, "ok": False}
+                                _PENDING_CONFIRMS[cid] = _pending_confirm
                                 yield {
                                     "confirm": {
                                         "id": cid,
@@ -3941,7 +4127,7 @@ async def chat_events(body: dict[str, Any]):
                                 approved = False
                                 try:
                                     await asyncio.wait_for(ev.wait(), timeout=300)
-                                    approved = bool(_PENDING_CONFIRMS.get(cid, {}).get("ok"))
+                                    approved = bool(_pending_confirm.get("ok"))
                                 except asyncio.TimeoutError:
                                     approved = False
                                 _PENDING_CONFIRMS.pop(cid, None)
@@ -3968,14 +4154,15 @@ async def chat_events(body: dict[str, Any]):
                             print(f"[工具] ws_run_command 弹确认卡（工作区权限 ask）", flush=True)
                             cid = uuid.uuid4().hex[:12]
                             ev = asyncio.Event()
-                            _PENDING_CONFIRMS[cid] = {"ev": ev, "ok": False}
+                            _pending_confirm = {"ev": ev, "ok": False}
+                            _PENDING_CONFIRMS[cid] = _pending_confirm
                             # wsrow_c 是 sqlite3.Row（没有 .get），用下标取值
                             ws_c_name = str(wsrow_c["name"]) if wsrow_c else ""
                             yield {"confirm": {"id": cid, "ws": ws_c_name, "cmd": f"{kind_c}: {command_c}", "preview": command_c[:500]}}
                             approved = False
                             try:
                                 await asyncio.wait_for(ev.wait(), timeout=300)
-                                approved = bool(_PENDING_CONFIRMS.get(cid, {}).get("ok"))
+                                approved = bool(_pending_confirm.get("ok"))
                             except asyncio.TimeoutError:
                                 approved = False
                             _PENDING_CONFIRMS.pop(cid, None)

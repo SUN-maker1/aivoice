@@ -14,6 +14,7 @@ import {
 } from '../lib/api'
 import { useSheetDrag } from '../lib/sheetDrag'
 import { timeLabel as fmtTimeShort } from '../lib/time'
+import { sendMessage } from '../lib/chat'
 
 /* mode：list=一级工作区列表（展开二级对话）；browse=新建工作区（浏览电脑文件夹） */
 const mode = ref<'list' | 'form' | 'browse'>('list')
@@ -150,6 +151,34 @@ function bindCurrent(w: Workspace) {
 
 function browseFiles(w: Workspace) {
   openCodeViewer(w.id, '', true)
+}
+/* 一键工程体检：把当前对话绑到该工作区（如需），关闭面板后直接发出体检指令 */
+function healthCheck(w: Workspace) {
+  if (state.streaming) {
+    toast('正在生成回答，稍后再试')
+    return
+  }
+  let c = activeConv()
+  if (!c) {
+    c = newConv(undefined, w)
+  } else if (c.ws !== w.id) {
+    c.ws = w.id
+    c.wsName = w.name
+    saveStore()
+  }
+  if (!c || c.ws !== w.id) {
+    toast('工作区绑定失败，请重试')
+    return
+  }
+  closeWsSheet()
+  toast('开始体检「' + w.name + '」…')
+  void sendMessage(
+    '请对这个工作区做一次「工程体检」（只读检查，不要修改任何文件）：\n' +
+      '1) 用 ws_list_dir 看根目录结构、读 README/依赖清单，两三句话概括这是个什么工程、怎么构建运行；\n' +
+      '2) 找出构建/测试/自检命令，用 ws_run_command 实际跑一次（挑 60 秒内能完成的；没有就说明原因），耗时长的用 background=true 转后台再用 ws_task_output 查结果；\n' +
+      '3) 用 ws_grep 抽查隐患：TODO/FIXME 密度、疑似硬编码的密钥或口令、明显可疑的代码；\n' +
+      '4) 最后给一份简短报告：工程概况 / 体检结果（通过项、问题项）/ 建议的下一步。'
+  )
 }
 
 function del(w: Workspace) {
@@ -304,6 +333,7 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
             <button class="ws-btn" :class="{ primary: currentWs !== w.id }" :disabled="currentWs === w.id" @click="bindCurrent(w)">{{ currentWs === w.id ? '✓ 当前对话' : '绑到当前对话' }}</button>
             <button class="ws-btn" @click="newWsConv(w)">＋ 新建对话</button>
             <button class="ws-btn" @click="browseFiles(w)">浏览文件</button>
+            <button class="ws-btn check" @click="healthCheck(w)">🩺 工程体检</button>
             <button class="ws-btn danger" @click="del(w)">{{ confirmDel === w.id ? '确认解除' : '解除' }}</button>
           </div>
 
@@ -750,6 +780,13 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
   grid-template-columns: 1fr 1fr;
   gap: 7px;
   padding: 6px 4px 0;
+}
+.ws-btn.check {
+  grid-column: 1 / -1;
+  height: 38px;
+  border-color: rgba(var(--accent-rgb), 0.45);
+  color: var(--accent);
+  font-weight: 600;
 }
 .ws-perm {
   display: flex;
