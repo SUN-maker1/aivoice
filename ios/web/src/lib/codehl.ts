@@ -15,10 +15,11 @@ export function langOf(name: string): string {
     c: 'clike', h: 'clike', cpp: 'clike', cc: 'clike', cxx: 'clike', hpp: 'clike', hh: 'clike',
     cs: 'clike', java: 'clike', go: 'clike', rs: 'clike', swift: 'clike', kt: 'clike', scala: 'clike', php: 'clike',ino:'clike',
     js: 'js', mjs: 'js', cjs: 'js', ts: 'js', tsx: 'js', jsx: 'js', vue: 'js',
-    json: 'json', py: 'py',
+    json: 'json', py: 'py', python: 'py',
     css: 'css', scss: 'css', less: 'css',
     html: 'html', htm: 'html', xml: 'html', svg: 'html', webmanifest: 'html',
-    sh: 'sh', bash: 'sh', zsh: 'sh', bat: 'sh', cmd: 'sh', ps1: 'sh',
+    sh: 'sh', bash: 'sh', zsh: 'sh', shell: 'sh', bat: 'sh', cmd: 'sh', ps1: 'sh',
+    yml: 'sh', yaml: 'sh',
     md: 'md', markdown: 'md',
   }
   return map[ext] || 'txt'
@@ -230,7 +231,7 @@ function toksHtml(toks: Tok[], c: Comb): string {
   return toks.map((t) => (t.c ? `<span class="tk-${t.c}">${esc(t.t)}</span>` : paint(t.t, c))).join('')
 }
 
-/* ---------------- Markdown / HTML 用正则直接上色 ---------------- */
+/* ---------------- Markdown / HTML 用扫描器/正则直接上色 ---------------- */
 function paintMd(line: string): string {
   let s = esc(line)
   if (/^#{1,6}\s/.test(line)) return `<span class="tk-t">${s}</span>`
@@ -240,17 +241,109 @@ function paintMd(line: string): string {
   return s
 }
 
-function paintHtml(line: string): string {
-  let s = esc(line)
-  // 注释
-  s = s.replace(/(&lt;!--[\s\S]*?--&gt;)/g, '<span class="tk-c">$1</span>')
-  // 字符串（属性值）
-  s = s.replace(/("[^"]*"|'[^']*')/g, '<span class="tk-s">$1</span>')
-  // 标签名
-  s = s.replace(/(&lt;\/?)([\w-]+)/g, '$1<span class="tk-t">$2</span>')
-  // 属性名
-  s = s.replace(/(\s)([\w-]+)(?==)/g, '$1<span class="tk-v">$2</span>')
-  return s
+/** HTML/XML 行扫描器：注释（可跨行，状态延续）、标签名、属性名、属性值字符串。
+ *  以前的正则链会在已插入的 <span class=…> 标记上再匹配一轮，把标记自身吃进正文，
+ *  渲染出来就是「<class="tk-t">」这种乱套文本 —— 所以改成逐字符扫描原始行。 */
+function scanHtml(line: string, st: ScanSt): Tok[] {
+  const out: Tok[] = []
+  const push = (t: string, c?: TokCls) => out.push({ t, c })
+  let i = 0
+
+  // 上一行开着的 <!-- 注释延续到本行
+  if (st.block) {
+    const j = line.indexOf('-->', i)
+    if (j < 0) {
+      push(line, 'c')
+      return out
+    }
+    push(line.slice(0, j + 3), 'c')
+    i = j + 3
+    st.block = false
+  }
+
+  let buf = ''
+  const flush = () => {
+    if (buf) {
+      push(buf)
+      buf = ''
+    }
+  }
+
+  while (i < line.length) {
+    if (line.startsWith('<!--', i)) {
+      flush()
+      const j = line.indexOf('-->', i + 4)
+      if (j < 0) {
+        push(line.slice(i), 'c')
+        st.block = true
+        i = line.length
+      } else {
+        push(line.slice(i, j + 3), 'c')
+        i = j + 3
+      }
+      continue
+    }
+    const ch = line[i]
+    if (ch === '<' && /^[\/?]?[\w-]/.test(line.slice(i + 1))) {
+      // 标签开始
+      flush()
+      const close = line[i + 1] === '/'
+      push(close ? '</' : '<')
+      let j = i + 1 + (close ? 1 : 0)
+      const nameM = /^[\w-]+/.exec(line.slice(j))
+      if (nameM) {
+        push(nameM[0], 't')
+        j += nameM[0].length
+      }
+      // 属性区：标识符一律按属性名上色（VS Code 同款），引号段按字符串
+      while (j < line.length) {
+        const ws = /^\s+/.exec(line.slice(j))
+        if (ws) {
+          push(ws[0])
+          j += ws[0].length
+          continue
+        }
+        if (line.startsWith('/>', j)) {
+          push('/>')
+          j += 2
+          break
+        }
+        if (line[j] === '>') {
+          push('>')
+          j++
+          break
+        }
+        const attr = /^[\w-]+/.exec(line.slice(j))
+        if (attr) {
+          push(attr[0], 'v')
+          j += attr[0].length
+          continue
+        }
+        const q = line[j]
+        if (q === '"' || q === "'") {
+          let k = j + 1
+          while (k < line.length && line[k] !== q) k++
+          k = Math.min(k, line.length - 1)
+          push(line.slice(j, k + 1), 's')
+          j = k + 1
+          continue
+        }
+        push(line[j])
+        j++
+      }
+      i = j
+      continue
+    }
+    buf += ch
+    i++
+  }
+  flush()
+  return out
+}
+
+/** 只按 Tok 上色，普通文本不再过关键字正则（HTML 正文里出现 if/class 不该变蓝） */
+function toksHtmlPlain(toks: Tok[]): string {
+  return toks.map((t) => (t.c ? `<span class="tk-${t.c}">${esc(t.t)}</span>` : esc(t.t))).join('')
 }
 
 function paintCss(line: string, st: ScanSt): string {
@@ -280,12 +373,27 @@ function paintSh(line: string): string {
   return s
 }
 
+/** 纯文本（目录树 / 规划草稿）：树形结构符压暗、← 注释斜体、首行路径提亮。
+ *  不走组合正则，只做这三层视觉分层，让 text 块在深色卡里也有层次。 */
+function paintTxt(line: string, first = false): string {
+  let s = esc(line)
+  let comment = ''
+  const arrow = s.indexOf('←')
+  if (arrow >= 0) {
+    comment = `<span class="tk-c">${s.slice(arrow)}</span>`
+    s = s.slice(0, arrow)
+  }
+  s = s.replace(/[\u2500-\u257F]+/g, (m) => `<span class="tk-x">${m}</span>`)
+  if (first && /^[A-Za-z]:[\\\/]/.test(line.trim())) s = `<span class="tk-y">${s}</span>`
+  return s + comment
+}
+
 /** 逐行高亮：返回每行 HTML（不含行号）。跨行注释/三引号由内部状态延续。 */
 export function highlightLines(text: string, lang: string): string[] {
   const lines = text.split('\n')
   const st: ScanSt = { block: false }
   const pst = { trip: '' }
-  return lines.map((line) => {
+  return lines.map((line, idx) => {
     switch (lang) {
       case 'clike':
         return toksHtml(scanGeneric(line, st, { line: true, pre: true }), COMB_C)
@@ -298,13 +406,13 @@ export function highlightLines(text: string, lang: string): string[] {
       case 'css':
         return paintCss(line, st)
       case 'html':
-        return paintHtml(line)
+        return toksHtmlPlain(scanHtml(line, st))
       case 'sh':
         return paintSh(line)
       case 'md':
         return paintMd(line)
       default:
-        return esc(line)
+        return paintTxt(line, idx === 0)
     }
   })
 }

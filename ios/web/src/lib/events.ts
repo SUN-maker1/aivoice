@@ -1,12 +1,10 @@
 import { toast, syncToServer, state } from './state'
 
 /**
- * 手机端实时事件：连后端 /api/events WebSocket。
- * 定位：手机是「看进展 + 下发指令」的遥控器——
- *   - 电脑端处理手机发来的指令时，会话一落库就广播 convs-changed，
- *     这里 1 秒内拉取同步，手机不用等回前台/下一条消息才知道结果。
- *   - 桌面自己发起的任务、另设备写的文件，也会立刻出现在手机上。
- * 断线指数退避重连；页面隐藏时暂停，切回前台立即恢复（省电）。
+ * 跨设备实时事件：连接后端的 /api/events WebSocket。
+ * 服务端在任一设备的会话变化时广播 convs-changed，本端收到后立刻拉取同步——
+ * 手机发一条消息，电脑端 1 秒内出现在列表里，不再等下次手动触发。
+ * 断线指数退避重连；窗口隐藏时暂停重连，切回前台立即恢复。
  */
 
 let ws: WebSocket | null = null
@@ -30,7 +28,7 @@ function scheduleReconnect() {
 export function startEvents() {
   if (ws) return
   if (!state.accessToken) {
-    scheduleReconnect() // 口令还没就绪（配对/首次进入），稍后重试
+    scheduleReconnect() // 口令还没就绪（首次启动），稍后重试
     return
   }
   try {
@@ -48,7 +46,7 @@ export function startEvents() {
       const j = JSON.parse(e.data)
       if (j?.type === 'convs-changed') {
         void syncToServer()
-        if (document.hidden) toast('电脑端有新进展', 3000)
+        if (document.hidden) toast('手机端有新消息', 3000)
       }
     } catch {
       /* 非 JSON 消息忽略 */

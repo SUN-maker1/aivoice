@@ -1,7 +1,7 @@
 /** 原版 static/index.html 里的轻量 Markdown 渲染，逐行照搬，保证输出一致 */
 
-import hljs from 'highlight.js/lib/common'
 import katex from 'katex'
+import { highlightLines, langOf } from './codehl'
 
 export function escapeHtml(s: any): string {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string))
@@ -48,18 +48,41 @@ function subMath(html: string, store: string[]): string {
   return html.replace(/\u0001M(\d+)\u0001/g, (_m, i: string) => store[Number(i)] ?? '')
 }
 
-/* ---------------- 代码高亮（highlight.js） ---------------- */
+/* ---------------- 代码块（Dark Modern 编辑器卡） ----------------
+   文件头（三点 + 语言色点 + 语言名 + 行数 + 复制）+ 行号槽 + 逐行语法高亮；
+   高亮走 codehl.ts（与确认卡 CodeBlock.vue / 右面板 CodeViewer 同一套 token 色板），
+   亮暗主题下卡片都是深色编辑器质感。 */
+const FENCE_DOT: Record<string, string> = {
+  js: '#cbcb41', mjs: '#cbcb41', cjs: '#cbcb41', ts: '#519aba', tsx: '#519aba', vue: '#41b883',
+  html: '#e37933', htm: '#e37933', xml: '#e37933', svg: '#a074c4', css: '#519aba', scss: '#c6538c',
+  less: '#519aba', json: '#cbcb41', py: '#3572a5', python: '#3572a5', md: '#519aba', markdown: '#519aba',
+  sh: '#89e051', bash: '#89e051', shell: '#89e051', zsh: '#89e051', bat: '#89e051', cmd: '#89e051',
+  ps1: '#89e051', c: '#8c8c8c', h: '#8c8c8c', cpp: '#f34b7d', java: '#b07219', go: '#00add8',
+  rs: '#dea584', swift: '#f05138', sql: '#e38c00', yml: '#cb171e', yaml: '#cb171e', text: '#6e7681', txt: '#6e7681',
+}
+const CODE_MAX_ROWS = 400
+
 function preHtml(rawCode: string, lang: string): string {
-  let body: string
-  try {
-    body =
-      lang && hljs.getLanguage(lang)
-        ? hljs.highlight(rawCode, { language: lang, ignoreIllegals: true }).value
-        : hljs.highlightAuto(rawCode).value
-  } catch {
-    body = escapeHtml(rawCode)
-  }
-  return `<div class="code-block"><pre class="codeblock"><code class="hljs">${body}</code></pre><div class="code-foot"><span class="code-lang">${escapeHtml(lang || '代码')}</span><button class="code-copy" type="button">复制</button></div></div>`
+  const word = (lang || 'text').toLowerCase()
+  const dot = FENCE_DOT[word] || '#6e7681'
+  const hlLang = langOf('a.' + word)
+  const rows = highlightLines(rawCode, hlLang)
+  const total = rows.length
+  const shown = rows.slice(0, CODE_MAX_ROWS)
+  const body = shown
+    .map((h, i) => `<div class="code-row"><span class="code-ln">${i + 1}</span><span class="code-lc">${h || ' '}</span></div>`)
+    .join('')
+  const more =
+    total > shown.length
+      ? `<div class="code-more">…还有 ${total - shown.length} 行未显示（完整内容看文件或点复制）</div>`
+      : ''
+  const label = hlLang === 'txt' ? 'TEXT' : hlLang.toUpperCase()
+  return (
+    `<div class="code-block"><div class="code-head"><span class="ch-dots"><i></i><i></i><i></i></span>` +
+    `<span class="ch-dot" style="background:${dot}"></span><b class="ch-name">${escapeHtml(lang || 'text')}</b>` +
+    `<span class="ch-meta">${label} · ${total} 行</span><button class="code-copy" type="button">复制</button></div>` +
+    `<div class="code-body">${body}${more}</div></div>`
+  )
 }
 
 function inline(s: string): string {

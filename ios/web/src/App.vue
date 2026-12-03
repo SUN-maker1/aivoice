@@ -30,6 +30,8 @@ import { startEvents } from './lib/events'
 const conv = computed(() => activeConv())
 const messages = computed(() => conv.value?.messages || [])
 const hasMessages = computed(() => messages.value.length > 0)
+/* 流式中的临时消息只挂在发起它的那个会话上，切到别的会话不显示 */
+const liveHere = computed(() => live.active && state.streamingConvId === (activeConv()?.id || ''))
 
 /* ---------------- 访问口令弹窗 ---------------- */
 const tokenInput = ref('')
@@ -128,7 +130,7 @@ function approveConfirm() {
   const c = state.pendingConfirm
   if (!c) return
   void answerConfirm(c.id, true)
-  if (live.active) live.note = '已批准，正在写入文件…'
+  if (live.active) live.note = c.cmd ? '已批准，正在执行命令…' : '已批准，正在写入文件…'
 }
 function denyConfirm() {
   const c = state.pendingConfirm
@@ -333,7 +335,7 @@ onUnmounted(() => {
   <TopBar />
 
   <main id="scroller" @scroll.passive="onScroll">
-    <EmptyState v-show="!hasMessages" />
+    <EmptyState v-show="!hasMessages && !liveHere" />
     <div id="messages">
       <MessageRow
         v-for="(m, i) in messages"
@@ -347,7 +349,12 @@ onUnmounted(() => {
         :ws-files="m.wsFiles"
         :error="m.error"
         :reasoning="m.reasoning"
+        :think-segs="m.thinkSegs"
+        :reasoning-dur="m.reasoningDur"
+        :todo="m.todo"
+        :activity="m.activity"
         :usage="m.usage"
+        :elapsed="m.elapsed"
         :actions="m.role === 'assistant' && !!m.content"
         :index="i"
         :branch-count="branchInfo(i)?.count || 0"
@@ -359,15 +366,23 @@ onUnmounted(() => {
         @edit="onEdit"
       />
       <MessageRow
-        v-if="live.active"
+        v-if="liveHere"
         role="assistant"
         :content="live.text"
         :sources="live.sources"
         :error="live.error"
         :reasoning="live.reasoning"
+        :reasoning-dur="live.reasoningDur"
+        :reasoning-sec="live.reasoningSec"
+        :think-segs="live.thinkSegs"
+        :ws-files="live.wsFiles || undefined"
+        :todo="live.todo"
+        :activity="live.activity"
         :note="live.note"
         :thinking="live.thinking"
+        :running-tool="live.runningTool"
         :usage="live.streaming ? null : live.usage"
+        :live-sec="live.elapsedSec"
         :streaming="live.streaming"
       />
     </div>

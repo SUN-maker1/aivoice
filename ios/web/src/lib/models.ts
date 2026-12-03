@@ -19,6 +19,16 @@ export const CAP_LEGEND = ['vision', 'image', 'audio', 'reasoning'] as const
 
 export const CAP_KEYS = Object.keys(CAP_INFO)
 
+/** 模型档位（只做提示，不做能力判定）：轻量模型多步工具调用容易掉链子。
+ *  「导入了模型却改不动代码」很多时候不是架构问题，是选了个 chat 向的 flash/mini 模型。 */
+export function modelTier(m: string): 'lite' | 'pro' | '' {
+  const s = (m || '').toLowerCase()
+  if (!s) return ''
+  if (/(flash|mini|lite|small|nano|turbo|haiku|air|fast)/.test(s)) return 'lite'
+  if (/(pro|max|opus|sonnet|gpt-5|gpt-6|claude-4|qwen3-max|glm-5)/.test(s)) return 'pro'
+  return ''
+}
+
 export const THINK_INFO: Record<string, { label: string; hint: string }> = {
   auto: { label: '自动', hint: '跟随模型默认行为' },
   off: { label: '关', hint: '不思考，最快出字' },

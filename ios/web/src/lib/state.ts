@@ -33,11 +33,24 @@ export interface Msg {
   sources?: Source[]
   error?: string
   /** 本轮回答里 AI 读/写过的工作区文件（点开进代码阅读器） */
-  wsFiles?: { path: string; written?: boolean }[]
+  wsFiles?: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[]
   /** 思考模型的推理过程（可折叠展示） */
   reasoning?: string
+  /** 思考耗时（秒，首个 reasoning 事件到正文开始） */
+  reasoningDur?: number
+  /** AI 干活时维护的任务清单（todo_write 工具同步） */
+  todo?: { text: string; done: boolean }[]
+  /** 工具活动历史（聚合摘要用） */
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[]
+  /** 思考分段（两次工具调用之间的思考各一段） */
+  thinkSegs?: { sec: number; at: number; text?: string; tl?: number }[]
   usage?: Usage
+  /** 本轮回答总耗时（毫秒，前端从发送计到落库） */
+  elapsed?: number
 }
+
+/** 工具活动的分类（聚合摘要「查阅 N 项 · 修改 N 文件 · 工具 N 次」用） */
+export type ActivityKind = '查阅' | '修改' | '执行' | '搜索'
 
 export interface Conv {
   id: string
@@ -65,6 +78,10 @@ export interface Workspace {
   exists?: boolean
   /** 写入权限档位（服务端持久化，跟随工作区对所有对话生效） */
   perm?: WsPerm
+  /** 分组名（空 = 未分组） */
+  grp?: string
+  /** 权限规则（allow/ask/deny，按工具+路径/命令通配，首条命中生效） */
+  rules?: { tool: string; pattern: string; action: 'allow' | 'ask' | 'deny' }[]
 }
 
 /** 工作区写入权限：ask=默认（每次弹卡确认）/ auto=自动审核（新建直写、覆盖仍确认）/ full=完全访问（不再弹卡） */
@@ -80,11 +97,11 @@ export function wsPermLabel(p?: WsPerm): string {
   return (WS_PERM_OPTS.find((o) => o.v === (p || 'ask')) || WS_PERM_OPTS[0]).s
 }
 
-/** AI 请求写文件/执行命令时弹的确认卡（人在环：批准了才真正落盘） */
+/** AI 请求写文件时弹的确认卡（人在环：批准了才真正落盘） */
 export interface ConfirmCard {
   id: string
   ws: string
-  /** cmd 非空 = 命令确认卡（ws_run_command），不是写文件 */
+  /** 命令确认卡（ws_run_command）：cmd 非空 = 执行命令而非写文件 */
   cmd?: string
   path?: string
   exists?: boolean
@@ -93,7 +110,7 @@ export interface ConfirmCard {
   preview: string
 }
 
-/** 方案选择卡的一个候选方案 */
+/** 方案选择卡里的一个候选方案 */
 export interface ChoiceOption {
   id: string
   title: string
@@ -101,7 +118,7 @@ export interface ChoiceOption {
   recommended?: boolean
 }
 
-/** AI 给出多个方案、等用户拍板（输入窗上方弹卡，选完继续做） */
+/** 服务端下发、等用户拍板的选择题（输入窗上方弹卡，选完继续跑） */
 export interface ChoiceCardData {
   id: string
   question: string
@@ -147,6 +164,18 @@ export function applyTheme() {
   document
     .querySelector('meta[name="theme-color"]')
     ?.setAttribute('content', light ? '#ffffff' : '#212121')
+  syncNativeTheme(light)
+}
+
+/** 原生壳标题栏跟随主题：pywebview 走 DWM（desktop.py 的 js_api），Electron 走 nativeTheme */
+function syncNativeTheme(light: boolean) {
+  try {
+    const shell = window as any
+    shell.pywebview?.api?.set_titlebar?.(!light)
+    shell.aivoiceShell?.setTheme?.(light ? 'light' : 'dark')
+  } catch {
+    /* 普通浏览器无壳能力 */
+  }
 }
 
 export function setTheme(mode: ThemeMode) {
@@ -156,6 +185,10 @@ export function setTheme(mode: ThemeMode) {
 }
 
 applyTheme()
+// pywebview 的 js_api 就绪晚于首次 applyTheme，补发一次当前主题（Electron 无此事件，preload 直发）
+window.addEventListener('pywebviewready', () => {
+  syncNativeTheme(document.documentElement.dataset.theme === 'light')
+})
 media?.addEventListener?.('change', () => {
   if (theme.mode === 'system') applyTheme()
 })
@@ -170,7 +203,11 @@ export const state = reactive({
   convs: [] as Conv[],
   activeId: '' as string,
   streaming: false,
+  /** 正在生成回答的对话 id（侧边栏对该对话显示「工作中」转圈；切走对话也不丢） */
+  streamingConvId: '' as string,
   speakOn: true,
+  // 回答完成的提示音效（气泡音），设置里可关（默认开）
+  soundOn: localStorage.getItem('aivoice.sound') !== '0',
   handsFree: false,
   searchMode: (localStorage.getItem('aivoice.search') || 'auto') as 'auto' | 'on' | 'off',
   pendingImages: [] as string[],
@@ -187,8 +224,8 @@ export const state = reactive({
   accessToken: localStorage.getItem('aivoice.token') || '',
   // 下一条消息直接生图（工具面板开关）
   imageGen: false,
-  // 工具调用模式：模型自动决定联网搜索 / 生图
-  toolsMode: false,
+  // 工具调用模式：模型自动决定联网搜索 / 生图（默认开：开了才是 agent，关掉就退化成聊天）
+  toolsMode: localStorage.getItem('aivoice.tools') !== '0',
   // 实时语音（全双工、服务端 VAD、可打断）
   realtimeMode: localStorage.getItem('aivoice.rt') === '1',
   // 待发送的文件附件（解析后的文本）
@@ -208,9 +245,9 @@ export const state = reactive({
   >,
   // 电脑上登记的工作区列表（打开工作区面板时从服务端拉）
   workspaces: [] as Workspace[],
-  // AI 写文件/执行命令确认卡（流式回答中途弹出，批准后对话继续）
+  // AI 写文件确认卡（流式回答中途弹出，批准后对话继续）
   pendingConfirm: null as ConfirmCard | null,
-  // AI 的方案选择题（多方案取舍），电脑端弹卡、手机同步显示
+  // AI 的方案选择题（多方案取舍 / 问答式选择），输入窗上方弹卡
   pendingChoice: null as ChoiceCardData | null,
 })
 
@@ -237,6 +274,14 @@ export const ui = reactive({
   recording: false,
   topbarScrolled: false,
   stick: true,
+  /** 最近一次「用户主动往上滚」的时间戳：贴底跟随的暂停依据（程序滚动不更新） */
+  lastUserScrollAt: 0,
+  /** 侧栏「＋」入口：打开工作区面板时直接进新建表单 */
+  wsQuickAdd: false,
+  /** 右面板「本轮改动」查看器：点文件卡行后展示对应 diff */
+  changeView: null as null | { wsId: string; path: string; diff: { t: string; s: string }[]; added?: number; removed?: number; truncated?: boolean },
+  /** 右视图「终端」：本轮执行过的命令及输出（后台 Bash 芯片点击可查看） */
+  bashLogs: [] as { label: string; cmd?: string; out?: string; exit?: number; ts: number }[],
   jumpLatest: false,
   toastMsg: '',
   toastShow: false,
@@ -247,6 +292,10 @@ export const ui = reactive({
   editImages: [] as string[],
   // 模型快切弹层
   modelPick: false,
+  // 插件 & Skill 中心
+  skills: false,
+  // 打开设置页时指定的初始页签（如 'mcp'），用一次就清
+  settingsTab: '' as string,
 })
 
 /** 正在流式输出的那条回答（还没落库） */
@@ -260,7 +309,34 @@ export const live = reactive({
   thinking: false,
   streaming: false,
   usage: null as Usage | null,
+  /** 流式进行中的秒数（每秒跳动，回答结束后归零） */
+  elapsedSec: 0,
+  /** 思考开始的时间戳（首个 reasoning 事件）；null = 还没开始思考 */
+  reasoningStart: null as number | null,
+  /** 思考耗时秒数（正文开始时定格） */
+  reasoningDur: null as number | null,
+  /** 流式中思考的实时秒数（每秒跳动） */
+  reasoningSec: 0,
+  /** AI 干活时维护的任务清单 */
+  todo: null as { text: string; done: boolean }[] | null,
+  /** 工具活动历史（不覆盖，逐条追加；ts=发生时间，命令类带 cmd/out/exit 供时间线展开） */
+  activity: [] as { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[],
+  /** 思考分段：两次工具调用之间的思考各算一段（时间线里的「思考过程 · Ns」行） */
+  thinkSegs: [] as { sec: number; at: number; text?: string; tl?: number }[],
+  /** 本轮已读/写的工作区文件（含 diff 行级数据，时间线里的修改行靠它下拉展开） */
+  wsFiles: null as { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[] | null,
+  /** 有 bash 命令正在执行（后台 Bash 芯片的「运行中」态） */
+  bashRunning: false,
+  /** 有文件正在被 AI 编辑（消息区「编辑中…」行 + 蓝点） */
+  editRunning: false,
+  /** 正在执行中的工具（时间线末尾的「蓝点慢闪」运行行） */
+  runningTool: null as { kind: string; label: string } | null,
 })
+
+/** 流式中的排队消息：答完当前回答后自动逐条发出（ZCode 式插队队列） */
+export const sendQueue = reactive<
+  { text: string; images?: string[]; files?: { name: string; chars: number; truncated?: boolean; text: string }[] }[]
+>([])
 
 /** 跨模块回调，避免循环依赖 */
 export const hooks = {
@@ -417,6 +493,8 @@ export async function syncToServer() {
 export function newConv(folder?: string, ws?: Workspace | string): Conv {
   const conv: Conv = { id: 'c' + Date.now().toString(36), title: '新对话', messages: [], ts: Date.now() }
   if (folder && folder !== '__ungrouped__') conv.folder = folder.trim().slice(0, 40)
+  // 新对话一律是普通对话；要工作区对话走左视图工作区条目的 ＋（那里显式传 ws）。
+  // 之前默认继承「上一次用过的工作区」，普通对话删光后就再也建不出普通对话了。
   if (ws) {
     const w = typeof ws === 'string' ? state.workspaces.find((x) => x.id === ws) : ws
     conv.ws = typeof ws === 'string' ? ws : ws.id

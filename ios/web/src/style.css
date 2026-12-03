@@ -1,13 +1,14 @@
 :root{
   color-scheme:dark;
-  --bg:#212121;
-  --bg-soft:#171717;
-  --bubble:#2f2f2f;
+  /* Kimi Code 式中性深灰：与桌面端同一套配色，两端视觉同源 */
+  --bg:#121212;
+  --bg-soft:#0d0d0d;
+  --bubble:#262626;
   --line:rgba(var(--w-rgb),.10);
-  --txt:#ececec;
-  --txt-dim:#b3b3b3;
-  --txt-faint:#8a8a8a;
-  /* 主色对齐桌面端 SCODE：蓝紫，两端视觉同源 */
+  --line-strong:rgba(var(--w-rgb),.18);
+  --txt:#dedede;
+  --txt-dim:#b8b8b8;
+  --txt-faint:#7a7a7a;
   --accent:#4d6bfe;
   --danger:#ff6b6b;
   --danger-rgb:255,107,107;
@@ -16,28 +17,36 @@
   --header-h:52px;
   --w-rgb:255,255,255;
   --accent-rgb:77,107,254;
-  --surface:#252525;
-  --surface-2:#2f2f2f;
-  --surface-3:#3a3a3a;
-  --panel:#141414;
-  --sheet:#1b1b1b;
-  --code:#141414;
+  --surface:#1a1a1a;
+  --surface-2:#242424;
+  --surface-3:#2e2e2e;
+  --panel:#0d0d0d;
+  --sheet:#161616;
+  --code:#0d0d0d;
   --btn-bg:#fff;
   --btn-fg:#000;
   --link:#7cb8ff;
   --me-bg:#565656;
-  --accent-bright:#93a7ff;
-  --accent-soft:#6f89ff;
-  --accent-text:#a9b9ff;
+  --accent-bright:#7d97ff;
+  --accent-soft:#6d88ff;
+  --accent-text:#8ba2ff;
   --danger-soft:#e98b8b;
-  --border-strong:#4a4a4a;
-  --conv-txt:#cfcfcf;
-  --prov-logo-bg:#303030;
+  --border-strong:#333333;
+  --conv-txt:#dbdbdb;
+  --prov-logo-bg:#262626;
   --prov-logo-txt:#d8d8d8;
+  /* diff 配色：GitHub Dark / Kimi Code 同款（计数用饱和色，行内文字用亮色） */
+  --diff-add:#3fb950;
+  --diff-del:#f85149;
+  --diff-add-txt:#7ee787;
+  --diff-del-txt:#ffa198;
+  /* 等宽字体与缓动：桌面端在 shell.css 定义，手机端没有 shell.css，放这里 */
+  --font-mono:"Cascadia Code","JetBrains Mono",Consolas,"SF Mono",Menlo,monospace;
+  --ease:cubic-bezier(0.2,0.8,0.2,1);
   /* 语音层（沉浸式全屏）配色，跟随主题 */
-  --voice-bg-1:#1b2350;
+  --voice-bg-1:#123c33;
   --voice-bg-2:#101010;
-  --voice-status:#9db0ff;
+  --voice-status:#7fb7a7;
   --voice-text:#f2f2f2;
   --voice-text-dim:#8b938f;
   --voice-btn-bg:#f4f4f4;
@@ -57,14 +66,15 @@
   --bg-soft:#f7f7f7;
   --bubble:#f4f4f4;
   --line:rgba(0,0,0,.12);
+  --line-strong:rgba(0,0,0,.18);
   --txt:#1f1f1f;
   --txt-dim:#5f6368;
   --txt-faint:#8a8a8a;
-  --accent:#3d5ae0;
+  --accent:#3a5bef;
   --danger:#d93025;
   --danger-rgb:217,48,37;
   --w-rgb:0,0,0;
-  --accent-rgb:61,90,224;
+  --accent-rgb:58,91,239;
   --surface:#f1f3f4;
   --surface-2:#e8eaed;
   --surface-3:#dadce0;
@@ -75,17 +85,22 @@
   --btn-fg:#ffffff;
   --link:#1a56c4;
   --me-bg:#bdc1c6;
-  --accent-bright:#3d5ae0;
-  --accent-soft:#3d5ae0;
-  --accent-text:#3d5ae0;
+  --accent-bright:#3a5bef;
+  --accent-soft:#3a5bef;
+  --accent-text:#2f4de0;
   --danger-soft:#c5221f;
   --border-strong:#dadce0;
   --conv-txt:#3c4043;
   --prov-logo-bg:#e8eaed;
   --prov-logo-txt:#3c4043;
-  --voice-bg-1:#e8ecff;
+  /* diff 配色（GitHub Light） */
+  --diff-add:#1a7f37;
+  --diff-del:#cf222e;
+  --diff-add-txt:#1a7f37;
+  --diff-del-txt:#cf222e;
+  --voice-bg-1:#e3f6ef;
   --voice-bg-2:#ffffff;
-  --voice-status:#3d5ae0;
+  --voice-status:#4d6bfe;
   --voice-text:#1f1f1f;
   --voice-text-dim:#6b7280;
   --voice-btn-bg:#1f1f1f;
@@ -205,8 +220,8 @@ body{height:100dvh}
 .md .h3{font-size:16.5px}
 .md ul,.md ol{margin:.15em 0 .7em;padding-left:1.35em}
 .md li{margin:.18em 0}
-.md code.inline{background:rgba(var(--w-rgb),.11);padding:1.5px 5px;border-radius:5px;font-size:.89em;
-  font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.md code.inline{background:rgba(var(--w-rgb),.11);border:1px solid var(--line);padding:1px 5px;border-radius:6px;font-size:.89em;
+  font-family:var(--font-mono)}
 .md pre{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:13px 14px;overflow-x:auto;max-width:100%;margin:.6em 0}
 /* 代码块：外壳 + 底部信息条（语言名 + 复制按钮），GPT 式 */
 .md .code-block{margin:.6em 0}
@@ -215,13 +230,13 @@ body{height:100dvh}
 .md .code-lang{font-size:10.5px;color:var(--txt-faint);letter-spacing:.4px;text-transform:uppercase}
 .md .code-foot .code-copy{font-size:11.5px;color:var(--txt-dim);background:var(--surface-2);border:1px solid var(--line);border-radius:9px;padding:4px 12px}
 .md .code-foot .code-copy:active{background:var(--surface-3);color:var(--txt)}
-.md pre code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13.5px;line-height:1.55;white-space:pre}
+.md pre code{font-family:var(--font-mono);font-size:13.5px;line-height:1.55;white-space:pre}
 .md a{color:var(--link);text-decoration:none}
 .md a:active{text-decoration:underline}
 .md blockquote{border-left:3px solid var(--border-strong);padding-left:12px;color:var(--txt-dim);margin:.5em 0}
 .md hr{border:0;border-top:1px solid var(--line);margin:.9em 0}
 .table-wrap{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;margin:.6em 0;border-radius:12px}
-.md table{border-collapse:collapse;font-size:14.5px;white-space:nowrap}
+.md table{border-collapse:collapse;font-size:13.5px;white-space:nowrap}
 .md th,.md td{border:1px solid var(--border-strong);padding:7px 11px;text-align:left}
 .md th{background:rgba(var(--w-rgb),.06);font-weight:600}
 
@@ -231,6 +246,8 @@ body{height:100dvh}
   color:var(--txt-faint)
 }
 .msg-actions button:active{background:rgba(var(--w-rgb),.1);color:var(--txt)}
+/* 消息时间戳（Kimi Code 式操作行末尾的 HH:MM） */
+.msg-actions .msg-time{margin-left:6px;align-self:center;font-size:11px;color:var(--txt-faint);font-variant-numeric:tabular-nums}
 .err-note{
   margin-top:9px;font-size:13.5px;color:var(--danger);background:rgba(var(--danger-rgb,255,107,107),.1);
   border:1px solid rgba(var(--danger-rgb,255,107,107),.22);padding:9px 11px;border-radius:12px;white-space:pre-wrap;

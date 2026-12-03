@@ -341,7 +341,7 @@ async function pickPerm(v: WsPerm) {
     </div>
 
     <div class="tools-strip">
-      <button class="ts-pill" :class="{ on: !!wsName }" @click="openWsSheet">工作区{{ wsName ? '·' + wsName : '' }}</button>
+      <button class="ts-pill" :class="{ on: !!wsName }" @click="openWsSheet()">工作区{{ wsName ? '·' + wsName : '' }}</button>
       <button v-if="wsName" ref="permPill" class="ts-pill" :class="{ on: wsPerm !== 'ask' }" @click="togglePerm">权限·{{ wsPermLabel(wsPerm) }}</button>
       <button class="ts-pill" :class="{ on: state.searchMode === 'on', dim: state.searchMode === 'off' }" @click="cycleSearch">联网{{ searchLabel }}</button>
       <button ref="thinkPill" class="ts-pill" :class="{ on: thinkShow !== 'auto' }" @click="toggleThink">思考{{ thinkSuffix }}</button>

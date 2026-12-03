@@ -199,10 +199,23 @@ export function closeDrawer() {
   if (!ui.settings && !ui.modelSheet && !ui.toolSheet) ui.scrim = false
 }
 
-export function openSettings(fresh = false) {
+export function openSettings(fresh = false, tab?: string) {
   ui.settings = true
   ui.scrim = true
+  if (tab) ui.settingsTab = tab
   if (fresh) setTimeout(() => document.querySelector<HTMLInputElement>('#cfgBaseUrl')?.focus(), 260)
+}
+
+/* ---------------- 插件 & Skill 中心 ---------------- */
+export function openSkills() {
+  ui.skills = true
+  ui.scrim = true
+}
+export function closeSkills() {
+  ui.skills = false
+  if (!ui.settings && !ui.modelSheet && !ui.toolSheet && !ui.kbSheet && !ui.fsSheet && !ui.wsSheet && !ui.pair && !ui.drawer) {
+    ui.scrim = false
+  }
 }
 
 export function closeSettings() {
@@ -244,10 +257,32 @@ export function closeFsSheet() {
   if (!ui.settings && !ui.toolSheet) ui.scrim = false
 }
 
-export function openWsSheet() {
+export function openWsSheet(quickAdd = false) {
+  ;(ui as any).wsQuickAdd = quickAdd
   ui.wsSheet = true
   ui.scrim = true
   void loadWorkspaces()
+}
+
+/** 原生目录选择器（Electron / pywebview 桥）：返回所选路径，取消 = null，没有桥 = undefined（走内置浏览） */
+export async function pickFolderNative(): Promise<string | null | undefined> {
+  const sh = (window as any).aivoiceShell
+  if (sh?.pickFolder) {
+    try {
+      return ((await sh.pickFolder()) as string | null) || null
+    } catch {
+      return null
+    }
+  }
+  const pv = (window as any).pywebview?.api
+  if (pv?.pick_folder) {
+    try {
+      return ((await pv.pick_folder()) as string | null) || null
+    } catch {
+      return null
+    }
+  }
+  return undefined
 }
 
 export function closeWsSheet() {
@@ -329,6 +364,180 @@ export async function pairDevices(): Promise<PairDevice[]> {
   return []
 }
 
+/* ---------------- 扫码配对 v2：加入码 + 确认码 + 设备信任 ---------------- */
+
+export interface TrustedDevice {
+  id: string
+  name: string
+  platform: string
+  added: number
+  last: number
+  online: boolean
+}
+
+/** 领一次性加入码（二维码用，10 分钟有效，批准后即焚） */
+export async function newJoinCode(): Promise<{ code: string; expires_in: number } | null> {
+  try {
+    const { body } = await jsonFetch('/api/pair/code', { method: 'POST' })
+    return body?.ok ? { code: body.code, expires_in: body.expires_in } : null
+  } catch {
+    return null
+  }
+}
+
+export interface PairReq {
+  req_id: string
+  name: string
+  platform: string
+  confirm: string
+  code: string
+  expires_in: number
+}
+
+/** 电脑端轮询：扫码后等待确认的手机（含 4 位确认码） */
+export async function listPairRequests(): Promise<PairReq[]> {
+  try {
+    const { body } = await jsonFetch('/api/pair/requests')
+    return body?.ok && Array.isArray(body.requests) ? (body.requests as PairReq[]) : []
+  } catch {
+    return []
+  }
+}
+
+export async function approvePairReq(reqId: string): Promise<boolean> {
+  try {
+    const { body } = await jsonFetch('/api/pair/approve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ req_id: reqId }),
+    })
+    return !!body?.ok
+  } catch {
+    return false
+  }
+}
+
+export async function denyPairReq(reqId: string): Promise<boolean> {
+  try {
+    const { body } = await jsonFetch('/api/pair/deny', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ req_id: reqId }),
+    })
+    return !!body?.ok
+  } catch {
+    return false
+  }
+}
+
+/** 已信任设备列表（含在线状态） */
+export async function listTrustedDevices(): Promise<TrustedDevice[]> {
+  try {
+    const { body } = await jsonFetch('/api/pair/devices')
+    return body?.ok && Array.isArray(body.devices) ? (body.devices as TrustedDevice[]) : []
+  } catch {
+    return []
+  }
+}
+
+/** 移除信任设备：它的令牌立即失效 */
+export async function revokeTrustedDevice(id: string): Promise<boolean> {
+  try {
+    const { body } = await jsonFetch('/api/pair/revoke', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id }),
+    })
+    return !!body?.ok
+  } catch {
+    return false
+  }
+}
+
+/** 重命名已信任设备 */
+export async function renameTrustedDevice(id: string, name: string): Promise<boolean> {
+  try {
+    const { body } = await jsonFetch('/api/pair/rename', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, name }),
+    })
+    return !!body?.ok
+  } catch {
+    return false
+  }
+}
+
+export async function setPairingEnabled(enabled: boolean): Promise<boolean> {
+  try {
+    const { body } = await jsonFetch('/api/pair/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    })
+    return !!body?.ok
+  } catch {
+    return false
+  }
+}
+
+/** 保存公网隧道地址（Sakura TCP 隧道 → 本地 8443 HTTPS），证书几秒内自动热更新 */
+export async function saveTunnelUrl(url: string): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const { body } = await jsonFetch('/api/pair/public_url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+    })
+    return { ok: !!body?.ok, error: body?.error }
+  } catch (e: any) {
+    return { ok: false, error: e?.message || '网络错误' }
+  }
+}
+
+/* ---------------- 远程通道（Sakura frpc） ---------------- */
+
+export interface TunnelInfo {
+  ok: boolean
+  running: boolean
+  on: boolean
+  public_url?: string
+}
+
+export async function loadTunnel(): Promise<TunnelInfo | null> {
+  try {
+    const { body } = await jsonFetch('/api/tunnel')
+    return body?.ok ? (body as TunnelInfo) : null
+  } catch {
+    return null
+  }
+}
+
+export async function toggleTunnel(on: boolean): Promise<{ running: boolean; msg: string } | null> {
+  try {
+    const { body } = await jsonFetch('/api/tunnel/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ on }),
+    })
+    return body?.ok ? { running: !!body.running, msg: body.msg || '' } : null
+  } catch {
+    return null
+  }
+}
+
+/** 设置工作区分组（空串 = 移出分组） */
+export async function setWsGroup(id: string, grp: string) {
+  const { res, body } = await jsonFetch('/api/ws', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ wsid: id, grp }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '设置失败')
+  const w = state.workspaces.find((x) => x.id === id)
+  if (w) w.grp = grp
+}
+
 export function closeCodeViewer() {
   codeView.open = false
   codeView.tree = false
@@ -355,6 +564,7 @@ export function closeAll() {
   closeFsSheet()
   closeWsSheet()
   closePairSheet()
+  closeSkills()
   closeCodeViewer()
   ui.scrim = false
 }
@@ -398,6 +608,35 @@ export async function setWsPerm(id: string, perm: WsPerm) {
   if (!res.ok || !body?.ok) throw new Error(body?.error || '设置失败')
   const w = state.workspaces.find((x) => x.id === id)
   if (w) w.perm = perm
+}
+
+/** 权限规则（Kimi Code 的 allow/ask/deny 规则）：按工具 + 路径/命令通配，首条命中生效 */
+export interface WsRule {
+  tool: string
+  pattern: string
+  action: 'allow' | 'ask' | 'deny'
+}
+
+/** 保存工作区的权限规则（全量提交）；本地缓存由调用方维护（避免覆盖正在编辑的行） */
+export async function setWsRules(id: string, rules: WsRule[]) {
+  const { res, body } = await jsonFetch('/api/ws', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ wsid: id, rules }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '保存失败')
+  void id
+}
+
+/** 撤销工作区文件的最近一次 AI 改动（从服务端备份栈还原） */
+export async function revertWsFile(id: string, path: string): Promise<{ size: number; left: number }> {
+  const { res, body } = await jsonFetch('/api/ws/revert', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ws_id: id, path }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '还原失败')
+  return { size: body.size || 0, left: body.left || 0 }
 }
 
 /** 浏览电脑文件夹（新建工作区时选目录）；path 为空返回入口列表 */
@@ -471,7 +710,7 @@ export async function answerConfirm(id: string, ok: boolean) {
   if (state.pendingConfirm?.id === id) state.pendingConfirm = null
 }
 
-/** 回应 AI 的方案选择卡：选了 option_id，或写了自定义回答（都不填＝取消） */
+/** 回应 AI 的方案选择卡：选了 option_id，或填了自定义回答（都不填＝取消） */
 export async function answerChoice(id: string, optionId: string, custom: string) {
   try {
     await jsonFetch('/api/answer-choice', {
@@ -567,6 +806,11 @@ export interface FileShare {
 }
 export interface ServerInfo {
   lan: string[]
+  lan_https?: string[]
+  public_url?: string
+  https_port?: number
+  https_active?: boolean
+  pairing_enabled?: boolean
   port: number
 }
 
@@ -654,6 +898,64 @@ async function postJson<T = any>(url: string, payload: unknown): Promise<T> {
   return body as T
 }
 
+/* ---------------- 技能插件 ---------------- */
+export interface Skill {
+  id: string
+  name: string
+  desc?: string
+  content: string
+  enabled: boolean
+  ts?: number
+}
+
+export async function loadSkills(): Promise<Skill[]> {
+  try {
+    const { body } = await jsonFetch('/api/skills')
+    return Array.isArray(body) ? (body as Skill[]) : []
+  } catch {
+    return []
+  }
+}
+
+export async function saveSkill(payload: { id?: string; name: string; desc?: string; content: string; enabled?: boolean }) {
+  return postJson<{ ok: boolean; id?: string; error?: string }>('/api/skills', payload)
+}
+
+export async function toggleSkill(id: string) {
+  return postJson<{ ok: boolean; enabled?: boolean; error?: string }>(`/api/skills/${encodeURIComponent(id)}/toggle`, {})
+}
+
+export async function delSkill(id: string) {
+  const { res, body } = await jsonFetch('/api/skills/' + encodeURIComponent(id), { method: 'DELETE' })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '删除失败')
+}
+
+/** 导入技能（SKILL.md）：{text}=贴全文 或 {url}=指向 SKILL.md / 技能仓库的链接；同名直接更新 */
+export async function importSkill(payload: { text?: string; url?: string }) {
+  return postJson<{ ok: boolean; id: string; name: string; updated: boolean; error?: string }>(
+    '/api/skills/import',
+    payload,
+  )
+}
+
+/* ---------------- 市场（技能 / MCP 索引，来自 market_url） ---------------- */
+export interface MarketSkillEntry {
+  title: string
+  desc?: string
+  url: string
+}
+export interface MarketMcpEntry {
+  title: string
+  desc?: string
+  config: Record<string, unknown>
+}
+
+export async function loadMarket() {
+  const { res, body } = await jsonFetch('/api/market')
+  if (!res.ok || !body?.ok) throw new Error(body?.error || 'HTTP ' + res.status)
+  return body as { ok: boolean; skills: MarketSkillEntry[]; mcp: MarketMcpEntry[] }
+}
+
 export async function loadMcp(): Promise<McpServer[]> {
   try {
     const { body } = await jsonFetch('/api/mcp')
@@ -684,6 +986,14 @@ export async function importMcpServers(text: string) {
   return postJson<{ ok: boolean; results: { name: string; ok: boolean; error: string; tools: number }[] }>(
     '/api/mcp/servers/import',
     { text },
+  )
+}
+
+/** 从链接导入 MCP 服务器（链接指向 mcpServers 风格的 JSON） */
+export async function importMcpFromUrl(url: string) {
+  return postJson<{ ok: boolean; results: { name: string; ok: boolean; error: string; tools: number }[] }>(
+    '/api/mcp/servers/import-url',
+    { url },
   )
 }
 

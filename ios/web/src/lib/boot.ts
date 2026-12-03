@@ -17,7 +17,7 @@ try {
     // 本次会话标记「扫码进来」：App 挂载后弹一次提示（不落 localStorage，防止以后每次打开都弹）
     sessionStorage.setItem('aivoice.paired', '1')
   }
-  // 扫码配对 v2：二维码带 ?join=加入码（不带主口令）。PairJoin 全屏页接管首屏：
+  // 配对链接带 ?join=加入码（不带主口令）。PairJoin 全屏页接管首屏：
   // 手机显示 4 位确认码 → 电脑端核对后点「允许」→ 服务端签发设备令牌
   const join = qs.get('join')
   if (join) {

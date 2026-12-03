@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { computed, ref, watch, onUnmounted } from 'vue'
+import { computed, ref, watch, onUnmounted, nextTick } from 'vue'
 import { mdToHtml, createStreamMarkdownRenderer, escapeHtml, extractCodeBlocks } from '../lib/md'
+import { highlightLines, langOf } from '../lib/codehl'
 import { speak } from '../lib/tts'
-import { toast, activeConv, type Source, type Usage } from '../lib/state'
-import { openCodeViewer } from '../lib/api'
+import { toast, activeConv, ui, type Source, type Usage } from '../lib/state'
+import { setPanelTab } from '../lib/shell'
 
 const props = withDefaults(
   defineProps<{
@@ -13,12 +14,20 @@ const props = withDefaults(
   images?: string[]
   files?: { name: string; chars: number; truncated?: boolean; text?: string }[]
   sources?: Source[] | null
-  wsFiles?: { path: string; written?: boolean }[]
+  wsFiles?: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[]
   error?: string
   streaming?: boolean
   thinking?: boolean
   note?: string
   reasoning?: string
+  /** 思考耗时（秒，正文开始时定格） */
+  reasoningDur?: number | null
+  /** 流式中思考的实时秒数 */
+  reasoningSec?: number
+  /** AI 干活时维护的任务清单 */
+  todo?: { text: string; done: boolean }[] | null
+  /** 工具活动历史（已完成的一次调用一条） */
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[]
   actions?: boolean
   index?: number
   /** 多版本回答分支：数量/当前指针/各版本预览文本 */
@@ -29,11 +38,23 @@ const props = withDefaults(
   canRegen?: boolean
   /** 本次回答的 token 用量与估算费用 */
   usage?: Usage | null
+  /** 本次回答总耗时（毫秒，前端从发送计到落库） */
+  elapsed?: number
+  /** 流式进行中的秒数（每秒跳动，回答开始前+输出中显示） */
+  liveSec?: number
+  /** AI 正在写文件（「编辑中…」行 + 右侧蓝点） */
+  editRunning?: boolean
+  /** 正在执行中的工具（时间线末尾的蓝点慢闪运行行） */
+  runningTool?: { kind: string; label: string } | null
+  /** 思考分段：两次工具调用之间的思考各一段（操作时间线里的「思考过程 · Ns」行） */
+  thinkSegs?: { sec: number; at: number; text?: string; tl?: number }[]
 }>(), {
   branchCount: 0,
   branchActive: -1,
   branchPreviews: () => [],
   canRegen: false,
+  reasoningDur: null,
+  reasoningSec: 0,
 })
 
 const emit = defineEmits<{
@@ -42,13 +63,466 @@ const emit = defineEmits<{
   (e: 'switchBranch', idx: number): void
 }>()
 
+/* 封杀模型把伪 XML / DSML 工具调用写进正文：后端已拦截并还原执行，这里是显示层兜底。
+   两类格式都要剥：
+     1) <tool_call>…</tool_call>、ws_write_file<arg_key>…</arg_value>
+     2) <|DSML|tool_calls> … </|DSML|tool_calls> 这类管道标记（被 markdown 当表格渲染成乱码）
+   流式未闭合的尾巴也一起吃掉。 */
+function stripFakeToolText(s: string) {
+  return s
+    // DSML：整段剥掉。DSML 块的所有行都含 <|DSML| 标记（参数值跟在标记同一行），
+    // 按行删掉所有含标记的行即可，流式半截也不会漏出参数乱码。
+    .split('\n')
+    .filter((line) => !/<[^>]*DSM[A-Z_]*[^>]*>/i.test(line))
+    .join('\n')
+    .replace(/<tool_call>[\s\S]*?<\/tool_call>/g, '')
+    .replace(/(?:[A-Za-z_][\w.]*\s*)?(?:<arg_key>[\s\S]*?<\/arg_key>\s*<arg_value>[\s\S]*?<\/arg_value>\s*)+/g, '')
+    .replace(/(?:[A-Za-z_][\w.]*\s*)?<(?:arg_key|arg_value|tool_call)[^>\n]*>[\s\S]*$/g, '')
+    .replace(/<\/?(tool_call|arg_key|arg_value)[^>\n]*>/g, '')
+}
+const cleanContent = computed(() => stripFakeToolText(props.content || ''))
 const renderStream = createStreamMarkdownRenderer()
-const html = computed(() =>
-  props.content ? (props.streaming ? renderStream(props.content) : mdToHtml(props.content)) : '',
+const hasText = computed(() => !!cleanContent.value.trim())
+/* 置顶大块 = 第一段思考（Kimi 式：开头一个大思考过程，之后的思考是时间线里的普通行） */
+const thinkTopText = computed(() => {
+  if (!props.reasoning) return ''
+  const segs = props.thinkSegs || []
+  if (segs.length && segs[0].text != null) return segs[0].text || ''
+  return props.reasoning
+})
+const thinkTopLines = computed(() =>
+  thinkTopText.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter((s) => s && !/^(thinking|thought|思考)$/i.test(s)),
 )
-const hasText = computed(() => !!props.content.trim())
-/** 只有“还在思考、还没开始回答”时自动展开，正文一出就收起来，不挤占版面 */
-const reasoningOpen = computed(() => !!props.streaming && !hasText.value)
+/* 时间线里每段「思考过程」展开自己的那段文本；老数据没有分段文本时回退整份思考链 */
+function thinkSegLines(row: { segText?: string }) {
+  const src = row.segText != null ? row.segText : props.reasoning || ''
+  return src
+    .split('\n')
+    .map((s) => s.trim())
+    .filter((s) => s && !/^(thinking|thought|思考)$/i.test(s))
+}
+/* 行有没有可展开的内容：没有就只是状态行（不再展开出一句重复的话） */
+function hasDetail(row: OpsRow): boolean {
+  if (row.kind === '命令') return !!(row.cmd || row.out)
+  if (row.kind === '修改') return !!(row.diff && row.diff.length)
+  if (row.kind === '思考') return thinkSegLines(row).length > 0
+  return false
+}
+
+/** 状态文案去掉结尾省略号，避免流式界面到处都是「…」 */
+
+/* ===== 操作时间线：工具活动 + 思考分段按时间合并；每行时长 = 距下一个操作的间隔 ===== */
+type OpsRow = {
+  kind: string
+  verb: string
+  target: string
+  label: string
+  meta: string
+  dur: number
+  at: number
+  cmd?: string
+  out?: string
+  exit?: number
+  diff?: { t: string; s: string; a?: number; b?: number }[]
+  diffTruncated?: boolean
+  /** 修改行的 +A -R 计数（Kimi Code 式「编辑 main.py +19 -2」） */
+  added?: number
+  removed?: number
+  /** 思考分段自己的文本（每段独立，不再是整份思考链） */
+  segText?: string
+  /** 事件发生时正文已输出的长度：交错时间线靠它把事件插回当时的文本位置 */
+  tl?: number
+  /** 工具执行失败（编辑未生效/写入失败/被拒绝等） */
+  ok?: boolean
+  /** 正在执行中（蓝点慢闪，代替时长） */
+  running?: boolean
+  /** 合并了 N 条同类事件（时间线去重：连续思考/同类工具只留一行） */
+  count?: number
+}
+/* 第一段思考在置顶大块里，时间线从第二段开始（Kimi 式） */
+const rowSegs = computed(() => {
+  const segs = props.thinkSegs || []
+  if (props.reasoning && segs.length && segs[0].text != null) return segs.slice(1)
+  return segs
+})
+const opsRows = computed<OpsRow[]>(() => {
+  // 引用 liveSec（流式中每秒 +1）：让本 computed 每秒重算，
+  // 否则没有事件进来的间隙里各行时长会冻结在最后一帧（看起来像卡死）
+  void props.liveSec
+  const rows: OpsRow[] = []
+  for (const a of props.activity || []) {
+    if (a.kind === '清单') continue
+    const p = actParts(a.label || '')
+    // +N -N 计数只挂修改行：读取行同路径匹配到写入记录会错挂计数
+    const wf =
+      a.kind === '修改'
+        ? (props.wsFiles || []).find((f) => f.written && p.target && (f.path === p.target || f.path.endsWith('/' + p.target)))
+        : undefined
+    rows.push({
+      kind: a.kind,
+      verb: p.verb,
+      target: p.target || a.label || '',
+      label: a.label || '',
+      meta: /^[+\-\d\s]+$/.test(p.tail) ? '' : p.tail,
+      dur: 0,
+      at: a.ts || 0,
+      cmd: a.cmd,
+      out: a.out,
+      exit: a.exit,
+      diff: wf?.diff,
+      diffTruncated: wf?.diffTruncated,
+      added: a.added ?? wf?.added,
+      removed: a.removed ?? wf?.removed,
+      tl: a.tl ?? 0,
+      ok: a.ok !== false,
+    })
+  }
+  for (const sg of rowSegs.value) {
+    rows.push({ kind: '思考', verb: '', target: '思考过程', label: '思考过程', meta: '', dur: sg.sec, at: sg.at, segText: sg.text, tl: sg.tl ?? 0, ok: true })
+  }
+  rows.sort((x, y) => (x.at || 0) - (y.at || 0))
+  // 时长：到下一个操作的间隔；最后一个在流式中随 liveSec 每秒重算
+  for (let i = 0; i < rows.length; i++) {
+    if (rows[i].kind === '思考' && rows[i].dur) continue
+    const nextAt = i + 1 < rows.length ? rows[i + 1].at : 0
+    const endAt = nextAt || (props.streaming ? Date.now() : props.ts || Date.now())
+    const base = rows[i].at || props.ts || Date.now()
+    // 向下取整：1.6s 显示 1s、2.9s 显示 2s，按 1s 步进而不是四舍五入跳成 2s/3s
+    rows[i].dur = Math.max(1, Math.floor(((nextAt ? nextAt : endAt) - base) / 1000))
+  }
+  return mergeAdjacent(rows)
+})
+
+/**
+ * 时间线去重（WorkBuddy 式）：相邻同类事件压成一行，别把「思考 → 思考 → 思考」
+ * 「读文件 → 读文件」一排重复行摊在正文里。合并后保留各自详情（点开还能看），
+ * 只在汇总行显示 ×N + 累计时长。
+ */
+function mergeAdjacent(rows: OpsRow[]): OpsRow[] {
+  const out: OpsRow[] = []
+  for (const r of rows) {
+    const prev = out[out.length - 1]
+    if (prev && !prev.running && !r.running && sameKind(prev, r)) {
+      prev.count = (prev.count || 1) + 1
+      prev.dur += r.dur
+      // 详情合并：思考文本拼起来，命令/修改保留最近一次可展开内容
+      if (r.kind === '思考') {
+        prev.segText = [prev.segText, r.segText].filter(Boolean).join('\n')
+      } else if (r.diff && !prev.diff) prev.diff = r.diff
+      else if (r.cmd && !prev.cmd) {
+        prev.cmd = r.cmd
+        prev.out = r.out
+        prev.exit = r.exit
+      }
+      continue
+    }
+    out.push({ ...r })
+  }
+  return out
+}
+
+/** 相邻的「思考」永远合并；工具则要求同类+同目标才合并，免得把不同文件揉成一行 */
+function sameKind(a: OpsRow, b: OpsRow): boolean {
+  if (a.kind === '思考' && b.kind === '思考') return true
+  if (a.kind === '清单' && b.kind === '清单') return true
+  return a.kind === b.kind && a.verb === b.verb && a.target === b.target
+}
+/** 运行中行的实时秒数（每秒重算，长时间写入也能看出在动） */
+function runSecs(row: OpsRow) {
+  return Math.max(1, Math.floor((Date.now() - row.at) / 1000))
+}
+/** 时长显示：60s 以上缩写为分钟（Kimi 式「1m」） */
+function fmtDur(s: number) {
+  return s >= 60 ? `${Math.round(s / 60)}m` : `${s}s`
+}
+/** 消息时间戳（Kimi Code 式操作行末尾的 HH:MM） */
+function fmtClock(ts: number) {
+  const d = new Date(ts)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+}
+/** 一组操作的一行汇总（Kimi 式「已运行了 2 条命令 · 已编辑了 5 处 · 47s」） */
+function summarize(rows: OpsRow[]): string {
+  const c: Record<string, number> = {}
+  let fail = 0
+  for (const r of rows) {
+    c[r.kind] = (c[r.kind] || 0) + 1
+    if (r.ok === false || (r.kind === '命令' && r.exit != null && r.exit !== 0)) fail++
+  }
+  const parts: string[] = []
+  // 极简：做什么就说什么，不写「已处理」这类废话；时长只在末尾带一下
+  if (c['图像']) parts.push(`查看图像 ${c['图像']}`)
+  if (c['查阅']) parts.push(`查阅 ${c['查阅']}`)
+  if (c['修改']) parts.push(`编辑 ${c['修改']}`)
+  if (c['命令']) parts.push(`命令 ${c['命令']}${fail ? ` · ${fail} 失败` : ''}`)
+  if (c['生成']) parts.push(`生成 ${c['生成']}`)
+  if (c['执行'] || c['MCP']) parts.push(`工具 ${(c['执行'] || 0) + (c['MCP'] || 0)}`)
+  if (c['思考']) parts.push(`思考 ${c['思考']}`)
+  const total = rows.reduce((s, r) => s + (r.dur || 0), 0)
+  if (total) parts.push(fmtDur(total))
+  return parts.join(' · ') || '处理中'
+}
+
+/* ===== 交错时间线（Kimi 式）：文本段与操作组按发生顺序交替渲染 =====
+   事件用 tl（发生时的正文长度）插回当时的文本位置：
+   文本块 → 操作组（一行汇总，可展开）→ 文本块 → …… 流式时逐条出现，不再一次性全堆在顶部 */
+type MsgBlock =
+  | { kind: 'text'; html: string }
+  | { kind: 'ops'; rows: OpsRow[]; summary: string; active?: boolean }
+const chunkCache = new Map<string, string>()
+function renderChunk(text: string, key: string): string {
+  // 抽样哈希进键：多版本回答切换时同位置不同内容不会串缓存
+  let h = 0
+  for (let i = 0; i < text.length; i += 97) h = (h * 31 + text.charCodeAt(i)) | 0
+  const k = `${key}:${text.length}:${h}`
+  let html = chunkCache.get(k)
+  if (html === undefined) {
+    html = mdToHtml(stripFakeToolText(text))
+    chunkCache.set(k, html)
+  }
+  return html
+}
+/* AutoClaw 式修改卡：整段一次高亮（保住跨行注释/字符串状态），按内容缓存避免每秒重算 */
+const hlCache = new Map<string, string[]>()
+function diffHl(row: OpsRow): string[] {
+  const diff = row.diff || []
+  const key = `${langOf(row.target || '')}|${row.target}|${diff.length}|${diff[0]?.s || ''}|${diff[diff.length - 1]?.s || ''}`
+  const hit = hlCache.get(key)
+  if (hit) return hit
+  const html = highlightLines(diff.map((d) => d.s || ' ').join('\n'), langOf(row.target || ''))
+  if (hlCache.size > 60) hlCache.clear()
+  hlCache.set(key, html)
+  return html
+}
+
+const blocks = computed<MsgBlock[]>(() => {
+  const rows = opsRows.value
+  const raw = props.content || ''
+  const out: MsgBlock[] = []
+  let prev = 0
+  let i = 0
+  while (i < rows.length) {
+    const tl = Math.min(Math.max(rows[i].tl ?? 0, prev), raw.length)
+    const head = stripFakeToolText(raw.slice(prev, tl))
+    if (head.trim()) out.push({ kind: 'text', html: renderChunk(raw.slice(prev, tl), `${prev}:${tl}`) })
+    const grp: OpsRow[] = [rows[i]]
+    i++
+    while (i < rows.length && (rows[i].tl ?? 0) <= tl) {
+      grp.push(rows[i])
+      i++
+    }
+    out.push({ kind: 'ops', rows: grp, summary: summarize(grp) })
+    prev = tl
+  }
+  const tail = raw.slice(prev)
+  const tailClean = stripFakeToolText(tail)
+  if (tailClean.trim()) {
+    out.push({ kind: 'text', html: props.streaming ? renderStream(tailClean) : renderChunk(tail, `${prev}:end`) })
+  }
+  // 正在执行的工具：追加到末尾操作组（Kimi 式蓝点慢闪运行行）
+  if (props.streaming && props.runningTool) {
+    const r: OpsRow = {
+      kind: props.runningTool.kind,
+      verb: '',
+      target: props.runningTool.label,
+      label: props.runningTool.label,
+      meta: '',
+      dur: 0,
+      at: Date.now(),
+      running: true,
+    }
+    const last = out[out.length - 1]
+    if (last && last.kind === 'ops') {
+      last.rows.push(r)
+      last.summary = summarize(last.rows)
+      last.active = true // 这组正在干活 → summary 文字扫光，高亮就落在这条操作上
+    } else {
+      out.push({ kind: 'ops', rows: [r], summary: summarize([r]), active: true })
+    }
+  } else if (
+    props.streaming &&
+    !props.runningTool &&
+    rowSegs.value.length &&
+    !thinkLive.value &&
+    (props.thinking || cleanNote.value === '正在思考')
+  ) {
+    // 工具轮次之间的实时思考（Kimi 式「思考中… Ns」行）：只在置顶块/状态行都没在说的间隙出现。
+    // 首轮思考由 AutoClaw 式状态行独占，正文出来后置顶块接管——同一时刻只在一处说「正在想」。
+    const r: OpsRow = {
+      kind: '思考',
+      verb: '',
+      target: '思考中',
+      label: '思考中',
+      meta: '',
+      dur: Math.max(1, props.reasoningSec || 1),
+      at: Date.now(),
+      // 运行中的思考行也可下拉：segText 跟随实时思考链增长，展开就能看到此刻的完整输出
+      segText: props.reasoning || '',
+      running: true,
+    }
+    const last = out[out.length - 1]
+    if (last && last.kind === 'ops') {
+      last.rows.push(r)
+      last.summary = summarize(last.rows)
+      last.active = true
+    } else {
+      out.push({ kind: 'ops', rows: [r], summary: summarize([r]), active: true })
+    }
+  }
+  return out
+})
+const cleanNote = computed(() => (props.note || '').replace(/[…]+$/, '').trim())
+
+/* ===== 实时状态行（AutoClaw 式）：亮字标签 + 输出预览暗字，长文向左滚动、亮带左→右扫过 =====
+   思考期间它是唯一的「正在思考」指示：置顶思考块此间隐藏（结束时以「思考过程 · Ns」出现），
+   时间线也不再重复亮行——同一时刻只在一处说「正在想」。 */
+const thinkLive = computed(
+  () =>
+    props.streaming &&
+    !hasText.value &&
+    !props.runningTool &&
+    !props.editRunning &&
+    (props.thinking || cleanNote.value === '正在思考' || (!!props.reasoning && !props.reasoningDur)),
+)
+const wlLabel = computed(() => (thinkLive.value ? '正在思考' : cleanNote.value))
+/** 思考预览：思考链尾部一行（跟 AutoClaw 状态行一样滚动着看） */
+const wlPreview = computed(() => {
+  if (!thinkLive.value || !props.reasoning) return ''
+  const tail = props.reasoning.slice(-110)
+  const nl = tail.indexOf('\n')
+  return (nl >= 0 ? tail.slice(nl + 1) : tail).replace(/\s+/g, ' ').trim()
+})
+/* 溢出测量：超出多少就左滚多少（写进 --wl-shift，keyframes 首尾停留循环）。
+   预览在流式增长，节流重算，动画里的 var() 会实时取新值 */
+const wlDetail = ref<HTMLElement | null>(null)
+const wlShift = ref(0)
+let wlMeasureTimer: ReturnType<typeof setTimeout> | null = null
+function wlMeasure() {
+  const el = wlDetail.value
+  const inner = el?.firstElementChild as HTMLElement | null
+  if (!el || !inner) return
+  const over = inner.scrollWidth - el.clientWidth
+  wlShift.value = over > 6 ? -(over + 14) : 0
+}
+watch(wlPreview, () => {
+  if (wlMeasureTimer) clearTimeout(wlMeasureTimer)
+  wlMeasureTimer = setTimeout(wlMeasure, 240)
+})
+/* 点开状态行 → 下拉显示完整实时输出（AutoClaw 的思考折叠），流式增长时自动贴底 */
+const wlOpen = ref(false)
+const wlBody = ref<HTMLElement | null>(null)
+const wlBodyLines = computed(() =>
+  (props.reasoning || '')
+    .split('\n')
+    .map((s) => s.trim())
+    .filter((s) => s && !/^(thinking|thought|思考)$/i.test(s)),
+)
+function wlScrollBody() {
+  const el = wlBody.value
+  if (el) el.scrollTop = el.scrollHeight
+}
+function onWlToggle(e: Event) {
+  wlOpen.value = (e.target as HTMLDetailsElement).open
+  if (wlOpen.value) nextTick(() => wlScrollBody())
+}
+watch(wlBodyLines, () => {
+  if (wlOpen.value) nextTick(() => wlScrollBody())
+})
+
+/**
+ * 这一行是否"正在处理中"。统一驱动高亮 chip + "处理中"跳动点：
+ *  - 工具正在执行（runningTool 行带了 running）
+ *  - 图片刚发、正文还没出来 → 正在看图；正文一出自动转回"已查看"
+ *  - 实时思考行也打了 running 标记，走第一条
+ */
+function rowDoing(row: OpsRow): boolean {
+  if (!props.streaming) return false
+  if (row.running) return true
+  // 图片刚发、正文还没出来 → 正在看图；正文一出自动转回「已查看」
+  if (row.kind === '图像' && !hasText.value) return true
+  return false
+}
+
+/* 状态行只在「没有其它地方在说同一件事」时出现：
+   1) 工具运行行/时间线已经说了 → 不重复；
+   2) 置顶思考块已经在说「思考中…」→ 不重复；
+   3) 正文已经出来 → 状态行收起，别在正文下面再挂一条。
+   WorkBuddy 截图里也只有一条聚合状态，不会每件事都单独说一篇。 */
+const showWorkLive = computed(() => {
+  if (!(props.streaming && !hasText.value)) return false
+  if (props.runningTool || props.editRunning) return false
+  // 思考态（含刚发送、首字未出的空档）由这里显示「正在思考」；其余状态照旧跟 note 走
+  return !!(wlLabel.value || wlPreview.value)
+})
+
+
+/* 工具种类 → 线性图标（24 viewBox，13px 渲染）；思考用置顶思考块同款灯泡 */
+const KIND_ICON: Record<string, string> = {
+  思考: 'M12 3a6 6 0 0 0-3.6 10.8c.5.4.8 1 .8 1.6V17h5.6v-1.6c0-.6.3-1.2.8-1.6A6 6 0 0 0 12 3z M10 20h4',
+  修改: 'M12 20h9 M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z',
+  命令: 'M4 17l6-5-6-5 M12 19h8',
+  查阅: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z M21 21l-4.3-4.3',
+  图像: 'M3 5h18v14H3z M9 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z M4.5 17l4.5-4 3.5 3 3-2.5 4 3.5',
+  生成: 'M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z M9 10h.01 M21 15l-5-5-9 9',
+  MCP: 'M4 4h7v7H4z M13 4h7v7h-7z M4 13h7v7H4z M13 13h7v7h-7z',
+  执行: 'M13 2L4 14h6l-1 8 9-12h-6l1-8z',
+}
+function kindIcon(kind: string) {
+  return KIND_ICON[kind] || KIND_ICON['执行']
+}
+
+/** 工具活动拆成「动作 + 目标 + 尾部说明」，目标用链接蓝等宽字，贴近参考图的执行日志 */
+const ACT_PREFIXES = [
+  '已查看',
+  '已读取网页',
+  '已创建提醒',
+  '任务清单已更新',
+  '已读取',
+  '已写入',
+  '已编辑',
+  '已列出',
+  '已执行',
+  '已搜索',
+  '已记住',
+  '找到',
+]
+function actParts(label: string) {
+  const s = label || ''
+  for (const p of ACT_PREFIXES) {
+    if (!s.startsWith(p)) continue
+    let rest = s.slice(p.length).trim()
+    let tail = ''
+    const m = /^(.*?)（(.+)）$/.exec(rest)
+    if (m) {
+      rest = m[1].trim()
+      tail = m[2]
+    }
+    return { verb: p, target: rest, tail }
+  }
+  return { verb: '', target: s, tail: '' }
+}
+
+/** WorkBuddy 式动作文案：改文件叫「修改」、跑命令叫「运行命令」、列计划叫「整理计划」 */
+function displayVerb(kind: string, verb: string, doing = false) {
+  if (kind === '图像') return doing ? '正在查看' : '已查看'
+  if (kind === '清单') return '整理计划'
+  if (kind === '命令') return '运行命令'
+  if (kind === '修改') return '修改'
+  return verb
+}
+
+/** 文件变更统计（有写入才有）：N 个文件 +A -B */
+const wsStats = computed(() => {
+  const written = (props.wsFiles || []).filter((f) => f.written)
+  if (!written.length) return null
+  return {
+    n: written.length,
+    added: written.reduce((s, f) => s + (f.added || 0), 0),
+    removed: written.reduce((s, f) => s + (f.removed || 0), 0),
+  }
+})
 const menu = ref(false)
 const pressing = ref(false)
 let holdTimer: ReturnType<typeof setTimeout> | null = null
@@ -101,6 +575,7 @@ onUnmounted(() => {
   if (holdTimer) clearTimeout(holdTimer)
   if (closeHandler) window.removeEventListener('pointerdown', closeHandler)
   document.removeEventListener('pointerdown', onDocDown, true)
+  if (wlMeasureTimer) clearTimeout(wlMeasureTimer)
 })
 
 async function copy() {
@@ -142,19 +617,29 @@ function regen() {
   emit('regenerate')
 }
 
-/* 工作区文件条目：点开代码阅读器，直接看 AI 改完的文件 */
+/* 工作区文件条目：点行 → 右面板「本轮改动」diff 视图（Kimi Code 式）；
+   行尾小图标 → 全屏代码阅读器看当前完整文件 */
 function openWsFile(path: string) {
   const ws = activeConv()?.ws
   if (!ws) {
     toast('这个对话没有绑定工作区')
     return
   }
-  void openCodeViewer(ws, path)
+  const entry = (props.wsFiles || []).find((f) => f.path === path)
+  ;(ui as any).changeView = {
+    wsId: ws,
+    path,
+    diff: entry?.diff || [],
+    added: entry?.added,
+    removed: entry?.removed,
+    truncated: entry?.diffTruncated,
+  }
+  setPanelTab('changes')
 }
 
 /* ---------------- Artifacts 预览（HTML 代码块渲染） ---------------- */
 const htmlBlocks = computed(() =>
-  extractCodeBlocks(props.content || '').filter(
+  extractCodeBlocks(cleanContent.value || '').filter(
     (b) => b.lang.toLowerCase() === 'html' || /<html[\s>]|<!doctype/i.test(b.code),
   ),
 )
@@ -199,6 +684,27 @@ watch(
 )
 
 /* ---------------- 版本切换器（多版本回答，回答下方 ‹ n/m ›，GPT 式） ---------------- */
+/* 文件变更卡：超过 3 个折叠 */
+const showAllFiles = ref(false)
+/* 汇总计数：优先用写入统计；没有（纯读取）就显示读取数、隐藏计数区 */
+const writtenCount = computed(() => (props.wsFiles || []).filter((f) => f.written).length)
+const anyCounts = computed(() =>
+  (props.wsFiles || []).some((f) => f.written && (f.added != null || f.removed != null)),
+)
+/* 汇总小条：绿(增)/红(删)占比 */
+const barAddPct = computed(() => {
+  const t = (wsStats.value?.added || 0) + (wsStats.value?.removed || 0)
+  return t ? Math.round(((wsStats.value?.added || 0) / t) * 100) : 0
+})
+const barRemPct = computed(() => 100 - barAddPct.value)
+function baseName(p: string) {
+  const parts = (p || '').split(/[\/]/)
+  return parts[parts.length - 1] || p
+}
+function dirName(p: string) {
+  const parts = (p || '').split(/[\/]/)
+  return parts.slice(0, -1).join('/')
+}
 const railExpanded = ref(false)
 
 function toggleRail() {
@@ -296,31 +802,133 @@ const usageTitle = computed(() => {
     @contextmenu.prevent="openMenu"
   >
     <div class="assistant-body">
-      <div v-if="note" class="search-line"><i class="spin"></i>{{ note }}</div>
-      <div v-if="thinking" class="dots"><i></i><i></i><i></i></div>
-      <details v-if="reasoning" class="reasoning" :open="reasoningOpen">
+      <!-- 思考过程（置顶，Kimi 式）：静态时长、可展开思考链。流式思考中不渲染（状态行独占「正在思考」），
+           思考一结束（正文开始/耗时定格）才出现，避免同一时刻两处都在说「思考中」 -->
+      <details v-if="reasoning && !thinkLive" class="think-top">
         <summary>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0-3.6 10.8c.5.4.8 1 .8 1.6V17h5.6v-1.6c0-.6.3-1.2.8-1.6A6 6 0 0 0 12 3z" /><path d="M10 20h4" /></svg>
-          <span>{{ streaming && !hasText ? '正在思考…' : '思考过程' }}</span>
-          <span class="r-count">{{ reasoning.length }} 字</span>
+          <span class="tt-ico" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0-3.6 10.8c.5.4.8 1 .8 1.6V17h5.6v-1.6c0-.6.3-1.2.8-1.6A6 6 0 0 0 12 3z" /><path d="M10 20h4" /></svg>
+          </span>
+          <span>思考过程{{ reasoningDur ? ` · ${fmtDur(reasoningDur)}` : ' ' }}</span>
+          <svg class="tt-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6" /></svg>
         </summary>
-        <div class="r-body">{{ reasoning }}</div>
+        <div class="tt-body">
+          <div v-for="(line, i) in thinkTopLines" :key="i" class="tt-line">{{ line }}</div>
+        </div>
       </details>
-      <div v-if="html" class="md" v-html="html"></div>
-      <span v-if="streaming && hasText" class="caret"></span>
+
+      <!-- 交错时间线：文本段与操作流水按发生顺序交替；操作逐行展示，可展开看详情 -->
+      <template v-for="(blk, bi) in blocks" :key="bi">
+        <div v-if="blk.kind === 'text'" class="md" v-html="blk.html"></div>
+        <!-- WorkBuddy 式流水：图标 + 灰字 + 右侧箭头，正在干活的那一行扫光 -->
+        <div v-else class="ops" :class="{ active: blk.active }">
+          <div class="ops-body">
+            <details
+              v-for="(row, i) in blk.rows"
+              :key="i"
+              class="op-row"
+              :class="[
+                `k-${row.kind}`,
+                {
+                  think: row.kind === '思考',
+                  fail: row.ok === false,
+                  'no-detail': !hasDetail(row),
+                  live: blk.active && i === blk.rows.length - 1,
+                  doing: rowDoing(row),
+                },
+              ]"
+            >
+              <summary @click="!hasDetail(row) && $event.preventDefault()">
+                <span class="act-ico" aria-hidden="true">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path :d="kindIcon(row.kind)" /></svg>
+                </span>
+                <span v-if="displayVerb(row.kind, row.verb, rowDoing(row))" class="op-verb">{{ displayVerb(row.kind, row.verb, rowDoing(row)) }}</span>
+                <span class="op-target" :class="{ 'st-shimmer': rowDoing(row) }" :title="row.target">{{ row.target }}</span>
+                <span v-if="row.count && row.count > 1" class="op-count">×{{ row.count }}</span>
+                <span v-if="row.added != null || row.removed != null" class="op-diff"><i v-if="row.added" class="d-add">+{{ row.added }}</i><i v-if="row.removed" class="d-rem">-{{ row.removed }}</i></span>
+                <span v-if="row.meta" class="op-meta">· {{ row.meta }}</span>
+                <span v-if="rowDoing(row)" class="op-doing" aria-hidden="true"><i></i></span>
+                <span v-if="rowDoing(row)" class="op-dur">· {{ fmtDur(runSecs(row)) }}</span>
+                <span v-else-if="row.kind !== '图像'" class="op-dur">· {{ fmtDur(row.dur) }}</span>
+                <svg v-if="row.ok === false" class="op-fail-x" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
+                <svg v-if="hasDetail(row)" class="op-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+              </summary>
+              <div v-if="hasDetail(row)" class="op-detail">
+                <template v-if="row.kind === '命令'">
+                  <div class="od-cap">命令{{ row.exit != null ? ` · 退出码 ${row.exit}` : '' }}</div>
+                  <pre v-if="row.cmd" class="od-pre">{{ row.cmd }}</pre>
+                  <pre class="od-pre">{{ row.out || '（无输出）' }}</pre>
+                </template>
+                <template v-else-if="row.kind === '修改' && row.diff && row.diff.length">
+                  <div class="ac-diff">
+                    <div class="ac-diff-head">
+                      <span class="ac-path" :title="row.target">{{ row.target }}</span>
+                      <span class="op-diff"><i v-if="row.added" class="d-add">+{{ row.added }}</i><i v-if="row.removed" class="d-rem">-{{ row.removed }}</i></span>
+                    </div>
+                    <div class="ac-lines">
+                      <div v-for="(ln, j) in row.diff" :key="j" class="dl" :class="{ add: ln.t === '+', del: ln.t === '-', ctx: ln.t === ' ' }">
+                        <span class="dl-no">{{ ln.a || '' }}</span>
+                        <span class="dl-no">{{ ln.b || '' }}</span>
+                        <span class="dl-code" v-html="diffHl(row)[j]"></span>
+                      </div>
+                      <div v-if="row.diffTruncated" class="dl more">… 改动超过 240 行已截断，点文件条目看完整文件</div>
+                    </div>
+                  </div>
+                </template>
+                <template v-else-if="row.kind === '思考'">
+                  <div class="tt-line" v-for="(line, j) in thinkSegLines(row)" :key="j">{{ line }}</div>
+                </template>
+                <div v-else class="od-cap">{{ row.label }}</div>
+              </div>
+            </details>
+          </div>
+        </div>
+      </template>
+
+      <!-- AutoClaw 式实时状态行：收起 = 亮字标签 + 预览滚动扫光；点开下拉看完整实时输出 -->
+      <details v-if="showWorkLive" class="work-live" @toggle="onWlToggle">
+        <summary>
+          <span class="wl-line">
+            <span class="wl-label st-shimmer">{{ wlLabel }}</span>
+            <span v-if="wlPreview" ref="wlDetail" class="wl-detail" :style="{ '--wl-shift': wlShift + 'px' }">
+              <span class="wl-inner st-shimmer" :class="{ 'is-scroll': wlShift < 0 }">{{ wlPreview }}</span>
+            </span>
+          </span>
+          <svg class="wl-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+        </summary>
+        <div v-if="wlOpen" ref="wlBody" class="wl-body">
+          <div v-for="(line, i) in wlBodyLines" :key="i" class="tt-line">{{ line }}</div>
+        </div>
+      </details>
 
       <div v-if="images && images.length" class="ub-imgs ai-imgs">
         <img v-for="(u, i) in images" :key="i" :src="u" alt="生成的图片" />
       </div>
 
-      <!-- AI 读/写过的工作区文件：点一行进代码阅读器 -->
-      <div v-if="wsFiles && wsFiles.length" class="ws-files">
-        <button v-for="f in wsFiles" :key="f.path" class="ws-file" @click="openWsFile(f.path)">
-          <span class="wf-badge" :class="{ w: f.written }">{{ f.written ? '改' : '读' }}</span>
-          <span class="wf-path">{{ f.path }}</span>
-          <span class="wf-go">查看</span>
-        </button>
-      </div>
+      <!-- AI 读/写过的工作区文件：Kimi Code 式汇总卡——点文件行在右侧面板看改动 -->
+      <details v-if="wsFiles && wsFiles.length" class="ws-card" open>
+        <summary>
+          <span class="wc-ico" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" /></svg>
+          </span>
+          <span class="wc-t">{{ writtenCount ? `更新文件 ${writtenCount} 项改动` : `${wsFiles.length} 个文件已读取` }}</span>
+          <span v-if="wsStats && anyCounts" class="wc-diff"><i v-if="wsStats.added" class="d-add">+{{ wsStats.added }}</i><i v-if="wsStats.removed" class="d-rem">-{{ wsStats.removed }}</i></span>
+          <span v-if="wsStats && anyCounts" class="wc-bar" :title="`+${wsStats.added} -${wsStats.removed}`"><i class="b-add" :style="{ width: barAddPct + '%' }"></i><i class="b-rem" :style="{ width: barRemPct + '%' }"></i></span>
+          <svg class="wc-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+        </summary>
+        <div class="wc-body">
+          <template v-for="(f, fi) in wsFiles" :key="f.path">
+            <button v-if="fi < 3 || showAllFiles" class="ws-file" :title="f.path" @click="openWsFile(f.path)">
+              <span class="wf-name">{{ baseName(f.path) }}</span>
+              <span v-if="dirName(f.path)" class="wf-dir">{{ dirName(f.path) }}</span>
+              <span v-if="f.written && (f.added != null || f.removed != null)" class="wf-diff">
+                <i v-if="f.added" class="d-add">+{{ f.added }}</i><i v-if="f.removed" class="d-rem">-{{ f.removed }}</i>
+              </span>
+            </button>
+          </template>
+          <button v-if="wsFiles.length > 3" class="wc-more" @click="showAllFiles = !showAllFiles">{{ showAllFiles ? '收起' : `还有 ${wsFiles.length - 3} 个文件` }}</button>
+        </div>
+      </details>
 
       <div v-if="actions && hasText" class="msg-actions">
         <button v-if="htmlBlocks.length" class="pv-open" aria-label="预览" @click="openPreview">▶ 预览</button>
@@ -333,15 +941,18 @@ const usageTitle = computed(() => {
         <button class="regen" aria-label="重新生成" @click="regen">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.4-5.7" /><path d="M20 5v5h-5" /></svg>
         </button>
+        <span v-if="ts" class="msg-time">{{ fmtClock(ts) }}</span>
       </div>
 
       <div v-if="usage && !streaming" class="usage-line" :title="usageTitle">
         <span>↑{{ fmtTok(usage.prompt) }} ↓{{ fmtTok(usage.completion) }}</span>
         <span v-if="usage.cost != null">¥{{ fmtCost(usage.cost) }}</span>
         <span v-else>未计价</span>
+        <span v-if="elapsed">耗时 {{ (elapsed / 1000).toFixed(1) }}s</span>
       </div>
 
       <div v-if="sourcesHtml" class="src-holder" v-html="sourcesHtml"></div>
+
       <div v-if="error" class="err-note">{{ error }}</div>
 
       <div v-if="branchCount > 1" class="ver-wrap">
@@ -372,11 +983,9 @@ const usageTitle = computed(() => {
                 <span class="bp-txt">重新生成回答</span>
               </button>
             </div>
-            <div class="bp-hint">点箭头快速切换 · 点数字看全部版本</div>
-          </div>
+                      </div>
         </Transition>
       </div>
-    </div>
 
     <div v-if="menu" class="msg-menu">
       <button v-if="htmlBlocks.length" @click="openPreview">
@@ -420,25 +1029,532 @@ const usageTitle = computed(() => {
       </div>
     </Transition>
   </Teleport>
+  </div>
 </template>
 
 <style scoped>
-/* 长按按压反馈：轻微缩放 + 气泡变亮，明确「按住有反应」 */
-.msg.pressing :deep(.bubble) {
-  transform: scale(0.975);
-  filter: brightness(1.12);
+/* ===== 思考过程（置顶，Kimi 式静态时长） ===== */
+.think-top {
+  margin: 0 0 10px;
 }
-.msg.pressing :deep(.md) {
-  opacity: 0.86;
+.think-top summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 2px 0;
+  font-size: 12px;
+  color: var(--txt-faint);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
 }
-/* 用量与费用：回答下方的一行小字（↑输入 ↓输出 · 估算费用） */
-.usage-line {
+.think-top summary::-webkit-details-marker {
+  display: none;
+}
+.think-top summary:hover {
+  color: var(--txt);
+}
+.think-top .tt-ico {
+  flex: none;
+  color: var(--txt-faint);
+  display: inline-flex;
+}
+.think-top .tt-chev {
+  flex: none;
+  color: var(--txt-faint);
+  transition: transform 0.15s var(--ease);
+}
+.think-top[open] .tt-chev {
+  transform: rotate(90deg);
+}
+.think-top .tt-body {
+  margin: 6px 0 2px;
+  padding: 4px 0 4px 12px;
+  border-left: 2px solid var(--line-strong);
+  max-height: 260px;
+  overflow-y: auto;
+}
+/* 思考内容：统一浅灰（置顶思考块与操作时间线里的思考行共用），不抢正文 */
+.tt-line {
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--txt-faint);
+}
+.tt-line + .tt-line {
+  margin-top: 3px;
+}
+
+/* ===== 操作流水（WorkBuddy 式：扁平一行，线性图标 + 文字 + ⌄展开箭头） =====
+   不要方框/胶囊：就是一行文字，可点开看详情，正在干活的那行高亮。 */
+.ops {
+  margin: 7px 0 8px;
+}
+.ops-body {
   display: flex;
-  gap: 10px;
-  margin-top: 2px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+}
+.op-row {
+  border-radius: 6px;
+  /* 无常态背景/边框：扁平贴在正文里 */
+}
+.op-row[open] {
+  /* 展开后也不给整行加框，只有详情区自带底色 */
+}
+.op-row > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 1px 0;
+  font-size: 13px;
+  color: var(--txt-faint);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  border-radius: 6px;
+}
+.op-row > summary::-webkit-details-marker {
+  display: none;
+}
+.op-row > summary:hover {
+  background: transparent;
+  color: var(--txt);
+}
+.op-row .op-verb {
+  flex: none;
+  color: var(--txt-faint);
+  font-weight: 400;
+}
+/* 失败的工具调用（编辑未生效/被拒绝等）：动词和目标标红 + 行尾红 ✕ */
+.op-row.fail .op-verb,
+.op-row.fail .op-target {
+  color: var(--danger);
+}
+.op-row .op-fail-x {
+  flex: none;
+  color: var(--danger);
+}
+/* ===== 进行中高亮：不加方框，靠「文字变蓝 + 扫光」表达在干活 =====
+   覆盖：正在看图（正文未出）/ 工具执行中 / 实时思考。 */
+/* ===== 运行态指示（AutoClaw 式）：行尾一枚 4px 蓝色脉冲小圆点，
+   目标文字用白色系扫光（.st-shimmer），不再有蓝色 tint /「处理中」文字 / 三点跳动 */
+/* ===== 运行态指示（AutoClaw 式）：行尾一枚 4px 蓝色脉冲小圆点 + 目标文字扫光，
+   不再写「处理中」三个字，也不再三点跳动/行尾大脉冲 */
+.op-doing {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+}
+.op-doing i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: #6abcff;
+  animation: doingPulse 1.6s ease-in-out infinite;
+}
+@keyframes doingPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.25;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .op-doing i {
+    animation: none;
+  }
+}
+/* 目标文字：跟正文同一套系统字体（不用等宽），规整、清晰 */
+.op-row .op-target {
+  flex: none;
+  max-width: 62%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--txt);
+  font-weight: 400;
+}
+/* 合并计数：同类操作压成一行的「×N」，灰底小徽章 */
+.op-row .op-count {
+  flex: none;
+  min-width: 17px;
+  padding: 0 4px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 15px;
+  text-align: center;
+  color: var(--txt-faint);
+  background: rgba(var(--w-rgb), 0.07);
+}
+.op-row .op-meta {
+  flex: none;
+  font-size: 11px;
+  color: var(--txt-faint);
+}
+/* 修改行的 +A -R 计数（Kimi Code 式，绿/红） */
+.op-row .op-diff {
+  flex: none;
+  display: inline-flex;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.op-row .op-dur {
+  flex: none;
   font-size: 11px;
   color: var(--txt-faint);
   font-variant-numeric: tabular-nums;
+}
+.op-row .op-chev {
+  flex: none;
+  color: var(--txt-faint);
+  transition: transform 0.15s var(--ease);
+}
+.op-row[open] .op-chev {
+  transform: rotate(180deg);
+}
+.op-row .op-detail {
+  margin: 2px 0 6px 20px;
+  padding: 6px 0;
+}
+/* 思考行的下拉详情限高滚动，长思考流不会把消息撑开 */
+.op-row.think .op-detail {
+  max-height: 260px;
+  overflow-y: auto;
+}
+/* 无内容的行：纯状态行，不可展开（不再展开出一句重复的话） */
+.op-row.no-detail > summary {
+  cursor: default;
+}
+.op-row.no-detail > summary:hover {
+  background: transparent;
+  color: var(--txt-dim);
+}
+/* 修改行展开的 diff 头：路径 + 计数（Kimi Code 式） */
+.op-row .od-diffhead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 5px;
+  font-size: 11px;
+}
+.op-row .od-diffhead .od-path {
+  font-family: var(--font-mono);
+  color: var(--txt-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.op-row .od-cap {
+  font-size: 10.5px;
+  color: var(--txt-faint);
+  margin-bottom: 4px;
+}
+.op-row .od-pre {
+  margin: 0 0 6px;
+  padding: 7px 10px;
+  border-radius: 7px;
+  background: #0b0b0d;
+  border: 1px solid var(--line);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 260px;
+  overflow: auto;
+  color: #c9d1d9;
+  user-select: text;
+  cursor: auto;
+}
+.op-row .od-diff {
+  max-height: 260px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+
+/* ===== 修改行的下拉 diff（AutoClaw 式）：卡片头 + 双行号栏 + 语法高亮，无 +/- 符号列 ===== */
+.ac-diff {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0b0b0d;
+}
+.ac-diff-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(var(--w-rgb), 0.04);
+}
+.ac-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--txt);
+}
+.ac-lines {
+  max-height: 320px;
+  overflow: auto;
+  padding: 5px 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+.ac-lines .dl {
+  display: flex;
+  align-items: baseline;
+  white-space: pre;
+}
+.ac-lines .dl-no {
+  flex: none;
+  width: 30px;
+  padding-right: 6px;
+  text-align: right;
+  color: var(--txt-faint);
+  opacity: 0.7;
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+.ac-lines .dl-code {
+  flex: 1;
+  min-width: 0;
+  padding: 0 10px 0 6px;
+}
+.ac-lines .dl.add {
+  background: rgba(63, 185, 80, 0.13);
+}
+.ac-lines .dl.del {
+  background: rgba(248, 81, 73, 0.12);
+}
+.ac-lines .dl.add .dl-code {
+  color: var(--diff-add-txt);
+}
+.ac-lines .dl.del .dl-code {
+  color: var(--diff-del-txt);
+}
+.ac-lines .dl.ctx .dl-code {
+  color: var(--txt-dim);
+}
+.ac-lines .dl.more {
+  padding: 5px 10px;
+  color: var(--txt-faint);
+  white-space: normal;
+}
+
+/* ===== 文件变更汇总卡（Kimi Code 式）：细标题条 + 扁平文件行，点行内联展开 diff ===== */
+.ws-card {
+  margin: 10px 0 4px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.ws-card > summary {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 12px;
+  font-size: 12px;
+  color: var(--txt-dim);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.ws-card > summary::-webkit-details-marker {
+  display: none;
+}
+.ws-card > summary:hover {
+  color: var(--txt);
+}
+.ws-card .wc-ico {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--txt-faint);
+}
+.ws-card .wc-t {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--txt);
+}
+.ws-card .wc-diff {
+  flex: none;
+  display: inline-flex;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+/* 增删占比小条（绿/红），跟在计数后面 */
+.ws-card .wc-bar {
+  flex: none;
+  width: 40px;
+  height: 4px;
+  border-radius: 2px;
+  overflow: hidden;
+  display: inline-flex;
+  background: rgba(var(--w-rgb), 0.08);
+}
+.ws-card .wc-bar i {
+  display: block;
+  height: 100%;
+}
+.ws-card .wc-bar .b-add {
+  background: var(--diff-add);
+}
+.ws-card .wc-bar .b-rem {
+  background: var(--diff-del);
+}
+.ws-card .wc-chev {
+  flex: none;
+  color: var(--txt-faint);
+  transition: transform 0.16s var(--ease);
+}
+.ws-card[open] .wc-chev {
+  transform: rotate(180deg);
+}
+.ws-card .wc-body {
+  display: flex;
+  flex-direction: column;
+  border-top: 1px solid var(--line);
+}
+/* 文件行：一行一条，点击在右侧面板看改动（Kimi Code 式） */
+.ws-file {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 12px;
+  background: transparent;
+  border: none;
+  text-align: left;
+  font-size: 12px;
+  cursor: pointer;
+}
+.ws-file:hover {
+  background: rgba(var(--w-rgb), 0.04);
+}
+.ws-file + .ws-file {
+  border-top: 1px solid rgba(var(--w-rgb), 0.05);
+}
+.wf-name {
+  flex: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--txt);
+}
+/* 计数永远靠右（无目录名时也不会贴着文件名） */
+.ws-file .wf-diff {
+  margin-left: auto;
+}
+.wf-dir {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--txt-faint);
+  font-size: 10.5px;
+  direction: rtl;
+  text-align: left;
+}
+.wc-body .wc-more {
+  align-self: flex-start;
+  margin: 2px 0 2px 6px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  color: var(--txt-faint);
+  background: transparent;
+  border: none;
+  cursor: pointer;
+}
+.wc-body .wc-more:hover {
+  color: var(--txt);
+  background: rgba(var(--w-rgb), 0.06);
+}
+
+/* 行级 diff（红绿对照） */
+.wf-diff-lines {
+  max-height: 300px;
+  overflow: auto;
+  padding: 6px 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+.wf-diff-lines .dl {
+  display: flex;
+  padding: 0 10px;
+  white-space: pre;
+}
+.wf-diff-lines .dl-sign {
+  flex: none;
+  width: 14px;
+  opacity: 0.7;
+  user-select: none;
+}
+.wf-diff-lines .dl-txt {
+  min-width: 0;
+}
+.wf-diff-lines .dl.add {
+  background: rgba(63, 185, 80, 0.13);
+  color: var(--diff-add-txt);
+}
+.wf-diff-lines .dl.add .dl-sign {
+  color: var(--diff-add);
+}
+.wf-diff-lines .dl.del {
+  background: rgba(248, 81, 73, 0.12);
+  color: var(--diff-del-txt);
+}
+.wf-diff-lines .dl.del .dl-sign {
+  color: var(--diff-del);
+}
+.wf-diff-lines .dl.ctx {
+  color: var(--txt-faint);
+}
+.wf-diff-lines .dl.more {
+  color: var(--txt-faint);
+  padding-top: 5px;
+}
+
+/* 长按按压反馈：仅触屏（鼠标拖选文字时不能缩放正文） */
+@media (pointer: coarse) {
+  .msg.pressing :deep(.bubble) {
+    transform: scale(0.975);
+    filter: brightness(1.12);
+  }
+  .msg.pressing :deep(.md) {
+    opacity: 0.86;
+  }
+}
+/* 用量与费用：回答下方的一行小字（↑输入 ↓输出 · 费用 · 耗时），与参考图同款排布 */
+.usage-line {
+  display: flex;
+  gap: 14px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--txt-faint);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.01em;
 }
 .msg :deep(.bubble),
 .msg :deep(.md) {
@@ -512,55 +1628,267 @@ const usageTitle = computed(() => {
   display: block;
 }
 
-/* AI 读/写过的工作区文件：一行一条，点击进代码阅读器 */
-.ws-files {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  margin: 8px 0 4px;
+/* 行数统计徽章：+新增（绿） / -删除（红） */
+.wf-diff {
+  flex: none;
+  display: inline-flex;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 11px;
 }
-.ws-file {
+.wf-diff .d-add,
+.wc-diff .d-add,
+.d-add {
+  color: var(--diff-add);
+  font-style: normal;
+}
+.wf-diff .d-rem,
+.wc-diff .d-rem,
+.d-rem {
+  color: var(--diff-del);
+  font-style: normal;
+}
+
+.work-live {
+  min-height: 22px;
+  margin: 0 0 8px;
+  font-size: 13px;
+  letter-spacing: 0.01em;
+}
+.work-live > summary {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 10px;
-  border-radius: 11px;
-  background: var(--surface-2);
-  border: 1px solid var(--line);
-  text-align: left;
-  font-size: 12px;
+  min-width: 0;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
 }
-.ws-file:active {
-  background: rgba(var(--w-rgb), 0.08);
+.work-live > summary::-webkit-details-marker {
+  display: none;
 }
-.wf-badge {
+.work-live .wl-line {
+  flex: 1 1 auto;
+}
+.wl-chev {
   flex: none;
-  width: 17px;
-  height: 17px;
-  border-radius: 6px;
-  font-size: 10.5px;
-  line-height: 17px;
-  text-align: center;
-  background: rgba(var(--accent-rgb), 0.16);
+  color: var(--txt-faint);
+  transition: transform 0.15s var(--ease);
+}
+.work-live[open] .wl-chev {
+  transform: rotate(180deg);
+}
+/* 点开后的完整实时输出：跟随流式增长，自动贴底 */
+.wl-body {
+  margin: 6px 0 2px;
+  padding: 4px 0 4px 12px;
+  border-left: 2px solid var(--line-strong);
+  max-height: 260px;
+  overflow-y: auto;
+}
+/* ===== 实时状态行（AutoClaw 式）：文字上滚动亮带（左→右）+ 长预览向左跑马灯 =====
+   亮带靠 @property 注册的变量插值，2.2s 一轮：前半程从左扫到右，后半程歇一拍再循环。 */
+@property --st-start {
+  syntax: '<percentage>';
+  inherits: false;
+  initial-value: 100%;
+}
+@property --st-peak-pos {
+  syntax: '<percentage>';
+  inherits: false;
+  initial-value: 125%;
+}
+@property --st-end {
+  syntax: '<percentage>';
+  inherits: false;
+  initial-value: 145%;
+}
+@property --st-peak-o {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 1;
+}
+.st-shimmer {
+  --st-base: rgba(255, 255, 255, 0.4);
+  --st-peak: rgba(255, 255, 255, var(--st-peak-o));
+  background-image: linear-gradient(
+    277deg,
+    var(--st-base) var(--st-start),
+    var(--st-peak) var(--st-peak-pos),
+    var(--st-base) var(--st-end)
+  );
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: st-sweep 2.2s linear infinite;
+}
+[data-theme='light'] .st-shimmer {
+  --st-base: rgba(0, 0, 0, 0.45);
+  --st-peak: rgba(0, 0, 0, var(--st-peak-o));
+}
+@keyframes st-sweep {
+  0% {
+    --st-start: 100%;
+    --st-peak-pos: 125%;
+    --st-end: 145%;
+    --st-peak-o: 1;
+  }
+  15.909% {
+    --st-start: 42.77%;
+    --st-peak-pos: 58.73%;
+    --st-end: 73.21%;
+    --st-peak-o: 1;
+  }
+  31.818% {
+    --st-start: 19.67%;
+    --st-peak-pos: 38.94%;
+    --st-end: 58.33%;
+    --st-peak-o: 1;
+  }
+  47.727% {
+    --st-start: -20%;
+    --st-peak-pos: 0%;
+    --st-end: 39.82%;
+    --st-peak-o: 1;
+  }
+  63.636%,
+  100% {
+    --st-start: -20%;
+    --st-peak-pos: 0%;
+    --st-end: 39.82%;
+    --st-peak-o: 0.4;
+  }
+}
+.wl-line {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  min-width: 0;
+  overflow: hidden;
+}
+.wl-label {
+  flex: none;
+  white-space: nowrap;
+  font-weight: 500;
+}
+/* 预览暗字：超出即向左滚动（首尾各歇一拍），文字仍在流式增长，shift 跟着重算 */
+.wl-detail {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.wl-inner {
+  display: inline-block;
+  white-space: nowrap;
+  will-change: transform;
+}
+.wl-inner.is-scroll {
+  animation: wl-marquee 9s linear infinite;
+}
+@keyframes wl-marquee {
+  0%,
+  12% {
+    transform: translateX(0);
+  }
+  88%,
+  100% {
+    transform: translateX(var(--wl-shift, 0px));
+  }
+}
+.wl-time {
+  flex: none;
+  color: var(--txt-faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+@media (prefers-reduced-motion: reduce) {
+  .st-shimmer {
+    animation: none;
+    background: none;
+    -webkit-text-fill-color: currentColor;
+  }
+  .wl-inner.is-scroll {
+    animation: none;
+  }
+}
+/* 工具活动列表：流式中显示最近几步，最终折叠成聚合摘要 */
+.act-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 6px 0;
+}
+
+.act-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--txt-dim);
+}
+/* 工具图标：与置顶「思考过程」同款——无底色小线图标，单色不抢戏 */
+.act-ico {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--txt-faint);
+}
+.act-ok {
+  flex: none;
   color: var(--accent);
+  font-size: 11px;
 }
-.wf-badge.w {
-  background: rgba(209, 154, 102, 0.22);
-  color: #d19a66;
+.act-verb {
+  flex: none;
+  color: var(--txt);
+  font-weight: 500;
 }
-.wf-path {
-  flex: 1;
+.act-target {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: ui-monospace, Consolas, monospace;
-  color: var(--txt);
+  font-family: var(--font-mono);
+  font-size: 0.94em;
+  color: var(--link);
 }
-.wf-go {
+.act-tail {
   flex: none;
-  font-size: 11px;
   color: var(--txt-faint);
+}
+.act-txt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.act-box {
+  margin: 8px 0 4px;
+}
+.act-box summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--txt-faint);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.act-box summary::-webkit-details-marker {
+  display: none;
+}
+.act-box .act-sum {
+  color: var(--accent);
+}
+.act-box .act-detail {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .pv-open {
@@ -806,19 +2134,24 @@ const usageTitle = computed(() => {
 
 /* 思考过程：默认折叠成一行，展开后是一段灰字，不抢正文的视觉重心 */
 .reasoning {
-  margin: 2px 0 8px;
-  border-left: 2px solid var(--line);
-  padding-left: 10px;
+  margin: 2px 0 9px;
+  border-left: 2px solid var(--line-strong);
+  padding-left: 11px;
 }
 .reasoning summary {
   display: flex;
   align-items: center;
-  gap: 5px;
-  font-size: 12px;
-  color: var(--txt-faint);
+  gap: 6px;
+  min-height: 22px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--txt-dim);
   cursor: pointer;
   list-style: none;
   user-select: none;
+}
+.reasoning summary:hover {
+  color: var(--txt);
 }
 .reasoning summary::-webkit-details-marker {
   display: none;
@@ -832,9 +2165,18 @@ const usageTitle = computed(() => {
   margin-top: 6px;
   max-height: 260px;
   overflow-y: auto;
+  overflow-anchor: none;
   font-size: 12.5px;
-  line-height: 1.65;
+  line-height: 1.6;
   color: var(--txt-faint);
-  white-space: pre-wrap;
+}
+.reasoning .r-line + .r-line {
+  margin-top: 4px;
+}
+.reasoning .r-line::before {
+  content: '·';
+  margin-right: 7px;
+  color: var(--accent);
+  font-weight: 700;
 }
 </style>
