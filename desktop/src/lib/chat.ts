@@ -568,6 +568,21 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             scrollToBottom(false)
             continue
           }
+          if (obj.notify) {
+            toast(obj.notify.message || "通知")
+            continue
+          }
+          if (obj.fork) {
+            // ws_fork：从当前会话复制历史新建一条对话
+            const f = obj.fork
+            const src = conv.messages.map((m: Msg) => ({ ...m }))
+            const msgs = f.keep > 0 ? src.slice(-f.keep) : src
+            const newConv: Conv = { id: String(f.id), title: String(f.title || "分叉会话"), ts: Date.now(), messages: msgs as Msg[] }
+            state.convs.unshift(newConv)
+            saveStore()
+            toast("已分叉会话：" + newConv.title)
+            continue
+          }
           if (obj.status === 'searching') {
             live.thinking = false
             live.note = `正在联网搜索：${(obj.query || '').slice(0, 40)}`

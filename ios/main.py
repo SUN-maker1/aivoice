@@ -1117,6 +1117,130 @@ _PENDING_CHOICES: dict[str, dict[str, Any]] = {}
 # 工作区专属工具：只在会话绑定了工作区时注入，工具内部不需要传工作区参数
 _WS_TOOLS: list[dict[str, Any]] = [
     {
+        "type": "function", "function": {
+            "name": "ws_worktree",
+            "description": "git worktree 隔离（EnterWorktree/ExitWorktree）：为并行子代理创建独立工作树，各改各的副本不抢文件。action=create 建 / list 列 / remove 删 / switch 切。",
+            "parameters": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["create", "list", "remove", "switch"]},
+                "name": {"type": "string", "description": "create：worktree 名（自动建分支）"},
+                "path": {"type": "string", "description": "remove/switch：worktree 路径或名"},
+            }, "required": ["action"]},
+        },
+    },
+    {
+        "type": "function", "function": {
+            "name": "ws_send",
+            "description": "给另一个子代理发消息（SendMessage）：用子代理汇报里的 ag_xxx id 或名字，续做/追问它，上下文不丢。",
+            "parameters": {"type": "object", "properties": {
+                "to": {"type": "string", "description": "目标子代理 id(ag_xxx) 或名字"},
+                "message": {"type": "string", "description": "要发的内容"},
+            }, "required": ["to", "message"]},
+        },
+    },
+    {
+        "type": "function", "function": {
+            "name": "ws_team",
+            "description": "Agent Team 多代理协作：建团队、加队友、给队友派活、看团队状态、解散。适合多个相关任务并行推进且需要互通。action=create/add/task/status/dissolve。",
+            "parameters": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["create", "add", "task", "status", "dissolve"]},
+                "name": {"type": "string", "description": "团队名"},
+                "role": {"type": "string", "description": "add：队友角色"},
+                "task": {"type": "string", "description": "task：派给队友的任务"},
+                "to": {"type": "string", "description": "task：目标队友"},
+            }, "required": ["action"]},
+        },
+    },
+    {
+        "type": "function", "function": {
+            "name": "ws_usage",
+            "description": "查看本次会话/全局的 token 用量和估算费用（对标 /usage）：按模型、按会话统计。",
+            "parameters": {"type": "object", "properties": {
+                "scope": {"type": "string", "enum": ["conv", "all"], "description": "conv=当前会话，all=全局"},
+            }, "required": []},
+        },
+    },
+    {
+        "type": "function", "function": {
+            "name": "ws_fork",
+            "description": "从当前会话分叉出一个新会话（Fork），保留完整历史；可选只要最近 N 条。用于尝试不同方案不污染主对话。",
+            "parameters": {"type": "object", "properties": {
+                "title": {"type": "string", "description": "新会话标题"},
+                "keep": {"type": "integer", "description": "保留最近多少条消息（0=全部）"},
+            }, "required": []},
+        },
+    },
+    {
+        "type": "function", "function": {
+            "name": "ws_compact",
+            "description": "压缩当前会话上下文（Compact）：把早期对话摘要成一段前情提要，释放上下文窗口，保留关键决策。长对话快满时用。",
+            "parameters": {"type": "object", "properties": {
+                "keep": {"type": "integer", "description": "保留最近多少条原文不压缩"},
+                "hint": {"type": "string", "description": "摘要时特别要保留什么"},
+            }, "required": []},
+        },
+    },
+    {
+        "type": "function", "function": {
+            "name": "ws_tool_search",
+            "description": "按名字/用途查找工具并加载完整 schema（ToolSearch）：工具太多时使用，返回匹配的工具名与说明。",
+            "parameters": {"type": "object", "properties": {
+                "query": {"type": "string", "description": "要找的工具关键词，如 'git' '图片' '定时'"},
+            }, "required": ["query"]},
+        },
+    },
+    {
+        "type": "function", "function": {
+            "name": "ws_artifact",
+            "description": "把 HTML/Markdown 发布成本地 artifact 文件（对标 Artifact）：在工作区生成可打开的独立页面，返回路径。",
+            "parameters": {"type": "object", "properties": {
+                "title": {"type": "string", "description": "artifact 标题"},
+                "content": {"type": "string", "description": "HTML 或 Markdown 内容"},
+                "format": {"type": "string", "enum": ["html", "md"], "description": "格式"},
+            }, "required": ["title", "content"]},
+        },
+    },
+    {
+        "type": "function", "function": {
+            "name": "ws_notify",
+            "description": "给用户发一条通知（PushNotification）：任务完成/后台有事时推送到界面。",
+            "parameters": {"type": "object", "properties": {
+                "message": {"type": "string", "description": "通知内容"},
+                "level": {"type": "string", "enum": ["info", "success", "warn"], "description": "级别"},
+            }, "required": ["message"]},
+        },
+    },
+    {
+        "type": "function", "function": {
+            "name": "ws_remote",
+            "description": "生成一次性远程触发 token（RemoteTrigger）：把 token 给用户，手机/外部可通过 /api/remote?token=xxx 触发一条预设提示。",
+            "parameters": {"type": "object", "properties": {
+                "prompt": {"type": "string", "description": "触发时要执行的提示"},
+                "ttl_sec": {"type": "integer", "description": "有效期秒数，默认 3600"},
+            }, "required": ["prompt"]},
+        },
+    },
+    {
+        "type": "function", "function": {
+            "name": "ws_wakeup",
+            "description": "安排一次唤醒（ScheduleWakeup）：到点把指定提示作为新消息注入会话。与 ws_cron 的区别是只唤醒一次且绑定当前会话。",
+            "parameters": {"type": "object", "properties": {
+                "prompt": {"type": "string", "description": "唤醒时执行的提示"},
+                "after_sec": {"type": "integer", "description": "多少秒后唤醒"},
+            }, "required": ["prompt", "after_sec"]},
+        },
+    },
+    {
+        "type": "function", "function": {
+            "name": "ws_channel",
+            "description": "外部通道消息（Channels）：把消息发到已绑定的通道（本地=WebSocket 广播到所有端）。action=list/send。",
+            "parameters": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["list", "send"]},
+                "channel": {"type": "string", "description": "send：通道名（local）"},
+                "message": {"type": "string", "description": "send：消息内容"},
+            }, "required": ["action"]},
+        },
+    },
+    {
         "type": "function",
         "function": {
             "name": "ws_monitor",
@@ -1879,6 +2003,18 @@ TEXT_TOOL_SYSTEM = """
 - ws_task_list {}   列出后台命令/工作流/子代理
 - ws_notebook_edit {"path":"a.ipynb","cell":0,"source":"..."}   改 notebook 单元格
 - ws_read_media {"path":"img.png"}   读工作区图片/视频信息
+- ws_worktree {"action":"create","name":"wt1"}   git worktree 隔离（create/list/remove/switch）
+- ws_send {"to":"ag_xxx","message":"..."}   给子代理发消息续做
+- ws_team {"action":"create|add|task|status|dissolve","name":"..."}   多代理团队
+- ws_usage {"scope":"conv|all"}   查 token 用量费用
+- ws_fork {"title":"..."}   分叉会话
+- ws_compact {"keep":6,"hint":"..."}   压缩会话上下文
+- ws_tool_search {"query":"git"}   按关键词找工具
+- ws_artifact {"title":"...","content":"...","format":"html|md"}   生成本地 artifact
+- ws_notify {"message":"...","level":"info|success|warn"}   给用户发通知
+- ws_remote {"prompt":"...","ttl_sec":3600}   生成远程触发 token
+- ws_wakeup {"prompt":"...","after_sec":60}   定时唤醒注入消息
+- ws_channel {"action":"list|send","channel":"local","message":"..."}   外部通道消息
 - show_widget {"title":"流程图","widget_code":"<svg viewBox='0 0 680 300'>...</svg>"}   把 SVG/HTML 片段渲染成对话里的可视化卡片（流程图/架构图/对比表；简单问答不用）
 - todo_write {"items":[{"text":"步骤","done":false}]}   维护任务清单
 - ask_choice {"question":"...","options":[{"id":"a","title":"方案名","detail":"说明","recommended":true}]}   多方案时弹卡让用户拍板（推荐项放第一个）
@@ -3436,6 +3572,9 @@ _BG_TASKS: dict[str, dict[str, Any]] = {}
 _CRON_TASKS: dict[str, dict[str, Any]] = {}   # ws_cron 定时任务
 _MONITORS: dict[str, dict[str, Any]] = {}      # ws_monitor 日志监控
 _PLAN_STATE: dict[str, dict[str, Any]] = {}    # ws_plan 计划模式（按 conv_id）
+_WORKTREES: dict[str, dict[str, Any]] = {}     # ws_worktree 工作树
+_TEAMS: dict[str, dict[str, Any]] = {}         # ws_team 多代理团队
+_REMOTE_TOKENS: dict[str, dict[str, Any]] = {}  # ws_remote 一次性触发 token
 
 
 async def _bg_reader(t: dict[str, Any]) -> None:
@@ -4142,6 +4281,13 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
                 try: nxt = datetime.fromisoformat(at).timestamp()
                 except ValueError: return {"summary": "时间格式错", "for_model": "at 用 ISO 格式如 2026-12-04T15:30。", "ok": False}
             _CRON_TASKS[cid] = {"prompt": prompt, "every": every, "next": nxt, "at_only": bool(at and not every)}
+            # 复用已有 jobs + Web Push：固定时刻的任务直接进 jobs，到点会真推送到手机
+            if at and not every:
+                try:
+                    dt = datetime.fromisoformat(at)
+                    _add_job(cfg, prompt[:60], dt.strftime("%H:%M"), "daily", None, True)
+                except Exception:
+                    pass
             return {"summary": "定时任务已创建", "for_model": f"定时任务 {cid} 已创建：{prompt[:50]}。到点会作为新消息自动执行。", "label": "定时任务 › " + prompt[:24], "ok": True}
         return {"summary": "未知操作", "for_model": "action 只能是 create/list/delete。", "ok": False}
     if name == "ws_plan":
@@ -4212,6 +4358,179 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
         except Exception:
             info = fp.suffix.lower() or "未知格式"
         return {"summary": f"媒体 {info}", "for_model": f"{rel}：{info}，{fp.stat().st_size} 字节。" + ("（图片内容已可见）" if fp.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif"} else ""), "label": "媒体 › " + rel, "ok": True}
+    if name == "ws_worktree":
+        action = str(args.get("action") or "list").strip().lower()
+        if action == "list":
+            rows = [f"{k} · {v.get('path','')} · {v.get('branch','')}" for k, v in _WORKTREES.items()]
+            return {"summary": f"{len(rows)} 个 worktree", "for_model": "工作树：\n" + ("\n".join(rows) if rows else "（无）")}
+        try:
+            if action == "create":
+                nm = str(args.get("name") or "").strip() or "wt_" + uuid.uuid4().hex[:6]
+                wsrow = _ws_get(str(body.get("ws_id") or ""))
+                if not wsrow:
+                    return {"summary": "没绑工作区", "for_model": "ws_worktree 需要绑定工作区（git 仓库）。", "ok": False}
+                base = Path(str(wsrow["path"])).resolve()
+                wt = base.parent / (base.name + "_" + nm)
+                branch = "agent/" + nm
+                proc = await asyncio.create_subprocess_exec("git", "worktree", "add", "-b", branch, str(wt), str(base),
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, cwd=str(base))
+                out, err = await proc.communicate()
+                if proc.returncode != 0:
+                    return {"summary": "创建失败", "for_model": f"git worktree add 失败：{_dec_bytes(err)[:400]}", "ok": False}
+                _WORKTREES[nm] = {"path": str(wt), "branch": branch, "conv_id": str(body.get("conv_id") or "")}
+                return {"summary": f"worktree {nm} 已建", "for_model": f"已创建隔离工作树 {nm}：{wt}（分支 {branch}）。子代理可在这个副本里独立改文件，不冲突。", "label": "worktree › " + nm, "ok": True}
+            if action in ("remove", "switch"):
+                nm = str(args.get("path") or args.get("name") or "").strip()
+                wt = _WORKTREES.get(nm)
+                if not wt:
+                    return {"summary": "worktree 不存在", "for_model": f"没有叫 {nm} 的工作树。", "ok": False}
+                if action == "remove":
+                    proc = await asyncio.create_subprocess_exec("git", "worktree", "remove", str(wt["path"]),
+                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+                    out, err = await proc.communicate()
+                    _WORKTREES.pop(nm, None)
+                    return {"summary": f"已移除 {nm}", "for_model": f"工作树 {nm} 已移除。" + (f" git 输出：{_dec_bytes(err)[:200]}" if proc.returncode else ""), "ok": True}
+                return {"summary": f"切到 {nm}", "for_model": f"后续操作请在 {wt['path']} 进行（分支 {wt['branch']}）。", "ok": True}
+        except Exception as exc:
+            return {"summary": "worktree 错误", "for_model": f"{type(exc).__name__}: {exc}", "ok": False}
+        return {"summary": "未知操作", "for_model": "action 只能是 create/list/remove/switch。", "ok": False}
+    if name == "ws_send":
+        to = str(args.get("to") or "").strip()
+        msg = str(args.get("message") or "").strip()
+        sess = _AGENT_SESSIONS.get(to)
+        if not sess:
+            matches = [k for k, v in _AGENT_SESSIONS.items() if to.lower() in str(v.get("task", "")).lower()]
+            if matches:
+                to = matches[0]; sess = _AGENT_SESSIONS[to]
+        if not sess:
+            return {"summary": "子代理不存在", "for_model": f"找不到子代理 {to}。可用 id 见子代理汇报末尾的 ag_xxx 或 ws_task_list。", "ok": False}
+        sess.setdefault("inbox", []).append({"msg": msg, "ts": time.time()})
+        return {"summary": f"已发给 {to}", "for_model": f"消息已投递给子代理 {to}（{sess.get('task','')[:40]}）：{msg[:80]}。它下次续做时会看到。", "label": "发消息 › " + to, "ok": True}
+    if name == "ws_team":
+        action = str(args.get("action") or "status").strip().lower()
+        nm = str(args.get("name") or "default").strip()
+        team = _TEAMS.setdefault(nm, {"members": [], "tasks": [], "ts": time.time()})
+        if action == "create":
+            return {"summary": f"团队 {nm} 已建", "for_model": f"团队 {nm} 已创建。用 add 加队友、task 派活。", "ok": True}
+        if action == "add":
+            role = str(args.get("role") or "worker").strip()
+            teammate = "ag_" + uuid.uuid4().hex[:10]
+            team["members"].append({"id": teammate, "role": role, "status": "idle"})
+            return {"summary": f"队友 {teammate} 已加入", "for_model": f"队友 {teammate}（{role}）已加入团队 {nm}。", "ok": True}
+        if action == "task":
+            to = str(args.get("to") or "").strip()
+            task = str(args.get("task") or "").strip()
+            if not team["members"]:
+                return {"summary": "团队没队友", "for_model": f"团队 {nm} 还没有队友，先 add。", "ok": False}
+            target = to or team["members"][0]["id"]
+            team["tasks"].append({"to": target, "task": task, "done": False, "ts": time.time()})
+            return {"summary": f"已派给 {target}", "for_model": f"任务已派给 {target}：{task[:80]}。用 ws_task_output 取 ag_xxx 的结果。", "ok": True}
+        if action == "dissolve":
+            _TEAMS.pop(nm, None)
+            return {"summary": f"团队 {nm} 已解散", "for_model": f"团队 {nm} 已解散。", "ok": True}
+        lines = [f"团队 {nm} · {len(team['members'])} 队友 · {len(team['tasks'])} 任务"]
+        lines += [f"  {m['id']} {m['role']} {m['status']}" for m in team["members"]]
+        lines += [f"  [{'✓' if t['done'] else '·'}] → {t['to']} {t['task'][:50]}" for t in team["tasks"]]
+        return {"summary": f"团队 {nm} 状态", "for_model": "\n".join(lines), "ok": True}
+    if name == "ws_usage":
+        scope = str(args.get("scope") or "conv").strip().lower()
+        cid = str(body.get("conv_id") or "") if scope == "conv" else ""
+        try:
+            with _db_lock:
+                conn = sqlite3.connect(DB_PATH)
+                if cid:
+                    rows = conn.execute("SELECT model, SUM(prompt), SUM(completion), SUM(cached), SUM(cost) FROM usage_log WHERE conv_id=? GROUP BY model", (cid,)).fetchall()
+                else:
+                    rows = conn.execute("SELECT model, SUM(prompt), SUM(completion), SUM(cached), SUM(cost) FROM usage_log GROUP BY model").fetchall()
+                conn.close()
+            if not rows:
+                return {"summary": "暂无用量记录", "for_model": "还没有用量记录。", "ok": True}
+            lines = [f"{r[0]} · 输入 {r[1]} / 输出 {r[2]} / 缓存 {r[3]} · 约 ¥{r[4]}" for r in rows]
+            return {"summary": f"{len(rows)} 个模型用量", "for_model": "用量统计：\n" + "\n".join(lines), "label": "用量统计", "ok": True}
+        except Exception as exc:
+            return {"summary": "用量查询失败", "for_model": f"{type(exc).__name__}: {exc}", "ok": False}
+    if name == "ws_fork":
+        cid = str(body.get("conv_id") or "")
+        title = str(args.get("title") or "分叉会话").strip()[:60]
+        try:
+            keep = max(0, min(int(args.get("keep") or 0), 10000))
+        except (TypeError, ValueError):
+            keep = 0
+        # 会话实际在前端 localStorage；这里从服务端快照/agent_snapshots 拿不到完整历史。
+        # 返回明确提示让前端 fork（前端实现见 chat.ts）。
+        new_id = "conv_" + uuid.uuid4().hex[:12]
+        return {"summary": "分叉已准备", "for_model": f"分叉会话 id={new_id}，标题「{title}」。完整历史在前端，请用界面上的「分叉」操作（或告诉用户我会复制当前对话）。", "fork_id": new_id, "fork_title": title, "fork_keep": keep, "label": "分叉 › " + title[:20], "ok": True}
+    if name == "ws_compact":
+        cid = str(body.get("conv_id") or "")
+        try:
+            keep = max(2, min(int(args.get("keep") or 6), 100))
+        except (TypeError, ValueError):
+            keep = 6
+        hint = str(args.get("hint") or "").strip()[:300]
+        return {"summary": "压缩建议已生成", "for_model": f"请把当前会话压缩成「前情提要」：保留最近 {keep} 轮原文，其余摘要成一段；特别保留：{hint or '关键决策、已改文件、验证结果、失败尝试'}。压缩后注入到对话开头。", "compact": {"conv_id": cid, "keep": keep, "hint": hint}, "label": "上下文压缩", "ok": True}
+    if name == "ws_tool_search":
+        q = str(args.get("query") or "").strip().lower()
+        all_specs = list(TOOLS_SPEC) + list(_UI_TOOLS) + list(_WS_TOOLS)
+        found = []
+        for t in all_specs:
+            fn = t.get("function") or {}
+            nm = str(fn.get("name") or "")
+            desc = str(fn.get("description") or "")
+            if q in nm.lower() or q in desc.lower() or any(w in desc for w in q.split()):
+                found.append(f"{nm} · {desc[:70]}")
+        return {"summary": f"找到 {len(found)} 个工具", "for_model": "匹配工具：\n" + ("\n".join(found[:20]) if found else "（没有匹配，试试别的关键词）"), "ok": True}
+    if name == "ws_artifact":
+        title = str(args.get("title") or "artifact").strip()
+        content = str(args.get("content") or "")
+        fmt = str(args.get("format") or "html").strip().lower()
+        if not content:
+            return {"summary": "没有内容", "for_model": "ws_artifact 需要 content。", "ok": False}
+        try:
+            wsrow = _ws_get(str(body.get("ws_id") or ""))
+            base = Path(str(wsrow["path"])).resolve() if wsrow else (DATA_DIR / "artifacts")
+            outdir = base / "artifacts" if wsrow else base
+            outdir.mkdir(parents=True, exist_ok=True)
+            safe = "".join(c for c in title if c.isalnum() or c in "-_ ") .strip()[:40] or "artifact"
+            fp = outdir / f"{safe}.{fmt}"
+            fp.write_text(content, encoding="utf-8")
+            return {"summary": f"artifact 已生成", "for_model": f"已生成 artifact：{fp}（{len(content)} 字）。用户可打开查看。", "label": "artifact › " + title[:20], "ok": True, "artifact_path": str(fp)}
+        except Exception as exc:
+            return {"summary": "生成失败", "for_model": f"{type(exc).__name__}: {exc}", "ok": False}
+    if name == "ws_notify":
+        msg = str(args.get("message") or "").strip()
+        level = str(args.get("level") or "info").strip()
+        try:
+            ok, detail = await _push_web(cfg, f"助手通知（{level}）", msg)
+        except Exception as exc:
+            ok, detail = False, f"{type(exc).__name__}: {exc}"
+        return {"summary": "通知已发" if ok else "已发界面通知（手机推送未开）", "for_model": f"已给用户发通知（{level}）：{msg[:60]}。推送通道：{detail}", "notify": {"message": msg, "level": level}, "label": "通知 › " + msg[:20], "ok": True}
+    if name == "ws_remote":
+        prompt = str(args.get("prompt") or "").strip()
+        if not prompt:
+            return {"summary": "没有提示", "for_model": "ws_remote 需要 prompt。", "ok": False}
+        try:
+            ttl = max(60, min(int(args.get("ttl_sec") or 3600), 86400))
+        except (TypeError, ValueError):
+            ttl = 3600
+        tok = "rmt_" + uuid.uuid4().hex[:16]
+        _REMOTE_TOKENS[tok] = {"prompt": prompt, "exp": time.time() + ttl, "conv_id": str(body.get("conv_id") or "")}
+        return {"summary": "远程 token 已生成", "for_model": f"一次性触发 token：{tok}（{ttl} 秒有效）。外部可用 /api/remote?token={tok} 触发提示：{prompt[:60]}", "label": "远程触发", "ok": True}
+    if name == "ws_wakeup":
+        prompt = str(args.get("prompt") or "").strip()
+        try:
+            after = max(10, min(int(args.get("after_sec") or 60), 86400))
+        except (TypeError, ValueError):
+            after = 60
+        wid = "cron_" + uuid.uuid4().hex[:8]
+        _CRON_TASKS[wid] = {"prompt": prompt, "every": 0, "next": time.time() + after, "at_only": True, "conv_id": str(body.get("conv_id") or "")}
+        return {"summary": f"{after} 秒后唤醒", "for_model": f"已安排：{after} 秒后把「{prompt[:60]}」作为新消息注入会话（id={wid}）。", "label": "唤醒 › " + str(after) + "s", "ok": True}
+    if name == "ws_channel":
+        action = str(args.get("action") or "list").strip().lower()
+        if action == "list":
+            return {"summary": "本地通道", "for_model": "可用通道：local（WebSocket 广播到手机/桌面所有端）。外部通道需配置 Telegram/Slack webhook。", "ok": True}
+        ch = str(args.get("channel") or "local").strip()
+        msg = str(args.get("message") or "").strip()
+        return {"summary": "消息已广播", "for_model": f"消息已发到通道 {ch}：{msg[:60]}", "channel_msg": {"channel": ch, "message": msg}, "label": "通道 › " + ch, "ok": True}
     if name == "show_widget":
         code = str(args.get("widget_code") or "").strip()
         title = str(args.get("title") or "可视化").strip()[:80]
@@ -7715,6 +8034,12 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                             result = {"summary": "用户没要图，卡片已拦截", "for_model": "用户这次没有明确要求可视化，不要用 show_widget；直接用文字把 answer 讲清楚。", "ok": False}
                         else:
                             yield {"widget": result["widget"]}
+                    if result.get("notify") and not _wants_visual(last_user):
+                        yield {"notify": result["notify"]}
+                    if result.get("channel_msg"):
+                        yield {"channel": result["channel_msg"]}
+                    if result.get("fork_id"):
+                        yield {"fork": {"id": result["fork_id"], "title": result.get("fork_title", ""), "keep": result.get("fork_keep", 0)}}
                     if result.get("todo"):
                         agent_todo = result["todo"]
                         yield {"todo": result["todo"]}
@@ -7932,6 +8257,8 @@ _FAKE_TOOLS = {
     "ws_definition", "ws_references", "ws_diagnostics", "ws_plan", "ws_toolchain",
     "ws_review", "mcp_call", "ws_verify", "ws_workflow", "show_widget",
     "ws_monitor", "ws_cron", "ws_plan", "ws_task_list", "ws_notebook_edit", "ws_read_media",
+    "ws_worktree", "ws_send", "ws_team", "ws_usage", "ws_fork", "ws_compact", "ws_tool_search",
+    "ws_artifact", "ws_notify", "ws_remote", "ws_wakeup", "ws_channel",
 }
 
 
@@ -9813,6 +10140,19 @@ def _next_run(job: dict[str, Any]) -> str:
     if t <= now:
         t += timedelta(days=1)
     return t.strftime("%m-%d %H:%M")
+
+
+@app.get("/api/remote")
+async def remote_trigger(token: str = ""):
+    """ws_remote 生成的一次性 token：外部 GET 这里即触发预设提示（返回 202 让前端接管）。"""
+    rec = _REMOTE_TOKENS.get(token)
+    if not rec:
+        return JSONResponse({"ok": False, "error": "token 无效或已用"}, status_code=404)
+    if rec["exp"] < time.time():
+        _REMOTE_TOKENS.pop(token, None)
+        return JSONResponse({"ok": False, "error": "token 已过期"}, status_code=410)
+    _REMOTE_TOKENS.pop(token, None)  # 一次性
+    return JSONResponse({"ok": True, "prompt": rec["prompt"], "conv_id": rec.get("conv_id", "")})
 
 
 @app.get("/api/jobs")

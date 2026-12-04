@@ -89,7 +89,7 @@ function stripFakeToolText(s: string) {
     // 按行删掉所有含标记的行即可，流式半截也不会漏出参数乱码。
     .split('\n')
     // DSML 全变体：<|DSML|invoke、<| |invoke（中转吞掉 DSML 字样）、< | | invoke（markdown 表格化）
-    .filter((line) => !/<[^>]*DSML[^>]*>/i.test(line) && !/<\s*\|[\s|]*invoke\b/i.test(line) && !/<\s*\|[\s|]*parameter\b/i.test(line) && !/<\s*\/[\s|]*invoke\b/i.test(line) && !/<\s*\/[\s|]*parameter\b/i.test(line))
+    .filter((line) => !/<[^>]*DSML[^>]*>/i.test(line) && !/[<｜|][\s｜|]*DSML[\s｜|]*[>｜|]/i.test(line) && !/<\s*\|[\s|]*invoke\b/i.test(line) && !/<\s*\|[\s|]*parameter\b/i.test(line) && !/<\s*\/[\s|]*invoke\b/i.test(line) && !/<\s*\/[\s|]*parameter\b/i.test(line))
     .join('\n')
     .replace(/<tool_call>[\s\S]*?<\/tool_call>/g, '')
     .replace(/(?:[A-Za-z_][\w.]*\s*)?(?:<arg_key>[\s\S]*?<\/arg_key>\s*<arg_value>[\s\S]*?<\/arg_value>\s*)+/g, '')
