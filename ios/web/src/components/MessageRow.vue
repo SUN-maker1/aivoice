@@ -88,7 +88,8 @@ function stripFakeToolText(s: string) {
     // DSML：整段剥掉。DSML 块的所有行都含 <|DSML| 标记（参数值跟在标记同一行），
     // 按行删掉所有含标记的行即可，流式半截也不会漏出参数乱码。
     .split('\n')
-    .filter((line) => !/<[^>]*DSM[A-Z_]*[^>]*>/i.test(line))
+    // DSML 全变体：<|DSML|invoke、<| |invoke（中转吞掉 DSML 字样）、< | | invoke（markdown 表格化）
+    .filter((line) => !/<[^>]*DSML[^>]*>/i.test(line) && !/<\s*\|[\s|]*invoke\b/i.test(line) && !/<\s*\|[\s|]*parameter\b/i.test(line) && !/<\s*\/[\s|]*invoke\b/i.test(line) && !/<\s*\/[\s|]*parameter\b/i.test(line))
     .join('\n')
     .replace(/<tool_call>[\s\S]*?<\/tool_call>/g, '')
     .replace(/(?:[A-Za-z_][\w.]*\s*)?(?:<arg_key>[\s\S]*?<\/arg_key>\s*<arg_value>[\s\S]*?<\/arg_value>\s*)+/g, '')

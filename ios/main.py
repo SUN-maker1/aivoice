@@ -1754,7 +1754,7 @@ AGENT_SYSTEM = """你是 SCODE，一个直接运行在用户电脑上的编程�
 21. 大范围审计/批量迁移/多方案对比/需要交叉验证的调研，调 ws_workflow（fan-out → 对抗交叉验证 → 综合，中间噪音不进上下文）；用户明确要「彻底/全面/穷尽」时优先用它，别自己一个个文件翻。
 22. 并行读取：同一轮要读多个文件、或多处搜索时，把多个只读调用（ws_read_file / ws_grep / ws_glob / ws_list_dir）一次性全部发出，服务端会并行执行；不要一轮只发一个干等。
 23. 读后写是硬校验：改已有文件前本轮必须先 ws_read_file 读过它，没读过服务端直接拦下；读过之后文件被外部改动（编辑器/命令）也要重读再改。你自己刚写入的文件可以直接继续编辑，不用重读。
-24. 画图和可视化用 show_widget：解释流程/架构/多步骤拆解/对比时，直接输出 SVG/HTML 片段渲染成卡片（SVG viewBox 宽固定 680），比大段文字清楚；简单问答不要画。
+24. 画图/图解/示意图一律用 show_widget：用户说「用流程图/画个图/图解/可视化/用图说明/解释工作流」，或内容涉及流程、架构、多步骤、对比时，必须调用 show_widget 输出 SVG/HTML 片段渲染成卡片（SVG viewBox 宽固定 680，深色主题浅色文字）；正文只写一句引导，不要重复图里的内容。纯概念问答且没要求图时才用文字。
 25. 写代码文件只用文件工具，不要用 ws_run_command 拼 heredoc / echo 写整份源码：命令里转义极容易出错（引号、$、反引号），而且用户看不到实时预览。写文件一律 ws_write_file / ws_edit_file；命令行只用来跑构建、测试、查环境。
 
 【输出风格】
@@ -1843,10 +1843,40 @@ def _looks_like_half_done(text: str) -> bool:
     return bool(re.match(r"^(?:步骤|第[一二三四五六七八九十\d]+步|\d+[.、]|我(?:先|来|将))", t))
 
 
+_WANT_VISUAL_RE = re.compile(
+    r"(流程图|流程图中|画个图|画一张图|画幅图|图示|架构图|思维导图|时序图|"
+    r"用图(说明|解释|展示|表示)|图解|用流程图|可视化(一下|地)?|画出来|画一下|"
+    r"diagram|flowchart|visualiz)",
+    re.I,
+)
+
+
+def _wants_visual(text: str) -> bool:
+    """用户是不是明确想要图（不是「解释一下」这种可能纯文字的）。"""
+    t = (text or "").strip()
+    return bool(t) and len(t) <= 1000 and bool(_WANT_VISUAL_RE.search(t))
+
+
+def _visual_hint(text: str) -> str:
+    if not _wants_visual(text):
+        return ""
+    # 已经直接点名 show_widget 就不要重复提醒
+    if "show_widget" in text.lower():
+        return ""
+    return (
+        "【用户明确要图】这次请调用 show_widget 输出 SVG/HTML 片段，把内容渲染成可视化卡片；"
+        "正文只写一句简短引导，不要把图的内容用大段文字再复述一遍。"
+        "SVG viewBox 宽固定 680，深色主题用浅色文字。"
+    )
+
+
 def _looks_like_code_task(text: str) -> bool:
     """判断用户这句话是不是「让我动手改代码」类任务（用于只说不做时自动推一把）。"""
     t = (text or "").strip()
     if not t or len(t) > 2000:
+        return False
+    # 「用流程图解释读文件→改代码」这类是讲解，不是让我真去写文件
+    if _wants_visual(t) and re.search(r"(不用先|直接给图|只要图|不要探查)", t):
         return False
     return bool(_CODE_TASK_RE.search(t))
 
@@ -6191,6 +6221,9 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                     prefetch_txt = await asyncio.to_thread(_ws_prefetch, _pf_wsrow, _pf_query)
                 except Exception:
                     prefetch_txt = ""
+    visual_hint = _visual_hint(last_user) if last_user else ""
+    if visual_hint:
+        prefetch_txt = (prefetch_txt + "\n\n" + visual_hint).strip() if prefetch_txt else visual_hint
     tail_inject = volatile_time.strip()
     if prefetch_txt:
         tail_inject = (prefetch_txt + ("\n\n" + volatile_time.strip() if volatile_time else "")).strip()
