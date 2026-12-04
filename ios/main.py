@@ -1282,19 +1282,6 @@ _WS_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "ws_plan",
-            "description": "进入/退出计划模式（EnterPlanMode）：把复杂改造的方案写清楚、给用户拍板，批准后（approve=true）才开始动手。plan 模式期间只允许只读工具；复杂、多文件、有风险的任务动手前先出方案。",
-            "parameters": {"type": "object", "properties": {
-                "action": {"type": "string", "enum": ["enter", "approve", "exit"], "description": "操作"},
-                "goal": {"type": "string", "description": "enter：要达成的目标"},
-                "steps": {"type": "array", "items": {"type": "string"}, "description": "enter：计划步骤"},
-                "risk": {"type": "string", "description": "enter：风险与注意事项"},
-            }, "required": ["action"]},
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "ws_task_list",
             "description": "列出/查看后台任务与子代理（TaskList/TaskGet）：看有哪些后台命令、工作流、子代理在跑或已完成，拿到 id 后用 ws_task_output 取结果。",
             "parameters": {"type": "object", "properties": {
@@ -4354,12 +4341,13 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
         cid = str(body.get("conv_id") or "")
         st = _PLAN_STATE.setdefault(cid, {"active": False, "goal": "", "steps": [], "approved": False})
         if action == "enter":
-            goal = str(args.get("goal") or "").strip()
+            # 兼容原有 schema（title/steps）与新 schema（goal/steps/risk）
+            goal = str(args.get("goal") or args.get("title") or "").strip()
             steps = args.get("steps") if isinstance(args.get("steps"), list) else []
             risk = str(args.get("risk") or "").strip()
             st.update({"active": True, "goal": goal, "steps": [str(s) for s in steps][:20], "risk": risk, "approved": False})
             plan_txt = "【计划模式】\n目标：" + goal + "\n步骤：\n" + "\n".join(f"  {i+1}. {s}" for i, s in enumerate(st["steps"])) + ("\n风险：" + risk if risk else "")
-            return {"summary": "计划已出，等批准", "for_model": plan_txt + "\n\n把这份计划展示给用户，等用户说「可以/开始」后调用 ws_plan(approve) 再动手。计划模式期间不要改文件。", "label": "计划模式 › " + goal[:24], "ok": True}
+            return {"summary": "计划已出，等批准", "for_model": plan_txt + "\n\n把这份计划展示给用户，等用户说「可以/开始」后调用 ws_plan(approve) 再动手。计划模式期间不要改文件。", "label": "计划模式 › " + goal[:24], "ok": True, "plan": {"conv_id": cid, "goal": goal, "steps": st["steps"], "risk": risk}}
         if action == "approve":
             if not st.get("active"):
                 return {"summary": "没有待批计划", "for_model": "当前没有计划模式。", "ok": False}
@@ -4424,26 +4412,26 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
         if action == "start":
             goal = str(args.get("goal") or "").strip()
             if not goal:
-                return {"summary": "缺目标", "for_model": "ws_goal 需要 goal（要达成什么）。", "ok": False}
+                return {"summary": "缺目标", "for_model": "ws_goal 需要 goal（要达成什么）。", "goal_event": {"conv_id": cid, "goal": g.get("goal", ""), "criteria": g.get("criteria", ""), "state": g.get("state", ""), "rounds": g.get("rounds", 0), "max": g.get("max", 25)}, "ok": False}
             try:mx = max(1, min(int(args.get("max_rounds") or 25), 100))
             except (TypeError, ValueError): mx = 25
             g.update({"goal": goal, "criteria": str(args.get("criteria") or "").strip()[:500], "state": "running", "rounds": 0, "max": mx, "history": []})
-            return {"summary": f"目标已启动：{goal[:30]}", "for_model": f"目标已启动：{goal}。达成标准：{g['criteria'] or '由你判断'}。\n现在开始自主推进：每轮先判断当前状态离目标差什么，能动手就动手（调工具），做完用 ws_verify 验证；达成前不要停，最多 {mx} 轮。每轮结束_CALL ws_goal(status) 汇报进度。", "label": "目标 › " + goal[:20], "ok": True}
+            return {"summary": f"目标已启动：{goal[:30]}", "for_model": f"目标已启动：{goal}。达成标准：{g['criteria'] or '由你判断'}。\n现在开始自主推进：每轮先判断当前状态离目标差什么，能动手就动手（调工具），做完用 ws_verify 验证；达成前不要停，最多 {mx} 轮。每轮结束_CALL ws_goal(status) 汇报进度。", "label": "目标 › " + goal[:20], "goal_event": {"conv_id": cid, "goal": g.get("goal", ""), "criteria": g.get("criteria", ""), "state": g.get("state", ""), "rounds": g.get("rounds", 0), "max": g.get("max", 25)}, "ok": True}
         if action == "status":
             st = g.get("state", "idle")
-            return {"summary": f"目标 {st}", "for_model": f"目标：{g.get('goal','(无)')}\n状态：{st}\n进度：{g.get('rounds',0)}/{g.get('max',25)} 轮\n达成标准：{g.get('criteria','(由助手判断)')}", "ok": True}
+            return {"summary": f"目标 {st}", "for_model": f"目标：{g.get('goal','(无)')}\n状态：{st}\n进度：{g.get('rounds',0)}/{g.get('max',25)} 轮\n达成标准：{g.get('criteria','(由助手判断)')}", "goal_event": {"conv_id": cid, "goal": g.get("goal", ""), "criteria": g.get("criteria", ""), "state": g.get("state", ""), "rounds": g.get("rounds", 0), "max": g.get("max", 25)}, "ok": True}
         if action in ("pause", "resume", "cancel"):
             g["state"] = {"pause": "paused", "resume": "running", "cancel": "cancelled"}[action]
-            return {"summary": f"目标已{action}", "for_model": f"目标已{action}。", "ok": True}
+            return {"summary": f"目标已{action}", "for_model": f"目标已{action}。", "goal_event": {"conv_id": cid, "goal": g.get("goal", ""), "criteria": g.get("criteria", ""), "state": g.get("state", ""), "rounds": g.get("rounds", 0), "max": g.get("max", 25)}, "ok": True}
         if action == "next":
             if g.get("state") != "running":
-                return {"summary": "目标未运行", "for_model": "目标不在运行状态。先 ws_goal(start) 或 resume。", "ok": False}
+                return {"summary": "目标未运行", "for_model": "目标不在运行状态。先 ws_goal(start) 或 resume。", "goal_event": {"conv_id": cid, "goal": g.get("goal", ""), "criteria": g.get("criteria", ""), "state": g.get("state", ""), "rounds": g.get("rounds", 0), "max": g.get("max", 25)}, "ok": False}
             g["rounds"] += 1
             if g["rounds"] > g["max"]:
                 g["state"] = "paused"
-                return {"summary": "达到最大轮数", "for_model": f"已跑 {g['max']} 轮仍未达成，自动暂停。请检查目标或调大 max_rounds。", "ok": False}
-            return {"summary": f"第 {g['rounds']} 轮", "for_model": f"目标「{g['goal']}」第 {g['rounds']}/{g['max']} 轮。继续推进：判断差距→动手→验证。若已达成，用 ws_goal(status) 后告诉我结论。", "ok": True}
-        return {"summary": "未知操作", "for_model": "action 只能是 start/status/pause/resume/cancel/next。", "ok": False}
+                return {"summary": "达到最大轮数", "for_model": f"已跑 {g['max']} 轮仍未达成，自动暂停。请检查目标或调大 max_rounds。", "goal_event": {"conv_id": cid, "goal": g.get("goal", ""), "criteria": g.get("criteria", ""), "state": g.get("state", ""), "rounds": g.get("rounds", 0), "max": g.get("max", 25)}, "ok": False}
+            return {"summary": f"第 {g['rounds']} 轮", "for_model": f"目标「{g['goal']}」第 {g['rounds']}/{g['max']} 轮。继续推进：判断差距→动手→验证。若已达成，用 ws_goal(status) 后告诉我结论。", "goal_event": {"conv_id": cid, "goal": g.get("goal", ""), "criteria": g.get("criteria", ""), "state": g.get("state", ""), "rounds": g.get("rounds", 0), "max": g.get("max", 25)}, "ok": True}
+        return {"summary": "未知操作", "for_model": "action 只能是 start/status/pause/resume/cancel/next。", "goal_event": {"conv_id": cid, "goal": g.get("goal", ""), "criteria": g.get("criteria", ""), "state": g.get("state", ""), "rounds": g.get("rounds", 0), "max": g.get("max", 25)}, "ok": False}
     if name == "ws_worktree":
         action = str(args.get("action") or "list").strip().lower()
         if action == "list":
@@ -8184,6 +8172,8 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                             result = {"summary": "用户没要图，卡片已拦截", "for_model": "用户这次没有明确要求可视化，不要用 show_widget；直接用文字把 answer 讲清楚。", "ok": False}
                         else:
                             yield {"widget": result["widget"]}
+                    if result.get("plan"):
+                        yield {"plan": result["plan"]}
                     if result.get("goal_event"):
                         yield {"goal": result["goal_event"]}
                     if result.get("compact"):
@@ -10310,6 +10300,45 @@ async def remote_trigger(token: str = ""):
         return JSONResponse({"ok": False, "error": "token 已过期"}, status_code=410)
     _REMOTE_TOKENS.pop(token, None)  # 一次性
     return JSONResponse({"ok": True, "prompt": rec["prompt"], "conv_id": rec.get("conv_id", "")})
+
+
+@app.post("/api/plan")
+async def api_plan(req: Request):
+    try:
+        b = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    cid = str(b.get("conv_id") or "").strip()
+    action = str(b.get("action") or "").strip().lower()
+    if not cid or action not in ("approve", "reject"):
+        return JSONResponse({"ok": False, "error": "conv_id 与 action(approve/reject) 必填"}, status_code=400)
+    st = _PLAN_STATE.get(cid)
+    if not st or not st.get("active"):
+        return JSONResponse({"ok": False, "error": "没有待批准的计划"}, status_code=404)
+    if action == "approve":
+        st["approved"] = True; st["active"] = False
+    else:
+        st["active"] = False; st["approved"] = False
+    return JSONResponse({"ok": True, "action": action, "goal": st.get("goal", "")})
+
+
+@app.post("/api/goal")
+async def api_goal(req: Request):
+    try:
+        b = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    cid = str(b.get("conv_id") or "").strip()
+    action = str(b.get("action") or "").strip().lower()
+    if not cid or action not in ("pause", "resume", "cancel"):
+        return JSONResponse({"ok": False, "error": "conv_id 与 action(pause/resume/cancel) 必填"}, status_code=400)
+    g = _GOALS.get(cid)
+    if not g:
+        return JSONResponse({"ok": False, "error": "没有进行中的目标"}, status_code=404)
+    g["state"] = {"pause": "paused", "resume": "running", "cancel": "cancelled"}[action]
+    if action == "cancel":
+        _GOALS.pop(cid, None)
+    return JSONResponse({"ok": True, "state": g["state"], "goal": g.get("goal", "")})
 
 
 @app.get("/api/perm-mode")

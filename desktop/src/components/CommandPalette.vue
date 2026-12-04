@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { state, theme, setTheme, newConv, saveStore, type Conv } from '../lib/state'
-import { openSettings, openWsSheet, openSkills } from '../lib/api'
+import { state, theme, setTheme, newConv, saveStore, toast, type Conv } from '../lib/state'
+import { openSettings, openWsSheet, openSkills, withToken, apiHeaders } from '../lib/api'
 import { shell, palette, closePalette, toggleSidebar, togglePanel } from '../lib/shell'
 import Icon from './Icon.vue'
 import { dayLabel } from '../lib/time'
@@ -29,9 +29,24 @@ const commands = computed<Cmd[]>(() => {
       run: () => setTheme(light ? 'dark' : 'light'),
     },
     { id: 'theme-sys', label: '主题跟随系统', icon: 'settings', run: () => setTheme('system') },
+    { id: 'perm-plan', label: '权限模式：计划（只读，先出方案）', icon: 'shield', run: () => setPerm('plan') },
+    { id: 'perm-auto', label: '权限模式：自动（安全操作放行）', icon: 'shield', run: () => setPerm('auto') },
+    { id: 'perm-default', label: '权限模式：默认（按工作区确认）', icon: 'shield', run: () => setPerm('default') },
+    { id: 'compact', label: '压缩当前会话上下文（前情提要）', icon: 'sparkle', run: () => window.dispatchEvent(new CustomEvent('aivoice-compact')) },
   ]
 })
 
+async function setPerm(mode: string) {
+  try {
+    const res = await fetch(withToken('/api/perm-mode'), {
+      method: 'POST',
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ mode }),
+    })
+    const j = await res.json().catch(() => ({}))
+    if (j.ok) { state.cfg.perm_mode = mode; toast('权限模式已切到 ' + mode) }
+  } catch { /* ignore */ }
+}
 function norm(s: string) {
   return s.toLowerCase().replace(/\s+/g, '')
 }

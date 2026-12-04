@@ -74,6 +74,8 @@ onUnmounted(() => window.removeEventListener('keydown', onImgPreviewKey))
 
 const emit = defineEmits<{
   (e: 'regenerate'): void
+  (e: 'rewind', index: number): void
+  (e: 'fork'): void
   (e: 'edit', index: number, content: string, images?: string[]): void
   (e: 'switchBranch', idx: number): void
 }>()
@@ -674,6 +676,10 @@ function edit() {
   if (typeof props.index === 'number') emit('edit', props.index, props.content, props.images)
 }
 
+function forkHere() { emit('fork') }
+function rewind() {
+  if (typeof props.index === 'number') emit('rewind', props.index)
+}
 function regen() {
   menu.value = false
   emit('regenerate')
@@ -1043,6 +1049,12 @@ const usageTitle = computed(() => {
         </button>
         <button class="copy" aria-label="复制" @click="copy">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg>
+        </button>
+        <button class="fork" aria-label="从这条分叉" title="从当前对话分叉出新会话" @click="forkHere">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="12" r="2"/><circle cx="6" cy="19" r="2"/><path d="M6 7v10M8 6c6 0 8 6 8 6"/></svg>
+        </button>
+        <button class="rewind" aria-label="回退到这里" title="删除这条之后的消息并重新生成" @click="rewind">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v5h5" /></svg>
         </button>
         <button class="regen" aria-label="重新生成" @click="regen">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.4-5.7" /><path d="M20 5v5h-5" /></svg>
