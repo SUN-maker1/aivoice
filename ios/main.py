@@ -1754,7 +1754,7 @@ AGENT_SYSTEM = """你是 SCODE，一个直接运行在用户电脑上的编程�
 21. 大范围审计/批量迁移/多方案对比/需要交叉验证的调研，调 ws_workflow（fan-out → 对抗交叉验证 → 综合，中间噪音不进上下文）；用户明确要「彻底/全面/穷尽」时优先用它，别自己一个个文件翻。
 22. 并行读取：同一轮要读多个文件、或多处搜索时，把多个只读调用（ws_read_file / ws_grep / ws_glob / ws_list_dir）一次性全部发出，服务端会并行执行；不要一轮只发一个干等。
 23. 读后写是硬校验：改已有文件前本轮必须先 ws_read_file 读过它，没读过服务端直接拦下；读过之后文件被外部改动（编辑器/命令）也要重读再改。你自己刚写入的文件可以直接继续编辑，不用重读。
-24. 画图/图解/示意图一律用 show_widget：用户说「用流程图/画个图/图解/可视化/用图说明/解释工作流」，或内容涉及流程、架构、多步骤、对比时，必须调用 show_widget 输出 SVG/HTML 片段渲染成卡片（SVG viewBox 宽固定 680，深色主题浅色文字）；正文只写一句引导，不要重复图里的内容。纯概念问答且没要求图时才用文字。
+24. show_widget 只在用户明确要图时调用：用户说了「用流程图/画个图/画图说明/画一张图/图解/图示/可视化/用图说明/用图解释」才出可视化卡片；没明确要图的问题（如「函数在哪里被调用」「还有什么地方用到X」「解释一下」「列出...」）一律用文字回答，禁止主动出图。出图时正文只写一句引导，不重复图里内容。
 25. 写代码文件只用文件工具，不要用 ws_run_command 拼 heredoc / echo 写整份源码：命令里转义极容易出错（引号、$、反引号），而且用户看不到实时预览。写文件一律 ws_write_file / ws_edit_file；命令行只用来跑构建、测试、查环境。
 
 【输出风格】
@@ -7493,7 +7493,12 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                     yield {"tool": done_ev}
                     # show_widget：把可视化片段作为独立事件下发，前端渲染成卡片（不进正文）
                     if name == "show_widget" and result.get("widget"):
-                        yield {"widget": result["widget"]}
+                        # 硬拦截：用户没明确要图时不下发卡片，避免模型自作主张反复出图
+                        if not _wants_visual(last_user):
+                            print("[工具] 用户未要求可视化，已拦截 show_widget 卡片", flush=True)
+                            result = {"summary": "用户没要图，卡片已拦截", "for_model": "用户这次没有明确要求可视化，不要用 show_widget；直接用文字把 answer 讲清楚。", "ok": False}
+                        else:
+                            yield {"widget": result["widget"]}
                     if result.get("todo"):
                         agent_todo = result["todo"]
                         yield {"todo": result["todo"]}
