@@ -53,3 +53,6 @@ gitee-token.txt
 _pctest/
 # 图片缓存内容（索引可入库，缓存文件是本机临时数据）
 ios/image-cache/*.txt
+
+# ---- 本地验证实例（含 config/API key/证书，绝不入库） ----
+_verify_data/

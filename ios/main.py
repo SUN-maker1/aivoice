@@ -1778,6 +1778,12 @@ TEXT_TOOL_SYSTEM = """
 - ws_run_command {"kind":"cmd","command":"..."}   跑命令验证（kind 可为 cmd / powershell）
 - ws_toolchain {"action":"detect"}               工具链自动发现：读构建脚本 → 找编译器/构建工具 → 验证 → 自动挂 PATH
 - ws_git {"action":"commit","message":"说明"}     Git 快照（action 可为 status / diff / log / commit）
+- ws_review {"focus":"并发与空指针","paths":["src/"]}   只读审阅者复查本轮 diff，找 bug/边界/回归（不改文件）
+- ws_verify {"goal":"目标描述","focus":"可选重点"}      对抗式完成判定：3 个 skeptic 驳斥「已达成」，先零成本查「改完有没有重跑绿验证」
+- ws_workflow {"goal":"总目标","angles":[{"task":"子任务","label":"标题"}],"cross_check":true,"background":true}   大规模编排：fan-out→交叉验证→综合（后台跑，用 ws_task_output 取结果）
+- ws_agent {"task":"...","kind":"explore|coder|plan|review","resume":"ag_xxx"}   单子代理；explore=只读调研，plan=只出方案，resume 续做不丢上下文
+- ws_agents {"tasks":[{"task":"...","paths":["src/a"],"label":"A"}]}   并行多个只读/独写子代理（paths 不能重叠）
+- ws_task_output {"id":"wf_xxx","wait":120}  取后台任务/工作流结果
 - todo_write {"items":[{"text":"步骤","done":false}]}   维护任务清单
 - ask_choice {"question":"...","options":[{"id":"a","title":"方案名","detail":"说明","recommended":true}]}   多方案时弹卡让用户拍板（推荐项放第一个）
 - web_search {"query":"..."}                  联网搜索
@@ -1792,6 +1798,31 @@ def _asks_back(text: str) -> bool:
     """回答是不是在向用户提问（末尾问号）：是的话不要强行推它去动手。"""
     t = (text or "").strip()
     return bool(t) and t[-1] in "?？"
+
+
+_PROMISE_RE = re.compile(
+    r"(我来|我将|好的[，,]?我|下面(我)?(将|来)|首先[，,]?我|让我(先|来)|"
+    r"计划如下|步骤(如下|是)|我的方案|思路如下|我将要|接下来我|"
+    r"^\s*第[一二三四五六七八九十\d]+[步、.]|^\s*\d+[.、]\s*先)",
+    re.I,
+)
+
+
+def _looks_like_half_done(text: str) -> bool:
+    """短回答是不是「只说要做、还没做」的半成品。
+    实测发现只按长度判断会误伤：用户让「说一句测试成功」，回四个字是完整答案，
+    却被当成半成品强制重生成。改成只在回答明显是承诺/列计划时才推。"""
+    t = (text or "").strip()
+    if not t:
+        return False
+    long_enough = len(t) >= 600 or "```" in t
+    if long_enough:
+        return False
+    # 承诺式开头（我来/我将/好的我来…）或列步骤（步骤1、/第1步）都算没干完。
+    # 正则里的「^」在某些模型输出中会被前面的空白/标点干扰，这里再做一次前缀直判。
+    if _PROMISE_RE.search(t):
+        return True
+    return bool(re.match(r"^(?:步骤|第[一二三四五六七八九十\d]+步|\d+[.、]|我(?:先|来|将))", t))
 
 
 def _looks_like_code_task(text: str) -> bool:
@@ -7209,7 +7240,9 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
             # 完整代码/长回答时还要推倒重生成，用户看到的就是「答案出来了 → 卡住 →
             # 又涌出一大堆重复内容」，还白烧几倍 token、容易把上游打出 429
             _rc = round_content.strip()
-            _answer_incomplete = len(_rc) < 600 and "```" not in _rc
+            # 短回答不等于半成品：实测「说一句测试成功」回四字被误判，闪一下又重生成。
+            # 只有明显是「我来帮你…/步骤1、2、3」这种承诺式回答才算没干完。
+            _answer_incomplete = _looks_like_half_done(_rc)
             if (
                 nudge_count < 2
                 and tool_rounds == 0
