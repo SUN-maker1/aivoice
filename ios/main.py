@@ -1927,7 +1927,41 @@ def _draw_source_hint(wsrow, last_user: str) -> str:
         if not cands:
             return _draw_symbols_hint(base, last_user)
         out: list[str] = []
-        for name in cands[:3]:  # 最多 3 个，别烧太多 token
+        # ★ 核心：grep 出全部调用点（WorkBuddy「9处都查清了」就是这么来的）。
+        # 遍历整个工作区源码，收集每一处 name( 的行号 + 该行 + 上一行上下文。
+        for name in cands[:2]:  # 最多 2 个函数，别烧太多 token
+            call_sites: list[str] = []
+            files_hit = 0
+            for p in base.rglob("*"):
+                if not p.is_file() or p.suffix.lower() not in _SRC_EXT:
+                    continue
+                if p.name.startswith(("_patch", "build_", "test_")) or ".backup" in p.as_posix():
+                    continue
+                try:
+                    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                except Exception:
+                    continue
+                rel = p.relative_to(base).as_posix()
+                pat = re.compile(r"\b" + re.escape(name) + r"\s*\(")
+                for i, ln in enumerate(lines):
+                    if not pat.search(ln):
+                        continue
+                    ctx = lines[i - 1].strip()[:60] if i > 0 else ""
+                    call_sites.append(f":{i+1} {rel} · {ln.strip()[:90]}" + (f"  ← {ctx}" if ctx else ""))
+                    if len(call_sites) >= 40:
+                        break
+                if call_sites:
+                    files_hit += 1
+                if len(call_sites) >= 40:
+                    break
+            if call_sites:
+                out.append(
+                    f"【{name}() 全部调用点 · 共 {len(call_sites)} 处 · 画图必须逐处列出并标注行号】\n"
+                    + "\n".join(call_sites)
+                )
+                continue  # 找到调用点就不再走下面的「按文件/定义找」
+            # 原逻辑兜底：按文件名 / 函数定义找
+            hits = 0
             hits = 0
             # 先按文件名找
             for p in base.rglob("*"):

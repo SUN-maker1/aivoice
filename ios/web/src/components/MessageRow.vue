@@ -361,7 +361,8 @@ const blocks = computed<MsgBlock[]>(() => {
     out.push({ kind: 'text', html: props.streaming ? renderStream(tailClean) : renderChunk(tail, `${prev}:end`) })
   }
   // 正在执行的工具：追加到末尾操作组（Kimi 式蓝点慢闪运行行）
-  if (props.streaming && props.runningTool) {
+  const SHOW_TOOL_STATUS = false  // 工具执行过程不展示给用户（内部记录即可）
+  if (SHOW_TOOL_STATUS && props.streaming && props.runningTool) {  // 工具执行过程不展示给用户（内部记录即可）
     const r: OpsRow = {
       kind: props.runningTool.kind,
       verb: '',

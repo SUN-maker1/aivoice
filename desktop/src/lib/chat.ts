@@ -825,18 +825,6 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               live.note = ''
             } else if (t.status === 'running') {
               // 运行行（Kimi 式蓝点慢闪）：友好的动作名 + 目标（文件路径/命令）
-              let runTarget = ''
-              try {
-                const a = JSON.parse(t.detail || '{}')
-                runTarget = a.path || a.command || a.query || a.pattern || ''
-              } catch {
-                /* detail 截断的 JSON 解析不了就用动作名 */
-              }
-                            live.runningTool = {
-                kind: actKind(t.name, t.label || t.name),
-                label: (RUN_LABEL[t.name] || `正在调用 ${t.label || t.name}`) + (runTarget ? ` ${runTarget}` : ''),
-                at: Date.now(),
-              }
               // 运行行已经在时间线里展示状态，状态行不再重复一遍
               live.note = ''
             } else {
