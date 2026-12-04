@@ -528,6 +528,16 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             scrollToBottom(false)
             continue
           }
+          if (obj.compact) {
+            const c = obj.compact
+            const keep = Math.max(2, Number(c.keep) || 6)
+            const tail = conv.messages.slice(-keep)
+            const digest: Msg = { role: "assistant", content: "【前情提要】" + (c.digest || ""), ts: Date.now() }
+            conv.messages = [digest, ...tail]
+            saveStore()
+            toast("上下文已压缩：" + c.digest.slice(0, 20))
+            continue
+          }
           if (obj.notify) {
             toast(obj.notify.message || "通知")
             continue

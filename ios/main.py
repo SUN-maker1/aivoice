@@ -4405,7 +4405,16 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
         if not sess:
             return {"summary": "子代理不存在", "for_model": f"找不到子代理 {to}。可用 id 见子代理汇报末尾的 ag_xxx 或 ws_task_list。", "ok": False}
         sess.setdefault("inbox", []).append({"msg": msg, "ts": time.time()})
-        return {"summary": f"已发给 {to}", "for_model": f"消息已投递给子代理 {to}（{sess.get('task','')[:40]}）：{msg[:80]}。它下次续做时会看到。", "label": "发消息 › " + to, "ok": True}
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "消息已投递", "for_model": f"消息已存到 {to} 的信箱，但当前没绑工作区，无法续做。绑定工作区后再用 ws_send。", "ok": True}
+        try:
+            prior = f"原任务：{sess.get("task","")[:200]}\n之前的汇报：{str(sess.get("report",""))[:1200]}\n\n用户追问：{msg}"
+            report = await _run_ws_agent(cfg, wsrow, prior, body, kind="coder", resume=to)
+            sess["report"] = report
+            return {"summary": f"{to} 已回复", "for_model": f"【子代理 {to} 回复】\n{report[:3000]}", "label": "发消息 › " + to, "ok": True}
+        except Exception as exc:
+            return {"summary": "续做失败", "for_model": f"子代理续做失败：{type(exc).__name__}: {exc}。消息已留在信箱。", "ok": False}
     if name == "ws_team":
         action = str(args.get("action") or "status").strip().lower()
         nm = str(args.get("name") or "default").strip()
@@ -4423,8 +4432,19 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
             if not team["members"]:
                 return {"summary": "团队没队友", "for_model": f"团队 {nm} 还没有队友，先 add。", "ok": False}
             target = to or team["members"][0]["id"]
-            team["tasks"].append({"to": target, "task": task, "done": False, "ts": time.time()})
-            return {"summary": f"已派给 {target}", "for_model": f"任务已派给 {target}：{task[:80]}。用 ws_task_output 取 ag_xxx 的结果。", "ok": True}
+            target = to or team["members"][0]["id"]
+            wsrow = _ws_get(str(body.get("ws_id") or ""))
+            if not wsrow:
+                return {"summary": "没绑工作区", "for_model": "ws_team 派活需要绑定工作区。", "ok": False}
+            try:
+                report = await _run_ws_agent(cfg, wsrow, task, body, kind="coder", resume="")
+                tid = _new_agent_id()
+                _AGENT_SESSIONS[tid] = {"task": task, "report": report, "team": nm, "ts": time.time()}
+                team["tasks"].append({"to": tid, "task": task, "done": True, "ts": time.time(), "report": report[:2000]})
+                return {"summary": f"{target} 已完成", "for_model": f"队友 {target}（{tid}）完成任务：{task[:60]}\n\n【队友汇报】\n{report[:3000]}", "label": "团队 › " + task[:20], "ok": True}
+            except Exception as exc:
+                team["tasks"].append({"to": target, "task": task, "done": False, "error": str(exc), "ts": time.time()})
+                return {"summary": "派活失败", "for_model": f"队友执行失败：{type(exc).__name__}: {exc}", "ok": False}
         if action == "dissolve":
             _TEAMS.pop(nm, None)
             return {"summary": f"团队 {nm} 已解散", "for_model": f"团队 {nm} 已解散。", "ok": True}
@@ -4467,7 +4487,25 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
         except (TypeError, ValueError):
             keep = 6
         hint = str(args.get("hint") or "").strip()[:300]
-        return {"summary": "压缩建议已生成", "for_model": f"请把当前会话压缩成「前情提要」：保留最近 {keep} 轮原文，其余摘要成一段；特别保留：{hint or '关键决策、已改文件、验证结果、失败尝试'}。压缩后注入到对话开头。", "compact": {"conv_id": cid, "keep": keep, "hint": hint}, "label": "上下文压缩", "ok": True}
+        # 真压缩：用一次小模型调用把早期消息摘要成前情提要，前端收到 compact 事件后替换历史
+        cid = str(body.get("conv_id") or "")
+        summary_parts: list[str] = []
+        _hist = body.get("history") or []
+        if isinstance(_hist, list) and len(_hist) > keep:
+            early = _hist[:-keep]
+            digest_txt = "\n".join(f"{m.get("role","")}: {str(m.get("content",""))[:300]}" for m in early if isinstance(m, dict))[:4000]
+            if digest_txt:
+                try:
+                    _cprompt = "把下面的对话历史摘要成一段「前情提要」，保留关键决策、已改文件、验证结果、失败尝试、用户偏好。300字以内，直接输出摘要：\n\n" + digest_txt + ("\n\n特别保留：" + hint if hint else "")
+                    async for ev in chat_events({"messages": [{"role": "user", "content": _cprompt}], "tools": False, "thinking": "off"}):
+                        if ev.get("delta"):
+                            summary_parts.append(ev["delta"])
+                        elif ev.get("error"):
+                            break
+                except Exception:
+                    pass
+        digest = "".join(summary_parts).strip() or "（早期对话摘要生成失败，保留原文）"
+        return {"summary": f"已压缩 {max(0, len(_hist) - keep) if isinstance(_hist, list) else 0} 条历史", "for_model": f"上下文已压缩。前情提要：{digest[:400]}", "compact": {"conv_id": cid, "keep": keep, "hint": hint, "digest": digest}, "label": "上下文压缩", "ok": True}
     if name == "ws_tool_search":
         q = str(args.get("query") or "").strip().lower()
         all_specs = list(TOOLS_SPEC) + list(_UI_TOOLS) + list(_WS_TOOLS)
@@ -8034,6 +8072,8 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                             result = {"summary": "用户没要图，卡片已拦截", "for_model": "用户这次没有明确要求可视化，不要用 show_widget；直接用文字把 answer 讲清楚。", "ok": False}
                         else:
                             yield {"widget": result["widget"]}
+                    if result.get("compact"):
+                        yield {"compact": result["compact"]}
                     if result.get("notify") and not _wants_visual(last_user):
                         yield {"notify": result["notify"]}
                     if result.get("channel_msg"):
