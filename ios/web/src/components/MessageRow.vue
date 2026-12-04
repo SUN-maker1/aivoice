@@ -2350,7 +2350,10 @@ const usageTitle = computed(() => {
 .wd-card{border:1px solid var(--line);border-radius:12px;background:var(--bg-soft);margin:10px 0;overflow:hidden}
 .wd-head{display:flex;align-items:center;gap:8px;padding:9px 13px;font-size:12.5px;color:var(--txt-dim);border-bottom:1px solid var(--line);background:var(--surface-2)}
 .wd-dot{width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none}
-.wd-body{padding:12px 13px;overflow-x:auto;font-size:13px;color:var(--txt)}
+.wd-body{padding:12px 13px;overflow-x:auto;font-size:13px;color:var(--txt);user-select:text;-webkit-user-select:text;cursor:text}
+.wd-body svg text{user-select:text;-webkit-user-select:text}
+.wd-body code,.wd-body pre{font-family:var(--font-mono,monospace);white-space:pre-wrap;word-break:break-word}
+.wd-body div{overflow-wrap:anywhere}
 .wd-body svg{width:100%;height:auto;display:block}
 .wd-body svg text{font-family:var(--font-sans)}
 </style>
