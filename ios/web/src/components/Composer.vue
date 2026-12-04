@@ -163,6 +163,24 @@ function autoResize() {
 
 watch(text, () => nextTick(autoResize))
 
+/* 插件中心「引用到对话 / 问一问」：引用标识出现即聚焦输入框；预填文本填进输入框 */
+watch(
+  () => state.pendingSkill,
+  (v) => {
+    if (v) nextTick(() => ta.value?.focus())
+  },
+)
+watch(
+  () => state.prefill?.seq,
+  (n) => {
+    const p = state.prefill
+    if (n && p) {
+      text.value = p.text + (text.value ? ' ' : '')
+      nextTick(() => ta.value?.focus())
+    }
+  },
+)
+
 function doSend() {
   if (state.streaming) return
   const t = text.value.trim()
@@ -301,6 +319,10 @@ async function pickPerm(v: WsPerm) {
         <img :src="src" alt="" />
         <button aria-label="移除" @click.stop="removeImage(i)">×</button>
       </div>
+    </div>
+
+    <div v-if="state.pendingSkill" id="skillBar">
+      <span class="skilchip">📘 技能：{{ state.pendingSkill.name }}<button aria-label="移除引用" @click="state.pendingSkill = null">×</button></span>
     </div>
 
     <div class="model-row">

@@ -132,6 +132,24 @@ watch(
 )
 watch([text, () => state.pendingImages.length, () => state.pendingFiles.length], () => saveDraft())
 
+/* 插件中心「引用到对话 / 问一问」：引用标识出现即聚焦输入框；预填文本填进输入框 */
+watch(
+  () => state.pendingSkill,
+  (v) => {
+    if (v) nextTick(() => ta.value?.focus())
+  },
+)
+watch(
+  () => state.prefill?.seq,
+  (n) => {
+    const p = state.prefill
+    if (n && p) {
+      text.value = p.text + (text.value ? ' ' : '')
+      nextTick(() => ta.value?.focus())
+    }
+  },
+)
+
 /* ---------------- 输入框自适应高度 ---------------- */
 function autoResize() {
   const el = ta.value
@@ -517,6 +535,13 @@ onUnmounted(() => {
           <span class="n">{{ f.name }}</span>
           <span class="c">{{ f.chars }} 字{{ f.truncated ? '（截断）' : '' }}</span>
           <button aria-label="移除" @click.stop="removeFile(i)"><Icon name="close" :size="12" /></button>
+        </span>
+      </div>
+      <div v-if="state.pendingSkill" class="cp-attach">
+        <span class="cp-filechip skilchip">
+          <span class="sk-emoji">📘</span>
+          <span class="n">技能：{{ state.pendingSkill.name }}</span>
+          <button aria-label="移除引用" @click.stop="state.pendingSkill = null"><Icon name="close" :size="12" /></button>
         </span>
       </div>
 

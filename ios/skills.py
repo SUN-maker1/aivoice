@@ -198,3 +198,11 @@ def skill_detail(sk: dict[str, Any]) -> str:
     parts.append("")
     parts.append(sk.get("content") or "")
     return "\n".join(parts)
+
+
+def ref_prompt(sk: dict[str, Any] | None, name: str) -> str:
+    """输入框引用技能（插件中心聊天图标）：把全文直接注入并要求严格按其执行；找不到给兜底提示。"""
+    if not sk:
+        return f"【用户引用了技能「{name}」，但该技能不存在或已删除，请按普通任务处理并向用户说明。】"
+    head = f"【用户在输入框引用了技能「{sk['name']}」】本条回复严格按下面的技能指令执行（它优先于你的默认习惯）："
+    return head + "\n\n" + skill_detail(sk)

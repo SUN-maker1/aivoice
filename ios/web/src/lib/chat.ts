@@ -406,6 +406,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   }
 
   try {
+    // 插件中心「引用到对话」：随本条消息把技能名带给服务端（服务端直接注入技能全文），用后即清
+    const skillRef = state.pendingSkill?.name || ''
+    state.pendingSkill = null
     const payload = {
       search: state.searchMode,
       voice: !!ui.voiceOpen,
@@ -416,6 +419,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       // 绑定了工作区的对话：把 ws_id 带给服务端，AI 才有工作区文件工具（读目录/读文件/写文件）
       ws_id: conv.ws || undefined,
       voice_len: state.voiceLen,
+      skill: skillRef || undefined,
       model: usedModel?.model || undefined,
       thinking: usedModel
         ? modelMeta(usedModel.provider, usedModel.model).thinking
@@ -611,6 +615,15 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             continue
           }
           if (obj.status === 'verify_nudge') {
+            // reset：模型没跑验证就交了终稿，服务端已强制回炉——清掉已流出的文字，等验证后重新生成
+            if (obj.reset) {
+              full = ''
+              shown = ''
+              heldText = ''
+              speakBuf = ''
+              live.text = ''
+              contentStarted = false
+            }
             live.thinking = false
             live.note = '改完了，正在跑验证…'
             scrollToBottom(false)

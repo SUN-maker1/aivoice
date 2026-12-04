@@ -1,4 +1,4 @@
-import { reactive } from 'vue'
+import { reactive, watch } from 'vue'
 
 export interface Source {
   index: number
@@ -215,6 +215,10 @@ export const state = reactive({
   handsFree: false,
   searchMode: (localStorage.getItem('aivoice.search') || 'auto') as 'auto' | 'on' | 'off',
   pendingImages: [] as string[],
+  // 插件中心「引用到对话」：下一条消息显式携带的技能（输入框出现引用标识，发送后清空）
+  pendingSkill: null as null | { name: string; desc?: string },
+  // 插件中心 MCP 卡「问一问」：预填输入框文本（seq 变化触发 Composer 追加）
+  prefill: null as null | { text: string; seq: number },
   providers: [] as Provider[],
   openGroups: new Set<string>(),
   editingProvider: null as string | null,
@@ -301,6 +305,30 @@ export const ui = reactive({
   // 打开设置页时指定的初始页签（如 'mcp'），用一次就清
   settingsTab: '' as string,
 })
+
+/** 界面互斥中枢：任何弹层打开，其余弹层一律自动关闭；scrim（遮罩）由这里统一结算。
+ * 以前每个 open/close 函数各自手工维护「还有谁开着」清单，互相漏补——表现为「A 开着又叠上 B」
+ * 「关掉 A 后遮罩没了、B 还挂着」。现在互斥与遮罩收敛到这一个观察点，谁打开、谁关闭都生效。
+ * 配合 CSS 把顶栏提到 scrim 之上：任何界面下点其他入口都能直接切过去，而不是被遮罩吞掉只关不切。 */
+export const SHEET_KEYS = ['drawer', 'settings', 'modelSheet', 'toolSheet', 'kbSheet', 'fsSheet', 'wsSheet', 'pair', 'modelPick', 'skills'] as const
+let _viewMutex = false
+watch(
+  () => [...SHEET_KEYS.map((k) => ui[k]), ui.editIndex >= 0],
+  (now, prev) => {
+    if (!prev || _viewMutex) return
+    const opened = now.findIndex((v, i) => v && !prev[i])
+    if (opened >= 0) {
+      _viewMutex = true
+      SHEET_KEYS.forEach((k, i) => {
+        if (i !== opened && ui[k]) ui[k] = false
+      })
+      if (opened < SHEET_KEYS.length && ui.editIndex >= 0) ui.editIndex = -1
+      _viewMutex = false
+      now = [...SHEET_KEYS.map((k) => ui[k]), ui.editIndex >= 0]
+    }
+    ui.scrim = now.some(Boolean)
+  },
+)
 
 /** 正在流式输出的那条回答（还没落库） */
 export const live = reactive({

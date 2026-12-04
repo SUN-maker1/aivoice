@@ -19,6 +19,7 @@ const form = reactive({
   system_prompt: '',
   temperature: 0.7,
   max_tokens: 0,
+  coding_model: '',
   asr_model: '',
   tts_model: '',
   tts_voice: 'alloy',
@@ -180,6 +181,7 @@ function fill() {
   form.system_prompt = c.system_prompt || ''
   form.temperature = c.temperature ?? 0.7
   form.max_tokens = c.max_tokens ?? 0
+  form.coding_model = ((c as any).routing || {}).coding_model || ''
   form.asr_model = c.asr_model || ''
   form.tts_model = c.tts_model || ''
   form.tts_voice = c.tts_voice || 'alloy'
@@ -244,6 +246,7 @@ async function save() {
       system_prompt: form.system_prompt,
       temperature: Number(form.temperature),
       max_tokens: Number(form.max_tokens || 0),
+      routing: { coding_model: form.coding_model.trim() },
       asr_model: form.asr_model.trim(),
       tts_model: form.tts_model.trim(),
       tts_voice: form.tts_voice,
@@ -1049,6 +1052,12 @@ function repeatLabel(j: any) {
       <div class="field">
         <label>最大输出 tokens</label>
         <input v-model.number="form.max_tokens" type="text" placeholder="0" inputmode="numeric" />
+      </div>
+      <div class="section-title">模型路由</div>
+      <div class="field">
+        <label>编码模型（工作区会话自动切换）</label>
+        <input v-model="form.coding_model" type="text" placeholder="留空 = 跟随当前选择的模型" autocapitalize="off" autocorrect="off" spellcheck="false" />
+        <div class="hint">绑定工作区的对话自动改用这个模型并拉满思考强度，如 kimi-k2.7-code；留空则始终用当前选择的模型</div>
       </div>
       <div class="section-title">看图</div>
       <div class="field">

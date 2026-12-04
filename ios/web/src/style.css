@@ -163,7 +163,8 @@ body{height:100dvh}
   flex:0 0 auto;display:flex;align-items:center;gap:4px;
   height:calc(var(--header-h) + var(--safe-t));
   padding:var(--safe-t) 10px 0;
-  position:relative;z-index:30;
+  /* 提到 scrim(z40) 之上：弹层开着时顶栏入口（模型快切等）仍可直接点，触发互斥切换 */
+  position:relative;z-index:41;
   background:var(--bg);
   border-bottom:1px solid transparent;
   transition:border-color .2s;
@@ -879,3 +880,9 @@ html.kb-open{--safe-b:0px}
 .tk-f { color: #dcdcaa; }
 .tk-p { color: #569cd6; }
 .tk-v { color: #9cdcfe; }
+
+
+/* 插件中心「引用到对话」：输入框上方技能引用标识 */
+#skillBar{display:flex;padding:0 14px 6px}
+#skillBar .skilchip{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:9px;font-size:12.5px;color:var(--txt);background:var(--surface);border:1px solid color-mix(in srgb, var(--accent) 45%, var(--line))}
+#skillBar .skilchip button{font-size:15px;color:var(--txt-faint);padding:0 2px}

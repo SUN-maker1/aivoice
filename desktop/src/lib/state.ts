@@ -1,4 +1,5 @@
 import { reactive, watch } from 'vue'
+import { shell, closeRemotePage } from './shell'
 
 export interface Source {
   index: number
@@ -223,6 +224,10 @@ export const state = reactive({
   handsFree: false,
   searchMode: (localStorage.getItem('aivoice.search') || 'auto') as 'auto' | 'on' | 'off',
   pendingImages: [] as string[],
+  // 插件中心「引用到对话」：下一条消息显式携带的技能（输入框出现引用标识，发送后清空）
+  pendingSkill: null as null | { name: string; desc?: string },
+  // 插件中心 MCP 卡「问一问」：预填输入框文本（seq 变化触发 Composer 追加）
+  prefill: null as null | { text: string; seq: number },
   providers: [] as Provider[],
   openGroups: new Set<string>(),
   editingProvider: null as string | null,
@@ -311,6 +316,38 @@ export const ui = reactive({
   // Ctrl+F 对话内搜索条
   findOpen: false,
 })
+
+/** 界面互斥中枢：把所有「顶层界面」收进一个观察点——弹层 + 编辑弹层 + 中视图（插件中心 / 远程页）。
+ * 谁打开，其余一律自动关闭；scrim（遮罩）也由这里统一结算，不再靠每个 open/close 手工维护清单。
+ * 配合 CSS 把侧栏/顶栏提到 scrim 之上：任何界面下点其他入口都能直接切过去，而不是被遮罩吞掉只关不切。
+ * 注意：skills（插件中心）与远程页都是中视图（as-page），不压全窗 scrim。 */
+export const SHEET_KEYS = ['drawer', 'settings', 'modelSheet', 'toolSheet', 'kbSheet', 'fsSheet', 'wsSheet', 'pair', 'modelPick', 'skills'] as const
+let _viewMutex = false
+watch(
+  () => [...SHEET_KEYS.map((k) => ui[k]), ui.editIndex >= 0, shell.page === 'remote'],
+  (now, prev) => {
+    if (!prev || _viewMutex) return
+    const opened = now.findIndex((v, i) => v && !prev[i])
+    if (opened >= 0) {
+      _viewMutex = true
+      if (opened === SHEET_KEYS.length + 1) {
+        // 打开远程页整页：收掉所有弹层与编辑弹层
+        SHEET_KEYS.forEach((k) => (ui[k] = false))
+        ui.editIndex = -1
+      } else {
+        // 打开任意弹层/编辑：其余弹层全收，并退回对话页（避免远程页与弹层叠在一起）
+        SHEET_KEYS.forEach((k, i) => {
+          if (i !== opened && ui[k]) ui[k] = false
+        })
+        if (opened !== SHEET_KEYS.length && ui.editIndex >= 0) ui.editIndex = -1
+        if (shell.page !== 'chat') closeRemotePage()
+      }
+      _viewMutex = false
+      now = [...SHEET_KEYS.map((k) => ui[k]), ui.editIndex >= 0, shell.page === 'remote']
+    }
+    ui.scrim = SHEET_KEYS.filter((k) => k !== 'skills').some((k) => ui[k]) || ui.editIndex >= 0
+  },
+)
 
 /** 单个对话的流式状态（正在生成的那条回答，还没落库）。每个对话一份，多对话可并行生成。 */
 export interface LiveState {

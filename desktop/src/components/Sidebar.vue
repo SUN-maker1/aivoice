@@ -499,6 +499,9 @@ function onPhone() {
 
 .sb {
   flex: 0 0 var(--sb-w);
+  /* 提到 scrim(z40) 之上：弹层开着时侧栏入口仍可直接点，触发互斥中枢切换而不是只关弹层 */
+  position: relative;
+  z-index: 41;
   display: flex;
   flex-direction: column;
   min-height: 0;
@@ -510,7 +513,6 @@ function onPhone() {
   min-width: 0;
   background: var(--bg-soft);
   border-right: 1px solid var(--line-strong);
-  position: relative;
 }
 /* 右边缘拖拽把手：命中区 7px，hover / 拖拽时显示 2px 强调线 */
 .sb-resizer {

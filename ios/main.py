@@ -175,6 +175,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "vision_model": "step-1o-turbo-vision",
     "planner_model": "step-3.5-flash",
     "memory_notes": [],
+    # 模型路由（④难度路由）：工作区编码会话自动切到这个模型 + thinking=high；空 = 跟随当前选择的模型
+    "routing": {"coding_model": ""},
     "asr_stream_model": "step-asr-1.1-stream",
     "push_subscriptions": [],
     "vapid_public": "",
@@ -1384,6 +1386,24 @@ _WS_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "ws_review",
+            "description": "派只读审阅者复查本轮改动（独立上下文）：自动拿到 git diff，专找 bug / 边界条件 / 回归风险 / 漏改的引用，不改任何文件，只回传问题清单。收尾前对较大改动调用一次，把明显错误挡在交付前。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "focus": {"type": "string", "description": "可选：重点审阅方向，如「并发与空指针」「协议兼容性」"},
+                    "paths": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选：只看这些文件/目录前缀（相对工作区），缩小范围",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "ws_agent",
             "description": "派子代理独立完成子任务：有自己的上下文，在工作区读/搜/按需写，最后汇报结论。适合大范围调研（「找出所有用到 X 的地方并总结」）或独立批量改写。单个任务用它；一次要干好几件互不重叠的活，用 ws_agents 并行。写入跟随工作区权限（默认权限=只读，改动汇报给主代理执行）。",
             "parameters": {
@@ -1658,9 +1678,10 @@ AGENT_SYSTEM = """你是 SCODE，一个直接运行在用户电脑上的编程�
 10. 语义级理解用 LSP（改代码前必用）：要改一个函数/类/接口，先用 ws_definition 跳到定义看清楚；**改签名、重命名、删接口前必须用 ws_references 找全所有引用**——ws_grep 是文本搜索会漏掉别名导入/接口实现/子类重写，ws_references 是语义搜索不会漏。写完用 ws_diagnostics 拿真实编译/类型诊断，有错先改错再汇报。这三个工具需要 language server（Python/TS/JS/Go/Rust 支持），不支持时会自动降级，改用 ws_grep / ws_run_command。
 11. 构建工具找不到时先 ws_toolchain（别自己猜路径、别乱搜盘）：报「不是内部或外部命令 / command not found / make: not found」这类错，立刻调 ws_toolchain（action=detect）。它会读 Makefile/CMakeLists/*.bat 等构建脚本，从里面认出编译器叫什么（如 tc32-elf-gcc），再去 PATH 和 C:/D: 的厂商目录里找、跑 --version 验证，并把目录自动挂进后续命令的 PATH——之后直接重跑构建命令就行。嵌入式/交叉编译工程几乎都要走这一步。
 10. 写完立刻看语法检查结果：服务端会在写入后自动做一次语法检查，报错就当场改，别把坏文件留到最后。
-11. 收尾必须可验证：给出「改了什么 + 用什么命令验证 + 实际结果」；没验证就说明原因，不要假装跑过。
+11. 收尾必须可验证（红→绿）：给出「改了什么 + 用什么命令验证 + 实际结果（含退出码）」；有构建/测试的一定要跑到绿（退出码 0）才算完成，测试红了就修到绿，或如实报告卡在哪；没验证就说明原因，不要假装跑过，也不要说「应该能过」。
 12. 多种合理方案或产品取舍必须让用户拍板：调用 ask_choice 弹方案卡，推荐项放第一位；用户选完再按他的选择执行，别替他决定，也别在正文里列一堆方案让他自己挑。
 13. 阶段成果留版本点：每完成一组验证通过的改动（或用户确认的一个阶段），调用 ws_git（action=commit，message 一句话）提交一次本地快照，给用户随时回退的底气；工作区不是 git 仓库时，先征得用户同意再用 ws_run_command 执行 git init。
+14. 交付前审阅（多文件改动必做）：一次改动涉及 3 个以上文件、或改了接口/协议/公共函数时，验证跑到绿之后调 ws_review 让只读审阅者复查 diff；它报的「严重」问题必须修掉并重跑验证，修完再审一次；确认没问题再交付。小改动（1~2 个文件且只改局部）不必审。
 14. 并行读取：同一轮要读多个文件、或多处搜索时，把多个只读调用（ws_read_file / ws_grep / ws_glob / ws_list_dir）一次性全部发出，服务端会并行执行；不要一轮只发一个干等。
 15. 读后写是硬校验：改已有文件前本轮必须先 ws_read_file 读过它，没读过服务端直接拦下；读过之后文件被外部改动（编辑器/命令）也要重读再改。你自己刚写入的文件可以直接继续编辑，不用重读。
 16. 写代码文件只用文件工具，不要用 ws_run_command 拼 heredoc / echo 写整份源码：命令里转义极容易出错（引号、$、反引号），而且用户看不到实时预览。写文件一律 ws_write_file / ws_edit_file；命令行只用来跑构建、测试、查环境。
@@ -2106,6 +2127,93 @@ def _ws_project_profile(base: Path) -> str:
     return "\n".join(parts)
 
 
+_PF_EXT = r"(?:py|pyw|ts|tsx|js|jsx|mjs|cjs|vue|c|cc|cpp|cxx|h|hh|hpp|cs|java|go|rs|rb|php|swift|kt|scala|md|json|ya?ml|toml|ini|cfg|conf|html?|css|scss|less|sql|bat|cmd|ps1|sh|lua|s|asm|txt)"
+
+
+def _ws_prefetch(wsrow, text: str) -> str:
+    """命中预取（①上下文工程）：用户消息里点名的文件（路径/文件名）先替模型读好开头，
+    省掉「我先看看这个文件」的一轮工具往返。只读工作区内的文件：单文件取前 80 行/4KB，
+    最多 2 个；找不到或读不了就安静跳过，绝不打扰主流程。"""
+    try:
+        base = Path(str(wsrow["path"]))
+    except Exception:
+        return ""
+    cand: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        tok = tok.strip().strip("'\u201c\u201d\uff0c\u3002\uff1b\uff1a\uff01\uff1f()\uff08\uff09`")
+        if not tok or tok in seen or len(tok) > 200:
+            return
+        if not re.search(r"\." + _PF_EXT + r"$", tok, re.I):
+            return
+        seen.add(tok)
+        cand.append(tok.replace("\\", "/"))
+
+    for m in re.finditer(r"`([^`\n]{1,200})`", text):
+        _add(m.group(1))
+    for m in re.finditer(r"[\w.\-]+(?:[/\\][\w.\-]+)*\." + _PF_EXT, text, re.I):
+        _add(m.group(0))
+    cand.sort(key=len, reverse=True)
+    blocks: list[str] = []
+    for tok in cand[:3]:
+        # 绝对路径：落在工作区内才收（转成相对路径走统一解析），工作区外的直接跳过
+        m_abs = re.match(r"^[A-Za-z]:[/\\](.+)$", tok)
+        if m_abs:
+            try:
+                rel_cand = os.path.relpath(tok.replace("\\", "/"), str(base).replace("\\", "/"))
+                if rel_cand.startswith(".."):
+                    continue
+                tok = rel_cand.replace("\\", "/")
+            except Exception:
+                continue
+        target: Path | None = None
+        try:
+            t0, err0 = _ws_resolve(wsrow, tok)
+            if not err0 and t0 and t0.is_file():
+                target = t0
+        except Exception:
+            target = None
+        if target is None and "/" not in tok:
+            # 只有文件名（无目录）：在工作区里搜同名文件（跳过 node_modules/.git 噪声，限量防大仓库卡顿）
+            hits: list[Path] = []
+            try:
+                fname = Path(tok).name.lower()
+                visited = 0
+                for root, dirs, files in os.walk(base):
+                    dirs[:] = [d for d in dirs if not d.startswith((".", "node_modules"))][:40]
+                    for f in files:
+                        if f.lower() == fname:
+                            hits.append(Path(root) / f)
+                            if len(hits) >= 2:
+                                break
+                    visited += len(files)
+                    if len(hits) >= 2 or visited > 20000:
+                        break
+            except Exception:
+                hits = []
+            if len(hits) == 1:
+                target = hits[0]
+        if target is None:
+            continue
+        try:
+            if target.stat().st_size > 80_000:
+                continue
+            txt = _ws_read_text(target)
+        except Exception:
+            continue
+        lines = txt.splitlines()
+        seg = "\n".join(lines[:80])[:4000]
+        blocks.append(
+            f"【{tok}】共 {len(lines)} 行，开头如下（需要更多用 ws_read_file 带 offset 继续读）：\n{seg or '（空文件）'}"
+        )
+        if len(blocks) >= 2:
+            break
+    if not blocks:
+        return ""
+    return "【命中预取】你消息里提到的文件已代为读取开头（如与本任务无关可忽略）：\n\n" + "\n\n".join(blocks)
+
+
 def _ws_overview(wsrow) -> str:
     """工作区概览（Kimi Code 开局注入环境信息同款）：目录树前两层 + 工程画像 + AGENTS.md 项目指引。
     模型一上来就知道项目结构、技术栈和验证命令，不用浪费工具轮次探索；60s 缓存避免连续对话重复扫盘。"""
@@ -2138,7 +2246,7 @@ def _ws_overview(wsrow) -> str:
     if len(tree) > 4000:
         tree = tree[:4000] + "\n…"
     guide = ""
-    for name in ("AGENTS.md", "CLAUDE.md", "aivoice.md"):
+    for name in ("AGENTS.md", "AGENT.md", "CLAUDE.md", "aivoice.md"):
         gp = base / name
         if gp.is_file():
             try:
@@ -2372,7 +2480,108 @@ def _js_syntax_check(content: str, ext: str) -> str:
     return f"JS 语法错误{loc}：{msg or (err[:180] or 'node --check 报错')}"
 
 
-def _syntax_error_for(rel: str, content: str) -> str:
+_TS_CHECK_JS = """// 写入后 TS/TSX/Vue <script> 廉价语法检查：TypeScript 解析器只查语法不查类型（毫秒级）。
+// 用法：node aivoice_ts_check.js <ts|tsx|js> <typescript.js路径> < 源码；有语法错误退出码 1 并输出首条错误。
+const fs = require('fs')
+let ts
+try {
+  ts = require(process.argv[3])
+} catch (e) {
+  process.exit(0) // 找不到 TypeScript 解析器就安静跳过，不阻塞写入
+}
+const src = fs.readFileSync(0, 'utf8')
+const kind = (process.argv[2] || 'ts').toLowerCase()
+const scriptKind = kind === 'tsx' ? ts.ScriptKind.TSX : kind === 'js' ? ts.ScriptKind.JS : ts.ScriptKind.TS
+const sf = ts.createSourceFile('check.' + kind, src, ts.ScriptTarget.Latest, true, scriptKind)
+const diags = (sf.parseDiagnostics || []).filter((d) => d.category === ts.DiagnosticCategory.Error)
+if (diags.length) {
+  const d = diags[0]
+  const pos = sf.getLineAndCharacterOfPosition(d.start)
+  console.log('第 ' + (pos.line + 1) + ' 行第 ' + (pos.character + 1) + ' 列：' + ts.flattenDiagnosticMessageText(d.messageText, ' '))
+  process.exit(1)
+}
+process.exit(0)
+"""
+_TS_CHECK_PATH = ""
+
+
+def _ts_check_script() -> str:
+    """检查器 JS 落到临时目录一次，之后复用（进程内存缓存路径）。"""
+    global _TS_CHECK_PATH
+    if _TS_CHECK_PATH:
+        return _TS_CHECK_PATH
+    import tempfile
+
+    try:
+        d = Path(tempfile.gettempdir()) / "aivoice_ts_check.js"
+        d.write_text(_TS_CHECK_JS, encoding="utf-8")
+        _TS_CHECK_PATH = str(d)
+    except Exception:
+        _TS_CHECK_PATH = ""
+    return _TS_CHECK_PATH
+
+
+def _find_ts_lib(base: Path | None) -> str:
+    """工作区（及其一级子目录，monorepo 友好）的 node_modules 里找 typescript/lib/typescript.js。"""
+    if not base:
+        return ""
+    roots = [Path(base) / "node_modules" / "typescript" / "lib" / "typescript.js"]
+    try:
+        for child in sorted(Path(base).iterdir()):
+            if child.is_dir() and not child.name.startswith("."):
+                roots.append(child / "node_modules" / "typescript" / "lib" / "typescript.js")
+    except OSError:
+        pass
+    for r in roots:
+        try:
+            if r.is_file():
+                return str(r)
+        except OSError:
+            continue
+    return ""
+
+
+def _ts_syntax_check(content: str, ext: str, base: Path | None) -> str:
+    """TypeScript 解析器做 TS/TSX/Vue <script> 的廉价语法检查（毫秒级，只查语法不查类型）。
+    找不到 node_modules/typescript（非 TS 工程）就安静跳过，不阻塞写入。"""
+    script = _ts_check_script()
+    if not script:
+        return ""
+    ts_lib = _find_ts_lib(base) or _find_ts_lib(Path(__file__).resolve().parent)
+    if not ts_lib:
+        return ""
+    src = content
+    loader = "ts"
+    if ext == ".tsx":
+        loader = "tsx"
+    elif ext == ".vue":
+        m = re.search(r'<script[^>]*\blang=["\'](ts|tsx)["\'][^>]*>(.*?)</script>', content, re.S | re.I)
+        if m:
+            loader = "tsx" if m.group(1).lower() == "tsx" else "ts"
+            src = m.group(2)
+        else:
+            m = re.search(r"<script[^>]*>(.*?)</script>", content, re.S | re.I)
+            if not m:
+                return ""
+            loader = "js"
+            src = m.group(1)
+    try:
+        proc = subprocess.run(
+            [_node_exe(), script, loader, ts_lib],
+            input=src.encode("utf-8", "ignore"),
+            capture_output=True,
+            timeout=20,
+        )
+        if proc.returncode == 0:
+            return ""
+        err = proc.stdout.decode("utf-8", "replace").strip() or "语法错误"
+        return f"语法错误（{loader}）：{err[:200]}"
+    except Exception:
+        return ""
+
+
+
+def _syntax_error_for(rel: str, content: str, base: Path | None = None) -> str:
     """写入后立刻做一次廉价语法检查（Python compile / JSON loads / node --check）。
     模型下一轮就能看到真实报错，而不是等整套构建跑完才知道写坏了。"""
     ext = Path(rel).suffix.lower()
@@ -2391,6 +2600,9 @@ def _syntax_error_for(rel: str, content: str) -> str:
             return f"{exc.msg}（第 {exc.lineno} 行第 {exc.colno} 列）"
     elif ext in (".js", ".mjs", ".cjs"):
         return _js_syntax_check(content, ext)
+    elif ext in (".ts", ".tsx", ".vue"):
+        # TS/TSX/Vue：TypeScript 解析器快检查（工程 node_modules 里有 typescript 才启用，毫秒级）
+        return _ts_syntax_check(content, ext, base)
     return ""
 
 
@@ -2497,7 +2709,7 @@ def _ws_write_with_diff(wsrow, rel: str, content: str, verb: str) -> dict[str, A
         diff_truncated = len(new_lines) > 240
     stat = f"+{added} -{removed}" if existed else f"+{added}"
     diff_obj = {"added": added, "removed": removed, "lines": diff_lines, "truncated": diff_truncated}
-    syntax = _syntax_error_for(rel, content)
+    syntax = _syntax_error_for(rel, content, Path(str(wsrow["path"])))
     if syntax:
         return {
             "summary": f"已{verb} {rel}，但语法检查未通过",
@@ -2611,7 +2823,7 @@ def _ws_replace_apply(wsrow, files: list[dict[str, Any]]) -> dict[str, Any]:
             removed_sum += r
             hits_sum += f["count"]
             done.append(f"{rel}（{f['count']} 处）")
-            syn = _syntax_error_for(rel, out)
+            syn = _syntax_error_for(rel, out, Path(str(wsrow["path"])))
             if syn:
                 syntax_bad.append(f"{rel}：{syn.splitlines()[0][:120]}")
         except Exception as exc:  # noqa: BLE001
@@ -2932,6 +3144,55 @@ def _agent_paths_overlap(a: list[str], b: list[str]) -> bool:
     return False
 
 
+def _ws_review_context(wsrow) -> str:
+    """审阅者的输入：当前未提交 diff（含暂存）+ 未跟踪文件清单，截断到可读长度。非 git 仓库返回提示。"""
+    base = Path(str(wsrow["path"]))
+
+    def _git(gargs: list[str]) -> tuple[int, str]:
+        try:
+            flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            p = subprocess.run(["git", "-C", str(base), *gargs], capture_output=True, timeout=20, creationflags=flags)
+            return p.returncode, _dec_bytes(p.stdout)
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+            return -1, ""
+
+    # 只看源码/配置：dist、node_modules、缓存、锁文件这些构建产物会淹没真正的改动，
+    # 让审阅者把 token 花在生成后的 .js 上毫无意义。按 diff 的 b/ 路径逐文件过滤。
+    _NOISE = (
+        "/dist/", "/build/", "/node_modules/", "/image-cache/", "/.git/", "/__pycache__/",
+        ".min.js", ".lock", "/.backup/", "/_pctest/",
+    )
+
+    def _clean_diff(raw: str) -> str:
+        blocks = [b for b in raw.split("diff --git ") if b.strip()]
+        keep: list[str] = []
+        for b in blocks:
+            first = b.splitlines()[0] if b.splitlines() else ""
+            p = first.split(" b/")[-1].lower() if " b/" in first else first.lower()
+            if any(n in p for n in _NOISE):
+                continue
+            keep.append("diff --git " + b.rstrip())
+        return "\n".join(keep)
+
+    rc, unstaged = _git(["diff", "--no-color", "--unified=2"])
+    _rc2, staged = _git(["diff", "--cached", "--no-color", "--unified=2"])
+    _rc3, untracked = _git(["ls-files", "--others", "--exclude-standard"])
+    if rc == -1:
+        return "（当前工作区不是 git 仓库或没有 git 命令；请直接用 ws_read_file / ws_grep 审阅最近改动的文件。）"
+    parts: list[str] = []
+    for name, txt in (("未暂存改动", unstaged), ("已暂存改动", staged)):
+        cleaned = _clean_diff(txt)
+        if cleaned.strip():
+            parts.append(f"【{name}】\n" + _cap_head_tail(cleaned, 9000, 1500))
+    if untracked.strip():
+        uf = [x for x in untracked.strip().splitlines() if not any(n in x.lower() for n in _NOISE)]
+        if uf:
+            parts.append("【新增未跟踪文件】\n" + "\n".join(uf[:40]))
+    if not parts:
+        return "（git 没有检测到源码改动，或改动全在构建产物里；请询问主代理本次改了哪些文件，再用 ws_read_file 审阅。）"
+    return "\n\n".join(parts)
+
+
 async def _run_ws_agent(
     cfg: dict[str, Any],
     wsrow,
@@ -2939,6 +3200,7 @@ async def _run_ws_agent(
     body: dict[str, Any],
     own_paths: list[str] | None = None,
     label: str = "",
+    read_only: bool = False,
 ) -> str:
     """子代理（Kimi Code 的 Agent 同款）：独立上下文里跑一个调研/执行循环，最后汇报结论。
     中间过程（读了哪些文件、搜了什么）不进主对话，只回传最终汇报——主上下文保持干净。
@@ -2946,8 +3208,9 @@ async def _run_ws_agent(
     ro_names = {"ws_read_file", "ws_list_dir", "ws_grep", "ws_glob"}
     write_names = {"ws_write_file", "ws_edit_file"}
     perm = _ws_perm(wsrow)
-    allow_write = perm == "full"
-    allow_new = perm == "auto"
+    # 审阅者恒为只读：即使工作区权限是 full/auto，也不许它改盘
+    allow_write = perm == "full" and not read_only
+    allow_new = perm == "auto" and not read_only
     tools = [
         t
         for t in _WS_TOOLS
@@ -3102,6 +3365,49 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
     if _hook_res.get("block"):
         return {"summary": "钩子拦截", "for_model": f"这次 {name} 调用被用户配置的钩子拦截：{_hook_res.get('reason')}。请遵守这个约束，换一种方式或直接回答。", "ok": False, "_hook_logs": _hook_res["logs"]}
 
+    if name == "mcp_call":
+        # 工具 schema 延迟加载的调度器：server+tool+arguments 转发执行（可用工具见系统提示目录）
+        srv = str(args.get("server") or "").strip()
+        tl = str(args.get("tool") or "").strip()
+        call_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+        label = f"{srv} › {tl}" if srv and tl else "MCP › 调用"
+        if not srv or not tl:
+            return {"summary": "参数不全", "for_model": "mcp_call 需要 server、tool、arguments 三个参数，取值见系统提示【MCP 工具目录】。", "ok": False, "label": label}
+        if body.get("ws_id") and mcpclient.sanitize_name(srv) in _fs_mcp_names():
+            return {
+                "summary": "已拦截：请用工作区工具",
+                "for_model": "当前会话绑定了工作区，文件读写必须用 ws_list_dir / ws_read_file / ws_write_file（path 为相对工作区的路径），不要通过 MCP 文件服务器。",
+                "ok": False,
+                "label": label,
+            }
+        _sobj = _mcp.get(srv)
+        if _sobj is None or not _sobj.enabled():
+            return {"summary": f"{label} 不可用", "for_model": f"MCP 服务器「{srv}」不存在或已停用。可用工具见系统提示【MCP 工具目录】，不要编造工具。", "ok": False, "label": label}
+        _tool_names = {str(t.get("name") or "") for t in (_sobj.tools or [])}
+        if tl not in _tool_names:
+            _close = difflib.get_close_matches(tl, sorted(n for n in _tool_names if n), n=1)
+            hint = f"最接近的是「{_close[0]}」，请用它重试。" if _close else "可用工具见系统提示【MCP 工具目录】。"
+            return {"summary": f"{label} 不存在", "for_model": f"服务器「{srv}」没有工具「{tl}」。{hint}", "ok": False, "label": label}
+        _mcp_hot_mark(str(body.get("conv_id") or ""), srv, tl)
+        try:
+            res = await _mcp.call(srv, tl, call_args)
+        except Exception as exc:  # noqa: BLE001
+            return {"summary": f"{label} 调用失败", "for_model": f"{label} 失败：{str(exc)[:200]}。请检查参数后重试，不要编造结果。", "ok": False, "label": label}
+        _texts = [c.get("text", "") for c in res.get("content", []) if c.get("type") == "text"]
+        _imgs = [c.get("url") for c in res.get("content", []) if c.get("type") == "image" and c.get("url")]
+        text = "\n".join(t for t in _texts if t).strip()
+        if res.get("isError") and not text:
+            return {"summary": f"{label} 返回错误", "for_model": f"{label} 返回错误且无内容，请检查参数或稍后再试。", "ok": False, "label": label}
+        out: dict[str, Any] = {
+            "summary": (text[:40] + ("…" if len(text) > 40 else "")) or f"{label} 完成",
+            "for_model": text[:6000] or "（工具执行完成，无文本返回）",
+            "label": label,
+        }
+        if res.get("isError"):
+            out["summary"] = f"{label} 报错：" + out["summary"]
+        if _imgs:
+            out["images"] = _imgs[:2]
+        return out
     if name.startswith("mcp__"):
         # MCP 扩展工具：mcp__服务器__工具 由 chat_tools 注入，这里反查并转发执行
         resolved = _mcp.resolve_chat_tool(name)
@@ -3131,6 +3437,7 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
                 reason = f"工具 {name} 当前不可用（服务器可能刚被移除，或工具列表已变化）"
             return {"summary": "MCP 工具不可用", "for_model": reason + "。请如实告诉用户，并建议到「设置 → 扩展」检查 MCP 服务器状态"}
         srv_name, tool_name = resolved
+        _mcp_hot_mark(str(body.get("conv_id") or ""), srv_name, tool_name)
         label = f"{srv_name} › {tool_name}"
         try:
             res = await _mcp.call(srv_name, tool_name, args or {})
@@ -3913,6 +4220,24 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
             "for_model": (f"当前 Git 状态（{branch or '分支未知'}）：\n" + _cap_head_tail("\n".join(files), 2500, 500)) if files else (f"工作区很干净，没有未提交改动。{('分支：' + branch) if branch else ''}"),
             "label": "工作区 › Git 状态",
         }
+    if name == "ws_review":
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区，无法审阅。", "ok": False}
+        focus = str(args.get("focus") or "").strip()
+        rpaths = [str(p).strip() for p in (args.get("paths") or []) if str(p).strip()]
+        diff_txt = await asyncio.to_thread(_ws_review_context, wsrow)
+        review_task = (
+            "你是审阅者，只做只读复查，绝不修改任何文件。\n"
+            "下面是本轮改动的 git diff。逐项检查：①明显的逻辑 bug / 空指针 / 越界；"
+            "②边界条件与异常路径；③改了接口/签名后漏改的引用；④回归风险；⑤验证是否覆盖到改动点。\n"
+            + (f"重点方向：{focus}。\n" if focus else "")
+            + (f"只看这些路径：{', '.join(rpaths)}。\n" if rpaths else "")
+            + "汇报格式：先给结论（可交付 / 有问题），再按「严重 / 一般 / 建议」列问题，每条写清文件:行号、为什么是问题、怎么改。"
+            "没有问题就明确说没发现，不要编造。\n\n【本轮 diff】\n" + diff_txt
+        )
+        report = await _run_ws_agent(cfg, wsrow, review_task, body, label="审阅者", read_only=True)
+        return {"summary": "审阅完成", "for_model": f"【审阅者汇报】\n{report}", "label": "工作区 › 审阅者"}
     if name == "ws_agent":
         wsrow = _ws_get(str(body.get("ws_id") or ""))
         if not wsrow:
@@ -4231,11 +4556,100 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
 _WRITE_TOOLS_PLAN = {"ws_write_file", "ws_edit_file", "ws_replace_in_files", "ws_run_command", "ws_git", "ws_checkout"}
 
 
+# ---------------- MCP 工具 schema 延迟加载（④模型路由与成本） ----------------
+# MCP 服务器一多，全量工具 schema 每轮都注入，实测 3 个服务器把单轮输入从 5.8k 顶到 15.9k tokens。
+# 超过阈值改走「目录 + 调度器」：工具清单里只放一个 mcp_call 调度工具，完整参数说明压缩成
+# 一句话目录放进系统提示；会话里最近 2 小时用过的工具保留完整 schema，重复调用不绕调度器。
+_MCP_LAZY_CHARS = 3000
+_MCP_HOT: dict[str, dict[str, float]] = {}  # conv_id → 工具名 → 最近调用时间
+
+MCP_DISPATCHER_SPEC: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "mcp_call",
+        "description": "调用 MCP 扩展工具。可用工具、所属服务器与参数说明见系统提示的【MCP 工具目录】。",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "server": {"type": "string", "description": "MCP 服务器名（目录里 server=「」引号内的名字）"},
+                "tool": {"type": "string", "description": "要调用的工具名"},
+                "arguments": {"type": "object", "description": "工具参数对象，按目录中的参数说明构造"},
+            },
+            "required": ["server", "tool", "arguments"],
+        },
+    },
+}
+
+
+def _mcp_hot_mark(conv_id: str, srv: str, tool: str) -> None:
+    """热工具簿记：会话里调用过的 MCP 工具接下来 2 小时保留完整 schema。"""
+    if not conv_id:
+        return
+    try:
+        fn = mcpclient.tool_fn(srv, tool)
+    except Exception:
+        return
+    bucket = _MCP_HOT.setdefault(conv_id, {})
+    bucket[fn] = time.time()
+    if len(bucket) > 12:
+        for k in sorted(bucket, key=lambda k: bucket[k])[: len(bucket) - 8]:
+            bucket.pop(k, None)
+
+
+def _schema_params_hint(schema: Any) -> str:
+    """inputSchema → 一行参数说明：name:type（* 必填）。"""
+    if not isinstance(schema, dict):
+        return ""
+    props = schema.get("properties")
+    if not isinstance(props, dict) or not props:
+        return ""
+    required = set(schema.get("required") or [])
+    parts: list[str] = []
+    for pn, pv in list(props.items())[:14]:
+        pt = ""
+        if isinstance(pv, dict):
+            pt = str(pv.get("type") or "")
+            if pt == "array":
+                it = pv.get("items")
+                if isinstance(it, dict) and it.get("type"):
+                    pt = f"array[{it['type']}]"
+        mark = "*" if pn in required else ""
+        parts.append(f"{pn}{mark}:{pt}" if pt else f"{pn}{mark}")
+    tail = "（*必填）" if required & set(props) else ""
+    return ", ".join(parts) + tail
+
+
+def _mcp_catalog_text(exclude: set[str], fs_skip: set[str]) -> str:
+    """MCP 工具一句话目录（延迟加载用）：已在运行的服务器 → 工具名 + 一句话说明 + 参数清单。"""
+    lines: list[str] = []
+    for s in _mcp.servers.values():
+        if s.status != "running" or not s.enabled():
+            continue
+        if mcpclient.sanitize_name(s.name) in fs_skip:
+            continue
+        for t in s.tools or []:
+            tname = str(t.get("name") or "").strip()
+            if not tname:
+                continue
+            try:
+                fn = mcpclient.tool_fn(s.name, tname)
+            except Exception:
+                continue
+            if fn in exclude:
+                continue
+            desc = " ".join(str(t.get("description") or "").split())[:110] or f"{s.name} 的 {tname}"
+            params = _schema_params_hint(t.get("inputSchema"))
+            lines.append(f"- server=「{s.name}」 tool=「{tname}」：{desc}" + (f"｜参数：{params}" if params else ""))
+    return "\n".join(lines)[:4000]
+
+
 async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
     """run_tool 外壳：执行工具本体 + 触发 post_tool 钩子（pre 钩子在 _run_tool_inner 里）。"""
     # 计划模式只读闸门：模型在计划模式下尝试写操作 → 直接拒绝，不执行、不弹卡
     if body.get("_plan_active") and name in _WRITE_TOOLS_PLAN:
         _is_git_read = name == "ws_git" and str(args.get("action") or "status") in ("status", "diff", "log", "branches")
+        if name == "ws_review":
+            _is_git_read = True
         if not _is_git_read:
             return {
                 "summary": "计划模式禁止写入",
@@ -4366,6 +4780,9 @@ async def set_config(req: Request):
     for key in ("tts_enabled",):
         if key in body:
             cfg[key] = bool(body[key])
+    # 模型路由设置（设置 → 助手）：工作区编码会话自动用的模型；空 = 跟随当前选择
+    if isinstance(body.get("routing"), dict):
+        cfg["routing"] = {"coding_model": str(body["routing"].get("coding_model") or "").strip()}
     # 前端回传的是打码后的 Key 时不覆盖原值
     if "api_key" in body:
         raw_key = str(body["api_key"]).strip()
@@ -4817,6 +5234,18 @@ async def chat_events(body: dict[str, Any]):
     else:
         model_name = override or default_model
 
+    # 模型路由（④难度路由）：工作区编码会话默认切到「编码模型」（设置 → 助手里配置）。
+    # 聊天默认模型往往偏快偏便宜，改代码的准确率差距就在这；用户在 UI 里显式切到了
+    # 别的模型（override ≠ 当前默认）时不插手，尊重用户的选择。
+    _routed = False
+    if not has_image and body.get("ws_id"):
+        _coding_model = str((cfg.get("routing") or {}).get("coding_model") or "").strip()
+        if _coding_model and (not override or override == default_model) and _coding_model != model_name:
+            if _provider_for_model(cfg, _coding_model):
+                print(f"[路由] 工作区编码会话：{model_name} → {_coding_model}（thinking=high）", flush=True)
+                model_name = _coding_model
+                _routed = True
+
     # 服务端兜底压缩：按目标模型的最优分辨率自适应（Claude 1568/Gemini 2048/通用 1024），
     # 前端已压过一轮的图会命中哈希缓存、几乎零开销。
     # 处理过的图缓存 _vt（视觉 token）和 _vh（内容哈希），供预算计算和跨轮去重。
@@ -5033,6 +5462,12 @@ async def chat_events(body: dict[str, Any]):
             _proj_skills = []
         _merged = skills_mod.merge_skills(cfg.get("skills") or [], _proj_skills)
         body["_skills"] = _merged  # 给 use_skill 工具用（同轮内可见，不落库）
+        # 输入框引用技能（插件中心聊天图标）：显式指定的技能直接注入全文，模型不用再调 use_skill
+        _skill_ref = str(body.get("skill") or "").strip()
+        if _skill_ref:
+            _ref_text = skills_mod.ref_prompt(skills_mod.find_skill(_merged, _skill_ref), _skill_ref)
+            if _ref_text and messages and messages[0]["role"] == "system":
+                messages[0]["content"] += "\n\n" + _ref_text
         _skills_meta = skills_mod.meta_prompt(_merged)
         if _skills_meta and messages and messages[0]["role"] == "system":
             messages[0]["content"] += "\n\n" + _skills_meta
@@ -5133,6 +5568,9 @@ async def chat_events(body: dict[str, Any]):
     elif limit > 0:
         payload["max_tokens"] = limit
     think_level = resolve_thinking(cfg, model_name, body.get("thinking"))
+    if _routed and think_level != "off":
+        # 编码路由会话：思考档拉到 high（用户对该模型显式选了 off 才尊重）
+        think_level = "high"
     think_params = thinking_params(model_name, think_level)
     payload.update(think_params)
     # _vt 只是内部估算缓存，不能发到上游
@@ -5143,6 +5581,7 @@ async def chat_events(body: dict[str, Any]):
     want_tools = bool(body.get("tools", True)) or bool(body.get("ws_id"))
     native_tools = prov_caps.get("tools") if prov_caps else None
     spec: list[dict[str, Any]] = []
+    mcp_catalog_txt = ""  # 工具 schema 延迟加载时的一句话目录，稍后拼进系统消息
     if want_tools and native_tools is not False:
         spec = list(_UI_TOOLS)
         if body.get("tools", True):
@@ -5150,6 +5589,7 @@ async def chat_events(body: dict[str, Any]):
         if body.get("ws_id"):
             spec = spec + _WS_TOOLS
         mcp_tools = _mcp.chat_tools()
+        fs_names: set[str] = set()
         if body.get("ws_id"):
             fs_names = _fs_mcp_names()
             if fs_names:
@@ -5159,6 +5599,26 @@ async def chat_events(body: dict[str, Any]):
                     if not (str((t.get("function") or {}).get("name") or "").startswith("mcp__")
                             and str(t["function"]["name"]).split("__")[1] in fs_names)
                 ]
+        # 工具 schema 延迟加载（④）：schema 总量超阈值时改走「目录 + mcp_call 调度器」，
+        # 最近 2 小时用过的工具保留完整 schema；工具少时维持全量注入（模型直接看到参数更稳）。
+        mcp_chars = sum(len(json.dumps(t, ensure_ascii=False)) for t in mcp_tools)
+        if mcp_chars > _MCP_LAZY_CHARS and len(mcp_tools) > 2:
+            _hot: set[str] = set()
+            if conv_id:
+                _hot_map = _MCP_HOT.get(conv_id) or {}
+                _now_ts = time.time()
+                _hot = {fn for fn, ts in _hot_map.items() if _now_ts - ts < 7200}
+            _avail = {str((t.get("function") or {}).get("name") or "") for t in mcp_tools}
+            _hot &= _avail
+            _keep = [t for t in mcp_tools if str((t.get("function") or {}).get("name") or "") in _hot]
+            mcp_tools = _keep + [MCP_DISPATCHER_SPEC]
+            print(f"[工具] MCP schema {mcp_chars} 字符超阈值，延迟加载：{len(_keep)} 个热工具直连 + mcp_call 调度器", flush=True)
+            _cat = _mcp_catalog_text(exclude=_hot, fs_skip=fs_names)
+            if _cat:
+                mcp_catalog_txt = (
+                    "\n\n【MCP 工具目录】下列 MCP 扩展工具本次未注入完整参数 schema。要用就调 mcp_call 工具："
+                    '{"server":"服务器名","tool":"工具名","arguments":{参数对象}}，参数按目录说明构造：\n' + _cat
+                )
         spec = spec + mcp_tools
         # 还没连上的 MCP 服务器顺手在后台补连（不阻塞本轮），下轮对话就能用
         for _s in _mcp.servers.values():
@@ -5263,6 +5723,10 @@ async def chat_events(body: dict[str, Any]):
             "调用 ask_choice 弹出方案卡（推荐项放第一位并标 recommended，最多 6 项）。"
             "不要在正文里列一堆选项让用户自己挑，也不要替他决定；等他选完或自定义回答后再按结果继续。"
         )
+    # MCP 工具目录（延迟加载时）：相对稳定的内容，进系统前缀吃提示缓存；
+    # 只有服务器/工具清单或热工具集合变化时才会变
+    if mcp_catalog_txt:
+        sysmsg += mcp_catalog_txt
     # 目录树拼在系统消息最末尾：它是前缀里最易变的部分（AI 写文件就会变），
     # 放最后能把缓存失效范围压到最小——前面的系统提示和历史全部照旧命中
     sysmsg += ws_overview_txt
@@ -5273,10 +5737,29 @@ async def chat_events(body: dict[str, Any]):
         messages[0]["content"] = agent_prefix + messages[0]["content"] + sysmsg
     else:
         messages.insert(0, {"role": "system", "content": (agent_prefix + sysmsg).strip()})
-    if volatile_time:
-        # 分钟级时间戳插到最后一条用户消息之前：前缀（系统+历史）保持稳定，缓存可命中
+    # 命中预取（①上下文工程）：工作区会话里，用户消息点名的文件先替模型读好开头，
+    # 省掉「我先看看这个文件」的一轮工具往返。放历史尾部（volatile），不污染缓存前缀。
+    prefetch_txt = ""
+    if body.get("ws_id"):
+        _pf_wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if _pf_wsrow:
+            _pf_query = ""
+            for _m in reversed(valid):
+                if _m.get("role") == "user":
+                    _pf_query = _content_text(_m.get("content"))
+                    break
+            if _pf_query.strip():
+                try:
+                    prefetch_txt = await asyncio.to_thread(_ws_prefetch, _pf_wsrow, _pf_query)
+                except Exception:
+                    prefetch_txt = ""
+    tail_inject = volatile_time.strip()
+    if prefetch_txt:
+        tail_inject = (prefetch_txt + ("\n\n" + volatile_time.strip() if volatile_time else "")).strip()
+    if tail_inject:
+        # 分钟级时间戳/预取内容插到最后一条用户消息之前：前缀（系统+历史）保持稳定，缓存可命中
         pos = len(messages) - 1 if messages and messages[-1].get("role") == "user" else len(messages)
-        messages.insert(pos, {"role": "system", "content": volatile_time.strip()})
+        messages.insert(pos, {"role": "system", "content": tail_inject})
 
     if body.get("voice"):
         # 语音场景：短句、先结论，第一句越快说完，TTS 越早出声
@@ -5312,10 +5795,12 @@ async def chat_events(body: dict[str, Any]):
     continue_rounds = 0  # 输出撞 max_tokens 后的自动续写次数（Kimi Code 式断点续写）
     wrote_files = False  # 本轮是否真的改动过工作区文件（用于验证闭环）
     ran_command = False  # 改动后是否跑过命令验证
+    verify_green = False  # 验证命令是否跑到绿（退出码 0）；跑红不算验证过
     ws_read_state: dict[str, float] = {}  # 读后写强制：本轮读过/写过的文件 → mtime（外部改动会被闸门拦下）
     ws_read_cache: dict[str, tuple[float, int]] = {}  # 重复读短路：文件|区间 → (mtime, 读取时的工具序号)
     tool_seq = 0  # 本轮已处理的工具结果数（短路窗口对齐 micro-compaction 的完整保留范围）
     verify_nudged = False  # 是否已经催过一次「改完要验证」
+    verify_forced = False  # 「未验证就交卷」是否已强制回炉过一次（硬门只拦一次，避免死循环）
     empty_retried = False  # 空回复是否已经自动重试过
     agent_notes: list[str] = []  # 本轮关键动作（改了哪些文件/跑了什么命令），落进会话快照供「继续」接上
     agent_todo: list[dict[str, Any]] = []  # 最近一次任务清单，断点续跑时恢复
@@ -6190,6 +6675,13 @@ async def chat_events(body: dict[str, Any]):
                         wrote_files = True
                     if name == "ws_run_command" and isinstance(result, dict) and result.get("ok") is not False:
                         ran_command = True
+                        # 红→绿：退出码为 0 才算真正验证过；非 0 的时刻记住跑红，供硬门判定
+                        try:
+                            _exit_code = result.get("exit")
+                            if _exit_code is not None and int(_exit_code) == 0:
+                                verify_green = True
+                        except (TypeError, ValueError):
+                            pass
                     # 收集进度快照：改文件/跑命令/联网/读网页/画图/清单等关键动作（含结果摘要），
                     # 普通对话（没绑工作区）也一样能留下「做到哪」的记录，重启后「继续」接得上
                     if name in (
@@ -6291,7 +6783,8 @@ async def chat_events(body: dict[str, Any]):
                             "role": "user",
                             "content": "（系统提示：你刚改动了工作区文件，但还没有验证。"
                             "现在用 ws_run_command 跑一次最相关的检查（编译 / 测试 / 最小运行），"
-                            "把真实输出作为结论依据；如果这个项目确实没有可执行的验证方式，"
+                            "必须跑到退出码 0 才算验证过；跑红就先修再跑，不要拿红输出当结论。"
+                            "如果这个项目确实没有可执行的验证方式，"
                             "就明确说明原因，不要假装已验证。）",
                         }
                     )
@@ -6320,6 +6813,20 @@ async def chat_events(body: dict[str, Any]):
                     yield {"status": "tool_limit"}
                     continue
                 break
+            # 验证硬门（②验证闭环）：已经提醒过「改完要验证」，模型却直接交了终稿、
+            # 一次验证命令都没跑 → 强制回炉一轮：先跑验证再交付。只拦一次，避免死循环。
+            if wrote_files and not verify_green and verify_nudged and not verify_forced and tool_rounds < 40 and not forced_final:
+                verify_forced = True
+                payload["messages"].append({"role": "assistant", "content": round_content})
+                payload["messages"].append({
+                    "role": "user",
+                    "content": "（系统提示：你宣布完成，但改完文件后验证命令要么没跑、要么退出码非 0（红），这不算完成。"
+                    "现在必须调用 ws_run_command 跑一次最相关的编译/测试/最小运行，拿到退出码 0（绿）才算验证过；"
+                    "如果确实没有可执行的验证方式，也要跑一条能说明情况的命令（如语法检查/查看文件）后再如实汇报。）",
+                })
+                print("[工具] 未验证就交卷，已强制回炉验证", flush=True)
+                yield {"status": "verify_nudge", "reset": True}
+                continue
             # 只说不做：模型给了方案/代码片段却没调用任何工具 → 明确要求它动手，再跑一轮
             # 普通对话（没绑工作区）必须额外判断「答案看起来不完整」才推：模型已经给出
             # 完整代码/长回答时还要推倒重生成，用户看到的就是「答案出来了 → 卡住 →

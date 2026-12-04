@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
-import { ui, toast } from '../lib/state'
+import { ui, toast, state } from '../lib/state'
 import {
   closeSkills,
   openSettings,
@@ -149,6 +149,38 @@ async function installMcpEntry(e: MarketMcpEntry) {
   } finally {
     busy[key] = false
   }
+}
+
+/* ---- 引用到对话（卡片旁聊天图标 → 跳回对话，输入框挂引用标识） ---- */
+function chatWith(s: Skill) {
+  state.pendingSkill = { name: s.name, desc: s.desc || '' }
+  toast(`已引用「${s.name}」，回对话输入需求即可`)
+  closeSkills()
+}
+async function chatWithEntry(e: MarketSkillEntry) {
+  const key = 'ck:' + e.title
+  busy[key] = true
+  try {
+    if (!isInstalledSkill(e)) {
+      const r = await importSkill(e.file ? { file: e.file } : { url: e.url })
+      await refreshQuiet()
+      state.pendingSkill = { name: r.name }
+      toast(`已安装并引用「${r.name}」`)
+    } else {
+      const s = skills.value.find((x) => x.name.toLowerCase() === e.title.toLowerCase())
+      if (s) state.pendingSkill = { name: s.name, desc: s.desc || '' }
+      toast(`已引用「${s?.name || e.title}」，回对话输入需求即可`)
+    }
+    closeSkills()
+  } catch (err: any) {
+    toast(err.message || '安装失败', 4600)
+  } finally {
+    busy[key] = false
+  }
+}
+function askPlugin(title: string) {
+  state.prefill = { text: `用「${title}」插件`, seq: (state.prefill?.seq || 0) + 1 }
+  closeSkills()
 }
 
 /* ---- 已装状态 ---- */
@@ -561,7 +593,10 @@ async function onDelSkill(s: Skill) {
                 <span class="pc-desc">{{ p.desc }}</span>
               </div>
               <span v-if="mcpNames.has(p.name)" class="pc-installed">已接入</span>
-              <button v-else class="pc-plus" :class="{ busy: busy['pr:' + p.id] }" :title="busy['pr:' + p.id] ? '接入中…' : '安装 ' + p.title" :disabled="busy['pr:' + p.id]" @click="addPreset(p)">
+              <button class="pc-plus" title="问一问（填到输入框）" @click="askPlugin(p.title)">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" /></svg>
+              </button>
+              <button v-if="!mcpNames.has(p.name)" class="pc-plus" :class="{ busy: busy['pr:' + p.id] }" :title="busy['pr:' + p.id] ? '接入中…' : '安装 ' + p.title" :disabled="busy['pr:' + p.id]" @click="addPreset(p)">
                 <svg v-if="busy['pr:' + p.id]" class="pc-spin" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.2-8.56" /></svg>
                 <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg>
               </button>
@@ -580,7 +615,10 @@ async function onDelSkill(s: Skill) {
                   <span class="pc-desc">{{ e.desc }}</span>
                 </div>
                 <span v-if="isInstalledMcp(e)" class="pc-installed">已安装</span>
-                <button v-else class="pc-plus" :class="{ busy: busy['mc:' + e.title] }" :title="busy['mc:' + e.title] ? '安装中…' : '安装 ' + e.title" :disabled="busy['mc:' + e.title]" @click="installMcpEntry(e)">
+                <button class="pc-plus" title="问一问（填到输入框）" @click="askPlugin(e.title)">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" /></svg>
+                </button>
+                <button v-if="!isInstalledMcp(e)" class="pc-plus" :class="{ busy: busy['mc:' + e.title] }" :title="busy['mc:' + e.title] ? '安装中…' : '安装 ' + e.title" :disabled="busy['mc:' + e.title]" @click="installMcpEntry(e)">
                   <svg v-if="busy['mc:' + e.title]" class="pc-spin" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.2-8.56" /></svg>
                   <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg>
                 </button>
@@ -659,6 +697,9 @@ async function onDelSkill(s: Skill) {
                 <span class="pc-use">用法：聊天里说「用 {{ s.name }}：…」，相关任务助手也会自动调用</span>
               </div>
               <div class="pc-acts">
+                <button class="pc-plus" title="引用到对话" @click="chatWith(s)">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" /></svg>
+                </button>
                 <button class="pc-plus" :class="{ on: s.enabled }" :title="s.enabled ? '点击停用' : '点击启用'" @click="onToggleSkill(s)">
                   <svg v-if="s.enabled" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
                   <svg v-else width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
@@ -688,7 +729,10 @@ async function onDelSkill(s: Skill) {
                   <span class="pc-desc">{{ e.desc }}</span>
                 </div>
                 <span v-if="isInstalledSkill(e)" class="pc-installed">已安装</span>
-                <button v-else class="pc-plus" :class="{ busy: busy['sk:' + e.title] }" :title="busy['sk:' + e.title] ? '安装中…' : '安装 ' + e.title" :disabled="busy['sk:' + e.title]" @click="installSkillEntry(e)">
+                <button class="pc-plus" :class="{ busy: busy['ck:' + e.title] }" :title="isInstalledSkill(e) ? '引用到对话' : '安装并引用到对话'" :disabled="busy['ck:' + e.title]" @click="chatWithEntry(e)">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" /></svg>
+                </button>
+                <button v-if="!isInstalledSkill(e)" class="pc-plus" :class="{ busy: busy['sk:' + e.title] }" :title="busy['sk:' + e.title] ? '安装中…' : '安装 ' + e.title" :disabled="busy['sk:' + e.title]" @click="installSkillEntry(e)">
                   <svg v-if="busy['sk:' + e.title]" class="pc-spin" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.2-8.56" /></svg>
                   <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg>
                 </button>
