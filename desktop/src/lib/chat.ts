@@ -298,6 +298,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   live.todo = null
   live.activity = []
   live.wsFiles = null
+  // ★ 清空上一轮的可视化卡片：否则新问题刚发出去，live 行会立刻把上一次的图渲染出来，
+  //   看起来像「没过模型就弹图」。每个问题必须从零开始。
+  live.widgets = null
   // 带图消息：先记一条「已查看 N 张图像」，让模型真的看过图这件事在操作流水里看得见
   if (!resuming && images.length) {
     live.activity.push({
@@ -954,6 +957,8 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       }
       conv.messages.push(am)
       registerBranch(conv, am)
+      // 卡片已落库到消息，live 行不再持有：下一轮从零开始，不会重放上一轮的图
+      live.widgets = null
     }
     if (errored) {
       conv.messages.push({ role: 'assistant', content: '', error: errored, ts: Date.now() })
