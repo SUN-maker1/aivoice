@@ -1540,7 +1540,7 @@ _UI_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "show_widget",
-            "description": "把一个 SVG 或 HTML 片段渲染成对话里的可视化卡片。用于流程图、架构图、步骤拆解、对比表、数据图表等「看图比读字清楚」的场景。只在确实能帮助理解时用，简单问答不要画。输出 raw SVG/HTML 片段（不要 DOCTYPE/html/head/body），SVG 的 viewBox 必须以 '0 0 680 ' 开头。文字用中文。颜色必须适配深色主题：文字/线条用浅色（如 #e6e6e6、#b5d4f4）或 currentColor，卡片底色用半透明深色（如 #1e1e1e、#2a2a2a），不要用 #0f172a 这类深色文字（在深色背景上看不见）。",
+            "description": "把一个 SVG 或 HTML 片段渲染成对话里的可视化卡片。用于流程图、架构图、步骤拆解、对比表、数据图表等「看图比读字清楚」的场景。只在确实能帮助理解时用，简单问答不要画。输出 raw SVG/HTML 片段（不要 DOCTYPE/html/head/body），SVG 的 viewBox 必须以 '0 0 680 ' 开头。文字用中文。颜色必须适配深色主题：文字/线条用浅色（如 #e6e6e6、#b5d4f4）或 currentColor，卡片底色用半透明深色（如 #1e1e1e、#2a2a2a），不要用 #0f172a 这类深色文字（在深色背景上看不见）。" + '【配色规范 · 必须按语义分色，不要全灰】深色背景上用这 4 组主色区分信息层级：① 紫 #3C3489 底 / #CECBF6 字 = 背景、为什么、总览；② 绿 #085041 底 / #9FE1CB 字 = 步骤/正常流程/第一段；③ 橙 #854F0B 底 / #FAC775 字 = 第二段/关键动作/转换；④ 红 #791F1F 底 / #F7C1C1 字 = 返回值/注意/坑。 每个卡片用不同底色 + 1px 同色系描边，标题浅色加粗；用圆角 8px。【层次规范】大标题 19px 500、小标题 13px 400、正文 13px、代码用等宽字体；箭头用小三角 marker；卡片之间留 12px 间距；每个色块左侧可加彩色竖条强化层次。【内容规范】流程图要有编号（①②③）、每块写清「做什么 + 关键代码/文件名 + 行号」；解释函数的图要按「为什么→怎么做(分段)→返回值/注意」拆色块，比大段文字清楚。',
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1870,6 +1870,75 @@ def _visual_hint(text: str) -> str:
     )
 
 
+_SRC_FUNC_RE = re.compile(r"\b([A-Za-z_][\w]{3,})\s*(?:\(\)|函数|这个)?", re.I)
+_SRC_EXT = {".c", ".h", ".py", ".ts", ".tsx", ".js", ".jsx", ".java", ".go", ".rs", ".cpp", ".cc"}
+
+
+def _draw_source_hint(wsrow, last_user: str) -> str:
+    """用户点名函数/文件时，服务端同步抓一份带行号的源码片段当画图依据。
+    WorkBuddy 那张图强就强在 :350 这种真实行号 + 代码片段，不是泛泛而谈。"""
+    try:
+        base = Path(str(wsrow["path"])).resolve()
+        if not base.is_dir():
+            return ""
+        # 找用户提到的、像函数名又像文件名的 token（排除停用词）
+        stop = {"这个", "那个", "什么", "怎么", "为什么", "流程", "图", "解释", "说明", "画个",
+                "用图", "帮我", "一下", "工程", "项目", "driver", "param", "函数"}
+        cands: list[str] = []
+        for w in _SRC_FUNC_RE.findall(last_user or ""):
+            lw = w.lower()
+            if lw in stop or len(w) < 4 or w in cands:
+                continue
+            cands.append(w)
+        if not cands:
+            return ""
+        out: list[str] = []
+        for name in cands[:3]:  # 最多 3 个，别烧太多 token
+            hits = 0
+            # 先按文件名找
+            for p in base.rglob("*"):
+                if not p.is_file() or p.suffix.lower() not in _SRC_EXT:
+                    continue
+                if p.name.startswith("_patch") or ".backup" in p.as_posix():
+                    continue
+                if name.lower() not in p.name.lower():
+                    continue
+                try:
+                    lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+                except Exception:
+                    continue
+                seg = "\n".join(f":{i+1} {ln}" for i, ln in enumerate(lines[:80]))
+                out.append(f"【文件 {p.relative_to(base).as_posix()}】\n{seg[:1200]}")
+                hits += 1
+                if hits >= 1:
+                    break
+            if hits:
+                continue
+            # 再按函数定义找（grep 式，读前 4000 行足够）
+            for p in base.rglob("*"):
+                if not p.is_file() or p.suffix.lower() not in _SRC_EXT:
+                    continue
+                if p.name.startswith("_patch") or ".backup" in p.as_posix():
+                    continue
+                try:
+                    txt = p.read_text(encoding="utf-8", errors="replace")
+                except Exception:
+                    continue
+                if not re.search(r"\b" + re.escape(name) + r"\s*\(", txt):
+                    continue
+                lines = txt.splitlines()
+                idx = next((i for i, ln in enumerate(lines) if re.search(r"\b" + re.escape(name) + r"\s*\(", ln)), -1)
+                if idx < 0:
+                    continue
+                a, b = max(0, idx - 2), min(len(lines), idx + 45)
+                seg = "\n".join(f":{i+1} {lines[i]}" for i in range(a, b))
+                out.append(f"【函数 {name} @ {p.relative_to(base).as_posix()}】\n{seg[:1800]}")
+                break
+        return "\n\n".join(out)
+    except Exception:
+        return ""
+
+
 def _draw_material(wsrow, last_user: str) -> str:
     """画图确定性素材：把工程结构直接喂给模型，杜绝「我先摸一下」的空转。
     _ws_overview 本来就在系统提示里，但轻量模型不看；这里放进最后一条用户消息前，
@@ -1883,17 +1952,25 @@ def _draw_material(wsrow, last_user: str) -> str:
     if not ov:
         return ""
     # 只留目录树和要点，压到 3500 字以内（画图够用，别再烧 token）
-    mat = ov[:3500]
+    mat = ov[:1400]
     # 剥掉概览里「更深的用 ws_list_dir 看」这类探查指引，和下面的严禁探查自相矛盾，
     # 轻量模型看到「用工具」三个字就又去空转了。
     mat = re.sub(r"（[^）]*更深的用[^）]*）", "", mat)
     mat = re.sub(r"[^\n]*用 ws_(?:list_dir|glob|symbols)[^\n]*\n?", "", mat)
+    # 附上点名函数/文件的真实源码（带行号）——这是讲解「清楚、有重点」的关键
+    src = _draw_source_hint(wsrow, last_user)
+    if src:
+        mat += "\n\n【用户点名的代码 · 真实源码与行号，画图时引用 :行号】\n" + src[:900]
     return (
         "【画图素材 · 已由服务端备好，直接用，不要再调任何探查工具】\n"
         + mat
         + "\n\n你现在已经掌握工程结构。必须立刻调用 show_widget 输出 SVG 卡片："
-        "viewBox 宽 680、深色主题浅色文字、正文只写一句话。"
+        "viewBox 宽 680、深色主题浅色文字、正文只写一句话。配色必须按语义分色（紫=总览 绿=第一层 橙=构建链路 红=注意），不同层次用不同底色，不要全灰。"
+        "如果素材里有真实源码，色块内必须引用 :行号 和关键代码行，不要只写概括文字。"
         "严禁输出「我先…」「让我摸一下」这类说明，严禁调 ws_list_dir / ws_grep / ws_read_file。"
+        "若你在文本工具协议模式，第一条 tool_call 必须且只能是 show_widget（不是 ws_grep）："
+        '<tool_call>{"name":"show_widget","arguments":{"title":"图","widget_code":"<svg viewBox=\'0 0 680 H\'>...</svg>"}}</tool_call>'
+        "绝对不要先发 ws_grep / ws_read_file。"
     )
 
 
