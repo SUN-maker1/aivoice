@@ -537,6 +537,13 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             scrollToBottom(false)
             continue
           }
+          if (obj.status === 'retry_native_tools') {
+            // 文本协议失败，服务端自动换回原生 tools 重试一轮
+            live.thinking = true
+            live.note = `文本工具通道报错，正在换回原生工具调用重试…`
+            scrollToBottom(false)
+            continue
+          }
           if (obj.status === 'tools_unsupported') {
             // 上游不认 tools：服务端会自动改走「文本工具协议」，能力不丢，只是通道变了
             live.thinking = false

@@ -5425,8 +5425,12 @@ async def diag_tools(req: Request):
     model = str(body.get("model") or cfg.get("model") or "").strip()
     if not model:
         return JSONResponse({"ok": False, "error": "还没有选择模型"})
+    # 按模型所属运营商发探测请求：用默认运营商的 endpoint/key 探别的模型，
+    # 结果必然是错的（白挨 400 或探出不存在的结论）。
+    _dprov = _provider_for_model(cfg, model)
+    _dcfg = _dprov or cfg
     try:
-        root = api_root(cfg)
+        root = api_root(_dcfg)
     except ValueError as exc:
         return JSONResponse({"ok": False, "model": model, "error": str(exc)})
 
@@ -5461,7 +5465,7 @@ async def diag_tools(req: Request):
         res = await http_client().post(
             f"{root}/chat/completions",
             json=payload,
-            headers=auth_headers(cfg),
+            headers=auth_headers(_dcfg),
             timeout=httpx.Timeout(45.0),
         )
     except Exception as exc:  # noqa: BLE001
@@ -5477,7 +5481,7 @@ async def diag_tools(req: Request):
             res2 = await http_client().post(
                 f"{root}/chat/completions",
                 json={k: v for k, v in payload.items() if k != "tools"},
-                headers=auth_headers(cfg),
+                headers=auth_headers(_dcfg),
                 timeout=httpx.Timeout(45.0),
             )
             if res2.status_code < 400:
@@ -6262,6 +6266,8 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
     ctx_shrunk = False  # 上游 400「context length」后是否已裁剪早期对话重试过
     tools_requested = bool(payload.get("tools"))
     tools_warned = False
+    text_proto_injected = False  # 本轮是否已因 400 切到文本工具协议
+    retried_native = False  # 文本协议失败后是否已换回原生 tools 重试过
     forced_final = False  # 工具轮次用完后是否已强制终答过一轮
     continue_rounds = 0  # 输出撞 max_tokens 后的自动续写次数（Kimi Code 式断点续写）
     wrote_files = False  # 本轮是否真的改动过工作区文件（用于验证闭环）
@@ -6402,7 +6408,25 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                         print(f"[chat] 上下文超长，已裁到最近 {len(tail) - cut} 条消息重试", flush=True)
                         yield {"status": "retry_ctx"}
                         continue
-                # 采样参数被上游拒绝（如 Kimi K2 思考系锁死 temperature=1，带 0.3 直接 400）：
+                    # 工具字段被上游拒绝 → 去掉 tools 重试时，必须同时切到文本工具协议：
+                # 否则模型这一轮没有任何工具通道，只能用文字说「不支持工具」；能力记忆下一轮才生效，
+                # 用户看到的就是「换个模型就好了」的玄学现象。
+                if (
+                    last_status == 400
+                    and re.search(r"tools?|function[_ ]?call|工具|不支持|unsupported|invalid_request", (last_detail or ""), re.I)
+                    and tools_requested
+                    and "tools" in payload
+                    and not text_proto_injected
+                ):
+                    text_proto_injected = True
+                    payload.pop("tools", None)
+                    attempts = [{k: v for k, v in a.items() if k != "tools"} for a in attempts]
+                    if payload.get("messages") and payload["messages"][0].get("role") == "system":
+                        payload["messages"][0]["content"] += TEXT_TOOL_SYSTEM
+                        print("[工具] 上游拒绝 tools，本轮已切文本工具协议（不空跑）", flush=True)
+                    yield {"status": "tools_unsupported", "model": used_model}
+                    continue
+            # 采样参数被上游拒绝（如 Kimi K2 思考系锁死 temperature=1，带 0.3 直接 400）：
                 # 去掉 temperature 用上游默认值原样重发一轮，不换运营商。
                 if (
                     last_status == 400
@@ -6526,7 +6550,18 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                         # 清掉记忆，下一条消息重新试原生通道，别把用户永久锁在次优路径上。
                         if text_tools and pid:
                             _caps_clear(cfg, pid, model_name)
-                            print("[caps] 文本协议失败，已清除能力记忆，下次重试原生 tools", flush=True)
+                            print("[caps] 文本协议失败，已清除能力记忆", flush=True)
+                            if not retried_native:
+                                retried_native = True
+                                # 立刻换回原生 tools 重试一轮：文本协议失败可能说明旧结论错了，
+                                # 不该让用户等到下一条消息才恢复。
+                                _msgs = [dict(m) for m in messages]
+                                _msgs[0] = {**_msgs[0], "content": _msgs[0].get("content", "").replace(TEXT_TOOL_SYSTEM, "")}
+                                payload["messages"] = _msgs
+                                payload["tools"] = spec
+                                attempts = [payload]
+                                yield {"status": "retry_native_tools"}
+                                continue
                         yield {"error": str(obj.get("error"))[:300]}
                         return
                     delta = ((obj.get("choices") or [{}])[0].get("delta") or {})
