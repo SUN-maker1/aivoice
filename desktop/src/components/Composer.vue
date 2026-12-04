@@ -3,7 +3,7 @@ import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { state, ui, activeConv, toast, sendQueue, liveFor, WS_PERM_OPTS, type WsPerm } from '../lib/state'
 import { sendMessage, scrollToBottom } from '../lib/chat'
 import { setPanelTab } from '../lib/shell'
-import { openToolSheet, setWsPerm } from '../lib/api'
+import { openToolSheet, setWsPerm, cancelChat } from '../lib/api'
 import { addImageFiles } from '../lib/images'
 import { openVoice, startVoiceTurn } from '../lib/recorder'
 import { stopSpeaking } from '../lib/tts'
@@ -266,6 +266,8 @@ function toggleBash() {
 }
 
 function stop() {
+  // 断本地连接 + 通知服务端取消任务：原来只 abort fetch，服务端还在继续烧 token
+  cancelChat(state.activeTask, activeConv()?.id || null)
   state.abort?.abort()
   stopSpeaking()
 }

@@ -914,13 +914,18 @@ async def _llm_once(
     timeout: float = 30.0,
     tools: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
-    """一次性非流式调用（摘要压缩/子代理用）。返回 message 字典，失败返回 None。"""
+    """一次性非流式调用（摘要压缩/子代理/规划用）。返回 message 字典，失败返回 None。
+    关键：按模型路由到它所属的运营商——用顶层默认 endpoint 会把 Kimi/Claude 的子代理
+    请求发到家，白挨一次 400 再 failover，甚至悄悄换成别家的模型。"""
+    _lm = (model or cfg.get("planner_model") or cfg.get("model") or "").strip()
+    _lprov = _provider_for_model(cfg, _lm) or {}
+    _lcfg = _lprov or cfg
     try:
-        root = api_root(cfg)
+        root = api_root(_lcfg)
     except ValueError:
         return None
     payload: dict[str, Any] = {
-        "model": (model or cfg.get("planner_model") or cfg.get("model") or "").strip(),
+        "model": _lm,
         "messages": messages,
         "temperature": 0.3,
         "max_tokens": max_tokens,
@@ -935,7 +940,7 @@ async def _llm_once(
             res = await http_client().post(
                 f"{root}/chat/completions",
                 json=payload,
-                headers=auth_headers(cfg),
+                headers=auth_headers(_lcfg),
                 timeout=httpx.Timeout(timeout),
             )
             if res.status_code >= 400:
@@ -988,7 +993,7 @@ async def _summarize_history(cfg: dict[str, Any], dropped: list[dict[str, Any]],
         [
             {
                 "role": "system",
-                "content": "你是对话压缩器。把给定的早期对话压缩成 200 字以内的要点摘要，保留：用户的需求与偏好、已完成的操作与结果（改了哪些文件、跑了什么命令、结论是什么）、未解决的问题。只输出摘要正文，不要标题。",
+                "content": "你是对话压缩器。把给定的早期对话压缩成 300 字以内的「任务状态卡」，严格按四段输出：【目标】用户到底要解决什么；【已完成】改了哪些文件、跑了什么命令、结果（退出码）是什么；【关键决策与失败过的尝试】定过什么方案/为什么、哪些路试过不行（避免后续重蹈）；【下一步】还没做完的是什么、卡在哪。只输出卡片正文，不要多余寒暄。",
             },
             {"role": "user", "content": text},
         ],
@@ -1415,6 +1420,15 @@ _WS_TOOLS: list[dict[str, Any]] = [
                         "items": {"type": "string"},
                         "description": "可选：这个子代理负责的文件/目录前缀（如 src/auth、src/api）。给了就只允许写这些路径下的文件，防止和别的子代理抢同一个文件。",
                     },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["explore", "coder", "plan", "review"],
+                        "description": "子代理类型：explore=只读快速调研；coder=默认可写；plan=只读出方案；review=只读审查。查问题用 explore，大范围改写用 coder，复杂改造先 plan。",
+                    },
+                    "resume": {
+                        "type": "string",
+                        "description": "可选：子代理会话 ID（汇报末尾的 ag_xxx）。续做上次任务时带上，它会记得之前的上下文，不用重新交代背景。",
+                    },
                 },
                 "required": ["task"],
             },
@@ -1673,18 +1687,18 @@ AGENT_SYSTEM = """你是 SCODE，一个直接运行在用户电脑上的编程�
 8. 长文件只改局部：优先 ws_edit_file 提交改动片段，别整文件重写——输出有上限，长文件整写必被截断。
 9. 新建大文件分段写：超过约 200 行的新文件（游戏/页面/长脚本）不要一次写完——先 ws_write_file 写骨架或前半部分，再用 ws_write_file（append=true）逐段追加。每段落盘用户能立刻看到进度，单段被截断也只重写那一段，不会几分钟憋一个超大输出最后前功尽弃。
 10. 摸清工程结构再动手：开局上下文里有目录树和工程画像；要快速知道某个模块里有哪些函数/类，用 ws_symbols 一次看全（可按 query / include / path 过滤），比反复 grep 快得多。
-10. 用户给了明确路径就直接用，不要搜索定位：消息里出现具体路径（如 D:/xxx/demo/vendor/8373_dongle）时，直接 ws_list_dir / ws_read_file 那个路径；连续两次搜索 0 命中立刻停手换招，禁止换个关键词继续盲搜（这是最浪费时间的死循环）。编译任务一律先 ws_toolchain(action=detect)，工具链会自动从注册表和 SDK 安装目录秒级定位，不要自己找编译器路径。
-10. 编译前必看两件事（避免绕十几步）：① ws_toolchain 报告里的「源码→构建配置映射」——用户说编译某份源码（如 8373_dongle），直接选映射里的构建目录 cd 过去，不要逐个打开 makefile 猜；② Makefile 工程一律用 `make all -j4` 显式指定 all 目标，绝不要裸跑 `make -j4`——Eclipse CDT 生成的 makefile 默认目标可能是第一个 .o，裸跑只编一个文件就停、不出 .elf。
-10. 语义级理解用 LSP（改代码前必用）：要改一个函数/类/接口，先用 ws_definition 跳到定义看清楚；**改签名、重命名、删接口前必须用 ws_references 找全所有引用**——ws_grep 是文本搜索会漏掉别名导入/接口实现/子类重写，ws_references 是语义搜索不会漏。写完用 ws_diagnostics 拿真实编译/类型诊断，有错先改错再汇报。这三个工具需要 language server（Python/TS/JS/Go/Rust 支持），不支持时会自动降级，改用 ws_grep / ws_run_command。
-11. 构建工具找不到时先 ws_toolchain（别自己猜路径、别乱搜盘）：报「不是内部或外部命令 / command not found / make: not found」这类错，立刻调 ws_toolchain（action=detect）。它会读 Makefile/CMakeLists/*.bat 等构建脚本，从里面认出编译器叫什么（如 tc32-elf-gcc），再去 PATH 和 C:/D: 的厂商目录里找、跑 --version 验证，并把目录自动挂进后续命令的 PATH——之后直接重跑构建命令就行。嵌入式/交叉编译工程几乎都要走这一步。
-10. 写完立刻看语法检查结果：服务端会在写入后自动做一次语法检查，报错就当场改，别把坏文件留到最后。
-11. 收尾必须可验证（红→绿）：给出「改了什么 + 用什么命令验证 + 实际结果（含退出码）」；有构建/测试的一定要跑到绿（退出码 0）才算完成，测试红了就修到绿，或如实报告卡在哪；没验证就说明原因，不要假装跑过，也不要说「应该能过」。
-12. 多种合理方案或产品取舍必须让用户拍板：调用 ask_choice 弹方案卡，推荐项放第一位；用户选完再按他的选择执行，别替他决定，也别在正文里列一堆方案让他自己挑。
-13. 阶段成果留版本点：每完成一组验证通过的改动（或用户确认的一个阶段），调用 ws_git（action=commit，message 一句话）提交一次本地快照，给用户随时回退的底气；工作区不是 git 仓库时，先征得用户同意再用 ws_run_command 执行 git init。
-14. 交付前审阅（多文件改动必做）：一次改动涉及 3 个以上文件、或改了接口/协议/公共函数时，验证跑到绿之后调 ws_review 让只读审阅者复查 diff；它报的「严重」问题必须修掉并重跑验证，修完再审一次；确认没问题再交付。小改动（1~2 个文件且只改局部）不必审。
-14. 并行读取：同一轮要读多个文件、或多处搜索时，把多个只读调用（ws_read_file / ws_grep / ws_glob / ws_list_dir）一次性全部发出，服务端会并行执行；不要一轮只发一个干等。
-15. 读后写是硬校验：改已有文件前本轮必须先 ws_read_file 读过它，没读过服务端直接拦下；读过之后文件被外部改动（编辑器/命令）也要重读再改。你自己刚写入的文件可以直接继续编辑，不用重读。
-16. 写代码文件只用文件工具，不要用 ws_run_command 拼 heredoc / echo 写整份源码：命令里转义极容易出错（引号、$、反引号），而且用户看不到实时预览。写文件一律 ws_write_file / ws_edit_file；命令行只用来跑构建、测试、查环境。
+11. 用户给了明确路径就直接用，不要搜索定位：消息里出现具体路径（如 D:/xxx/demo/vendor/8373_dongle）时，直接 ws_list_dir / ws_read_file 那个路径；连续两次搜索 0 命中立刻停手换招，禁止换个关键词继续盲搜（这是最浪费时间的死循环）。编译任务一律先 ws_toolchain(action=detect)，工具链会自动从注册表和 SDK 安装目录秒级定位，不要自己找编译器路径。
+12. 编译前必看两件事（避免绕十几步）：① ws_toolchain 报告里的「源码→构建配置映射」——用户说编译某份源码（如 8373_dongle），直接选映射里的构建目录 cd 过去，不要逐个打开 makefile 猜；② Makefile 工程一律用 `make all -j4` 显式指定 all 目标，绝不要裸跑 `make -j4`——Eclipse CDT 生成的 makefile 默认目标可能是第一个 .o，裸跑只编一个文件就停、不出 .elf。
+13. 语义级理解用 LSP（改代码前必用）：要改一个函数/类/接口，先用 ws_definition 跳到定义看清楚；**改签名、重命名、删接口前必须用 ws_references 找全所有引用**——ws_grep 是文本搜索会漏掉别名导入/接口实现/子类重写，ws_references 是语义搜索不会漏。写完用 ws_diagnostics 拿真实编译/类型诊断，有错先改错再汇报。这三个工具需要 language server（Python/TS/JS/Go/Rust 支持），不支持时会自动降级，改用 ws_grep / ws_run_command。
+14. 构建工具找不到时先 ws_toolchain（别自己猜路径、别乱搜盘）：报「不是内部或外部命令 / command not found / make: not found」这类错，立刻调 ws_toolchain（action=detect）。它会读 Makefile/CMakeLists/*.bat 等构建脚本，从里面认出编译器叫什么（如 tc32-elf-gcc），再去 PATH 和 C:/D: 的厂商目录里找、跑 --version 验证，并把目录自动挂进后续命令的 PATH——之后直接重跑构建命令就行。嵌入式/交叉编译工程几乎都要走这一步。
+15. 写完立刻看语法检查结果：服务端会在写入后自动做一次语法检查，报错就当场改，别把坏文件留到最后。
+16. 收尾必须可验证（红→绿）：给出「改了什么 + 用什么命令验证 + 实际结果（含退出码）」；有构建/测试的一定要跑到绿（退出码 0）才算完成，测试红了就修到绿，或如实报告卡在哪；没验证就说明原因，不要假装跑过，也不要说「应该能过」。
+17. 多种合理方案或产品取舍必须让用户拍板：调用 ask_choice 弹方案卡，推荐项放第一位；用户选完再按他的选择执行，别替他决定，也别在正文里列一堆方案让他自己挑。
+18. 阶段成果留版本点：每完成一组验证通过的改动（或用户确认的一个阶段），调用 ws_git（action=commit，message 一句话）提交一次本地快照，给用户随时回退的底气；工作区不是 git 仓库时，先征得用户同意再用 ws_run_command 执行 git init。
+19. 交付前审阅（多文件改动必做）：一次改动涉及 3 个以上文件、或改了接口/协议/公共函数时，验证跑到绿之后调 ws_review 让只读审阅者复查 diff；它报的「严重」问题必须修掉并重跑验证，修完再审一次；确认没问题再交付。小改动（1~2 个文件且只改局部）不必审。
+20. 并行读取：同一轮要读多个文件、或多处搜索时，把多个只读调用（ws_read_file / ws_grep / ws_glob / ws_list_dir）一次性全部发出，服务端会并行执行；不要一轮只发一个干等。
+21. 读后写是硬校验：改已有文件前本轮必须先 ws_read_file 读过它，没读过服务端直接拦下；读过之后文件被外部改动（编辑器/命令）也要重读再改。你自己刚写入的文件可以直接继续编辑，不用重读。
+22. 写代码文件只用文件工具，不要用 ws_run_command 拼 heredoc / echo 写整份源码：命令里转义极容易出错（引号、$、反引号），而且用户看不到实时预览。写文件一律 ws_write_file / ws_edit_file；命令行只用来跑构建、测试、查环境。
 
 【输出风格】
 - 先做事，再汇报；不要复述计划，不要「好的，我来帮你」这类寒暄。
@@ -1750,7 +1764,7 @@ def _looks_like_code_task(text: str) -> bool:
 
 _CODE_TASK_RE = re.compile(
     r"(改|修改|修复|实现|新增|添加|删除|删掉|重构|优化|替换|重命名|迁移|接入|升级|"
-    r"写个|写一个|加个|加上|改成|改成|跑一下|编译|测试|安装|配置|部署|报错|崩溃|bug|不生效|继续|接着)",
+    r"写个|写一个|加个|加上|改成|跑一下|编译|测试|安装|配置|部署|报错|崩溃|bug|不生效|继续|接着)",
     re.IGNORECASE,
 )
 
@@ -1794,6 +1808,53 @@ def _ws_file_stat(wsrow, relpath: str) -> tuple[bool, int]:
         return True, target.stat().st_size
     except Exception:
         return False, 0
+
+
+_VERBOSE_RUN_RE = re.compile(
+    r"\b(pytest|jest|vitest|npm\s+test|pnpm\s+test|yarn\s+test|cargo\s+test|go\s+test|"
+    r"make|gradle|mvn|dotnet\s+test|python\s+-m\s+pytest|unittest)\b",
+    re.I,
+)
+_ERR_LINE_RE = re.compile(
+    r"(error|fail|fatal|exception|traceback|panic|denied|undefined reference|"
+    r"not found|no such file|cannot|failed|错误|失败|异常|未定义|找不到|编译不过)",
+    re.I,
+)
+
+
+def _filter_run_output(text: str, command: str) -> tuple[str, bool]:
+    """测试/编译输出动辄几千行「... ok」，模型只需要通过数 + 失败详情。
+    对齐 RTK 的思路：在输出进上下文前先过滤。只对明显的测试/构建命令生效，
+    其他命令（git log、文件列表）原样保留。返回 (过滤后文本, 是否过滤过)。"""
+    if not _VERBOSE_RUN_RE.search(command or "") or len(text) < 2500:
+        return text, False
+    lines = text.splitlines()
+    errs = [ln for ln in lines if _ERR_LINE_RE.search(ln)]
+    # 结论行通常在尾部（passed/failed/tests/ suites 汇总）
+    tail = [ln for ln in lines[-25:] if not _ERR_LINE_RE.search(ln)]
+    keep: list[str] = []
+    seen: set[str] = set()
+    for ln in (errs[:120] + tail):
+        k = ln.strip()[:160]
+        if k and k not in seen:
+            seen.add(k)
+            keep.append(ln.rstrip()[:400])
+    if not keep:
+        keep = lines[:30]
+    out = "\n".join(keep)
+    return out, True
+
+
+def _agent_finish(agent_id: str, wsrow, messages: list[dict[str, Any]], report: str, kind: str) -> str:
+    """子代理收尾：把汇报写入会话（供 resume），返回带 agent_id 的汇报。"""
+    _AGENT_SESSIONS[agent_id] = {
+        "ws": str(wsrow["id"]),
+        "kind": kind,
+        "messages": messages[-24:],  # 只留最近上下文，防止会话无限膨胀
+        "ts": time.time(),
+    }
+    _agent_prune()
+    return report.strip()[:4000] + f"\n\n（子代理会话 {agent_id}，需要续做可用 ws_agent 的 resume 参数）"
 
 
 def _cap_head_tail(s: str, head: int = 14000, tail: int = 4000) -> str:
@@ -2214,6 +2275,52 @@ def _ws_prefetch(wsrow, text: str) -> str:
     return "【命中预取】你消息里提到的文件已代为读取开头（如与本任务无关可忽略）：\n\n" + "\n\n".join(blocks)
 
 
+_GUIDE_NAMES = ("AGENT.md", "AGENTS.md", "CLAUDE.md", "aivoice.md")
+_PATH_RULES_CACHE: dict[tuple[str, str], tuple[float, str]] = {}
+
+
+def _path_rules_for(wsrow, rel: str) -> str:
+    """路径级规范（Claude Code 子目录 CLAUDE.md 同款）：读文件时，把该文件所在目录
+    及其各级父目录里放的项目指令（AGENT.md / AGENTS.md / CLAUDE.md / aivoice.md）带出来。
+    根目录那份已在开局概览里常驻，这里跳过，避免重复注入。只在真正读到该目录文件时才加载。"""
+    try:
+        base = Path(str(wsrow["path"])).resolve()
+        target = (base / rel).resolve()
+        if base not in target.parents:
+            return ""
+    except Exception:
+        return ""
+    parts: list[str] = []
+    # 从工作区根的下级目录一路到文件所在目录
+    try:
+        rel_dir = target.parent.relative_to(base)
+    except Exception:
+        return ""
+    cur = base
+    for seg in ([] if str(rel_dir) == "." else list(rel_dir.parts)):
+        cur = cur / seg
+        for name in _GUIDE_NAMES:
+            gp = cur / name
+            if not gp.is_file():
+                continue
+            key = (str(wsrow["id"]), str(gp))
+            hit = _PATH_RULES_CACHE.get(key)
+            if hit and time.time() - hit[0] < 60:
+                txt = hit[1]
+            else:
+                try:
+                    txt = gp.read_text(encoding="utf-8", errors="replace")[:3000].strip()
+                except Exception:
+                    txt = ""
+                _PATH_RULES_CACHE[key] = (time.time(), txt)
+            if txt:
+                parts.append(f"【目录规范 {seg}/{name}】\n{txt}")
+            break  # 一个目录只认优先级最高的那份
+    if not parts:
+        return ""
+    return "\n\n" + "\n\n".join(parts)
+
+
 def _ws_overview(wsrow) -> str:
     """工作区概览（Kimi Code 开局注入环境信息同款）：目录树前两层 + 工程画像 + AGENTS.md 项目指引。
     模型一上来就知道项目结构、技术栈和验证命令，不用浪费工具轮次探索；60s 缓存避免连续对话重复扫盘。"""
@@ -2246,7 +2353,7 @@ def _ws_overview(wsrow) -> str:
     if len(tree) > 4000:
         tree = tree[:4000] + "\n…"
     guide = ""
-    for name in ("AGENTS.md", "AGENT.md", "CLAUDE.md", "aivoice.md"):
+    for name in _GUIDE_NAMES:
         gp = base / name
         if gp.is_file():
             try:
@@ -3193,6 +3300,35 @@ def _ws_review_context(wsrow) -> str:
     return "\n\n".join(parts)
 
 
+# 子代理会话：resume 时复用同一份 messages，避免「上次的活接着干」时重新交代背景。
+_AGENT_SESSIONS: dict[str, dict[str, Any]] = {}
+_AGENT_SESSIONS_MAX = 40
+
+
+def _agent_session_new() -> str:
+    return "ag_" + uuid.uuid4().hex[:12]
+
+
+def _agent_prune() -> None:
+    if len(_AGENT_SESSIONS) > _AGENT_SESSIONS_MAX:
+        for k in sorted(_AGENT_SESSIONS, key=lambda k: _AGENT_SESSIONS[k].get("ts", 0))[: len(_AGENT_SESSIONS) - _AGENT_SESSIONS_MAX]:
+            _AGENT_SESSIONS.pop(k, None)
+
+
+_AGENT_KIND_RULES = {
+    "explore": (
+        "【类型：调研员】只读，不改任何文件。目标是快速摸清现状：用 ws_grep/ws_glob 定位、"
+        "ws_read_file 分段读关键处，最后给出有文件行号依据的结论。汇报要短，不要贴大段源码。"
+    ),
+    "coder": "",
+    "plan": (
+        "【类型：规划员】只读，不改任何文件。目标是产出实施计划：先摸清现状与影响面，"
+        "按「改哪个文件 / 做什么 / 怎么验证」列步骤，标出风险与取舍。不要直接写代码。"
+    ),
+    "review": "【类型：审阅员】只读，专找 bug/边界/回归，按严重程度汇报，不改文件。",
+}
+
+
 async def _run_ws_agent(
     cfg: dict[str, Any],
     wsrow,
@@ -3201,16 +3337,19 @@ async def _run_ws_agent(
     own_paths: list[str] | None = None,
     label: str = "",
     read_only: bool = False,
+    kind: str = "coder",
+    resume: str = "",
 ) -> str:
     """子代理（Kimi Code 的 Agent 同款）：独立上下文里跑一个调研/执行循环，最后汇报结论。
     中间过程（读了哪些文件、搜了什么）不进主对话，只回传最终汇报——主上下文保持干净。
     写入能力跟随工作区权限：full=可写；auto=只能写新文件；ask=只读（写入汇报给主代理执行）。"""
     ro_names = {"ws_read_file", "ws_list_dir", "ws_grep", "ws_glob"}
     write_names = {"ws_write_file", "ws_edit_file"}
+    # explore/plan/review 恒只读；coder 跟随工作区权限
+    forced_ro = read_only or kind in ("explore", "plan", "review")
     perm = _ws_perm(wsrow)
-    # 审阅者恒为只读：即使工作区权限是 full/auto，也不许它改盘
-    allow_write = perm == "full" and not read_only
-    allow_new = perm == "auto" and not read_only
+    allow_write = perm == "full" and not forced_ro
+    allow_new = perm == "auto" and not forced_ro
     tools = [
         t
         for t in _WS_TOOLS
@@ -3223,23 +3362,29 @@ async def _run_ws_agent(
         if allow_new
         else "你是只读的，不能修改任何文件；需要改动时把具体内容写进汇报，主代理会执行。"
     )
-    messages: list[dict[str, Any]] = [
-        {
-            "role": "system",
-            "content": (
-                "你是子代理，在一个代码工作区里独立完成子任务。用 ws_grep/ws_glob 快速定位，用 ws_read_file（大文件用 offset/limit 分段）细读。"
-                "高效地查，不要读无关文件；最后给出简洁、有依据的结论汇报，引用具体文件与行号。"
-                + (f"\n你的任务标签：{label}。" if label else "")
-                + write_rule
-                + (
-                    f"\n你只负责这些路径：{', '.join(own_paths)}（写文件只能写这里面的，别的路径只读）。"
-                    if own_paths
-                    else ""
-                )
-                + f"\n工作区＝用户电脑上的文件夹 {wsrow['path']}，工具 path 一律填相对它的路径。"
-            ),
-        },
-        {"role": "user", "content": task},
+    _sess = _AGENT_SESSIONS.get(resume) if resume else None
+    if _sess and _sess.get("ws") == str(wsrow["id"]):
+        messages = list(_sess["messages"])
+        messages.append({"role": "user", "content": "[续接上次任务] " + task})
+    else:
+        messages: list[dict[str, Any]] = [
+            {
+                "role": "system",
+                "content": (
+                    "你是子代理，在一个代码工作区里独立完成子任务。用 ws_grep/ws_glob 快速定位，用 ws_read_file（大文件用 offset/limit 分段）细读。"
+                    "高效地查，不要读无关文件；最后给出简洁、有依据的结论汇报，引用具体文件与行号。"
+                    + (f"\n你的任务标签：{label}。" if label else "")
+                    + write_rule
+                    + ("\n" + _AGENT_KIND_RULES[kind] if kind in _AGENT_KIND_RULES else "")
+                    + (
+                        f"\n你只负责这些路径：{', '.join(own_paths)}（写文件只能写这里面的，别的路径只读）。"
+                        if own_paths
+                        else ""
+                    )
+                    + f"\n工作区＝用户电脑上的文件夹 {wsrow['path']}，工具 path 一律填相对它的路径。"
+                ),
+            },
+            {"role": "user", "content": task},
     ]
     for _ in range(10):
         msg = await _llm_once(cfg, messages, max_tokens=4096, model=str(cfg.get("model") or ""), timeout=120.0, tools=tools)
@@ -3247,7 +3392,7 @@ async def _run_ws_agent(
             return "子代理调用模型失败（网络或上游错误），请主代理自己调研。"
         tcs = msg.get("tool_calls") or []
         if not tcs:
-            return (msg.get("content") or "（子代理没有给出结论）").strip()[:4000]
+            return _agent_finish(_agent_session_new(), wsrow, messages, msg.get("content") or "（子代理没有给出结论）", kind)
         messages.append({"role": "assistant", "content": msg.get("content") or None, "tool_calls": tcs})
         for tc in tcs:
             fn = (tc or {}).get("function") or {}
@@ -3292,7 +3437,7 @@ async def _run_ws_agent(
                     "content": _cap_head_tail(result.get("for_model") or result.get("summary") or "ok", 3000, 1000),
                 }
             )
-    return "子代理轮次用尽仍未得出结论，请主代理根据已有信息继续。"
+    return _agent_finish(_agent_session_new(), wsrow, messages, "子代理轮次用尽仍未得出结论，请主代理根据已有信息继续。", kind)
 
 
 def _diagnose_build_error(out: str, command: str, cwd: str) -> str:
@@ -3563,6 +3708,7 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
                     f"【工作区文件 {rel}】共 {len(lines)} 行，以下是第 {start + 1}-{start + len(seg)} 行（行号\\t内容）：\n"
                     + (numbered or "（空）")
                     + (f"\n\n…（后面还有 {len(lines) - end} 行，用 offset={end + 1} 继续读）" if end < len(lines) else "")
+                    + _path_rules_for(wsrow, rel)
                 ),
                 "label": "工作区 › 读取 " + rel,
             }
@@ -3584,7 +3730,7 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
         )
         return {
             "summary": f"已读取 {rel}（{total} 字）",
-            "for_model": f"【工作区文件 {rel}】共 {total} 字：\n" + cut + note,
+            "for_model": f"【工作区文件 {rel}】共 {total} 字：\n" + cut + note + _path_rules_for(wsrow, rel),
             "label": "工作区 › 读取 " + rel,
         }
     if name == "ws_write_file":
@@ -3822,9 +3968,16 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
                 "exit": None,
             }
         text_out = _dec_bytes(out or b"").strip()
+        _raw_len = len(text_out)
+        _filtered, _was_filtered = _filter_run_output(text_out, command)
+        if _was_filtered:
+            text_out = _filtered
         if len(text_out) > 8000:
             # 头尾保留：编译/测试报错常在末尾，只留头部会漏掉真正的错误行
             text_out = text_out[:6000] + "\n…（中间输出已省略）…\n" + text_out[-2000:]
+        if _was_filtered:
+            text_out = (f"【输出已智能过滤：原始 {_raw_len} 字，只保留错误行与结论汇总】\n"
+                        + text_out + "\n（完整输出在前端「终端」视图，需要可用 ws_task_output 查看）")
         # 「找不到命令」自动补工具链：这条是交叉编译工程的死结，模型常常在这里原地打转。
         # 与其等它自己想起来调 ws_toolchain，不如当场把工具链找出来挂上 PATH 告诉它。
         if proc.returncode != 0 and re.search(
@@ -4245,7 +4398,9 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
         task = str(args.get("task") or "").strip()
         if not task:
             return {"summary": "缺少任务描述", "for_model": "ws_agent 需要 task 参数（要调研的问题和期望的汇报）。"}
-        report = await _run_ws_agent(cfg, wsrow, task, body)
+        _kind = str(args.get("kind") or "coder").strip() or "coder"
+        _resume = str(args.get("resume") or "").strip()
+        report = await _run_ws_agent(cfg, wsrow, task, body, kind=_kind, resume=_resume)
         return {"summary": "子代理调研完成", "for_model": f"【子代理调研汇报】\n{report}", "label": "工作区 › 子代理"}
     if name == "ws_agents":
         wsrow = _ws_get(str(body.get("ws_id") or ""))
@@ -4553,7 +4708,7 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
 
 
 
-_WRITE_TOOLS_PLAN = {"ws_write_file", "ws_edit_file", "ws_replace_in_files", "ws_run_command", "ws_git", "ws_checkout"}
+_WRITE_TOOLS_PLAN = {"ws_write_file", "ws_edit_file", "ws_replace_in_files", "ws_run_command", "ws_git"}
 
 
 # ---------------- MCP 工具 schema 延迟加载（④模型路由与成本） ----------------
@@ -5174,7 +5329,7 @@ def _slim_history_images(valid: list[dict[str, Any]]) -> None:
         m["content"] = kept_parts
 
 
-async def chat_events(body: dict[str, Any]):
+async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None) -> AsyncIterator[dict[str, Any]]:
     """真正的生成逻辑：产出事件流（status/sources/delta/error/done）。
 
     与 HTTP 连接解耦，因此客户端断开（切后台）后仍会在服务端继续生成。
@@ -5876,6 +6031,9 @@ async def chat_events(body: dict[str, Any]):
     try:
         client = http_client()
         while True:  # 工具调用会触发多轮请求：模型要工具 → 执行 → 结果回投 → 续答
+            if cancel is not None and cancel.is_set():
+                yield {"status": "stopped", "summary": "已停止"}
+                return
             _shrink_tool_history(payload["messages"], budget)  # 长循环上下文保护
             res = None
             chosen: dict[str, Any] | None = None
@@ -6033,6 +6191,9 @@ async def chat_events(body: dict[str, Any]):
             _reason_scan_at = 0
             try:
                 async for line in res.aiter_lines():
+                    if cancel is not None and cancel.is_set():
+                        yield {"status": "stopped", "summary": "已停止"}
+                        return
                     if not line or not line.startswith("data:"):
                         continue
                     data = line[5:].strip()
@@ -6720,7 +6881,7 @@ async def chat_events(body: dict[str, Any]):
                     # 空结果熔断：搜索类工具连续 N 次 0 命中，说明关键词方向错了。
                     # 不熔断的话模型会「换个词再搜」一路试十几次，用户看到的就是查阅 16 次、
                     # 思考十几分钟还在原地打转（搜 8373 → 8355 → vendor → dongle …）。
-                    if name in ("ws_grep", "ws_glob", "ws_search", "web_search", "ws_symbols"):
+                    if name in ("ws_grep", "ws_glob", "web_search", "ws_symbols"):
                         _summary = str(result.get("summary") or "")
                         _empty = bool(
                             re.search(r"0\s*处|0\s*个|没有找到|无匹配|未找到|0\s*results?|no\s+matches?", _summary, re.I)
@@ -6961,8 +7122,9 @@ _FAKE_TOOLS = {
     "web_search", "generate_image", "manage_reminders", "read_url", "search_knowledge",
     "save_memory", "ws_list_dir", "ws_read_file", "ws_write_file", "ws_edit_file", "ws_run_command",
     "ws_grep", "ws_glob", "ws_agent", "ws_agents", "ws_task_output", "ws_replace_in_files",
-    "todo_write", "ws_symbols", "ws_git", "ask_choice", "use_skill", "save_memory",
+    "todo_write", "ws_symbols", "ws_git", "ask_choice", "use_skill",
     "ws_definition", "ws_references", "ws_diagnostics", "ws_plan", "ws_toolchain",
+    "ws_review", "mcp_call",
 }
 
 
@@ -7014,7 +7176,9 @@ def _parse_fake_call(text: str) -> list[tuple[str, dict[str, Any]]]:
                     args = obj["arguments"]
         except Exception:
             pass
-    if (name in _FAKE_TOOLS or name.startswith("mcp__")) and args:
+    # 很多工具本来就不需要参数（ws_list_dir 列根目录、ws_git status），
+    # 原来的 `and args` 会把这些合法调用整个丢掉，只回正文——工具「消失」了。
+    if name in _FAKE_TOOLS or name.startswith("mcp__"):
         out.append((name, args))
     return out
 
@@ -7053,7 +7217,7 @@ async def _synth_tts(cfg: dict[str, Any], text: str) -> bytes:
         return b""
 
 
-async def chat_events_with_tts(body: dict[str, Any]):
+async def chat_events_with_tts(body: dict[str, Any], cancel: asyncio.Event | None = None) -> AsyncIterator[dict[str, Any]]:
     """在 chat_events 外套一层：模型边出字，语音就在服务端并行合成。
 
     音频按句序号下发（{"audio": {"i", "text", "b64"}}），前端按 i 顺序播放，
@@ -7066,7 +7230,7 @@ async def chat_events_with_tts(body: dict[str, Any]):
         and bool((cfg.get("tts_model") or "").strip())
     )
     if not use_tts:
-        async for ev in chat_events(body):
+        async for ev in chat_events(body, cancel=cancel):
             yield ev
         return
 
@@ -7099,7 +7263,7 @@ async def chat_events_with_tts(body: dict[str, Any]):
         """读模型流：文字原样透传，碰到句子就丢给 TTS 并行合成。"""
         nonlocal buf
         try:
-            async for ev in chat_events(body):
+            async for ev in chat_events(body, cancel=cancel):
                 if ev.get("delta"):
                     buf += ev["delta"]
                     parts, rest = _split_sentences(buf)
@@ -7152,9 +7316,14 @@ def _publish(task: dict[str, Any], event: dict[str, Any]) -> None:
 
 async def _run_chat_task(task_id: str, body: dict[str, Any]) -> None:
     task = CHAT_TASKS[task_id]
+    task["_body"] = body
     try:
-        async for event in chat_events_with_tts(body):
+        async for event in chat_events_with_tts(body, cancel=task["cancel"]):
+            if task["cancel"].is_set() and event.get("status") not in ("done", "stopped"):
+                break
             _publish(task, event)
+        if task["cancel"].is_set():
+            _publish(task, {"status": "stopped", "summary": "已停止"})
     except Exception as exc:  # noqa: BLE001
         _publish(task, {"error": f"{type(exc).__name__}: {exc}"[:300]})
     finally:
@@ -7175,6 +7344,7 @@ def _new_task(task_id: str) -> dict[str, Any]:
         "events": [],
         "subs": set(),
         "done": False,
+        "cancel": asyncio.Event(),
         "created": time.time(),
     }
 
@@ -7238,6 +7408,26 @@ async def chat_stream(task_id: str, request: Request, from_: int = Query(0, alia
         media_type="text/event-stream",
         headers=SSE_HEADERS,
     )
+
+
+@app.post("/api/chat/cancel")
+async def chat_cancel(req: Request):
+    """真正打断服务端 agent 循环：前端「停止」除了 abort fetch，还要调这个接口。
+    按 task_id 或 conv_id 取消（兼容旧前端只有 conv_id 的情况）。"""
+    body = await req.json()
+    task_id = str(body.get("task_id") or "").strip()
+    conv_id = str(body.get("conv_id") or "").strip()
+    n = 0
+    for tid, task in list(CHAT_TASKS.items()):
+        if task.get("done"):
+            continue
+        b = task.get("_body") or {}
+        if (task_id and tid == task_id) or (conv_id and str(b.get("conv_id") or "") == conv_id):
+            task["cancel"].set()
+            n += 1
+    if n:
+        print(f"[取消] 已标记 {n} 个任务停止", flush=True)
+    return {"ok": True, "cancelled": n}
 
 
 @app.post("/api/chat")

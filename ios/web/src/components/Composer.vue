@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { state, ui, activeConv, toast, WS_PERM_OPTS, wsPermLabel, type WsPerm } from '../lib/state'
 import { sendMessage, scrollToBottom } from '../lib/chat'
-import { openToolSheet, openModelSheet, openWsSheet, saveModelMeta, setWsPerm } from '../lib/api'
+import { openToolSheet, openModelSheet, openWsSheet, saveModelMeta, setWsPerm, cancelChat } from '../lib/api'
 import { openVoice, startVoiceTurn } from '../lib/recorder'
 import { isTouch } from '../lib/state'
 import { stopSpeaking } from '../lib/tts'
@@ -198,6 +198,8 @@ function doSend() {
 }
 
 function stop() {
+  // 断本地连接 + 通知服务端取消任务：原来只 abort fetch，服务端还在继续烧 token
+  cancelChat(state.activeTask, activeConv()?.id || null)
   state.abort?.abort()
   stopSpeaking()
 }

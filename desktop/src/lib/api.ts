@@ -31,6 +31,17 @@ async function jsonFetch(url: string, init?: RequestInit) {
   return { res, body }
 }
 
+/** 真正打断服务端生成：前端 abort 只断连接，agent 循环还在烧 token。 */
+export function cancelChat(taskId: string | null, convId: string | null) {
+  if (!taskId && !convId) return
+  void fetch('/api/chat/cancel', {
+    method: 'POST',
+    headers: apiHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ task_id: taskId || '', conv_id: convId || '' }),
+    keepalive: true,
+  }).catch(() => {})
+}
+
 export async function loadConfig() {
   let failed = false
   try {
