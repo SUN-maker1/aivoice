@@ -215,7 +215,8 @@ kbd {
   min-width: 0;
 }
 .md p {
-  margin: 0 0 0.78em;
+  margin: 0 0 0.85em;
+  line-height: 1.75;
 }
 .md .h1,
 .md .h2,

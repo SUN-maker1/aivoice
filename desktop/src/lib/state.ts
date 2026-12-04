@@ -447,8 +447,8 @@ export const state = reactive({
   // 回答完成的提示音效（气泡音），设置里可关（默认开）
 
   soundOn: localStorage.getItem('aivoice.sound') !== '0',
-  // 吉祥物浮球：默认关闭（专业工具观感），设置里可开
-  mascotOn: localStorage.getItem('aivoice.mascot') === '1',
+  // 吉祥物浮球：默认打开，设置里可关
+  mascotOn: localStorage.getItem('aivoice.mascot') !== '0',
 
   handsFree: false,
 

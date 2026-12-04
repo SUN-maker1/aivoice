@@ -78,7 +78,7 @@ function preHtml(rawCode: string, lang: string): string {
       : ''
   const label = hlLang === 'txt' ? 'TEXT' : hlLang.toUpperCase()
   return (
-    `<div class="code-block"><div class="code-head"><span class="ch-dots"><i></i><i></i><i></i></span>` +
+    `<div class="code-block"><div class="code-head">` +
     `<span class="ch-dot" style="background:${dot}"></span><b class="ch-name">${escapeHtml(lang || 'text')}</b>` +
     `<span class="ch-meta">${label} · ${total} 行</span><button class="code-copy" type="button">复制</button></div>` +
     `<div class="code-body">${body}${more}</div></div>`
