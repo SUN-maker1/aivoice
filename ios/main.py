@@ -1540,7 +1540,7 @@ _UI_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "show_widget",
-            "description": "把一个 SVG 或 HTML 片段渲染成对话里的可视化卡片。【先选类型，这是最重要的一步】① 列清单/调用点/代码位置/逐条说明/分类归纳 → 必须用 HTML 分区卡（div + 等宽文字），不要用 SVG 流程图：HTML 文字能自动换行、能被用户选中复制、长代码行不会挤爆框。用彩色 div 块（紫#3C3489 绿#0F6E56 橙#854F0B 红#791F1F 底+浅字、圆角10px、padding 12px），每类一个块，块内每行「:行号 函数名 说明」，块间留 12px。② 流程/架构/时序/因果 → 才用 SVG，viewBox 以 '0 0 680 ' 开头。深色主题用浅色文字。配色按语义分色：紫=#3C3489/#CECBF6 总览、绿=#085041/#9FE1CB 步骤、橙=#854F0B/#FAC775 关键动作、红=#791F1F/#F7C1C1 返回值注意。排版严格遵守：字号只 15/14/13px（最小不低于 11px），字重只 400/500（禁 600/700），行高 1.6，代码用等宽字体，句子式大小写不用 emoji，扁平纯色禁渐变阴影，圆角≤12px，边框 0.5px，卡片间距 12px，每块文案一两行要短。SVG 安全区 x=40..640，连接 path 必须 fill=none，框内文字 dominant-baseline=central。",
+            "description": "把一个 SVG 或 HTML 片段渲染成对话里的可视化卡片。【先选类型，这是最重要的一步】① 列清单/调用点/代码位置/逐条说明/分类归纳 → 必须用 HTML 分区卡（div + 等宽文字），不要用 SVG 流程图：HTML 文字能自动换行、能被用户选中复制、长代码行不会挤爆框。用彩色 div 块（紫#3C3489 绿#0F6E56 橙#854F0B 红#791F1F 底+浅字、圆角10px、padding 12px），每类一个块，块内每行「:行号 函数名 说明」，块间留 12px。② 流程/架构/时序/因果 → 才用 SVG，viewBox 以 '0 0 680 ' 开头。深色主题用浅色文字。配色按语义分色：紫=#3C3489/#CECBF6 总览、绿=#085041/#9FE1CB 步骤、橙=#854F0B/#FAC775 关键动作、红=#791F1F/#F7C1C1 返回值注意。排版严格遵守：字号只 15/14/13px（最小不低于 11px），字重只 400/500（禁 600/700），行高 1.6，代码用等宽字体，句子式大小写不用 emoji，扁平纯色禁渐变阴影，圆角≤12px，边框 0.5px，卡片间距 12px，每块文案一两行要短。【仅当用 SVG 时】安全区 x=40..640，连接 path 必须 fill=none，框内文字 dominant-baseline=central，长函数名必须截断或换行不要溢出框。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1844,7 +1844,7 @@ def _looks_like_half_done(text: str) -> bool:
 
 
 _WANT_VISUAL_RE = re.compile(
-    r"(流程图|流程图中|画个图|画一张图|画幅图|图示|架构图|思维导图|时序图|"
+    r"(流程图|流程图中|画图|画个图|画一张图|画幅图|图示|架构图|思维导图|时序图|"
     r"用图(说明|解释|展示|表示)|图解|用流程图|可视化(一下|地)?|画出来|画一下|"
     r"diagram|flowchart|visualiz)",
     re.I,
@@ -2027,17 +2027,25 @@ def _draw_material(wsrow, last_user: str) -> str:
     mat = re.sub(r"[^\n]*用 ws_(?:list_dir|glob|symbols)[^\n]*\n?", "", mat)
     # 附上点名函数/文件的真实源码（带行号）——这是讲解「清楚、有重点」的关键
     src = _draw_source_hint(wsrow, last_user)
+    # 服务端已 grep 出多个调用点 = 清单类铁证，直接指定 HTML，不再让模型猜
+    force_html = "全部调用点" in src
     if src:
         mat += "\n\n【用户点名的代码 · 真实源码与行号，画图时引用 :行号】\n" + src[:900]
+    if force_html:
+        ftype = ("\n\n【服务端已抓到多处调用点 · 强制 HTML 分区卡，绝对禁止 SVG 流程图】"
+                 "widget_code 必须是 <div> 开头的 HTML：每个分类一个彩色 div 块，块内每行 :行号 + 说明，等宽字体。"
+                 "用 SVG 画图会溢出且文字无法选中，判为错误。")
+    else:
+        ftype = "\n\n你现在已经掌握工程结构。必须立刻调用 show_widget 输出可视化卡片："
     return (
         "【画图素材 · 已由服务端备好，直接用，不要再调任何探查工具】\n"
         + mat
-        + "\n\n你现在已经掌握工程结构。必须立刻调用 show_widget 输出 SVG 卡片："
-        "viewBox 宽 680、深色主题浅色文字、正文只写一句话。配色必须按语义分色（紫=总览 绿=第一层 橙=构建链路 红=注意），不同层次用不同底色，不要全灰。"
+        + ftype +
+        "【按内容选类型】列清单/调用点/代码位置/分类归纳→用 HTML 分区卡（彩色 div + 等宽文字，能选中、自动换行，长函数名不会溢出）；只有流程/架构/时序→才用 SVG。深色主题浅色文字、正文只写一句话。配色必须按语义分色（紫=总览 绿=第一层 橙=构建链路 红=注意），不同层次用不同底色，不要全灰。"
         "如果素材里有真实源码，色块内必须引用 :行号 和关键代码行，不要只写概括文字。"
         "严禁输出「我先…」「让我摸一下」这类说明，严禁调 ws_list_dir / ws_grep / ws_read_file。"
         "若你在文本工具协议模式，第一条 tool_call 必须且只能是 show_widget（不是 ws_grep）："
-        '<tool_call>{"name":"show_widget","arguments":{"title":"图","widget_code":"<svg viewBox=\'0 0 680 H\'>...</svg>"}}</tool_call>'
+        '<tool_call>{"name":"show_widget","arguments":{"title":"图","widget_code":"<div>...</div> 或 <svg>...</svg>"}}</tool_call>'
         "绝对不要先发 ws_grep / ws_read_file。"
     )
 
