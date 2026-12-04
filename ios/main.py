@@ -6420,7 +6420,13 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                 ):
                     text_proto_injected = True
                     payload.pop("tools", None)
+                    # 清掉所有尝试变体里的 tools，否则下一轮 attempt 又带 tools 撞同一个 400
                     attempts = [{k: v for k, v in a.items() if k != "tools"} for a in attempts]
+                    _seen_att: list[Any] = []
+                    for _a in attempts:
+                        if _a not in _seen_att:
+                            _seen_att.append(_a)
+                    attempts = _seen_att
                     if payload.get("messages") and payload["messages"][0].get("role") == "system":
                         payload["messages"][0]["content"] += TEXT_TOOL_SYSTEM
                         print("[工具] 上游拒绝 tools，本轮已切文本工具协议（不空跑）", flush=True)
@@ -6487,6 +6493,9 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                     yield {"error": f"降级失败：{exc}", "detail": last_detail}
                     return
                 used_model, used_provider = fb_model, str(cand.get("name") or cand.get("id") or "")
+                # 能力记忆必须按「实际发请求的运营商」记：原来 pid 还是主运营商的，
+                # 切到备用后 tools 成功/失败都记到主运营商名下，缓存永远是错的。
+                pid = str(cand.get("id") or cand.get("name") or "")
                 yield {"status": "failover", "model": fb_model, "provider": cand.get("name") or cand.get("id")}
                 # 换运营商后先按「带工具」试一次，不支持再退回纯对话——不要一上来就把改码能力丢掉
                 base2 = {k: v for k, v in payload.items() if k not in think_params}
@@ -6503,12 +6512,17 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
             # 明确告诉用户，别让他以为是模型笨
             if tools_requested and chosen is not None and "tools" not in chosen and not tools_warned:
                 tools_warned = True
+                # no_tools 变体成功是最常见的「上游拒绝 tools」路径。必须在这里也做两件事：
+                # ① 本轮注入文本协议，否则模型这一轮没有工具通道，只会说「不支持工具」；
+                # ② 记能力记忆，下一轮直接走文本协议，不再白挨一次 400。
+                if not text_proto_injected and payload.get("messages") and payload["messages"][0].get("role") == "system":
+                    text_proto_injected = True
+                    payload["messages"][0]["content"] += TEXT_TOOL_SYSTEM
+                    print("[工具] no_tools 变体成功，本轮已切文本工具协议", flush=True)
+                if pid:
+                    _caps_save(cfg, pid, used_model, tools=False)
                 print(f"[工具] 上游不接受 tools 字段，已降级为文本工具协议（model={used_model}）", flush=True)
                 yield {"status": "tools_unsupported", "model": used_model}
-                # 记住这个「运营商+模型」不支持原生 tools：下一次直接走文本协议，
-                # 不再每条消息都白挨一次 400。
-                if pid:
-                    _caps_save(cfg, pid, model_name, tools=False)
             elif tools_requested and chosen is not None and pid:
                 _caps_save(cfg, pid, model_name, tools=True)
             round_started = time.perf_counter()
@@ -7362,12 +7376,31 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                 nudge_count < 2
                 and tool_rounds == 0
                 and _rc
-                and ((_looks_like_code_task(last_user) and (body.get("ws_id") or _answer_incomplete)) or snap)
+                # 工作区会话里，模型输出「我先摸一下…/我来帮你…」这种承诺式回答却没调工具，
+                # 即使不算代码任务（如「用流程图解释工程」）也必须推一把，否则就静默终止。
+                and (
+                    (_looks_like_code_task(last_user) and (body.get("ws_id") or _answer_incomplete))
+                    or (_answer_incomplete and bool(body.get("ws_id")))
+                    or snap
+                )
                 and not _asks_back(round_content)
             ):
                 nudge_count += 1
                 payload["messages"].append({"role": "assistant", "content": round_content})
                 in_ws = bool(body.get("ws_id"))
+                want_visual_nudge = _wants_visual(last_user)
+                if want_visual_nudge:
+                    # 用户要的是图：推它先用只读工具摸清，再 show_widget 画图，别自作主张改文件
+                    msg = (
+                        "（系统提示：你上一轮只说了要做、没有调用任何工具。现在先调用 ws_list_dir / ws_grep / "
+                        "ws_read_file 快速摸清工程结构（只读，不要改文件），然后立刻调用 show_widget 输出 SVG 卡片。"
+                        "不要再输出「我先…」这类说明文字。）"
+                    )
+                    payload["messages"].append({"role": "user", "content": msg})
+                    nudge_count += 1
+                    print("[工具] 画图任务只说不做，已推其先探查再 show_widget", flush=True)
+                    yield {"status": "nudge", "reset": True}
+                    continue
                 if nudge_count >= 2:
                     # 第一次推完模型又只输出文字 → 加重话再推一次，明确「别再解释，直接出成果」
                     msg = (
