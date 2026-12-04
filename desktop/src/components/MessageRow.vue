@@ -56,6 +56,8 @@ const props = withDefaults(
   prep?: { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number } | null
   /** 思考分段：两次工具调用之间的思考各一段（操作时间线里的「思考过程 · Ns」行） */
   thinkSegs?: { sec: number; at: number; text?: string; tl?: number }[]
+  /** 可视化卡片（show_widget） */
+  widgets?: { title: string; code: string; loading?: string[] }[]
 }>(), {
   branchCount: 0,
   branchActive: -1,
@@ -770,6 +772,32 @@ function openWsFile(path: string) {
 }
 
 /* ---------------- Artifacts 预览（HTML 代码块渲染） ---------------- */
+
+/* 可视化卡片清洗：只允许 SVG/HTML 的展示标签与样式属性，剥掉脚本/事件/外链。
+   服务端已过滤一次，这里是前端第二层，保证模型输出再怪也伤不到页面。 */
+function cleanWidget(code: string): string {
+  const s = String(code || '')
+  const box = document.createElement('div')
+  box.innerHTML = s
+  const ALLOW = new Set(['SVG','G','RECT','CIRCLE','ELLIPSE','LINE','POLYLINE','POLYGON','PATH','TEXT','TSpan','DEFS','MARKER','TITLE','DESC','BR','STRONG','EM','CODE','PRE','DIV','SPAN','P','UL','OL','LI','TABLE','THEAD','TBODY','TR','TD','TH','H1','H2','H3','H4','B','I','SMALL','SECTION','ARTICLE'])
+  const BAD_ATTR = /^(on|href$|xlink:href$|src$|formaction|srcdoc)/i
+  const walk = (node: Element) => {
+    for (const child of Array.from(node.children)) {
+      const tag = child.tagName.toUpperCase()
+      if (!ALLOW.has(tag)) { child.remove(); continue }
+      for (const a of Array.from(child.attributes)) {
+        if (BAD_ATTR.test(a.name) || /javascript:|data:/i.test(a.value)) child.removeAttribute(a.name)
+      }
+      if (tag === 'STYLE') { child.remove(); continue }
+      walk(child)
+    }
+  }
+  walk(box)
+  box.querySelectorAll('script,iframe,object,embed,style,link,meta,base,form,input,button,a').forEach((n) => n.remove())
+  return box.innerHTML
+}
+
+
 const htmlBlocks = computed(() =>
   extractCodeBlocks(cleanContent.value || '').filter(
     (b) => b.lang.toLowerCase() === 'html' || /<html[\s>]|<!doctype/i.test(b.code),
@@ -994,6 +1022,10 @@ const usageTitle = computed(() => {
 
       <!-- 交错时间线：文本段与操作流水按发生顺序交替。
            Kimi Code 式分组：正在干活的组展开逐行显示；做完的组收成一行汇总（点开可回看） -->
+      <div v-for="(wg, wi) in (props.widgets || [])" :key="'wg' + wi" class="wd-card">
+        <div class="wd-head"><span class="wd-dot"></span>{{ wg.title }}</div>
+        <div class="wd-body" v-html="cleanWidget(wg.code)"></div>
+      </div>
       <template v-for="(blk, bi) in blocks" :key="blk.kind === 'ops' ? blk.key : 't' + bi">
         <div v-if="blk.kind === 'text'" class="md" v-html="blk.html"></div>
         <details
@@ -2550,4 +2582,12 @@ const usageTitle = computed(() => {
   cursor: pointer;
 }
 .img-lb-close:hover { background: rgba(255, 255, 255, 0.22); }
+
+/* 可视化卡片 */
+.wd-card{border:1px solid var(--line);border-radius:12px;background:var(--bg-soft);margin:10px 0;overflow:hidden}
+.wd-head{display:flex;align-items:center;gap:8px;padding:9px 13px;font-size:12.5px;color:var(--txt-dim);border-bottom:1px solid var(--line);background:var(--surface-2)}
+.wd-dot{width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none}
+.wd-body{padding:12px 13px;overflow-x:auto;font-size:13px;color:var(--txt)}
+.wd-body svg{width:100%;height:auto;display:block}
+.wd-body svg text{font-family:var(--font-sans)}
 </style>

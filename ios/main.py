@@ -1539,6 +1539,22 @@ _UI_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "show_widget",
+            "description": "把一个 SVG 或 HTML 片段渲染成对话里的可视化卡片。用于流程图、架构图、步骤拆解、对比表、数据图表等「看图比读字清楚」的场景。只在确实能帮助理解时用，简单问答不要画。输出 raw SVG/HTML 片段（不要 DOCTYPE/html/head/body），SVG 的 viewBox 必须以 '0 0 680 ' 开头。文字用中文。颜色必须适配深色主题：文字/线条用浅色（如 #e6e6e6、#b5d4f4）或 currentColor，卡片底色用半透明深色（如 #1e1e1e、#2a2a2a），不要用 #0f172a 这类深色文字（在深色背景上看不见）。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "卡片标题，短、能区分本卡片"},
+                    "widget_code": {"type": "string", "description": "raw SVG/HTML 片段。SVG 以 <svg 开头且 viewBox='0 0 680 H'；HTML 为不含 DOCTYPE/html/head/body 的 fragment。"},
+                    "loading_messages": {"type": "array", "items": {"type": "string"}, "description": "可选：1~4 条加载提示，渲染时轮播"},
+                },
+                "required": ["title", "widget_code"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "todo_write",
             "description": "维护当前任务的步骤清单，界面实时显示。3 步以上的任务动手前先列完整计划；每完成一步把对应项 done 改 true；全部完成再确认一次。简单问答不要用。",
             "parameters": {
@@ -1738,7 +1754,8 @@ AGENT_SYSTEM = """你是 SCODE，一个直接运行在用户电脑上的编程�
 21. 大范围审计/批量迁移/多方案对比/需要交叉验证的调研，调 ws_workflow（fan-out → 对抗交叉验证 → 综合，中间噪音不进上下文）；用户明确要「彻底/全面/穷尽」时优先用它，别自己一个个文件翻。
 22. 并行读取：同一轮要读多个文件、或多处搜索时，把多个只读调用（ws_read_file / ws_grep / ws_glob / ws_list_dir）一次性全部发出，服务端会并行执行；不要一轮只发一个干等。
 23. 读后写是硬校验：改已有文件前本轮必须先 ws_read_file 读过它，没读过服务端直接拦下；读过之后文件被外部改动（编辑器/命令）也要重读再改。你自己刚写入的文件可以直接继续编辑，不用重读。
-24. 写代码文件只用文件工具，不要用 ws_run_command 拼 heredoc / echo 写整份源码：命令里转义极容易出错（引号、$、反引号），而且用户看不到实时预览。写文件一律 ws_write_file / ws_edit_file；命令行只用来跑构建、测试、查环境。
+24. 画图和可视化用 show_widget：解释流程/架构/多步骤拆解/对比时，直接输出 SVG/HTML 片段渲染成卡片（SVG viewBox 宽固定 680），比大段文字清楚；简单问答不要画。
+25. 写代码文件只用文件工具，不要用 ws_run_command 拼 heredoc / echo 写整份源码：命令里转义极容易出错（引号、$、反引号），而且用户看不到实时预览。写文件一律 ws_write_file / ws_edit_file；命令行只用来跑构建、测试、查环境。
 
 【输出风格】
 - 先做事，再汇报；不要复述计划，不要「好的，我来帮你」这类寒暄。
@@ -1784,6 +1801,7 @@ TEXT_TOOL_SYSTEM = """
 - ws_agent {"task":"...","kind":"explore|coder|plan|review","resume":"ag_xxx"}   单子代理；explore=只读调研，plan=只出方案，resume 续做不丢上下文
 - ws_agents {"tasks":[{"task":"...","paths":["src/a"],"label":"A"}]}   并行多个只读/独写子代理（paths 不能重叠）
 - ws_task_output {"id":"wf_xxx","wait":120}  取后台任务/工作流结果
+- show_widget {"title":"流程图","widget_code":"<svg viewBox='0 0 680 300'>...</svg>"}   把 SVG/HTML 片段渲染成对话里的可视化卡片（流程图/架构图/对比表；简单问答不用）
 - todo_write {"items":[{"text":"步骤","done":false}]}   维护任务清单
 - ask_choice {"question":"...","options":[{"id":"a","title":"方案名","detail":"说明","recommended":true}]}   多方案时弹卡让用户拍板（推荐项放第一个）
 - web_search {"query":"..."}                  联网搜索
@@ -3768,6 +3786,32 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
         if imgs:
             out["images"] = imgs[:2]
         return out
+    if name == "show_widget":
+        code = str(args.get("widget_code") or "").strip()
+        title = str(args.get("title") or "可视化").strip()[:80]
+        if not code:
+            return {"summary": "没有内容", "for_model": "show_widget 需要 widget_code（SVG/HTML 片段）。", "ok": False}
+        if len(code) > 60000:
+            code = code[:60000] + "\n<!-- 内容过长已截断 -->"
+        # 过滤明显不安全的标签/协议；前端还有一层清洗，双保险
+        low = code.lower()
+        bad = ("<script", "javascript:", "onerror=", "onclick=", "<iframe", "document.cookie", "window.location")
+        if any(x in low for x in bad):
+            return {"summary": "内容被拦截", "for_model": "widget_code 含不安全的脚本/事件/iframe，已拦截。请只输出纯 SVG/HTML 片段。", "ok": False}
+        # SVG 必须有 680 开头的 viewBox，保证前端宽度自适应
+        if low.startswith("<svg") and "viewbox" in low and '0 0 680 ' not in code:
+            import re as _re
+            code = _re.sub(r'viewBox="[^"]*"', 'viewBox="0 0 680 420"', code, count=1, flags=_re.I)
+        lms = args.get("loading_messages")
+        if not isinstance(lms, list):
+            lms = ["正在渲染可视化"]
+        lms = [str(x).strip()[:40] for x in lms[:4] if str(x).strip()] or ["正在渲染可视化"]
+        return {
+            "summary": "已生成可视化：" + title,
+            "for_model": f"已把「{title}」渲染成可视化卡片给用户（用户能看到图，正文不用重复描述整张图）。",
+            "label": "可视化 › " + title,
+            "widget": {"title": title, "code": code, "loading": lms, "conv_id": str(body.get("conv_id") or "")},
+        }
     if name == "todo_write":
         # 任务清单：模型维护当前任务的步骤列表，chat_events 会把结果转成 {todo} 事件推给前端
         items = args.get("items")
@@ -7177,6 +7221,9 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                         done_ev["output"] = result.get("output", "")
                         done_ev["exit"] = result.get("exit")
                     yield {"tool": done_ev}
+                    # show_widget：把可视化片段作为独立事件下发，前端渲染成卡片（不进正文）
+                    if name == "show_widget" and result.get("widget"):
+                        yield {"widget": result["widget"]}
                     if result.get("todo"):
                         agent_todo = result["todo"]
                         yield {"todo": result["todo"]}
@@ -7373,7 +7420,7 @@ _FAKE_TOOLS = {
     "ws_grep", "ws_glob", "ws_agent", "ws_agents", "ws_task_output", "ws_replace_in_files",
     "todo_write", "ws_symbols", "ws_git", "ask_choice", "use_skill",
     "ws_definition", "ws_references", "ws_diagnostics", "ws_plan", "ws_toolchain",
-    "ws_review", "mcp_call", "ws_verify", "ws_workflow",
+    "ws_review", "mcp_call", "ws_verify", "ws_workflow", "show_widget",
 }
 
 

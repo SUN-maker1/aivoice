@@ -773,6 +773,16 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           }
 
           // 工具调用：模型自己决定联网/生图，服务端执行后把结果回投
+          if (obj.widget) {
+            const w = obj.widget
+            const cid = String(w.conv_id || '')
+            if (!cid || cid === state.activeId) {
+              const arr = (live.widgets || (live.widgets = []))
+              arr.push({ title: String(w.title || '可视化'), code: String(w.code || ''), loading: Array.isArray(w.loading) ? w.loading : [] })
+              live.thinking = false
+            }
+            continue
+          }
           if (obj.tool) {
             const t = obj.tool
             live.thinking = false
@@ -937,6 +947,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
         if (live.reasoningDur != null) am.reasoningDur = live.reasoningDur
       }
       if (live.todo && live.todo.length) am.todo = live.todo.map((x) => ({ ...x }))
+      if (live.widgets && live.widgets.length) am.widgets = live.widgets.map((x) => ({ ...x }))
       if (live.activity.length) am.activity = live.activity.map((x) => ({ ...x }))
       if (live.thinkSegs.length) am.thinkSegs = live.thinkSegs.map((x) => ({ ...x }))
       if (usageInfo) am.usage = usageInfo

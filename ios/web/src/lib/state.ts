@@ -47,6 +47,8 @@ export interface Msg {
   usage?: Usage
   /** 本轮回答总耗时（毫秒，前端从发送计到落库） */
   elapsed?: number
+  /** 可视化卡片（show_widget 生成的 SVG/HTML 片段） */
+  widgets?: { title: string; code: string; loading?: string[] }[]
 }
 
 /** 工具活动的分类（聚合摘要「查阅 N 项 · 修改 N 文件 · 工具 N 次」用） */
@@ -365,6 +367,7 @@ export const live = reactive({
   runningTool: null as { kind: string; label: string; at?: number } | null,
   /** 长文件写入的实时预览：模型正在生成 content 参数，边生成边显示（path/lines/chars/tail/cps） */
   prep: null as { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number } | null,
+  widgets: null as { title: string; code: string; loading?: string[] }[] | null,
 })
 
 /** 流式中的排队消息：答完当前回答后自动逐条发出（ZCode 式插队队列） */

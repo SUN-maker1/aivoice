@@ -52,6 +52,8 @@ export interface Msg {
   ttft?: number
   /** 输出速度（tokens/s，按 completion tokens / 生成时长） */
   tps?: number
+  /** 可视化卡片（show_widget 生成的 SVG/HTML 片段） */
+  widgets?: { title: string; code: string; loading?: string[] }[]
 }
 
 /** 工具活动的分类（聚合摘要「查阅 N 项 · 修改 N 文件 · 工具 N 次」用） */
@@ -388,6 +390,8 @@ export interface LiveState {
   runningTool: { kind: string; label: string; at?: number } | null
   /** 长文件写入的实时预览：模型正在生成 content 参数，边生成边显示（path/lines/chars/tail/cps） */
   prep: { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number } | null
+  /** 本轮产生的可视化卡片 */
+  widgets: { title: string; code: string; loading?: string[] }[] | null
 }
 
 function makeLive(): LiveState {
@@ -415,6 +419,7 @@ function makeLive(): LiveState {
     editRunning: false,
     runningTool: null,
     prep: null,
+    widgets: null,
   }
 }
 
