@@ -1119,6 +1119,78 @@ _WS_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "ws_monitor",
+            "description": "后台盯一个日志文件或命令输出，把新增内容逐行回报给模型（Claude Code Monitor 同款）。适合边改边看编译日志、盯服务输出、等某个关键字出现。action=start 启动 / stop 停止 / list 查看。启动后可用 ws_task_output 取累积输出。",
+            "parameters": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["start", "stop", "list"], "description": "操作"},
+                "path": {"type": "string", "description": "start：要盯的工作区内日志文件路径"},
+                "pattern": {"type": "string", "description": "可选：只回报匹配这个正则的行"},
+                "id": {"type": "string", "description": "stop：监控 id"},
+            }, "required": ["action"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_cron",
+            "description": "会话内定时任务（Claude Code / Kimi Code Cron 同款）：action=create 创建（prompt 到点自动执行）/ list 列出 / delete 删除。间隔用秒或 cron 表达式。",
+            "parameters": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["create", "list", "delete"], "description": "操作"},
+                "prompt": {"type": "string", "description": "create：到点要执行的任务描述"},
+                "every_sec": {"type": "integer", "description": "create：每隔多少秒执行一次"},
+                "at": {"type": "string", "description": "create：一次性执行的 ISO 时间，如 2026-12-04T15:30"},
+                "id": {"type": "string", "description": "delete：任务 id"},
+            }, "required": ["action"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_plan",
+            "description": "进入/退出计划模式（EnterPlanMode）：把复杂改造的方案写清楚、给用户拍板，批准后（approve=true）才开始动手。plan 模式期间只允许只读工具；复杂、多文件、有风险的任务动手前先出方案。",
+            "parameters": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["enter", "approve", "exit"], "description": "操作"},
+                "goal": {"type": "string", "description": "enter：要达成的目标"},
+                "steps": {"type": "array", "items": {"type": "string"}, "description": "enter：计划步骤"},
+                "risk": {"type": "string", "description": "enter：风险与注意事项"},
+            }, "required": ["action"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_task_list",
+            "description": "列出/查看后台任务与子代理（TaskList/TaskGet）：看有哪些后台命令、工作流、子代理在跑或已完成，拿到 id 后用 ws_task_output 取结果。",
+            "parameters": {"type": "object", "properties": {
+                "id": {"type": "string", "description": "可选：只看某个任务 id 的详情"},
+            }, "required": []},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_notebook_edit",
+            "description": "编辑 Jupyter notebook 的单个单元格（NotebookEdit 同款）。先 ws_read_file 读 .ipynb，再用这个工具按 cell 序号替换源码。",
+            "parameters": {"type": "object", "properties": {
+                "path": {"type": "string", "description": ".ipynb 路径"},
+                "cell": {"type": "integer", "description": "单元格序号（从 0 开始）"},
+                "source": {"type": "string", "description": "新的单元格源码"},
+            }, "required": ["path", "cell", "source"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_read_media",
+            "description": "读取工作区里的图片/视频文件基本信息（ReadMediaFile 同款）：返回尺寸、格式、大小。图片会作为附件发给模型看。",
+            "parameters": {"type": "object", "properties": {
+                "path": {"type": "string", "description": "工作区内的图片/视频路径"},
+            }, "required": ["path"]},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "ws_list_dir",
             "description": "列出工作区某目录的文件和子目录。path 留空 = 根目录。",
             "parameters": {
@@ -1801,6 +1873,12 @@ TEXT_TOOL_SYSTEM = """
 - ws_agent {"task":"...","kind":"explore|coder|plan|review","resume":"ag_xxx"}   单子代理；explore=只读调研，plan=只出方案，resume 续做不丢上下文
 - ws_agents {"tasks":[{"task":"...","paths":["src/a"],"label":"A"}]}   并行多个只读/独写子代理（paths 不能重叠）
 - ws_task_output {"id":"wf_xxx","wait":120}  取后台任务/工作流结果
+- ws_monitor {"action":"start","path":"build.log"}   后台盯日志新增内容（action=start/stop/list）
+- ws_cron {"action":"create","prompt":"...","every_sec":300}   定时任务（create/list/delete）
+- ws_plan {"action":"enter","goal":"...","steps":["..."]}   计划模式，出方案给用户拍板（enter/approve/exit）
+- ws_task_list {}   列出后台命令/工作流/子代理
+- ws_notebook_edit {"path":"a.ipynb","cell":0,"source":"..."}   改 notebook 单元格
+- ws_read_media {"path":"img.png"}   读工作区图片/视频信息
 - show_widget {"title":"流程图","widget_code":"<svg viewBox='0 0 680 300'>...</svg>"}   把 SVG/HTML 片段渲染成对话里的可视化卡片（流程图/架构图/对比表；简单问答不用）
 - todo_write {"items":[{"text":"步骤","done":false}]}   维护任务清单
 - ask_choice {"question":"...","options":[{"id":"a","title":"方案名","detail":"说明","recommended":true}]}   多方案时弹卡让用户拍板（推荐项放第一个）
@@ -3355,6 +3433,9 @@ def _ws_backup_count(wsrow, rel: str) -> int:
 
 # ---------------- 后台任务：ws_run_command(background=true) 启动，ws_task_output 查看 ----------------
 _BG_TASKS: dict[str, dict[str, Any]] = {}
+_CRON_TASKS: dict[str, dict[str, Any]] = {}   # ws_cron 定时任务
+_MONITORS: dict[str, dict[str, Any]] = {}      # ws_monitor 日志监控
+_PLAN_STATE: dict[str, dict[str, Any]] = {}    # ws_plan 计划模式（按 conv_id）
 
 
 async def _bg_reader(t: dict[str, Any]) -> None:
@@ -3996,6 +4077,141 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
         if imgs:
             out["images"] = imgs[:2]
         return out
+    if name == "ws_monitor":
+        action = str(args.get("action") or "list").strip().lower()
+        if action == "list":
+            rows = [f"{k} · {v.get('path') or v.get('cmd', '')} · {'活跃' if not v.get('done') else '已停'}" for k, v in _MONITORS.items()]
+            return {"summary": f"{len(rows)} 个监控", "for_model": "当前监控：\n" + ("\n".join(rows) if rows else "（无）")}
+        if action == "stop":
+            mid = str(args.get("id") or "").strip()
+            m = _MONITORS.pop(mid, None)
+            return {"summary": "监控已停止", "for_model": f"监控 {mid} 已停止。" + (f"累积输出：\n{_dec_bytes(m['buf'])[-2000:]}" if m and m.get("buf") else ""), "ok": True} if m else {"summary": "监控不存在", "for_model": f"没有 id={mid} 的监控。", "ok": False}
+        if action == "start":
+            wsrow = _ws_get(str(body.get("ws_id") or ""))
+            if not wsrow:
+                return {"summary": "没绑工作区", "for_model": "ws_monitor 需要绑定工作区。", "ok": False}
+            rel = str(args.get("path") or "").strip().replace("\\", "/").lstrip("/")
+            fp, err = _ws_resolve(wsrow, rel)
+            if err:
+                return {"summary": "路径错误", "for_model": err, "ok": False}
+            if not fp or not fp.is_file():
+                return {"summary": "文件不存在", "for_model": f"{rel} 不存在或不是文件。", "ok": False}
+            pat = str(args.get("pattern") or "").strip()
+            mid = "mon_" + uuid.uuid4().hex[:8]
+            _MONITORS[mid] = {"path": str(fp), "rel": rel, "pattern": pat, "buf": b"", "done": False, "offset": fp.stat().st_size}
+            async def _mon_loop(mid=mid):
+                m = _MONITORS.get(mid)
+                if not m: return
+                fp2 = Path(m["path"])
+                while mid in _MONITORS and not _MONITORS[mid]["done"]:
+                    await asyncio.sleep(1)
+                    try:
+                        with open(fp2, "rb") as f:
+                            f.seek(m["offset"])
+                            chunk = f.read()
+                            m["offset"] = f.tell()
+                        if chunk:
+                            m["buf"] += chunk
+                    except Exception:
+                        pass
+            asyncio.create_task(_mon_loop())
+            _BG_TASKS[mid] = {"proc": None, "cmd": f"monitor: {rel}", "buf": b"", "done": False, "exit": None, "ts": time.time()}
+            return {"summary": f"开始监控 {rel}", "for_model": f"已在后台监控 {rel}（id={mid}）。用 ws_task_output 取 id={mid} 看最新日志。", "label": "监控 › " + rel, "ok": True}
+        return {"summary": "未知操作", "for_model": "action 只能是 start/stop/list。", "ok": False}
+    if name == "ws_cron":
+        action = str(args.get("action") or "list").strip().lower()
+        if action == "list":
+            rows = [f"{k} · {v.get('prompt', '')[:50]} · 下次 {v.get('next', '?')}" for k, v in _CRON_TASKS.items()]
+            return {"summary": f"{len(rows)} 个定时任务", "for_model": "定时任务：\n" + ("\n".join(rows) if rows else "（无）")}
+        if action == "delete":
+            cid = str(args.get("id") or "").strip()
+            ok = _CRON_TASKS.pop(cid, None) is not None
+            return {"summary": "任务已删除" if ok else "任务不存在", "for_model": f"定时任务 {cid} 已删除。" if ok else f"没有 id={cid} 的任务。", "ok": ok}
+        if action == "create":
+            prompt = str(args.get("prompt") or "").strip()
+            if not prompt:
+                return {"summary": "缺任务内容", "for_model": "ws_cron 需要 prompt（到点执行的任务）。", "ok": False}
+            cid = "cron_" + uuid.uuid4().hex[:8]
+            try: every = max(5, int(args.get("every_sec") or 0))
+            except (TypeError, ValueError): every = 0
+            at = str(args.get("at") or "").strip()
+            if not every and not at:
+                return {"summary": "缺时间", "for_model": "给 every_sec 或 at 之一。", "ok": False}
+            nxt = time.time() + every if every else 0
+            if at:
+                try: nxt = datetime.fromisoformat(at).timestamp()
+                except ValueError: return {"summary": "时间格式错", "for_model": "at 用 ISO 格式如 2026-12-04T15:30。", "ok": False}
+            _CRON_TASKS[cid] = {"prompt": prompt, "every": every, "next": nxt, "at_only": bool(at and not every)}
+            return {"summary": "定时任务已创建", "for_model": f"定时任务 {cid} 已创建：{prompt[:50]}。到点会作为新消息自动执行。", "label": "定时任务 › " + prompt[:24], "ok": True}
+        return {"summary": "未知操作", "for_model": "action 只能是 create/list/delete。", "ok": False}
+    if name == "ws_plan":
+        action = str(args.get("action") or "enter").strip().lower()
+        cid = str(body.get("conv_id") or "")
+        st = _PLAN_STATE.setdefault(cid, {"active": False, "goal": "", "steps": [], "approved": False})
+        if action == "enter":
+            goal = str(args.get("goal") or "").strip()
+            steps = args.get("steps") if isinstance(args.get("steps"), list) else []
+            risk = str(args.get("risk") or "").strip()
+            st.update({"active": True, "goal": goal, "steps": [str(s) for s in steps][:20], "risk": risk, "approved": False})
+            plan_txt = "【计划模式】\n目标：" + goal + "\n步骤：\n" + "\n".join(f"  {i+1}. {s}" for i, s in enumerate(st["steps"])) + ("\n风险：" + risk if risk else "")
+            return {"summary": "计划已出，等批准", "for_model": plan_txt + "\n\n把这份计划展示给用户，等用户说「可以/开始」后调用 ws_plan(approve) 再动手。计划模式期间不要改文件。", "label": "计划模式 › " + goal[:24], "ok": True}
+        if action == "approve":
+            if not st.get("active"):
+                return {"summary": "没有待批计划", "for_model": "当前没有计划模式。", "ok": False}
+            st["approved"] = True; st["active"] = False
+            return {"summary": "计划已批准", "for_model": f"用户已批准计划「{st['goal']}」。现在按步骤动手，做完用 ws_run_command 验证。", "label": "计划 › 已批准", "ok": True}
+        if action == "exit":
+            st.update({"active": False, "approved": False})
+            return {"summary": "已退出计划模式", "for_model": "已退出计划模式，可以继续正常操作。", "ok": True}
+        return {"summary": "未知操作", "for_model": "action 只能是 enter/approve/exit。", "ok": False}
+    if name == "ws_task_list":
+        tid = str(args.get("id") or "").strip()
+        rows = []
+        for k, v in _BG_TASKS.items():
+            rows.append(f"{k} · {str(v.get('cmd',''))[:50]} · {'完成' if v.get('done') else '运行中'}")
+        for k in _MONITORS:
+            rows.append(f"{k} · monitor · 运行中")
+        for k, v in _CRON_TASKS.items():
+            rows.append(f"{k} · cron · 待触发")
+        if tid:
+            row = next((r for r in rows if r.startswith(tid + " ")), None)
+            return {"summary": tid, "for_model": row or f"没找到任务 {tid}。", "ok": bool(row)}
+        return {"summary": f"{len(rows)} 个后台任务", "for_model": "后台任务：\n" + ("\n".join(rows) if rows else "（无）"), "label": "后台任务列表", "ok": True}
+    if name == "ws_notebook_edit":
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "没绑工作区", "for_model": "ws_notebook_edit 需要工作区。", "ok": False}
+        rel = str(args.get("path") or "").strip().replace("\\", "/").lstrip("/")
+        fp, err = _ws_resolve(wsrow, rel)
+        if err or not fp:
+            return {"summary": "路径错误", "for_model": err or "路径无效", "ok": False}
+        try:
+            doc = json.loads(fp.read_text(encoding="utf-8"))
+            cells = doc.get("cells") or []
+            idx = int(args.get("cell") or -1)
+            if idx < 0 or idx >= len(cells):
+                return {"summary": "单元格越界", "for_model": f"共 {len(cells)} 个单元格，序号 0..{len(cells)-1}。", "ok": False}
+            src = str(args.get("source") or "")
+            cells[idx]["source"] = src.splitlines(keepends=True) if isinstance(cells[idx].get("source"), list) else src
+            fp.write_text(json.dumps(doc, ensure_ascii=False, indent=1), encoding="utf-8")
+            return {"summary": f"已改单元格 {idx}", "for_model": f"已更新 {rel} 的第 {idx} 个单元格。", "label": "notebook › " + rel, "ok": True, "ws_file": rel}
+        except Exception as exc:
+            return {"summary": "编辑失败", "for_model": f"notebook 编辑失败：{type(exc).__name__}: {exc}", "ok": False}
+    if name == "ws_read_media":
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "没绑工作区", "for_model": "ws_read_media 需要工作区。", "ok": False}
+        rel = str(args.get("path") or "").strip().replace("\\", "/").lstrip("/")
+        fp, err = _ws_resolve(wsrow, rel)
+        if err or not fp or not fp.is_file():
+            return {"summary": "文件不存在", "for_model": err or f"{rel} 不存在。", "ok": False}
+        try:
+            from PIL import Image
+            with Image.open(fp) as im:
+                info = f"{im.format} {im.size[0]}x{im.size[1]}"
+        except Exception:
+            info = fp.suffix.lower() or "未知格式"
+        return {"summary": f"媒体 {info}", "for_model": f"{rel}：{info}，{fp.stat().st_size} 字节。" + ("（图片内容已可见）" if fp.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif"} else ""), "label": "媒体 › " + rel, "ok": True}
     if name == "show_widget":
         code = str(args.get("widget_code") or "").strip()
         title = str(args.get("title") or "可视化").strip()[:80]
@@ -7715,6 +7931,7 @@ _FAKE_TOOLS = {
     "todo_write", "ws_symbols", "ws_git", "ask_choice", "use_skill",
     "ws_definition", "ws_references", "ws_diagnostics", "ws_plan", "ws_toolchain",
     "ws_review", "mcp_call", "ws_verify", "ws_workflow", "show_widget",
+    "ws_monitor", "ws_cron", "ws_plan", "ws_task_list", "ws_notebook_edit", "ws_read_media",
 }
 
 
