@@ -1,14 +1,14 @@
 :root{
   color-scheme:dark;
   /* Kimi Code 式中性深灰：与桌面端同一套配色，两端视觉同源 */
-  --bg:#121212;
-  --bg-soft:#0d0d0d;
-  --bubble:#262626;
+  --bg:#141414;
+  --bg-soft:#1A1B1E;
+  --bubble:#2C2C2C;
   --line:rgba(var(--w-rgb),.10);
   --line-strong:rgba(var(--w-rgb),.18);
-  --txt:#dedede;
-  --txt-dim:#b8b8b8;
-  --txt-faint:#7a7a7a;
+  --txt:#EDEDED;
+  --txt-dim:#a8abb3;
+  --txt-faint:#85888f;
   --accent:#4d6bfe;
   --danger:#ff6b6b;
   --danger-rgb:255,107,107;
@@ -17,12 +17,12 @@
   --header-h:52px;
   --w-rgb:255,255,255;
   --accent-rgb:77,107,254;
-  --surface:#1a1a1a;
-  --surface-2:#242424;
-  --surface-3:#2e2e2e;
-  --panel:#0d0d0d;
-  --sheet:#161616;
-  --code:#0d0d0d;
+  --surface:#1A1B1E;
+  --surface-2:#2C2C2C;
+  --surface-3:#353639;
+  --panel:#141414;
+  --sheet:#1A1B1E;
+  --code:#141414;
   --btn-bg:#fff;
   --btn-fg:#000;
   --link:#7cb8ff;
@@ -31,9 +31,9 @@
   --accent-soft:#6d88ff;
   --accent-text:#8ba2ff;
   --danger-soft:#e98b8b;
-  --border-strong:#333333;
+  --border-strong:#3A3B3F;
   --conv-txt:#dbdbdb;
-  --prov-logo-bg:#262626;
+  --prov-logo-bg:#2C2C2C;
   --prov-logo-txt:#d8d8d8;
   /* diff 配色：GitHub Dark / Kimi Code 同款（计数用饱和色，行内文字用亮色） */
   --diff-add:#3fb950;
