@@ -938,8 +938,8 @@ export async function delSkill(id: string) {
   if (!res.ok || !body?.ok) throw new Error(body?.error || '删除失败')
 }
 
-/** 导入技能（SKILL.md）：{text}=贴全文 或 {url}=指向 SKILL.md / 技能仓库的链接；同名直接更新 */
-export async function importSkill(payload: { text?: string; url?: string }) {
+/** 导入技能（SKILL.md）：{text}=贴全文、{url}=指向 SKILL.md / 技能仓库的链接、{file}=随包市场文件名；同名直接更新 */
+export async function importSkill(payload: { text?: string; url?: string; file?: string }) {
   return postJson<{ ok: boolean; id: string; name: string; updated: boolean; error?: string }>(
     '/api/skills/import',
     payload,
@@ -951,17 +951,22 @@ export interface MarketSkillEntry {
   title: string
   desc?: string
   url: string
+  category?: string
+  icon?: string
+  file?: string
 }
 export interface MarketMcpEntry {
   title: string
   desc?: string
+  category?: string
+  icon?: string
   config: Record<string, unknown>
 }
 
 export async function loadMarket() {
   const { res, body } = await jsonFetch('/api/market')
   if (!res.ok || !body?.ok) throw new Error(body?.error || 'HTTP ' + res.status)
-  return body as { ok: boolean; skills: MarketSkillEntry[]; mcp: MarketMcpEntry[] }
+  return body as { ok: boolean; source?: string; skills: MarketSkillEntry[]; mcp: MarketMcpEntry[] }
 }
 
 export async function loadMcp(): Promise<McpServer[]> {

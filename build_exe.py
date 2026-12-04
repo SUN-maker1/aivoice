@@ -81,6 +81,7 @@ def main() -> int:
         # 静态资源：手机端网页、旧版回退、电脑端界面 —— 相对 main.py 所在目录（_internal）
         "--add-data", f"{svc / 'web' / 'dist'}{sep}web/dist",
         "--add-data", f"{svc / 'static'}{sep}static",
+        "--add-data", f"{svc / 'market'}{sep}market",
         "--add-data", f"{DIST_DESKTOP}{sep}desktop/dist",
         # LSP 语言服务器依赖（pyright 等）：随包携带，换电脑离线也能做语义分析
         "--add-data", f"{svc / 'tools' / 'lsp-packages'}{sep}tools/lsp-packages",

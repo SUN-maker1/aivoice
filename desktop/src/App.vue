@@ -25,7 +25,7 @@ import KbSheet from './components/KbSheet.vue'
 import FsSheet from './components/FsSheet.vue'
 import WsSheet from './components/WsSheet.vue'
 import PairSheet from './components/PairSheet.vue'
-import SkillSheet from './components/SkillSheet.vue'
+import PluginCenter from './components/PluginCenter.vue'
 import CodeViewer from './components/CodeViewer.vue'
 import VoiceOverlay from './components/VoiceOverlay.vue'
 import ToastHost from './components/ToastHost.vue'
@@ -206,7 +206,7 @@ function isTyping(t: EventTarget | null) {
 }
 function anyOverlay() {
   return (
-    ui.settings || ui.modelSheet || ui.toolSheet || ui.kbSheet || ui.fsSheet || ui.wsSheet || ui.pair ||
+    ui.settings || ui.modelSheet || ui.toolSheet || ui.kbSheet || ui.fsSheet || ui.wsSheet || ui.pair || ui.skills ||
     ui.editIndex >= 0 || !!state.pendingConfirm || !!state.pendingChoice || codeView.open
   )
 }
@@ -443,7 +443,7 @@ onUnmounted(() => {
     <Composer />
 
     <!-- 中视图面板：不再盖全窗的弹窗，而是占据中间列（「手机连接」页同款体验） -->
-    <SkillSheet class="as-page" />
+    <PluginCenter class="as-page" />
     <CommandPalette class="as-page" />
     <FindBar />
     </div>

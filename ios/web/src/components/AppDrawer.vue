@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { state, ui, saveStore, newConv, type Conv, type Workspace } from '../lib/state'
-import { closeDrawer, openSettings, openPairSheet, loadWorkspaces, openWsSheet } from '../lib/api'
+import { closeDrawer, openSettings, openPairSheet, loadWorkspaces, openWsSheet, openSkills } from '../lib/api'
 
 const query = ref('')
 
@@ -121,6 +121,11 @@ function onPair() {
   closeDrawer()
   openPairSheet()
 }
+
+function onPlugins() {
+  closeDrawer()
+  openSkills()
+}
 </script>
 
 <template>
@@ -226,6 +231,7 @@ function onPair() {
 
     <div class="drawer-foot">
       <a href="#" @click.prevent="onPair">手机连接</a>
+      <a href="#" @click.prevent="onPlugins">插件中心</a>
       <a href="#" @click.prevent="onSettings">设置</a>
     </div>
   </aside>

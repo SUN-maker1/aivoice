@@ -16,6 +16,7 @@ import ToolSheet from './components/ToolSheet.vue'
 import KbSheet from './components/KbSheet.vue'
 import FsSheet from './components/FsSheet.vue'
 import WsSheet from './components/WsSheet.vue'
+import PluginCenter from './components/PluginCenter.vue'
 import PairSheet from './components/PairSheet.vue'
 import PairJoin from './components/PairJoin.vue'
 import CodeViewer from './components/CodeViewer.vue'
@@ -420,6 +421,7 @@ onUnmounted(() => {
   <KbSheet />
   <FsSheet />
   <WsSheet />
+  <PluginCenter />
   <PairSheet />
   <PairJoin />
   <CodeViewer />

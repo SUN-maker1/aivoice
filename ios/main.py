@@ -7273,11 +7273,20 @@ async def mcp_del_server(name: str):
 
 
 def _skill_urls(u: str) -> list[str]:
-    """技能链接的候选直链：已指向 .md 文件的直接用；仓库根/目录链接自动补常见分支下的 SKILL.md。"""
+    """技能链接的候选直链：已指向 .md 文件的直接用；/tree/ 目录链接与仓库根链接自动补常见分支下的 SKILL.md
+    （blob→raw 转换交给 _fetch_url_text，这里统一给 blob 形式即可）。"""
     u = (u or "").strip().rstrip("/")
     if re.search(r"\.(md|markdown)$", u.split("?")[0]) or "/blob/" in u or "/raw/" in u:
         return [u]
     out: list[str] = []
+    m = re.match(r"^(https://(?:github|gitee)\.com/[^/]+/[^/]+)/tree/([^/]+)/?(.*)$", u)
+    if m:
+        base, branch, sub = m.group(1), m.group(2), m.group(3).strip("/")
+        sub = sub + "/" if sub else ""
+        out.append(f"{base}/blob/{branch}/{sub}SKILL.md")
+        other = "master" if branch == "main" else "main"
+        out.append(f"{base}/blob/{other}/{sub}SKILL.md")
+        return out
     m = re.match(r"^(https://github\.com/[^/]+/[^/]+)", u)
     if m:
         out += [f"{m.group(1)}/blob/main/SKILL.md", f"{m.group(1)}/blob/master/SKILL.md"]
@@ -7368,10 +7377,19 @@ async def skills_import(req: Request):
         return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
     text = str(body.get("text") or "").strip()
     url = str(body.get("url") or "").strip()
+    fname = str(body.get("file") or "").strip()
     try:
+        if not text and fname:
+            # 随包分发的市场技能文件（离线安装）：只允许 market/skills/ 下的单层 .md 文件名
+            if not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,80}\.md$", fname):
+                return JSONResponse({"ok": False, "error": "file 参数不合法"}, status_code=400)
+            fp = BASE_DIR / "market" / "skills" / fname
+            if not fp.exists():
+                return JSONResponse({"ok": False, "error": f"市场文件不存在：{fname}"}, status_code=404)
+            text = fp.read_text("utf-8")
         if not text:
             if not url:
-                return JSONResponse({"ok": False, "error": "text / url 至少给一个"}, status_code=400)
+                return JSONResponse({"ok": False, "error": "text / url / file 至少给一个"}, status_code=400)
             errs: list[str] = []
             text = ""
             for cu in _skill_urls(url):
@@ -7436,21 +7454,58 @@ async def mcp_import_url(req: Request):
 
 @app.get("/api/market")
 async def market_list():
-    """拉取市场索引（market_url 指向的 JSON，默认是作者 Gitee 仓库里可随时编辑的清单）。"""
+    """拉取市场索引（market_url 指向的 JSON，默认是作者 Gitee 仓库里可随时编辑的清单）。
+
+    在线拉取失败（断网 / Gitee 抽风）时退回随包分发的本地索引 market/index.json，
+    插件中心永远有内容可看；技能条目带 file 字段，离线也能直接安装。
+    """
     cfg = load_config()
+    j: dict[str, Any] | None = None
+    err = ""
     url = str(cfg.get("market_url") or "").strip()
-    if not url:
-        return JSONResponse({"ok": False, "error": "未配置 market_url"}, status_code=400)
-    try:
-        text = await _fetch_url_text(url)
-        j = json.loads(text)
-    except ValueError as exc:
-        return JSONResponse({"ok": False, "error": f"市场暂不可达：{str(exc)[:160]}"}, status_code=502)
-    except Exception:
-        return JSONResponse({"ok": False, "error": "市场索引不是合法 JSON"}, status_code=502)
-    skills = [s for s in (j.get("skills") or []) if isinstance(s, dict) and s.get("title") and s.get("url")]
+    if url:
+        try:
+            j = json.loads(await _fetch_url_text(url))
+        except Exception as exc:  # noqa: BLE001
+            err = str(exc)[:160]
+        if j is not None and not isinstance(j, dict):
+            return JSONResponse({"ok": False, "error": "市场索引不是合法 JSON"}, status_code=502)
+    source = "online"
+    if j is None:
+        local = BASE_DIR / "market" / "index.json"
+        if not local.exists():
+            return JSONResponse({"ok": False, "error": f"市场暂不可达：{err or '未配置 market_url'}"}, status_code=502)
+        try:
+            j = json.loads(local.read_text("utf-8"))
+        except Exception:
+            return JSONResponse({"ok": False, "error": "本地市场索引损坏"}, status_code=500)
+        source = "local"
+    skills = [s for s in (j.get("skills") or []) if isinstance(s, dict) and s.get("title") and (s.get("url") or s.get("file"))]
     mcp = [s for s in (j.get("mcp") or []) if isinstance(s, dict) and s.get("title") and isinstance(s.get("config"), dict)]
-    return JSONResponse({"ok": True, "skills": skills[:100], "mcp": mcp[:100]})
+    # 在线索引之上合并随包目录：本地有而在线没有的条目（按 title 去重）也一并给出，
+    # 新增的内置条目不用等 Gitee 索引更新就能上架，断网时也永远是全量目录。
+    added = 0
+    local_idx = BASE_DIR / "market" / "index.json"
+    if local_idx.exists():
+        try:
+            lj = json.loads(local_idx.read_text("utf-8"))
+            seen_t = {str(s.get("title")) for s in skills}
+            for s in lj.get("skills") or []:
+                if isinstance(s, dict) and s.get("title") and (s.get("url") or s.get("file")) and str(s.get("title")) not in seen_t:
+                    skills.append(s)
+                    seen_t.add(str(s.get("title")))
+                    added += 1
+            seen_m = {str(s.get("title")) for s in mcp}
+            for s in lj.get("mcp") or []:
+                if isinstance(s, dict) and s.get("title") and isinstance(s.get("config"), dict) and str(s.get("title")) not in seen_m:
+                    mcp.append(s)
+                    seen_m.add(str(s.get("title")))
+                    added += 1
+        except Exception:
+            pass
+    if added and source == "online":
+        source = "online+local"
+    return JSONResponse({"ok": True, "source": source, "skills": skills[:100], "mcp": mcp[:100]}, headers={"Cache-Control": "no-store"})
 
 
 # ---------------------------------------------------------------- 技能插件（插件中心）

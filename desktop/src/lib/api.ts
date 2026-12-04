@@ -1,4 +1,5 @@
 import { state, toast, ui, codeView, type ModelMeta, type Provider, type Workspace, type WsPerm } from './state'
+import { shell } from './shell'
 
 /** 所有 /api 请求统一带上访问口令头 */
 export function apiHeaders(extra?: Record<string, string>): Record<string, string> {
@@ -208,8 +209,10 @@ export function openSettings(fresh = false, tab?: string) {
 
 /* ---------------- 插件 & Skill 中心 ---------------- */
 export function openSkills() {
+  // 中视图（as-page 挂在中间列）：不再压全窗 scrim，也不加背景模糊。
+  // 与「手机连接」页互斥——打开插件中心先回到对话页，避免两个中视图互相盖住。
   ui.skills = true
-  ui.scrim = true
+  shell.page = 'chat'
 }
 export function closeSkills() {
   ui.skills = false
@@ -975,30 +978,35 @@ export async function delSkill(id: string) {
   if (!res.ok || !body?.ok) throw new Error(body?.error || '删除失败')
 }
 
-/** 导入技能（SKILL.md）：{text}=贴全文 或 {url}=指向 SKILL.md / 技能仓库的链接；同名直接更新 */
-export async function importSkill(payload: { text?: string; url?: string }) {
+/** 导入技能（SKILL.md）：{text}=贴全文、{url}=指向 SKILL.md / 技能仓库的链接、{file}=随包市场文件名；同名直接更新 */
+export async function importSkill(payload: { text?: string; url?: string; file?: string }) {
   return postJson<{ ok: boolean; id: string; name: string; updated: boolean; error?: string }>(
     '/api/skills/import',
     payload,
   )
 }
 
-/* ---------------- 市场（技能 / MCP 索引，来自 market_url） ---------------- */
+/* ---------------- 市场（技能 / MCP 索引，来自 market_url，在线拉不到退本地随包目录） ---------------- */
 export interface MarketSkillEntry {
   title: string
   desc?: string
   url: string
+  category?: string
+  icon?: string
+  file?: string
 }
 export interface MarketMcpEntry {
   title: string
   desc?: string
+  category?: string
+  icon?: string
   config: Record<string, unknown>
 }
 
 export async function loadMarket() {
   const { res, body } = await jsonFetch('/api/market')
   if (!res.ok || !body?.ok) throw new Error(body?.error || 'HTTP ' + res.status)
-  return body as { ok: boolean; skills: MarketSkillEntry[]; mcp: MarketMcpEntry[] }
+  return body as { ok: boolean; source?: string; skills: MarketSkillEntry[]; mcp: MarketMcpEntry[] }
 }
 
 export async function loadMcp(): Promise<McpServer[]> {

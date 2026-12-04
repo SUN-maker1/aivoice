@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import { state, theme, setTheme, newConv, saveStore, type Conv } from '../lib/state'
-import { openSettings, openWsSheet } from '../lib/api'
+import { openSettings, openWsSheet, openSkills } from '../lib/api'
 import { shell, palette, closePalette, toggleSidebar, togglePanel } from '../lib/shell'
 import Icon from './Icon.vue'
 import { dayLabel } from '../lib/time'
@@ -17,6 +17,7 @@ const commands = computed<Cmd[]>(() => {
   return [
     { id: 'new', label: '新建对话', icon: 'plus', kbd: 'Ctrl ⇧ O', run: () => newConv() },
     { id: 'ws', label: '管理工作区（添加 / 删除文件夹）', icon: 'folder', run: () => openWsSheet() },
+  { id: 'plugins', label: '插件中心（插件 / Skill / 连接器）', icon: 'sparkle', run: () => openSkills() },
     { id: 'settings', label: '打开设置', icon: 'settings', kbd: 'Ctrl ,', run: () => openSettings(false) },
     { id: 'terminal', label: '终端（后台命令输出）', icon: 'terminal', run: () => togglePanel('terminal') },
     { id: 'panel', label: shell.panel ? '收起右侧面板' : '展开右侧面板', icon: 'panel-right', kbd: 'Ctrl ⇧ E', run: () => togglePanel() },

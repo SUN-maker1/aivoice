@@ -444,7 +444,7 @@ kbd {
 .center .sheet.as-page {
   position: absolute;
   inset: 0;
-  z-index: 60;
+  z-index: 45;
   width: 100%;
   max-width: none;
   height: 100%;

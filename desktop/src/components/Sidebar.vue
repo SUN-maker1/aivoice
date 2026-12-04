@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { state, saveStore, newConv, toast, type Conv, type Workspace } from '../lib/state'
-import { openSettings, openWsSheet, openSkills, loadWorkspaces, pairDevices, apiHeaders, withToken } from '../lib/api'
+import { state, saveStore, newConv, toast, ui, type Conv, type Workspace } from '../lib/state'
+import { openSettings, openWsSheet, openSkills, closeSkills, loadWorkspaces, pairDevices, apiHeaders, withToken } from '../lib/api'
 import { shell, openPalette, toggleRemotePage, setSbW, SB_W_DEFAULT } from '../lib/shell'
 import Icon from './Icon.vue'
 
@@ -273,6 +273,7 @@ function onFolderFilter(e: Event) {
 
 function onPhone() {
   // 中心视图整页开关（AutoClaw 式「远程控制」页）：已停在该页再点就回到对话
+  closeSkills() // 两个中视图互斥：切到手机连接页时先收起插件中心
   toggleRemotePage()
 }
 </script>
@@ -289,9 +290,9 @@ function onPhone() {
         <Icon name="search" :size="16" />
         <span>搜索</span>
       </button>
-      <button class="sb-nav-item" title="插件、Skill 与 MCP 连接器" @click="openSkills">
+      <button class="sb-nav-item" :class="{ on: ui.skills }" title="插件 / Skill / 连接器，一键安装" @click="ui.skills ? closeSkills() : openSkills()">
         <Icon name="layers" :size="16" />
-        <span>插件 &amp; Skill</span>
+        <span>插件中心</span>
       </button>
       <button class="sb-nav-item" :class="{ on: shell.page === 'remote' }" title="手机连接与远程使用" @click="onPhone">
         <Icon name="phone" :size="16" />
