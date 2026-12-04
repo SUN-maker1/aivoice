@@ -59,3 +59,6 @@ _verify_data/
 
 # 工具结果 spill（运行时临时落盘）
 .aivoice-tool-results/
+
+# 生成的 artifact（运行时产物）
+artifacts/
