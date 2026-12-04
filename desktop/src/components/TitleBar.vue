@@ -21,9 +21,6 @@ const appVer = ref('')
 function toggle(k: MenuKey) {
   open.value = open.value === k ? '' : k
 }
-function hover(k: MenuKey) {
-  if (open.value) open.value = k
-}
 function close() {
   open.value = ''
 }
@@ -45,6 +42,13 @@ function edit(cmd: string) {
     toast('这个操作当前不可用')
   }
 }
+
+const curConv = computed(() => state.convs.find((c) => c.id === state.activeId) || null)
+const curWs = computed(() => state.workspaces.find((w) => w.id === curConv.value?.ws) || null)
+const permLabel = computed(() => {
+  const m = String(state.cfg?.perm_mode || 'default')
+  return ({ default: '默认权限', plan: '计划模式', auto: '自动放行', bypass: '完全放行' } as Record<string, string>)[m] || m
+})
 
 const menus = computed<{ key: MenuKey; label: string; items: Item[] }[]>(() => [
   {
@@ -143,30 +147,31 @@ onUnmounted(() => {
       <span class="tb-name">SCODE</span>
     </div>
 
-    <nav class="tb-menus">
-      <div v-for="m in menus" :key="m.key" class="tb-m">
-        <button
-          class="tb-mbtn"
-          :class="{ on: open === m.key }"
-          @click.stop="toggle(m.key)"
-          @pointerenter="hover(m.key)"
-        >
-          {{ m.label }}
-        </button>
-        <div v-if="open === m.key" class="tb-pop" @pointerdown.stop>
-          <template v-for="(it, i) in m.items" :key="i">
-            <div v-if="it.sep" class="tb-sep" />
-            <button v-else class="tb-item" @click="run(it)">
-              <span class="tb-ico"><Icon v-if="it.icon" :name="it.icon" :size="14" /></span>
-              <span class="tb-lab">{{ it.label }}</span>
-              <span v-if="it.hint" class="tb-hint">{{ it.hint }}</span>
-            </button>
-          </template>
-        </div>
+    <div class="tb-m">
+      <button class="tb-mbtn tb-menu-toggle" :class="{ on: open === 'file' }" @click.stop="toggle('file')" title="菜单">
+        <Icon name="menu" :size="15" /> 菜单
+      </button>
+      <div v-if="open === 'file'" class="tb-pop" @pointerdown.stop>
+        <template v-for="(it, i) in menus.flatMap((m) => m.items)" :key="i">
+          <div v-if="it.sep" class="tb-sep" />
+          <button v-else class="tb-item" @click="run(it)">
+            <span class="tb-ico"><Icon v-if="it.icon" :name="it.icon" :size="14" /></span>
+            <span class="tb-lab">{{ it.label }}</span>
+            <span v-if="it.hint" class="tb-hint">{{ it.hint }}</span>
+          </button>
+        </template>
       </div>
-    </nav>
+    </div>
+
+    <div class="tb-context">
+      <span class="tb-conv-title">{{ curConv?.title || '新对话' }}</span>
+      <span v-if="curWs" class="tb-ws"><span class="tb-dot"></span>{{ curWs.name }}</span>
+    </div>
 
     <div class="tb-space" />
+    <div class="tb-status" :title="permLabel">
+      <span class="tb-dot" :class="permLabel === '计划模式' ? 'warn' : ''"></span>{{ permLabel }}
+    </div>
   </header>
 
   <Teleport to="body">
@@ -406,4 +411,12 @@ onUnmounted(() => {
   color: var(--txt-faint);
   text-align: center;
 }
+
+.tb-menu-toggle{display:inline-flex;align-items:center;gap:5px;padding:0 10px}
+.tb-context{display:flex;align-items:center;gap:10px;min-width:0;margin-left:4px}
+.tb-conv-title{font-size:12.5px;color:var(--txt-dim);max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tb-ws{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--txt-faint);padding:2px 8px;border:1px solid var(--line);border-radius:20px;white-space:nowrap}
+.tb-status{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--txt-faint);padding-right:4px;white-space:nowrap}
+.tb-dot{width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none}
+.tb-dot.warn{background:#e5c07b}
 </style>

@@ -516,6 +516,7 @@ onUnmounted(() => {
     >
       <!-- 全应用唯一的吉祥物：趴在输入卡右上角，首屏和对话中都在 -->
       <Mascot
+        v-if="state.mascotOn"
         :class="['cp-mascot', { duck: !!state.pendingChoice || !!state.pendingConfirm }]"
         :size="64"
         :state="mascot.mood"

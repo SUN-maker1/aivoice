@@ -18,9 +18,10 @@ const greeting = hour < 6 ? '夜深了' : hour < 12 ? '早上好' : hour < 18 ? 
 
 <template>
   <div class="welcome">
-    <h1 class="wordmark" aria-label="SCODE">
-      <span class="wm-s">S</span><span class="wm-code">CODE</span>
-    </h1>
+    <div class="welcome-mark" aria-label="SCODE">
+      <span class="wm-spark">✳</span><span class="wm-text">SCODE</span>
+      <span class="wm-sub">本地编程搭子</span>
+    </div>
     <p class="tagline">
       <template v-if="ws">
         {{ greeting }} · 已连接 <b>{{ ws.name }}</b>，可以让我直接读文件、改代码
@@ -54,27 +55,16 @@ const greeting = hour < 6 ? '夜深了' : hour < 12 ? '早上好' : hour < 18 ? 
     transform: none;
   }
 }
-.wordmark {
-  margin: 0;
+.welcome-mark {
   display: flex;
   align-items: baseline;
+  gap: 8px;
   font-family: var(--font-ui);
-  font-size: 54px;
-  line-height: 1.06;
-  font-weight: 800;
-  letter-spacing: -1.6px;
   user-select: none;
 }
-.wm-s {
-  color: var(--txt);
-}
-.wm-code {
-  color: var(--accent);
-  background: linear-gradient(96deg, var(--accent) 8%, #8b5cf6 96%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  -webkit-text-fill-color: transparent;
-}
+.wm-spark { color: var(--accent); font-size: 16px; }
+.wm-text { font-size: 20px; font-weight: 500; letter-spacing: 0.4px; color: var(--txt); }
+.wm-sub { font-size: 12px; color: var(--txt-faint); margin-left: 2px; }
 .tagline {
   margin: 14px 0 0;
   max-width: 520px;
@@ -95,8 +85,7 @@ const greeting = hour < 6 ? '夜深了' : hour < 12 ? '早上好' : hour < 18 ? 
 }
 
 @media (max-width: 720px) {
-  .wordmark {
-    font-size: 42px;
-  }
+  .welcome-mark { gap: 6px; }
+  .wm-text { font-size: 18px; }
 }
 </style>

@@ -1175,7 +1175,7 @@ onUnmounted(() => {
     <template v-else>
 
 
-    <ConvHeader :empty="isEmpty" />
+    <ConvHeader v-if="!isEmpty" :empty="false" />
 
 
     <div class="main-row">

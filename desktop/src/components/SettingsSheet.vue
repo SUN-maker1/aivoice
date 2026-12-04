@@ -228,6 +228,11 @@ function toggleSound() {
   localStorage.setItem('aivoice.sound', state.soundOn ? '1' : '0')
 }
 
+function toggleMascot() {
+  state.mascotOn = !state.mascotOn
+  localStorage.setItem('aivoice.mascot', state.mascotOn ? '1' : '0')
+}
+
 /* ---- 完成音效风格与音量（点风格名试听） ---- */
 const sndStyle = ref<SoundStyle>(soundStyle())
 const sndVol = ref(Math.round(soundVol() * 100))
@@ -1120,6 +1125,10 @@ function repeatLabel(j: any) {
         <div class="switch-row">
           <span>回答完成音效</span>
           <div class="switch" :class="{ on: state.soundOn }" @click="toggleSound"><i></i></div>
+        </div>
+        <div class="set-row">
+          <span>吉祥物浮球</span>
+          <div class="switch" :class="{ on: state.mascotOn }" @click="toggleMascot"><i></i></div>
         </div>
         <template v-if="state.soundOn">
           <div class="snd-styles">
