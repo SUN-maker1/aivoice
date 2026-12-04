@@ -1870,6 +1870,33 @@ def _visual_hint(text: str) -> str:
     )
 
 
+def _draw_material(wsrow, last_user: str) -> str:
+    """画图确定性素材：把工程结构直接喂给模型，杜绝「我先摸一下」的空转。
+    _ws_overview 本来就在系统提示里，但轻量模型不看；这里放进最后一条用户消息前，
+    并明确告诉它素材已给、不许再探查，只能调 show_widget。"""
+    if not _wants_visual(last_user) or not wsrow:
+        return ""
+    try:
+        ov = _ws_overview(wsrow)
+    except Exception:
+        ov = ""
+    if not ov:
+        return ""
+    # 只留目录树和要点，压到 3500 字以内（画图够用，别再烧 token）
+    mat = ov[:3500]
+    # 剥掉概览里「更深的用 ws_list_dir 看」这类探查指引，和下面的严禁探查自相矛盾，
+    # 轻量模型看到「用工具」三个字就又去空转了。
+    mat = re.sub(r"（[^）]*更深的用[^）]*）", "", mat)
+    mat = re.sub(r"[^\n]*用 ws_(?:list_dir|glob|symbols)[^\n]*\n?", "", mat)
+    return (
+        "【画图素材 · 已由服务端备好，直接用，不要再调任何探查工具】\n"
+        + mat
+        + "\n\n你现在已经掌握工程结构。必须立刻调用 show_widget 输出 SVG 卡片："
+        "viewBox 宽 680、深色主题浅色文字、正文只写一句话。"
+        "严禁输出「我先…」「让我摸一下」这类说明，严禁调 ws_list_dir / ws_grep / ws_read_file。"
+    )
+
+
 def _looks_like_code_task(text: str) -> bool:
     """判断用户这句话是不是「让我动手改代码」类任务（用于只说不做时自动推一把）。"""
     t = (text or "").strip()
@@ -6226,6 +6253,14 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                 except Exception:
                     prefetch_txt = ""
     visual_hint = _visual_hint(last_user) if last_user else ""
+    # 确定性快路径：明确要图 + 绑定工作区 → 服务端直接备好工程素材，杜绝空转
+    try:
+        _draw_ws = _ws_get(str(body.get("ws_id") or "")) if body.get("ws_id") else None
+        draw_mat = _draw_material(_draw_ws, last_user) if _draw_ws else ""
+    except Exception:
+        draw_mat = ""
+    if draw_mat:
+        visual_hint = draw_mat  # 素材提示覆盖普通 hint，避免两段冲突
     if visual_hint:
         prefetch_txt = (prefetch_txt + "\n\n" + visual_hint).strip() if prefetch_txt else visual_hint
     tail_inject = volatile_time.strip()
@@ -7392,9 +7427,9 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                 if want_visual_nudge:
                     # 用户要的是图：推它先用只读工具摸清，再 show_widget 画图，别自作主张改文件
                     msg = (
-                        "（系统提示：你上一轮只说了要做、没有调用任何工具。现在先调用 ws_list_dir / ws_grep / "
-                        "ws_read_file 快速摸清工程结构（只读，不要改文件），然后立刻调用 show_widget 输出 SVG 卡片。"
-                        "不要再输出「我先…」这类说明文字。）"
+                        "（系统提示：你上一轮又只说了「我先摸一下」却没出图。工程结构素材已经在上面给你了，"
+                        "不要再调用任何工具探查，立刻调用 show_widget 输出 SVG 卡片。"
+                        "如果你再输出说明文字而不出图，任务将失败。）"
                     )
                     payload["messages"].append({"role": "user", "content": msg})
                     nudge_count += 1
