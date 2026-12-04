@@ -96,6 +96,17 @@ function stripFakeToolText(s: string) {
     .replace(/(?:[A-Za-z_][\w.]*\s*)?<(?:arg_key|arg_value|tool_call)[^>\n]*>[\s\S]*$/g, '')
     .replace(/<\/?(tool_call|arg_key|arg_value)[^>\n]*>/g, '')
 }
+/* 思考过程清洗：工具调用的原始标记、英文的「I'll call the tool」、裸的 <tool_call>
+   都不该给用户看——工具调用已经在时间线里展示了，思考区再显示一遍很吵。 */
+function cleanReasoning(s: string) {
+  return stripFakeToolText(s || '')
+    .split('\n')
+    .filter((line) => !/^\s*(?:工具调用|tool call|using tool|calling tool)\s*$/i.test(line.trim()))
+    .filter((line) => !/^\s*(?:I'll|I will|Let me) (?:call|use) (?:the )?\w+ tool/i.test(line.trim()))
+    .join('\n')
+    .replace(/<\|?\/?\s*DSML[^>]*>/gi, '')
+    .replace(/\b(?:ws_\w+|show_widget|todo_write)\s*[<(]/g, '')
+}
 const cleanContent = computed(() => stripFakeToolText(props.content || ''))
 const renderStream = createStreamMarkdownRenderer()
 const hasText = computed(() => !!cleanContent.value.trim())
@@ -103,8 +114,8 @@ const hasText = computed(() => !!cleanContent.value.trim())
 const thinkTopText = computed(() => {
   if (!props.reasoning) return ''
   const segs = props.thinkSegs || []
-  if (segs.length && segs[0].text != null) return segs[0].text || ''
-  return props.reasoning
+  if (segs.length && segs[0].text != null) return cleanReasoning(segs[0].text || '')
+  return cleanReasoning(props.reasoning)
 })
 const thinkTopLines = computed(() =>
   thinkTopText.value
@@ -114,7 +125,7 @@ const thinkTopLines = computed(() =>
 )
 /* 时间线里每段「思考过程」展开自己的那段文本；老数据没有分段文本时回退整份思考链 */
 function thinkSegLines(row: { segText?: string }) {
-  const src = row.segText != null ? row.segText : props.reasoning || ''
+  const src = cleanReasoning(row.segText != null ? row.segText : props.reasoning || '')
   return src
     .split('\n')
     .map((s) => s.trim())

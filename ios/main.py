@@ -1874,6 +1874,40 @@ _SRC_FUNC_RE = re.compile(r"\b([A-Za-z_][\w]{3,})\s*(?:\(\)|函数|这个)?", re
 _SRC_EXT = {".c", ".h", ".py", ".ts", ".tsx", ".js", ".jsx", ".java", ".go", ".rs", ".cpp", ".cc"}
 
 
+def _draw_symbols_hint(base, last_user: str) -> str:
+    """泛问时抓工程主要函数定义带行号，让图细致到代码层。"""
+    try:
+        syms: list[str] = []
+        for p in base.rglob("*"):
+            if len(syms) >= 12:
+                break
+            if not p.is_file() or p.suffix.lower() not in _SRC_EXT:
+                continue
+            if p.name.startswith(("_patch", "build_", "test_")) or ".backup" in p.as_posix():
+                continue
+            if p.name in ("desktop.py", "setup.py"):
+                continue
+            try:
+                lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
+            except Exception:
+                continue
+            rel = p.relative_to(base).as_posix()
+            shown = 0
+            for i, ln in enumerate(lines):
+                if shown >= 3:
+                    break
+                s = ln.strip()
+                is_func = (
+                    bool(re.match(r"^(?:async\s+)?def\s+\w+\s*\(", s))
+                    or bool(re.match(r"^(?:export\s+)?(?:async\s+)?function\s+\w+\s*\(", s))
+                    or bool(re.match(r"^(?:static\s+)?(?:void|int|char|bool|unsigned|uint\w*|float|double|const\s+\w+)\s+\w+\s*\([^)]*\)\s*[{;]?\s*$", s))
+                )
+                if is_func and len(s) < 100:
+                    syms.append(f":{i+1} {rel} · {s[:70]}")
+                    shown += 1
+        return "【工程主要函数 · 真实行号，画图时引用】\n" + "\n".join(syms[:10]) if syms else ""
+    except Exception:
+        return ""
 def _draw_source_hint(wsrow, last_user: str) -> str:
     """用户点名函数/文件时，服务端同步抓一份带行号的源码片段当画图依据。
     WorkBuddy 那张图强就强在 :350 这种真实行号 + 代码片段，不是泛泛而谈。"""
@@ -1891,7 +1925,7 @@ def _draw_source_hint(wsrow, last_user: str) -> str:
                 continue
             cands.append(w)
         if not cands:
-            return ""
+            return _draw_symbols_hint(base, last_user)
         out: list[str] = []
         for name in cands[:3]:  # 最多 3 个，别烧太多 token
             hits = 0
