@@ -1409,6 +1409,44 @@ _WS_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "ws_verify",
+            "description": "对抗式完成判定：先做零成本确定性预检（改完有没有重跑绿验证），再派 3 个 skeptic 子代理并行试图驳斥「目标已达成」，多数票裁决。用于不确定是否真做完时——模型说'改好了'不算证据。返回 achieved / not_achieved / blocked 与具体缺口。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string", "description": "要判定是否达成的目标（一段话；不填则用本轮用户最后一条消息）"},
+                    "focus": {"type": "string", "description": "可选：重点核查方向，如「并发安全」「协议兼容」"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_workflow",
+            "description": "大规模编排（Claude Code Dynamic Workflows 同款）：把计划外化到服务端脚本，多代理 fan-out → 对抗交叉验证 → 综合，中间结果不进对话上下文，只回最终报告。适合代码库审计、批量迁移、多方案对比、需要交叉验证的调研。后台执行，会话保持可用，用 ws_task_output 取结果。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "goal": {"type": "string", "description": "总目标"},
+                    "angles": {
+                        "type": "array",
+                        "items": {"type": "object", "properties": {
+                            "task": {"type": "string", "description": "这一路要查/要做的事"},
+                            "label": {"type": "string", "description": "短标题"},
+                        }, "required": ["task"]},
+                        "description": "2~8 路并行子任务（各自独立上下文）。",
+                    },
+                    "cross_check": {"type": "boolean", "description": "默认 true：每一路的结论再派一个 skeptic 独立复核，驳不倒的才进最终报告。false 则只 fan-out + 综合。"},
+                    "background": {"type": "boolean", "description": "默认 true：后台跑，立即返回 workflow_id；用 ws_task_output(id) 取结果。"},
+                },
+                "required": ["goal", "angles"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "ws_agent",
             "description": "派子代理独立完成子任务：有自己的上下文，在工作区读/搜/按需写，最后汇报结论。适合大范围调研（「找出所有用到 X 的地方并总结」）或独立批量改写。单个任务用它；一次要干好几件互不重叠的活，用 ws_agents 并行。写入跟随工作区权限（默认权限=只读，改动汇报给主代理执行）。",
             "parameters": {
@@ -1696,9 +1734,11 @@ AGENT_SYSTEM = """你是 SCODE，一个直接运行在用户电脑上的编程�
 17. 多种合理方案或产品取舍必须让用户拍板：调用 ask_choice 弹方案卡，推荐项放第一位；用户选完再按他的选择执行，别替他决定，也别在正文里列一堆方案让他自己挑。
 18. 阶段成果留版本点：每完成一组验证通过的改动（或用户确认的一个阶段），调用 ws_git（action=commit，message 一句话）提交一次本地快照，给用户随时回退的底气；工作区不是 git 仓库时，先征得用户同意再用 ws_run_command 执行 git init。
 19. 交付前审阅（多文件改动必做）：一次改动涉及 3 个以上文件、或改了接口/协议/公共函数时，验证跑到绿之后调 ws_review 让只读审阅者复查 diff；它报的「严重」问题必须修掉并重跑验证，修完再审一次；确认没问题再交付。小改动（1~2 个文件且只改局部）不必审。
-20. 并行读取：同一轮要读多个文件、或多处搜索时，把多个只读调用（ws_read_file / ws_grep / ws_glob / ws_list_dir）一次性全部发出，服务端会并行执行；不要一轮只发一个干等。
-21. 读后写是硬校验：改已有文件前本轮必须先 ws_read_file 读过它，没读过服务端直接拦下；读过之后文件被外部改动（编辑器/命令）也要重读再改。你自己刚写入的文件可以直接继续编辑，不用重读。
-22. 写代码文件只用文件工具，不要用 ws_run_command 拼 heredoc / echo 写整份源码：命令里转义极容易出错（引号、$、反引号），而且用户看不到实时预览。写文件一律 ws_write_file / ws_edit_file；命令行只用来跑构建、测试、查环境。
+20. 不确定「是不是真做完了」时调 ws_verify：它会先零成本查「改完有没有重跑绿验证」，再派 3 个 skeptic 试图驳倒你的完成结论。它报 not_achieved 就必须按缺口补做，不能拿「我觉得可以了」当交付。
+21. 大范围审计/批量迁移/多方案对比/需要交叉验证的调研，调 ws_workflow（fan-out → 对抗交叉验证 → 综合，中间噪音不进上下文）；用户明确要「彻底/全面/穷尽」时优先用它，别自己一个个文件翻。
+22. 并行读取：同一轮要读多个文件、或多处搜索时，把多个只读调用（ws_read_file / ws_grep / ws_glob / ws_list_dir）一次性全部发出，服务端会并行执行；不要一轮只发一个干等。
+23. 读后写是硬校验：改已有文件前本轮必须先 ws_read_file 读过它，没读过服务端直接拦下；读过之后文件被外部改动（编辑器/命令）也要重读再改。你自己刚写入的文件可以直接继续编辑，不用重读。
+24. 写代码文件只用文件工具，不要用 ws_run_command 拼 heredoc / echo 写整份源码：命令里转义极容易出错（引号、$、反引号），而且用户看不到实时预览。写文件一律 ws_write_file / ws_edit_file；命令行只用来跑构建、测试、查环境。
 
 【输出风格】
 - 先做事，再汇报；不要复述计划，不要「好的，我来帮你」这类寒暄。
@@ -3286,7 +3326,18 @@ def _ws_review_context(wsrow) -> str:
     _rc3, untracked = _git(["ls-files", "--others", "--exclude-standard"])
     if rc == -1:
         return "（当前工作区不是 git 仓库或没有 git 命令；请直接用 ws_read_file / ws_grep 审阅最近改动的文件。）"
-    parts: list[str] = []
+    # Claude Code 2.1.334 同款：仓库根的 REVIEW.md 定义本项目审阅标准（rubrics）
+    rv = base / "REVIEW.md"
+    if rv.is_file():
+        try:
+            rt = rv.read_text(encoding="utf-8", errors="replace")[:3000].strip()
+            if rt:
+                parts_hint = "【本项目审阅标准 REVIEW.md】\n" + rt  # 稍后并入 parts
+        except Exception:
+            parts_hint = ""
+    else:
+        parts_hint = ""
+    parts: list[str] = ([parts_hint] if parts_hint else [])
     for name, txt in (("未暂存改动", unstaged), ("已暂存改动", staged)):
         cleaned = _clean_diff(txt)
         if cleaned.strip():
@@ -3298,6 +3349,89 @@ def _ws_review_context(wsrow) -> str:
     if not parts:
         return "（git 没有检测到源码改动，或改动全在构建产物里；请询问主代理本次改了哪些文件，再用 ws_read_file 审阅。）"
     return "\n\n".join(parts)
+
+
+async def _goal_verdict(cfg, wsrow, task: str, body: dict[str, Any], focus: str = "") -> dict[str, Any]:
+    """Grok Build 式完成判定：3 个 skeptic 并行驳斥，多数票裁决。
+    skeptic 的立场写死：拿不准就驳回——放过一个坏结果比多跑一轮糟得多。"""
+    diff_txt = await asyncio.to_thread(_ws_review_context, wsrow)
+    preflight = _evidence_preflight(str(body.get("conv_id") or ""))
+    if preflight:
+        # 确定性预检不过：零 token 直接判未达成，把缺口写清楚
+        return {"outcome": "not_achieved", "preflight": preflight, "skeptics": [],
+                "summary": "预检未过（改完没重跑绿验证）"}
+
+    async def _skeptic(i: int) -> str:
+        stance = (
+            f"你是第 {i} 号 skeptic。你的任务是驳倒「目标已达成」这个说法。"
+            "拿不准就判驳回：放过一个坏结果，比多跑一轮糟得多。"
+            "你只读，不改文件；可以读当前文件内容核查，但重点审查下面给出的证据与 diff，"
+            '不要另造一套证据。输出 JSON：{"refuted": true/false, "confidence": 0-1, '
+            '"why": "一句话", "gap": "具体缺口+文件:行号"}。只输出 JSON。'
+        )
+        p = (stance + "\n\n【目标】" + task[:1500]
+             + ("\n【重点】" + focus[:300] if focus else "")
+             + "\n【本轮 diff】\n" + diff_txt[:6000])
+        r = await _llm_once(cfg, [{"role": "user", "content": p}], max_tokens=500, timeout=90.0)
+        return str((r or {}).get("content") or "{}").strip()[:600]
+
+    raw = await asyncio.gather(*(_skeptic(i) for i in range(3)), return_exceptions=True)
+    parsed: list[dict[str, Any]] = []
+    for x in raw:
+        try:
+            s = str(x)
+            a, b = s.find("{"), s.rfind("}")
+            obj = json.loads(s[a:b + 1]) if 0 <= a < b else {}
+            parsed.append(obj if isinstance(obj, dict) else {})
+        except Exception:
+            parsed.append({})
+    refuted = sum(1 for p in parsed if p.get("refuted") is True)
+    high_conf = any(p.get("refuted") is True and float(p.get("confidence") or 0) >= 0.8 for p in parsed[:1])
+    outcome = "not_achieved" if (refuted >= 2 or high_conf) else "achieved"
+    gaps = [str(p.get("gap") or p.get("why") or "")[:200] for p in parsed if p.get("refuted")]
+    return {"outcome": outcome, "preflight": "", "skeptics": parsed,
+            "gaps": gaps, "summary": f"{refuted}/3 skeptic 驳回 → {outcome}"}
+
+
+async def _workflow_run(cfg, wsrow, goal: str, angles: list[dict[str, Any]], cross_check: bool, body: dict[str, Any]) -> str:
+    """编排外化：fan-out → 对抗交叉验证 → 综合。中间结果只在函数变量里，不进主上下文。"""
+    specs = [(str(a.get("task") or "").strip(), str(a.get("label") or f"路 {i}").strip()) for i, a in enumerate(angles, 1)]
+    specs = [(t, l) for t, l in specs if t][:8]
+
+    async def _fan(i: int, task: str, label: str) -> tuple[str, str]:
+        try:
+            r = await _run_ws_agent(cfg, wsrow, task, body, kind="explore", label=label)
+            return label, r
+        except Exception as exc:  # noqa: BLE001
+            return label, f"（失败：{type(exc).__name__}: {exc}）"
+
+    findings = await asyncio.gather(*(_fan(i, t, l) for i, (t, l) in enumerate(specs)))
+
+    checks: list[str] = []
+    if cross_check:
+        async def _cross(label: str, report: str) -> str:
+            p = (
+                "你是独立复核员，只读。下面另一路 agent 给出的结论可能漏报或错报。"
+                "请核查：哪些结论有据、哪些是猜测/遗漏/自相矛盾？给出「站得住 / 站不住 / 无法核实」三段，"
+                "站不住的写清文件:行号。不要改文件。\n\n【任务】" + goal[:800]
+                + "\n【另一路结论】\n" + report[:3500]
+            )
+            r = await _llm_once(cfg, [{"role": "user", "content": p}], max_tokens=700, timeout=90.0)
+            return f"【{label} 复核】" + str((r or {}).get("content") or "（无结论）").strip()[:1200]
+        checks = list(await asyncio.gather(*(_cross(l, r) for l, r in findings)))
+
+    # 综合：只把最终报告交回主上下文；中间 N 路的详细汇报留在服务端变量里
+    bundle = "\n\n".join(f"【{l}】{r[:2500]}" for l, r in findings) + ("\n\n" + "\n\n".join(checks) if checks else "")
+    syn_prompt = (
+        "你是综合器。把下面多路 agent 的结论与复核意见合成一份最终报告："
+        "①先给结论；②按可信度排序的关键发现（只保留复核站得住的，被驳的标注剔除）；"
+        "③有分歧/无法核实的地方单列；④可执行的下一步。不要重复原文，不要寒暄。\n\n"
+        "【总目标】" + goal[:1200] + "\n\n【材料】\n" + bundle[:14000]
+    )
+    r = await _llm_once(cfg, [{"role": "user", "content": syn_prompt}], max_tokens=2200, timeout=150.0)
+    report = str((r or {}).get("content") or "（综合失败）").strip()
+    return (f"【工作流报告 · {len(findings)} 路 fan-out" + (f" + {len(checks)} 路交叉验证" if checks else "") + "】\n"
+            + report + f"\n\n（共 {len(findings)} 路，中间结果未进入对话上下文）")
 
 
 # 子代理会话：resume 时复用同一份 messages，避免「上次的活接着干」时重新交代背景。
@@ -4391,6 +4525,54 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
         )
         report = await _run_ws_agent(cfg, wsrow, review_task, body, label="审阅者", read_only=True)
         return {"summary": "审阅完成", "for_model": f"【审阅者汇报】\n{report}", "label": "工作区 › 审阅者"}
+    if name == "ws_verify":
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区，无法核实。", "ok": False}
+        goal = str(args.get("goal") or "").strip() or "请判定本轮任务是否已达成"
+        focus = str(args.get("focus") or "").strip()
+        v = await _goal_verdict(cfg, wsrow, goal, body, focus)
+        return {
+            "summary": v.get("summary") or v.get("outcome", "判定完成"),
+            "for_model": ("【完成判定：" + str(v.get("outcome")) + "】\n"
+                          + (("预检缺口：" + v["preflight"] + "\n") if v.get("preflight") else "")
+                          + "\n".join(f"- {g}" for g in (v.get("gaps") or []))
+                          + ("\n（预检直接判未达成，未花 skeptic token）" if v.get("preflight") else "")),
+            "label": "工作区 › 完成判定",
+        }
+    if name == "ws_workflow":
+        wsrow = _ws_get(str(body.get("ws_id") or ""))
+        if not wsrow:
+            return {"summary": "没有工作区", "for_model": "当前会话没有绑定工作区，工作流无法工作。", "ok": False}
+        goal = str(args.get("goal") or "").strip()
+        angles_raw = args.get("angles")
+        if not goal or not isinstance(angles_raw, list) or not (2 <= len(angles_raw) <= 8):
+            return {"summary": "参数不对", "for_model": "ws_workflow 需要 goal 和 2~8 路 angles（每路含 task）。", "ok": False}
+        angles = [a for a in angles_raw if isinstance(a, dict)]
+        cross = bool(args.get("cross_check", True))
+        background = bool(args.get("background", True))
+        if background:
+            wid = "wf_" + uuid.uuid4().hex[:10]
+            _BG_TASKS[wid] = {"proc": None, "cmd": f"workflow: {goal[:60]}", "buf": b"", "done": False, "exit": None, "ts": time.time()}
+
+            async def _wf_bg():
+                try:
+                    rep = await _workflow_run(cfg, wsrow, goal, angles, cross, body)
+                    _BG_TASKS[wid]["buf"] = rep.encode("utf-8")
+                    _BG_TASKS[wid]["exit"] = 0
+                except Exception as exc:  # noqa: BLE001
+                    _BG_TASKS[wid]["buf"] = f"工作流失败：{type(exc).__name__}: {exc}".encode("utf-8")
+                    _BG_TASKS[wid]["exit"] = 1
+                finally:
+                    _BG_TASKS[wid]["done"] = True
+
+            asyncio.create_task(_wf_bg())
+            return {"summary": f"工作流已启动 {wid}", "for_model":
+                    f"工作流 {wid} 已在后台运行（{len(angles)} 路 fan-out"
+                    + (" + 交叉验证" if cross else "") + "）。用 ws_task_output(id='" + wid + "', wait=120) 取最终报告。"
+                    "中间结果不占对话上下文。", "label": "工作区 › 工作流"}
+        rep = await _workflow_run(cfg, wsrow, goal, angles, cross, body)
+        return {"summary": "工作流完成", "for_model": rep, "label": "工作区 › 工作流"}
     if name == "ws_agent":
         wsrow = _ws_get(str(body.get("ws_id") or ""))
         if not wsrow:
@@ -4474,7 +4656,7 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
         status = f"已完成（退出码 {t['exit']}）" if t["done"] else "仍在运行"
         return {
             "summary": f"后台任务 {tid} {status}",
-            "for_model": f"后台任务 {tid}（{t['cmd'][:60]}）{status}。输出：\n{_cap_head_tail(out, 3000, 2000) or '（暂无输出）'}",
+            "for_model": f"后台任务 {tid}（{t['cmd'][:60]}）{status}。输出：\n{_cap_head_tail(out, 9000, 2000) if tid.startswith('wf_') else _cap_head_tail(out, 3000, 2000) or '（暂无输出）'}",
             "label": "工作区 › 后台任务",
             "cmd": t["cmd"],
             "output": out[-4000:],
@@ -5253,6 +5435,32 @@ async def list_models():
 
 # ---------------------------------------------------------------- 流式对话
 CHAT_TASKS: dict[str, dict[str, Any]] = {}
+
+# ---------------- 证据账本（Goal 判定用，不进对话上下文） ----------------
+# 只记运行时自己观察到的事实：最后一次成功写入的序号、最后一次绿验证的序号。
+# 模型"我觉得做完了"不算数；对一下序号就知道"改完没重跑测试"这种谎报。
+_EVIDENCE: dict[str, dict[str, Any]] = {}
+_EVIDENCE_MAX = 200
+
+
+def _evidence(cid: str) -> dict[str, Any]:
+    if cid not in _EVIDENCE:
+        if len(_EVIDENCE) >= _EVIDENCE_MAX:
+            _EVIDENCE.pop(next(iter(_EVIDENCE)))
+        _EVIDENCE[cid] = {"write_seq": 0, "green_seq": 0, "writes": [], "greens": [], "ts": time.time()}
+    return _EVIDENCE[cid]
+
+
+def _evidence_preflight(cid: str) -> str:
+    """确定性预检：returns 缺口描述（空串=通过）。不需要模型，零 token。"""
+    e = _EVIDENCE.get(cid) or {}
+    ws, gs = int(e.get("write_seq") or 0), int(e.get("green_seq") or 0)
+    if ws and gs <= ws:
+        return (f"最后一次成功写入是工具调用 #{ws}，之后没有退出码 0 的验证命令"
+                f"（最后一次绿验证是 #{gs or '无'}）。按目标要求，改完必须重跑验证。")
+    if ws and not gs:
+        return f"已经写入文件（工具调用 #{ws}），但本轮一次绿验证都没跑过。"
+    return ""
 TASK_TTL = 900  # 秒
 
 # 会话级 agent 进度快照（内存，随进程重启丢失但可接受）：
@@ -6818,6 +7026,10 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                     # 验证闭环：只统计「真的落盘了」的改动（被用户拒绝/参数不全的不算）
                     if name in ("ws_write_file", "ws_edit_file") and isinstance(result, dict) and result.get("diff"):
                         wrote_files = True
+                        _ev = _evidence(str(body.get("conv_id") or ""))
+                        _ev["write_seq"] = tool_seq
+                        _ev["writes"].append({"seq": tool_seq, "path": str(args.get("path") or ""), "ts": time.time()})
+                        _ev["writes"] = _ev["writes"][-30:]
                     # 读后写闸门的状态登记：读成功 / 我方写落盘都记下当前 mtime，
                     # 之后编辑同一文件免重读；外部改动（mtime 变化）才会被闸门拦下
                     if isinstance(result, dict) and name in ("ws_read_file", "ws_write_file", "ws_edit_file"):
@@ -6841,6 +7053,10 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                             _exit_code = result.get("exit")
                             if _exit_code is not None and int(_exit_code) == 0:
                                 verify_green = True
+                                _ev = _evidence(str(body.get("conv_id") or ""))
+                                _ev["green_seq"] = tool_seq
+                                _ev["greens"].append({"seq": tool_seq, "cmd": str(args.get("command") or "")[:120], "ts": time.time()})
+                                _ev["greens"] = _ev["greens"][-30:]
                         except (TypeError, ValueError):
                             pass
                     # 收集进度快照：改文件/跑命令/联网/读网页/画图/清单等关键动作（含结果摘要），
@@ -7124,7 +7340,7 @@ _FAKE_TOOLS = {
     "ws_grep", "ws_glob", "ws_agent", "ws_agents", "ws_task_output", "ws_replace_in_files",
     "todo_write", "ws_symbols", "ws_git", "ask_choice", "use_skill",
     "ws_definition", "ws_references", "ws_diagnostics", "ws_plan", "ws_toolchain",
-    "ws_review", "mcp_call",
+    "ws_review", "mcp_call", "ws_verify", "ws_workflow",
 }
 
 
