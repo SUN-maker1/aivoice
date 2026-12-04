@@ -1118,6 +1118,18 @@ _PENDING_CHOICES: dict[str, dict[str, Any]] = {}
 _WS_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function", "function": {
+            "name": "ws_goal",
+            "description": "目标模式（Kimi /goal 同款）：设一个目标，助手跨多轮自主推进直到达成/需要你决策/被取消。action=start/status/pause/resume/cancel/next。达成前不要停。",
+            "parameters": {"type": "object", "properties": {
+                "action": {"type": "string", "enum": ["start", "status", "pause", "resume", "cancel", "next"], "description": "操作"},
+                "goal": {"type": "string", "description": "start：目标描述"},
+                "criteria": {"type": "string", "description": "start：达成标准（怎么算完成）"},
+                "max_rounds": {"type": "integer", "description": "start：最多几轮，默认 25"},
+            }, "required": ["action"]},
+        },
+    },
+    {
+        "type": "function", "function": {
             "name": "ws_worktree",
             "description": "git worktree 隔离（EnterWorktree/ExitWorktree）：为并行子代理创建独立工作树，各改各的副本不抢文件。action=create 建 / list 列 / remove 删 / switch 切。",
             "parameters": {"type": "object", "properties": {
@@ -2003,6 +2015,7 @@ TEXT_TOOL_SYSTEM = """
 - ws_task_list {}   列出后台命令/工作流/子代理
 - ws_notebook_edit {"path":"a.ipynb","cell":0,"source":"..."}   改 notebook 单元格
 - ws_read_media {"path":"img.png"}   读工作区图片/视频信息
+- ws_goal {"action":"start","goal":"...","criteria":"...","max_rounds":25}   目标模式：跨多轮自主推进到达成（start/status/pause/resume/cancel/next）
 - ws_worktree {"action":"create","name":"wt1"}   git worktree 隔离（create/list/remove/switch）
 - ws_send {"to":"ag_xxx","message":"..."}   给子代理发消息续做
 - ws_team {"action":"create|add|task|status|dissolve","name":"..."}   多代理团队
@@ -3575,6 +3588,7 @@ _PLAN_STATE: dict[str, dict[str, Any]] = {}    # ws_plan 计划模式（按 conv
 _WORKTREES: dict[str, dict[str, Any]] = {}     # ws_worktree 工作树
 _TEAMS: dict[str, dict[str, Any]] = {}         # ws_team 多代理团队
 _REMOTE_TOKENS: dict[str, dict[str, Any]] = {}  # ws_remote 一次性触发 token
+_GOALS: dict[str, dict[str, Any]] = {}               # ws_goal 自主目标状态
 
 
 async def _bg_reader(t: dict[str, Any]) -> None:
@@ -3956,6 +3970,7 @@ async def _run_ws_agent(
     """子代理（Kimi Code 的 Agent 同款）：独立上下文里跑一个调研/执行循环，最后汇报结论。
     中间过程（读了哪些文件、搜了什么）不进主对话，只回传最终汇报——主上下文保持干净。
     写入能力跟随工作区权限：full=可写；auto=只能写新文件；ask=只读（写入汇报给主代理执行）。"""
+    _fire_hook("subagent_start", "ws_agent", {"task": task[:200]})
     ro_names = {"ws_read_file", "ws_list_dir", "ws_grep", "ws_glob"}
     write_names = {"ws_write_file", "ws_edit_file"}
     # explore/plan/review 恒只读；coder 跟随工作区权限
@@ -4111,17 +4126,61 @@ async def _run_tool_timed(cfg: dict[str, Any], name: str, args: dict[str, Any], 
     return r
 
 
+_WRITE_TOOLS = {"ws_write_file", "ws_edit_file", "ws_replace_in_files", "ws_notebook_edit", "ws_run_command", "ws_artifact"}
+_PERM_MODES = ("default", "plan", "auto", "bypass")
+
+
+def _perm_mode(cfg: dict[str, Any] | None = None) -> str:
+    """权限模式：default=按工作区 perm / plan=只读 / auto=安全命令自动放行 / bypass=全放行。"""
+    try:
+        m = str((cfg or load_config()).get("perm_mode") or "default").strip().lower()
+        return m if m in _PERM_MODES else "default"
+    except Exception:
+        return "default"
+
+
+def _perm_allows(cfg: dict[str, Any], name: str, body: dict[str, Any]) -> tuple[bool, str]:
+    """返回 (是否允许, 拒绝原因)。plan 模式只读；bypass 全放行。"""
+    mode = _perm_mode(cfg)
+    if mode == "bypass":
+        return True, ""
+    if mode == "plan" and name in _WRITE_TOOLS:
+        return False, f"当前是计划模式，只允许只读工具；{name} 被拦下。先 ws_plan(approve) 批准计划再动手。"
+    if mode == "auto" and name in _WRITE_TOOLS:
+        # auto：新建文件自动放行，覆盖/危险命令仍按工作区 perm 走确认
+        if name in ("ws_write_file", "ws_notebook_edit"):
+            return True, ""
+    return True, ""
+
+
+def _fire_hook(event: str, tool: str = "", context: dict[str, Any] | None = None, cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """轻量触发一个 hook（非工具生命周期事件用）。失败静默，不阻断主流程。"""
+    try:
+        _c = cfg or load_config()
+        return extensions.run_hooks(_c, event, tool or event, context or {})
+    except Exception as _exc:  # noqa: BLE001
+        print(f"[hook] {event} 触发失败：{type(_exc).__name__}: {exc}", flush=True)
+        return {"block": False, "logs": []}
+
+
 async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
     """执行一次工具调用。返回 {summary, for_model, images?, sources?}：
     for_model 给模型续答用，images/sources 给前端展示用（绝不把 data URL 塞回模型上下文）。"""
     # 扩展点：用户自定义的 pre_tool 钩子（可拦截本次调用）
     _hook_cfg = cfg if isinstance(cfg, dict) and cfg.get("hooks") else load_config()
+    _fire_hook("permission_request", name, {"args": str(args)[:200]}, cfg)
     _hook_res = extensions.run_hooks(_hook_cfg, "pre_tool", name, {
         "args": {k: (v[:500] if isinstance(v, str) else v) for k, v in (args or {}).items()},
         "ws_id": str(body.get("ws_id") or ""),
     })
     if _hook_res.get("block"):
+        _fire_hook("permission_denied", name, {"reason": _hook_res.get("reason", "")}, cfg)
         return {"summary": "钩子拦截", "for_model": f"这次 {name} 调用被用户配置的钩子拦截：{_hook_res.get('reason')}。请遵守这个约束，换一种方式或直接回答。", "ok": False, "_hook_logs": _hook_res["logs"]}
+
+    _allowed, _deny = _perm_allows(cfg, name, body)
+    if not _allowed:
+        _fire_hook("permission_denied", name, {"reason": _deny}, cfg)
+        return {"summary": "权限模式拦截", "for_model": _deny, "ok": False}
 
     if name == "mcp_call":
         # 工具 schema 延迟加载的调度器：server+tool+arguments 转发执行（可用工具见系统提示目录）
@@ -4358,6 +4417,33 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
         except Exception:
             info = fp.suffix.lower() or "未知格式"
         return {"summary": f"媒体 {info}", "for_model": f"{rel}：{info}，{fp.stat().st_size} 字节。" + ("（图片内容已可见）" if fp.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif"} else ""), "label": "媒体 › " + rel, "ok": True}
+    if name == "ws_goal":
+        action = str(args.get("action") or "status").strip().lower()
+        cid = str(body.get("conv_id") or "default")
+        g = _GOALS.setdefault(cid, {"goal": "", "criteria": "", "state": "idle", "rounds": 0, "max": 25, "history": []})
+        if action == "start":
+            goal = str(args.get("goal") or "").strip()
+            if not goal:
+                return {"summary": "缺目标", "for_model": "ws_goal 需要 goal（要达成什么）。", "ok": False}
+            try:mx = max(1, min(int(args.get("max_rounds") or 25), 100))
+            except (TypeError, ValueError): mx = 25
+            g.update({"goal": goal, "criteria": str(args.get("criteria") or "").strip()[:500], "state": "running", "rounds": 0, "max": mx, "history": []})
+            return {"summary": f"目标已启动：{goal[:30]}", "for_model": f"目标已启动：{goal}。达成标准：{g['criteria'] or '由你判断'}。\n现在开始自主推进：每轮先判断当前状态离目标差什么，能动手就动手（调工具），做完用 ws_verify 验证；达成前不要停，最多 {mx} 轮。每轮结束_CALL ws_goal(status) 汇报进度。", "label": "目标 › " + goal[:20], "ok": True}
+        if action == "status":
+            st = g.get("state", "idle")
+            return {"summary": f"目标 {st}", "for_model": f"目标：{g.get('goal','(无)')}\n状态：{st}\n进度：{g.get('rounds',0)}/{g.get('max',25)} 轮\n达成标准：{g.get('criteria','(由助手判断)')}", "ok": True}
+        if action in ("pause", "resume", "cancel"):
+            g["state"] = {"pause": "paused", "resume": "running", "cancel": "cancelled"}[action]
+            return {"summary": f"目标已{action}", "for_model": f"目标已{action}。", "ok": True}
+        if action == "next":
+            if g.get("state") != "running":
+                return {"summary": "目标未运行", "for_model": "目标不在运行状态。先 ws_goal(start) 或 resume。", "ok": False}
+            g["rounds"] += 1
+            if g["rounds"] > g["max"]:
+                g["state"] = "paused"
+                return {"summary": "达到最大轮数", "for_model": f"已跑 {g['max']} 轮仍未达成，自动暂停。请检查目标或调大 max_rounds。", "ok": False}
+            return {"summary": f"第 {g['rounds']} 轮", "for_model": f"目标「{g['goal']}」第 {g['rounds']}/{g['max']} 轮。继续推进：判断差距→动手→验证。若已达成，用 ws_goal(status) 后告诉我结论。", "ok": True}
+        return {"summary": "未知操作", "for_model": "action 只能是 start/status/pause/resume/cancel/next。", "ok": False}
     if name == "ws_worktree":
         action = str(args.get("action") or "list").strip().lower()
         if action == "list":
@@ -4487,6 +4573,7 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
         except (TypeError, ValueError):
             keep = 6
         hint = str(args.get("hint") or "").strip()[:300]
+        _fire_hook("pre_compact", "chat", {"keep": keep}, cfg)
         # 真压缩：用一次小模型调用把早期消息摘要成前情提要，前端收到 compact 事件后替换历史
         cid = str(body.get("conv_id") or "")
         summary_parts: list[str] = []
@@ -4505,6 +4592,7 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
                 except Exception:
                     pass
         digest = "".join(summary_parts).strip() or "（早期对话摘要生成失败，保留原文）"
+        _fire_hook("post_compact", "chat", {"digest_len": len(digest)}, cfg)
         return {"summary": f"已压缩 {max(0, len(_hist) - keep) if isinstance(_hist, list) else 0} 条历史", "for_model": f"上下文已压缩。前情提要：{digest[:400]}", "compact": {"conv_id": cid, "keep": keep, "hint": hint, "digest": digest}, "label": "上下文压缩", "ok": True}
     if name == "ws_tool_search":
         q = str(args.get("query") or "").strip().lower()
@@ -4537,6 +4625,7 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
     if name == "ws_notify":
         msg = str(args.get("message") or "").strip()
         level = str(args.get("level") or "info").strip()
+        _fire_hook("notification", "notify", {"message": msg, "level": level}, cfg)
         try:
             ok, detail = await _push_web(cfg, f"助手通知（{level}）", msg)
         except Exception as exc:
@@ -6400,6 +6489,17 @@ def _slim_history_images(valid: list[dict[str, Any]]) -> None:
 
 
 async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None) -> AsyncIterator[dict[str, Any]]:
+    # UserPromptSubmit hook：用户输入提交时触发，可注入额外上下文或拦截
+    try:
+        _ups = _fire_hook("user_prompt_submit", "chat", {"prompt": str((body.get("messages") or [{}])[-1].get("content") or "")[:500]})
+        if _ups.get("block"):
+            yield {"error": f"输入被钩子拦截：{_ups.get('reason', '')}"}
+            return
+        _up_ctx = str(_ups.get("context") or "")
+        if _up_ctx and body.get("messages"):
+            body["messages"][-1]["content"] += "\n\n" + _up_ctx[:2000]
+    except Exception:
+        pass
     """真正的生成逻辑：产出事件流（status/sources/delta/error/done）。
 
     与 HTTP 连接解耦，因此客户端断开（切后台）后仍会在服务端继续生成。
@@ -6992,6 +7092,18 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
     tail_inject = volatile_time.strip()
     if prefetch_txt:
         tail_inject = (prefetch_txt + ("\n\n" + volatile_time.strip() if volatile_time else "")).strip()
+    # Goal 模式：目标 running 时每轮注入推进提示，让模型自主跑到完成
+    try:
+        _gcid = str(body.get("conv_id") or "")
+        _g = _GOALS.get(_gcid)
+        if _g and _g.get("state") == "running" and _g.get("goal"):
+            _gp = ("\\n\\n【自主目标进行中】目标：" + _g["goal"] + " · 达成标准：" + (_g.get("criteria") or "由你判断")
+                   + " · 进度 " + str(_g.get("rounds", 0)) + "/" + str(_g.get("max", 25))
+                   + "。\\n本轮继续推进：判断差距→能动手就调工具动手→用 ws_verify 验证。"
+                   + "若已达成，先 ws_goal(status) 再汇报；未达成调 ws_goal(next) 进下一轮，不要提前停。")
+            tail_inject = (tail_inject + _gp).strip() if tail_inject else _gp
+    except Exception:
+        pass
     if tail_inject:
         # 分钟级时间戳/预取内容插到最后一条用户消息之前：前缀（系统+历史）保持稳定，缓存可命中
         pos = len(messages) - 1 if messages and messages[-1].get("role") == "user" else len(messages)
@@ -8072,6 +8184,8 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                             result = {"summary": "用户没要图，卡片已拦截", "for_model": "用户这次没有明确要求可视化，不要用 show_widget；直接用文字把 answer 讲清楚。", "ok": False}
                         else:
                             yield {"widget": result["widget"]}
+                    if result.get("goal_event"):
+                        yield {"goal": result["goal_event"]}
                     if result.get("compact"):
                         yield {"compact": result["compact"]}
                     if result.get("notify") and not _wants_visual(last_user):
@@ -8257,6 +8371,8 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
         elif task_finished:
             # 纯聊天收尾（没动过工具）：清掉旧快照，避免下次误注入陈旧进度
             _snapshot_clear(conv_id)
+    _fire_hook("task_completed", "chat", {"summary": "回答完成"}, cfg)
+    _fire_hook("stop", "chat", {"summary": "回答完成"}, cfg)
     yield {"done": True}
 
 
@@ -8297,7 +8413,7 @@ _FAKE_TOOLS = {
     "ws_definition", "ws_references", "ws_diagnostics", "ws_plan", "ws_toolchain",
     "ws_review", "mcp_call", "ws_verify", "ws_workflow", "show_widget",
     "ws_monitor", "ws_cron", "ws_plan", "ws_task_list", "ws_notebook_edit", "ws_read_media",
-    "ws_worktree", "ws_send", "ws_team", "ws_usage", "ws_fork", "ws_compact", "ws_tool_search",
+    "ws_goal", "ws_worktree", "ws_send", "ws_team", "ws_usage", "ws_fork", "ws_compact", "ws_tool_search",
     "ws_artifact", "ws_notify", "ws_remote", "ws_wakeup", "ws_channel",
 }
 
@@ -10128,6 +10244,7 @@ async def _job_loop() -> None:
 
 @app.on_event("startup")
 async def _start_job_loop() -> None:
+    _fire_hook("session_start", "session", {"time": datetime.now().isoformat()})
     _init_db()  # 会话同步数据库
     try:
         _legacy = load_config().get("memory_notes") or []
@@ -10193,6 +10310,28 @@ async def remote_trigger(token: str = ""):
         return JSONResponse({"ok": False, "error": "token 已过期"}, status_code=410)
     _REMOTE_TOKENS.pop(token, None)  # 一次性
     return JSONResponse({"ok": True, "prompt": rec["prompt"], "conv_id": rec.get("conv_id", "")})
+
+
+@app.get("/api/perm-mode")
+async def get_perm_mode():
+    cfg = load_config()
+    return JSONResponse({"ok": True, "mode": _perm_mode(cfg), "modes": list(_PERM_MODES)})
+
+
+@app.post("/api/perm-mode")
+async def set_perm_mode(req: Request):
+    try:
+        b = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "请求体不是 JSON"}, status_code=400)
+    m = str(b.get("mode") or "").strip().lower()
+    if m not in _PERM_MODES:
+        return JSONResponse({"ok": False, "error": f"mode 必须是 {', '.join(_PERM_MODES)}"}, status_code=400)
+    cfg = load_config()
+    cfg["perm_mode"] = m
+    save_config(cfg)
+    _fire_hook("config_change", "perm_mode", {"mode": m}, cfg)
+    return JSONResponse({"ok": True, "mode": m})
 
 
 @app.get("/api/jobs")

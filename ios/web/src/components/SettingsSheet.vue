@@ -17,6 +17,7 @@ const form = reactive({
   temperature: 0.7,
   max_tokens: 0,
   coding_model: '',
+  perm_mode: "default",
   asr_model: '',
   tts_model: '',
   tts_voice: 'alloy',
@@ -42,8 +43,9 @@ function fill() {
   form.vision_model = c.vision_model || ''
   form.system_prompt = c.system_prompt || ''
   form.temperature = c.temperature ?? 0.7
-  form.max_tokens = c.max_tokens ?? 0
+  form.max_tokens = c.max_tokens ?? 0
   form.coding_model = ((c as any).routing || {}).coding_model || ''
+  form.perm_mode = String((c as any).perm_mode || "default")
   form.asr_model = c.asr_model || ''
   form.tts_model = c.tts_model || ''
   form.tts_voice = c.tts_voice || 'alloy'
@@ -85,8 +87,9 @@ async function save() {
       vision_model: form.vision_model.trim(),
       system_prompt: form.system_prompt,
       temperature: Number(form.temperature),
-      max_tokens: Number(form.max_tokens || 0),
-      routing: { coding_model: form.coding_model.trim() },
+      max_tokens: Number(form.max_tokens || 0),
+      routing: { coding_model: form.coding_model.trim() },
+      perm_mode: form.perm_mode || "default",
       asr_model: form.asr_model.trim(),
       tts_model: form.tts_model.trim(),
       tts_voice: form.tts_voice,
@@ -851,6 +854,17 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeSettings)
         <input v-model.number="form.max_tokens" type="text" placeholder="0" inputmode="numeric" />
         <div class="hint">0 = 不限制，用服务商默认值。如果回答总在固定长度处断掉，可填 4096 或 8192</div>
       </div>
+      <div class="section-title">权限模式</div>
+      <div class="field">
+        <label>工具执行权限</label>
+        <select v-model="form.perm_mode">
+          <option value="default">默认（按工作区权限确认）</option>
+          <option value="plan">计划模式（只读，先出方案）</option>
+          <option value="auto">自动（安全操作放行）</option>
+          <option value="bypass">完全放行（谨慎）</option>
+        </select>
+        <div class="hint">plan=只能读文件不能改；auto=新建文件自动放行；bypass=全部不确认。也可以让模型用 ws_plan 控制。</div>
+      </div>
       <div class="section-title">模型路由</div>
       <div class="field">
         <label>编码模型（工作区会话自动切换）</label>

@@ -19,7 +19,12 @@ from typing import Any
 
 # ---------------------------------------------------------------- Hooks
 
-HOOK_EVENTS = ("pre_tool", "post_tool")
+HOOK_EVENTS = (
+    "pre_tool", "post_tool", "permission_request", "permission_denied",
+    "user_prompt_submit", "session_start", "stop", "stop_failure",
+    "pre_compact", "post_compact", "subagent_start", "subagent_stop",
+    "notification", "task_completed", "config_change",
+)
 
 
 def norm_hooks(cfg: dict[str, Any]) -> list[dict[str, Any]]:
@@ -109,7 +114,7 @@ def run_hooks(cfg: dict[str, Any], event: str, tool_name: str, context: dict[str
             stderr = (proc.stderr or b"").decode("utf-8", errors="replace")
             msg = (stdout or stderr).strip()[:800]
             out["logs"].append({"name": label, "ok": proc.returncode == 0, "output": msg})
-            if event == "pre_tool" and proc.returncode == 0 and msg.startswith("{"):
+            if event in ("pre_tool", "permission_request", "user_prompt_submit", "stop") and proc.returncode == 0 and msg.startswith("{"):
                 try:
                     j = json.loads(msg)
                     if isinstance(j, dict) and j.get("block") is True:
