@@ -878,6 +878,12 @@ export interface McpServer {
   env_keys: string[]
   header_keys: string[]
   desc: string
+  /** 验活状态：true=工具真跑通过，false=连上但调用失败，null/undefined=还没验 */
+  verified?: boolean | null
+  verify_ms?: number
+  verify_at?: number
+  verify_tool?: string
+  verify_error?: string
   tools: McpTool[]
   log: string[]
   stderr: string[]
@@ -974,10 +980,34 @@ export interface MarketMcpEntry {
   config: Record<string, unknown>
 }
 
-export async function loadMarket() {
-  const { res, body } = await jsonFetch('/api/market')
-  if (!res.ok || !body?.ok) throw new Error(body?.error || 'HTTP ' + res.status)
-  return body as { ok: boolean; source?: string; skills: MarketSkillEntry[]; mcp: MarketMcpEntry[] }
+export interface MarketIndex {
+  ok: boolean
+  source?: string
+  skills: MarketSkillEntry[]
+  mcp: MarketMcpEntry[]
+}
+
+/** 会话内缓存：插件中心反复开关不该反复等在线索引；刷新按钮传 force=true 绕过 */
+const MARKET_TTL = 5 * 60_000
+let marketCache: { at: number; data: MarketIndex } | null = null
+let marketPending: Promise<MarketIndex> | null = null
+
+export async function loadMarket(force = false): Promise<MarketIndex> {
+  if (!force && marketCache && Date.now() - marketCache.at < MARKET_TTL) return marketCache.data
+  if (!force && marketPending) return marketPending
+  const p = (async () => {
+    const { res, body } = await jsonFetch('/api/market' + (force ? '?refresh=1' : ''))
+    if (!res.ok || !body?.ok) throw new Error(body?.error || 'HTTP ' + res.status)
+    const data = body as MarketIndex
+    marketCache = { at: Date.now(), data }
+    return data
+  })()
+  marketPending = p
+  try {
+    return await p
+  } finally {
+    if (marketPending === p) marketPending = null
+  }
 }
 
 export async function loadMcp(): Promise<McpServer[]> {
@@ -1031,6 +1061,14 @@ export async function toggleMcpServer(name: string) {
 export async function reconnectMcpServer(name: string) {
   return postJson<{ ok: boolean; error: string; status: string; tools: string[] }>(
     `/api/mcp/servers/${encodeURIComponent(name)}/reconnect`,
+    {},
+  )
+}
+
+/** 验活：跑一次只读工具，返回是否真的可用（不只是连上） */
+export function verifyMcpServer(name: string) {
+  return postJson<{ ok: boolean; verified?: boolean | null; tool?: string; ms?: number; error?: string }>(
+    `/api/mcp/servers/${encodeURIComponent(name)}/verify`,
     {},
   )
 }

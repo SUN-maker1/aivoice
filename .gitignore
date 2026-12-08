@@ -29,6 +29,8 @@ _electron_build.log
 #   certs/、tools/node/、mcp_files/memory.json 等；_数据同步 有反向规则放行）
 ios/certs/
 ios/tools/node/
+# 会话进度外化文件（含任务记录，属本机数据）
+ios/progress_state/
 # pywebview/Edge WebView2 的用户数据目录（Cookies 等运行时文件，且常被进程锁定）
 ios/webview/
 

@@ -1,0 +1,60 @@
+// 魂斗罗无头模拟测试：mock 浏览器环境，驱动游戏全流程
+const fs = require('fs');
+const html = fs.readFileSync('contra.html', 'utf8');
+const start = html.indexOf('<script>') + 8;
+const end = html.lastIndexOf('</script>');
+let js = html.substring(start, end);
+
+// 暴露内部对象供测试
+js += '\nglobalThis.__game = game; globalThis.__LEVELS = LEVELS;';
+
+// ---- mock 浏览器环境 ----
+const noop = () => {};
+const ctx2d = new Proxy({}, {
+  get: (t, p) => {
+    if (p === 'canvas') return { width: 960, height: 540 };
+    return typeof p === 'string' ? noop : undefined;
+  },
+  set: () => true
+});
+const canvasEl = { width: 960, height: 540, getContext: () => ctx2d };
+global.document = {
+  getElementById: (id) => {
+    if (id === 'game') return canvasEl;
+    if (id === 'pad') return { appendChild: noop, style: {} };
+    return { appendChild: noop, style: {}, dataset: {} };
+  },
+  querySelectorAll: () => [],
+  createElement: () => ({ style: {}, appendChild: noop, addEventListener: noop, textContent: '' })
+};
+global.window = {
+  addEventListener: noop,
+  AudioContext: undefined,
+  webkitAudioContext: undefined
+};
+global.requestAnimationFrame = noop; // 不自动循环，手动驱动
+// keys/pressed 由脚本内部管理，测试通过模拟 keydown 事件驱动
+// 重新绑定 keydown：捕获脚本注册的 handler
+let keydownHandler = null;
+global.window.addEventListener = (ev, fn) => { if (ev === 'keydown') keydownHandler = fn; };
+
+// 执行游戏脚本
+try {
+  eval(js);
+} catch (e) {
+  console.log('LOAD_ERR:', e.message);
+  process.exit(1);
+}
+
+const game = globalThis.__game;
+if (!game) { console.log('NO_GAME'); process.exit(1); }
+
+// 模拟按键工具
+function key(code, down) {
+  if (keydownHandler && down) keydownHandler({ code, preventDefault: noop });
+  else if (keydownHandler && !down) {
+    // keyup handler
+  }
+}
+// 直接操作内部 keys/pressed 更可靠：通过 eval 拿不到 const，改用事件
+// 重新 eval 时把 keys/pressed 暴露

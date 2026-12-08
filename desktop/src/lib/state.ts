@@ -72,6 +72,9 @@ export interface Msg {
 
   wsFiles?: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[]
 
+  /** 本条消息引用过的技能名（对话记录里展示用了哪个技能） */
+  skill?: string
+
   /** 思考模型的推理过程（可折叠展示） */
 
   reasoning?: string
@@ -143,6 +146,10 @@ export interface Conv {
   /** 工作区显示名（冗余存一份，工作区列表没加载时输入栏也能显示） */
 
   wsName?: string
+
+  /** 分叉来源会话 id（分支树可视化：谁分叉出了这条会话） */
+
+  parentId?: string
 
 }
 
@@ -461,9 +468,9 @@ export const state = reactive({
   /** 当前会话的自主目标（ws_goal） */
   goal: null as null | { id: string; goal: string; criteria: string; state: string; rounds: number; max: number },
 
-  /** 待批准的执行计划（ws_plan） */
-  plan: null as null | { conv_id: string; goal: string; steps: string[]; risk: string },
-  pendingSkill: null as null | { name: string; desc?: string },
+  /** 执行计划（ws_plan）：approved=true 时就地转为可勾选执行清单 */
+  plan: null as null | { conv_id: string; goal: string; steps: string[]; risk: string; approved?: boolean },
+  pendingSkill: null as null | { name: string; desc?: string; kind?: 'skill' | 'plugin'; icon?: string },
 
   // 插件中心 MCP 卡「问一问」：预填输入框文本（seq 变化触发 Composer 追加）
 
@@ -545,7 +552,45 @@ export const state = reactive({
 
   pendingChoice: null as ChoiceCardData | null,
 
+  // 最近结束的任务（完成 / 失败 / 手动停止）：侧栏「进行中」下方保留，不会一结束就消失
+
+  recentJobs: [] as JobRecord[],
+  /** 技能自动沉淀：服务端检测到的重复工作流建议（用户可在插件中心采纳） */
+  skillSuggests: [] as { name: string; desc: string; content: string; pattern: string[]; count: number }[],
+
 })
+
+
+/** 一条已结束的任务记录（侧栏任务面板的历史区） */
+export interface JobRecord {
+  convId: string
+  title: string
+  status: 'done' | 'error' | 'stopped'
+  ts: number
+  secs: number
+  todoDone: number
+  todoAll: number
+  files: number
+  note?: string
+}
+
+
+/** 记一条已结束的任务；同对话只留最近一条，全局最多 30 条 */
+export function recordJob(r: JobRecord) {
+  const i = state.recentJobs.findIndex((j) => j.convId === r.convId)
+  if (i >= 0) state.recentJobs.splice(i, 1)
+  state.recentJobs.unshift(r)
+  if (state.recentJobs.length > 30) state.recentJobs.length = 30
+  try {
+    localStorage.setItem('aivoice.jobs', JSON.stringify(state.recentJobs.slice(0, 30)))
+  } catch { /* 存不下就算了，不影响主流程 */ }
+}
+
+
+export function clearJobs() {
+  state.recentJobs = []
+  try { localStorage.removeItem('aivoice.jobs') } catch { /* ignore */ }
+}
 
 
 
@@ -635,6 +680,13 @@ export const ui = reactive({
 
   skills: false,
 
+  // 洞察中心：成本仪表盘 / 任务中心（中视图，as-page）
+
+  insight: false,
+
+  /** 洞察中心打开时落在哪个页签 */
+  insightTab: 'cost' as 'cost' | 'jobs',
+
   // 打开设置页时指定的初始页签（如 'mcp'），用一次就清
 
   settingsTab: '' as string,
@@ -655,7 +707,7 @@ export const ui = reactive({
 
  * 注意：skills（插件中心）与远程页都是中视图（as-page），不压全窗 scrim。 */
 
-export const SHEET_KEYS = ['drawer', 'settings', 'modelSheet', 'toolSheet', 'kbSheet', 'fsSheet', 'wsSheet', 'pair', 'modelPick', 'skills'] as const
+export const SHEET_KEYS = ['drawer', 'settings', 'modelSheet', 'toolSheet', 'kbSheet', 'fsSheet', 'wsSheet', 'pair', 'modelPick', 'skills', 'insight'] as const
 
 let _viewMutex = false
 
@@ -703,7 +755,7 @@ watch(
 
     }
 
-    ui.scrim = SHEET_KEYS.filter((k) => k !== 'skills').some((k) => ui[k]) || ui.editIndex >= 0
+    ui.scrim = SHEET_KEYS.filter((k) => k !== 'skills' && k !== 'insight').some((k) => ui[k]) || ui.editIndex >= 0
 
   },
 
@@ -1011,6 +1063,18 @@ export function loadStore() {
 
   if (!Array.isArray(state.deletedIds)) state.deletedIds = []
 
+  try {
+
+    state.recentJobs = JSON.parse(localStorage.getItem('aivoice.jobs') || '[]')
+
+  } catch {
+
+    state.recentJobs = []
+
+  }
+
+  if (!Array.isArray(state.recentJobs)) state.recentJobs = []
+
   state.activeId = localStorage.getItem(LS_ACTIVE) || ''
 
   if (!state.convs.some((c) => c.id === state.activeId)) state.activeId = state.convs[0]?.id || ''
@@ -1258,6 +1322,21 @@ export function newConv(folder?: string, ws?: Workspace | string): Conv {
   // 返回数组里的响应式代理，否则后续 push 消息不会触发渲染
 
   return state.convs[0]
+
+}
+
+
+/** 新建对话统一入口：先退回对话页（关插件中心 / 远程页），再建空对话。
+ *  侧栏、标题栏菜单、对话头、快捷键都走这里，避免新对话被中视图盖住。 */
+export function startNewChat(folder?: string) {
+
+  ui.skills = false
+
+  ui.insight = false
+
+  closeRemotePage()
+
+  newConv(folder && folder !== '__ungrouped__' ? folder : undefined)
 
 }
 

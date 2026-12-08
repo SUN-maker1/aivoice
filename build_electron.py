@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -39,12 +40,12 @@ def main() -> int:
 
     print("[1/4] 复制后端 bundle（ASCII 路径，规避打包器中文路径问题）…", flush=True)
     if BUNDLE.exists():
-        shutil.rmtree(BUNDLE)
+        BUNDLE.rename(BUNDLE.with_name(BUNDLE.name + ".bak-" + str(int(time.time()))))
     shutil.copytree(BACKEND_SRC, BUNDLE)
     # 后端 bundle 里的桌面界面换成最新构建（后端 exe 不变，界面随前端走）
     inner_dist = BUNDLE / "_internal" / "desktop" / "dist"
     if inner_dist.exists():
-        shutil.rmtree(inner_dist)
+        inner_dist.rename(inner_dist.with_name(inner_dist.name + ".bak-" + str(int(time.time()))))
     shutil.copytree(HERE / "desktop" / "dist", inner_dist)
 
     npm = shutil.which("npm") or "npm.cmd"

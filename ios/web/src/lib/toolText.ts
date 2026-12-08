@@ -1,0 +1,60 @@
+/** 对外展示时把英文工具名换成中文动作词：模型正文/思考里常写「我用 ws_read_file 读一下」，
+ *  这类内部实现细节不该给用户看。时间线本来就有中文摘要，正文里再出现一次只会显得乱。 */
+
+const NAMES: Record<string, string> = {
+  ws_read_file: '读取文件',
+  ws_write_file: '写入文件',
+  ws_edit_file: '修改文件',
+  ws_replace_in_files: '批量替换',
+  ws_list_dir: '查看目录',
+  ws_run_command: '执行命令',
+  ws_task_output: '查看后台任务',
+  ws_grep: '搜索内容',
+  ws_glob: '查找文件',
+  ws_symbols: '查找符号',
+  ws_definition: '跳转定义',
+  ws_references: '查找引用',
+  ws_diagnostics: '检查诊断',
+  ws_git: '查看版本',
+  ws_review: '审阅改动',
+  ws_verify: '验证结果',
+  ws_agent: '派子任务',
+  ws_agents: '并行子任务',
+  ws_team: '组建团队',
+  ws_send: '发送消息',
+  ws_workflow: '编排任务',
+  ws_plan: '制定计划',
+  ws_preview: '打开预览',
+  ws_goal: '设定目标',
+  ws_fork: '分叉会话',
+  ws_compact: '压缩上下文',
+  ws_tool_search: '查找工具',
+  ws_toolchain: '检查工具链',
+  ws_notebook_edit: '编辑笔记',
+  ws_read_media: '查看媒体',
+  ws_usage: '查看用量',
+  ws_artifact: '生成文件',
+  ws_notify: '发送通知',
+  ws_remote: '远程任务',
+  ws_wakeup: '定时唤醒',
+  ws_monitor: '后台监控',
+  ws_cron: '定时任务',
+  ws_channel: '发送消息',
+  web_search: '联网搜索',
+  read_url: '读取网页',
+  search_knowledge: '搜索资料',
+  generate_image: '生成图片',
+  manage_reminders: '设置提醒',
+  save_memory: '保存记忆',
+  show_widget: '生成图表',
+  todo_write: '更新清单',
+  ask_choice: '征询选择',
+  use_skill: '加载技能',
+  mcp_call: '调用工具',
+}
+
+/** 名字后跟括号/尖括号/参数时，动词化：「ws_read_file(...)」→「读取文件」 */
+export function humanizeToolNames(s: string): string {
+  if (!s) return ''
+  return s.replace(/\b([A-Za-z_][\w]*)\b/g, (m) => NAMES[m] || m)
+}

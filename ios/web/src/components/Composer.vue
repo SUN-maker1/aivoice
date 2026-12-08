@@ -324,7 +324,10 @@ async function pickPerm(v: WsPerm) {
     </div>
 
     <div v-if="state.pendingSkill" id="skillBar">
-      <span class="skilchip">📘 技能：{{ state.pendingSkill.name }}<button aria-label="移除引用" @click="state.pendingSkill = null">×</button></span>
+      <span class="skilchip" :class="{ plugin: state.pendingSkill.kind === 'plugin' }">
+        {{ state.pendingSkill.icon || (state.pendingSkill.kind === 'plugin' ? '🧩' : '📘') }}
+        {{ state.pendingSkill.kind === 'plugin' ? '插件' : '技能' }}：{{ state.pendingSkill.name }}<button aria-label="移除引用" @click="state.pendingSkill = null">×</button>
+      </span>
     </div>
 
     <div class="model-row">

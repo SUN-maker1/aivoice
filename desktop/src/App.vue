@@ -4,7 +4,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 
 
-import { state, ui, codeView, loadStore, saveStore, newConv, activeConv, syncToServer, toast, liveFor } from './lib/state'
+import { state, ui, codeView, loadStore, saveStore, newConv, startNewChat, activeConv, syncToServer, toast, liveFor } from './lib/state'
 
 import { loadConfig, closeAll, saveToken, openWsSheet, startPairHeartbeat, openSettings, answerConfirm } from './lib/api'
 
@@ -644,7 +644,7 @@ function anyOverlay() {
   return (
 
 
-    ui.settings || ui.modelSheet || ui.toolSheet || ui.kbSheet || ui.fsSheet || ui.wsSheet || ui.pair || ui.skills ||
+    ui.settings || ui.modelSheet || ui.toolSheet || ui.kbSheet || ui.fsSheet || ui.wsSheet || ui.pair ||
 
 
     ui.editIndex >= 0 || !!state.pendingConfirm || !!state.pendingChoice || codeView.open
@@ -662,10 +662,7 @@ function newChat() {
   // 不中止当前生成：别的对话在后台继续跑，新对话可以并行开聊
 
 
-  const ff = state.folderFilter
-
-
-  newConv(ff && ff !== '__ungrouped__' ? ff : undefined)
+  startNewChat(state.folderFilter)
 
 
 }
@@ -1178,7 +1175,7 @@ onUnmounted(() => {
     <ConvHeader v-if="!isEmpty" :empty="false" />
 
 
-    <div class="main-row">
+    <div class="main-row" :class="{ 'has-panel': shell.panel }">
 
 
     <div class="center" :class="{ 'is-empty': isEmpty }">
@@ -1215,6 +1212,7 @@ onUnmounted(() => {
 
 
           :files="m.files"
+          :skill="m.skill"
 
 
           :sources="m.sources"
@@ -1365,7 +1363,12 @@ onUnmounted(() => {
 
     <GoalBar :goal="state.goal" @update="state.goal = $event" />
 
-    <PlanCard v-if="state.plan && state.plan.conv_id === state.activeId" :plan="state.plan" @done="state.plan = null" />
+    <PlanCard
+      v-if="state.plan && state.plan.conv_id === state.activeId"
+      :plan="state.plan"
+      @done="state.plan = null"
+      @approved="state.plan && (state.plan.approved = true)"
+    />
 
     <Composer />
 

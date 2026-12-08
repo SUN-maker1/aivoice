@@ -541,9 +541,10 @@ onUnmounted(() => {
         </span>
       </div>
       <div v-if="state.pendingSkill" class="cp-attach">
-        <span class="cp-filechip skilchip">
-          <span class="sk-emoji">📘</span>
-          <span class="n">技能：{{ state.pendingSkill.name }}</span>
+        <span class="cp-filechip refchip" :class="{ plugin: state.pendingSkill.kind === 'plugin' }">
+          <span class="rf-ico">{{ state.pendingSkill.icon || (state.pendingSkill.kind === 'plugin' ? '🧩' : '📘') }}</span>
+          <span class="rf-label">{{ state.pendingSkill.kind === 'plugin' ? '插件' : '技能' }}</span>
+          <span class="n">{{ state.pendingSkill.name }}</span>
           <button aria-label="移除引用" @click.stop="state.pendingSkill = null"><Icon name="close" :size="12" /></button>
         </span>
       </div>
@@ -973,6 +974,24 @@ onUnmounted(() => {
 }
 .cp-filechip button:hover {
   color: var(--danger);
+}
+/* 技能 / 插件引用胶囊：图标 + 类型 + 名称（WorkBuddy 式，比纯文本更好认） */
+.refchip {
+  gap: 7px;
+}
+.refchip .rf-ico {
+  flex: none;
+  font-size: 14px;
+  line-height: 1;
+}
+.refchip .rf-label {
+  flex: none;
+  font-size: 11px;
+  color: var(--txt-faint);
+}
+.refchip.plugin {
+  border-color: rgba(var(--w-rgb), 0.22);
+  background: rgba(var(--w-rgb), 0.07);
 }
 
 /* 输入框 */

@@ -82,12 +82,13 @@ def _match(matcher: str, name: str) -> bool:
 
 
 def run_hooks(cfg: dict[str, Any], event: str, tool_name: str, context: dict[str, Any]) -> dict[str, Any]:
-    """跑匹配 event/tool 的钩子。pre hook 返回 {"block": bool, "reason": str, "logs": []}。
+    """跑匹配 event/tool 的钩子（瀑布式，借鉴 DeepSeek Harness）。
 
-    脚本从环境变量 AIVOICE_HOOK 拿到 JSON 上下文；stdout 若是一个含 block=true 的 JSON，
-    就拦下这次工具调用（pre only）。所有 hooks 都记录 log，失败不抛异常、不阻断主流程。
+    pre_tool：stdout JSON 可给 {"block":true,"reason":"..."} 拦下，或 {"args":{...}} 改参数；
+    post_tool：可给 {"replace":{...}} 替换工具结果字段（for_model / summary / ok 等）。
+    脚本从环境变量 AIVOICE_HOOK 拿到 JSON 上下文；所有 hooks 都记录 log，失败不抛异常、不阻断主流程。
     """
-    out: dict[str, Any] = {"block": False, "reason": "", "logs": []}
+    out: dict[str, Any] = {"block": False, "reason": "", "logs": [], "args": {}, "replace": {}}
     hooks = [h for h in norm_hooks(cfg)
              if h.get("enabled") is True and h.get("event") == event and _match(str(h.get("matcher") or "*"), tool_name)]
     if not hooks:
@@ -114,12 +115,23 @@ def run_hooks(cfg: dict[str, Any], event: str, tool_name: str, context: dict[str
             stderr = (proc.stderr or b"").decode("utf-8", errors="replace")
             msg = (stdout or stderr).strip()[:800]
             out["logs"].append({"name": label, "ok": proc.returncode == 0, "output": msg})
-            if event in ("pre_tool", "permission_request", "user_prompt_submit", "stop") and proc.returncode == 0 and msg.startswith("{"):
+            if event in ("pre_tool", "post_tool", "permission_request", "user_prompt_submit", "stop") and proc.returncode == 0 and msg.startswith("{"):
                 try:
                     j = json.loads(msg)
-                    if isinstance(j, dict) and j.get("block") is True:
-                        out["block"] = True
-                        out["reason"] = str(j.get("reason") or "钩子拦截了这次调用")[:500]
+                    if isinstance(j, dict):
+                        if j.get("block") is True:
+                            out["block"] = True
+                            out["reason"] = str(j.get("reason") or "钩子拦截了这次调用")[:500]
+                        # 改参：只允许覆盖现有键，避免钩子塞进工具不认识的参数
+                        if event == "pre_tool" and isinstance(j.get("args"), dict):
+                            for k, v in j["args"].items():
+                                if str(k) in (context.get("args") or {}):
+                                    out["args"][str(k)] = v
+                        # 替换结果：只放行这几个展示/给模型看的字段
+                        if event == "post_tool" and isinstance(j.get("replace"), dict):
+                            for k in ("summary", "for_model", "ok", "label"):
+                                if k in j["replace"]:
+                                    out["replace"][k] = j["replace"][k]
                 except (ValueError, TypeError):
                     pass
         except subprocess.TimeoutExpired:

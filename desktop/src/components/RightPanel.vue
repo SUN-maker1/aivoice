@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { activeConv } from '../lib/state'
 import { shell, closePanel, persistShell, setPanelW } from '../lib/shell'
 import Icon from './Icon.vue'
@@ -7,8 +7,9 @@ import PanelFiles from './PanelFiles.vue'
 import PanelChanges from './PanelChanges.vue'
 import PanelGit from './PanelGit.vue'
 import PanelBash from './PanelBash.vue'
+import PanelPreview from './PanelPreview.vue'
 
-/** 右面板：文件 / 变更（本对话 AI 读写过）/ 源代码管理（真 git）/ 终端 */
+/** 右面板：文件 / 变更（本对话 AI 读写过）/ 源代码管理（真 git）/ 终端 / 预览 */
 
 const changeCount = computed(() => {
   const c = activeConv()
@@ -18,10 +19,47 @@ const changeCount = computed(() => {
   return set.size
 })
 
-function setTab(t: 'files' | 'changes' | 'git' | 'terminal') {
+function setTab(t: 'files' | 'changes' | 'git' | 'terminal' | 'preview') {
   shell.tab = t
   persistShell()
 }
+
+/** 模型调用 ws_preview 时：切到预览页并传地址（组件按需挂载，监听必须放在常驻的这里） */
+const previewRequest = ref<{ url: string; content?: string; convId?: string; seq: number } | null>(null)
+let previewSeq = 0
+function openPreview() {
+  shell.panel = true
+  shell.tab = 'preview'
+  persistShell()
+}
+function onPreviewEvent(e: Event) {
+  const url = String((e as CustomEvent).detail?.url || '').trim()
+  if (!url) return
+  openPreview()
+  previewRequest.value = {
+    url,
+    content: String((e as CustomEvent).detail?.content || ''),
+    convId: String((e as CustomEvent).detail?.convId || ''),
+    seq: ++previewSeq,
+  }
+}
+/** ws_browser：模型驱动右视图预览页。PanelPreview 按需挂载，监听放常驻的这里。 */
+const browserRequest = ref<Record<string, any> | null>(null)
+let browserSeq = 0
+function onBrowserEvent(e: Event) {
+  const d = (e as CustomEvent).detail
+  if (!d || !d.action) return
+  openPreview()
+  browserRequest.value = { ...d, seq: ++browserSeq }
+}
+onMounted(() => {
+  window.addEventListener('aivoice-preview', onPreviewEvent)
+  window.addEventListener('aivoice-browser', onBrowserEvent)
+})
+onUnmounted(() => {
+  window.removeEventListener('aivoice-preview', onPreviewEvent)
+  window.removeEventListener('aivoice-browser', onBrowserEvent)
+})
 
 /* 左边缘拖拽调宽：双击复位 372 */
 function startResize(e: PointerEvent) {
@@ -51,7 +89,7 @@ function startResize(e: PointerEvent) {
   el.addEventListener('pointercancel', up)
 }
 function resetW() {
-  setPanelW(372)
+  setPanelW(340)
 }
 </script>
 
@@ -73,6 +111,9 @@ function resetW() {
         <button :class="{ on: shell.tab === 'terminal' }" @click="setTab('terminal')">
           <Icon name="terminal" :size="14" /><span>终端</span>
         </button>
+        <button :class="{ on: shell.tab === 'preview' }" @click="setTab('preview')" title="在右视图直接打开网页 / 工作区 HTML 看效果">
+          <Icon name="globe" :size="14" /><span>预览</span>
+        </button>
       </div>
       <button class="icon-btn" title="收起面板  Ctrl+Shift+E" @click="closePanel"><Icon name="close" :size="16" /></button>
     </div>
@@ -80,7 +121,8 @@ function resetW() {
       <PanelFiles v-if="shell.tab === 'files'" />
       <PanelChanges v-else-if="shell.tab === 'changes'" />
       <PanelGit v-else-if="shell.tab === 'git'" />
-      <PanelBash v-else />
+      <PanelBash v-else-if="shell.tab === 'terminal'" />
+      <PanelPreview v-else :request="previewRequest" :browser="browserRequest" />
     </div>
   </aside>
 </template>

@@ -2,7 +2,7 @@ import { reactive } from 'vue'
 
 /** 桌面壳层状态：三栏布局的开合 + 命令面板。与业务 state 分离，只管「界面长什么样」。 */
 
-export type PanelTab = 'files' | 'changes' | 'git' | 'terminal'
+export type PanelTab = 'files' | 'changes' | 'git' | 'terminal' | 'preview'
 
 /** 中心视图页面：chat = 对话（默认），remote = 远程控制（AutoClaw 式整页） */
 export type CenterPage = 'chat' | 'remote'
@@ -24,13 +24,13 @@ function load(): {
 } {
   try {
     const j = JSON.parse(localStorage.getItem(LS) || '{}')
-    const tab: PanelTab = j.tab === 'changes' || j.tab === 'git' || j.tab === 'terminal' ? j.tab : 'files'
-    const panelW = Math.min(760, Math.max(320, Math.round(Number(j.panelW) || 352)))
+    const tab: PanelTab = j.tab === 'changes' || j.tab === 'git' || j.tab === 'terminal' || j.tab === 'preview' ? j.tab : 'files'
+    const panelW = Math.min(640, Math.max(320, Math.round(Number(j.panelW) || 340)))
     const sbW = Math.min(SB_W_MAX, Math.max(SB_W_MIN, Math.round(Number(j.sbW) || SB_W_DEFAULT)))
     const page: CenterPage = j.page === 'remote' ? 'remote' : 'chat'
     const out = { sidebar: j.sidebar !== false, panel: j.panel === true, tab, panelW, sbW, page }
     // 深链：#panel=files|changes|phone 直接展开右面板对应页（手机配对链接 / 截图 / 分享都能用）
-    const m = /^#panel=(files|changes|git|terminal)$/.exec(location.hash)
+    const m = /^#panel=(files|changes|git|terminal|preview)$/.exec(location.hash)
     if (m) {
       out.panel = true
       out.tab = m[1] as PanelTab
@@ -38,7 +38,7 @@ function load(): {
     }
     return out
   } catch {
-    return { sidebar: true, panel: false, tab: 'files', panelW: 352, sbW: SB_W_DEFAULT, page: 'chat' }
+    return { sidebar: true, panel: false, tab: 'files', panelW: 340, sbW: SB_W_DEFAULT, page: 'chat' }
   }
 }
 
@@ -110,7 +110,8 @@ function applyPanelW() {
     document.documentElement.style.removeProperty('--panel-w')
     return
   }
-  const max = Math.max(320, Math.min(760, window.innerWidth - 620))
+  // 上限 640 且给聊天列留 ≥700px：面板再宽也不把正视图挤成一条
+  const max = Math.max(320, Math.min(640, window.innerWidth - 700))
   document.documentElement.style.setProperty('--panel-w', Math.min(shell.panelW, max) + 'px')
 }
 applyPanelW()
@@ -123,7 +124,7 @@ window.addEventListener('resize', () => {
  *  persist=false 用于拖拽过程（每帧调用）：只更新布局，落盘等松手时再做，否则同步写
  *  localStorage 会把拖拽拖到明显卡顿 */
 export function setPanelW(w: number, persist = true) {
-  const max = Math.max(320, Math.min(760, window.innerWidth - 620))
+  const max = Math.max(320, Math.min(640, window.innerWidth - 700))
   shell.panelW = Math.round(Math.min(Math.max(w, 320), max))
   applyPanelW()
   applySbW() // 面板变宽可能挤压中栏，侧栏跟着收紧

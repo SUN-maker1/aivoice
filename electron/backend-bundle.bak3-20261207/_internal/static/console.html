@@ -1,0 +1,58 @@
+<!DOCTYPE html> 
+<html lang="zh-CN"> 
+<head> 
+<meta charset="UTF-8"> 
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"> 
+<title>固件编译控制台</title> 
+<link rel="manifest" href="/manifest.json"> 
+<style> 
+*{box-sizing:border-box;margin:0;padding:0;font-family:system-ui,-apple-system,sans-serif} 
+body{background:#111;color:#eee;padding:16px;max-width:600px;margin:0 auto} 
+.box{background:#222;border-radius:12px;padding:14px;margin-bottom:14px} 
+textarea{width:100%;background:#333;color:#fff;border:0;border-radius:8px;padding:12px;font-size:16px;min-height:90px} 
+button{width:100%;margin-top:10px;padding:12px;border:none;border-radius:8px;background:#2563eb;color:#fff;font-size:17px} 
+.task-item{padding:12px;border-bottom:1px solid #333} 
+.status-running{color:#facc15} 
+.status-done{color:#4ade80} 
+.log{white-space:pre-wrap;font-family:monospace;font-size:13px;color:#ccc;max-height:240px;overflow:auto;margin-top:8px} 
+</style> 
+</head> 
+<body> 
+<div class="box"> 
+  <h3>提交编译任务</h3> 
+  <textarea id="inputTxt" placeholder="输入编译指令，例如：编译ROG M607固件"></textarea> 
+  <button onclick="submitTask()">提交任务</button> 
+</div> 
+<div class="box"> 
+  <h3>任务列表</h3> 
+  <div id="taskList"></div> 
+</div> 
+<script> 
+async function submitTask(){ 
+  const txt = document.getElementById('inputTxt').value.trim() 
+  if(!txt)return alert('请输入内容') 
+  const fd = new FormData() 
+  fd.append('prompt', txt) 
+  await fetch('/api/submit_task', {method:'POST', body:fd}) 
+  document.getElementById('inputTxt').value='' 
+} 
+async function refresh(){ 
+  const res = await fetch('/api/tasks') 
+  const list = await res.json() 
+  const wrap = document.getElementById('taskList') 
+  wrap.innerHTML='' 
+  for(const t of list){ 
+    const div = document.createElement('div') 
+    div.className='task-item' 
+    div.innerHTML=` 
+      <div>${t.prompt} <span class="status-${t.status}">${t.status==='running'?'编译中':'已完成'}</span></div> 
+      <div class="log">${t.log}</div> 
+    ` 
+    wrap.appendChild(div) 
+  } 
+} 
+setInterval(refresh, 2500) 
+refresh() 
+</script> 
+</body> 
+</html> 

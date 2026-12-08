@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NEON CONTRA · 霓虹魂斗罗</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body {
+    height: 100%;
+    background: #05060d;
+    overflow: hidden;
+    font-family: 'Segoe UI', 'Microsoft YaHei', sans-serif;
+    color: #cfe8ff;
+    user-select: none;
+  }
+  #wrap {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    background: #05060d;
+    image-rendering: pixelated;
+    box-shadow: 0 0 40px rgba(0, 200, 255, .25), 0 0 120px rgba(255, 0, 120, .12);
+    border: 1px solid rgba(0, 220, 255, .25);
+    max-width: 100vw;
+    max-height: 100vh;
+  }
+  /* 触屏按钮 */
+  #touch {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    display: none;
+  }
+  #touch .pad {
+    position: absolute;
+    bottom: 24px;
+    left: 24px;
+    width: 150px;
+    height: 150px;
+    pointer-events: auto;
+  }
+  #touch .acts {
+    position: absolute;
+    bottom: 24px;
+    right: 24px;
+    display: grid;
+    grid-template-columns: repeat(2, 64px);
+    gap: 14px;
+    pointer-events: auto;
+  }
+  #touch button {
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    border: 2px solid rgba(0,220,255,.5);
+    background: rgba(0,40,70,.5);
+    color: #9fe8ff;
+    font-size: 13px;
+    font-weight: 700;
+    backdrop-filter: blur(4px);
+  }
+  #touch button:active { background: rgba(0,180,255,.5); }
+  @media (pointer: coarse) { #touch { display: block; } }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="540"></canvas></div>
+<div id="touch">
+  <div class="pad" id="pad"></div>
+  <div class="acts">
+    <button data-k="jump">跳</button>
+    <button data-k="fire">射</button>
+    <button data-k="down">蹲</button>
+    <button data-k="up">上</button>
+  </div>
+</div>
+<script>
+/* ============================================================
+   NEON CONTRA · 霓虹魂斗罗
+   横向卷轴跑打射击 · 单文件 · 无依赖
+   ============================================================ */
+'use strict';
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+
+/* ---------- 工具 ---------- */
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const rand = (a, b) => a + Math.random() * (b - a);
+const randi = (a, b) => Math.floor(rand(a, b + 1));
+const aabb = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+
+/* ---------- 输入 ---------- */
+const keys = {};
+const pressed = {};
+const KEYMAP = {
+  ArrowLeft: 'left', KeyA: 'left',
+  ArrowRight: 'right', KeyD: 'right',
+  ArrowUp: 'up', KeyW: 'up',
+  ArrowDown: 'down', KeyS: 'down',
+  Space: 'jump', KeyK: 'jump',
+  KeyJ: 'fire', KeyZ: 'fire',
+  Enter: 'start', KeyP: 'pause'
+};
+window.addEventListener('keydown', e => {
+  const k = KEYMAP[e.code];
+  if (k) { if (!keys[k]) pressed[k] = true; keys[k] = true; e.preventDefault(); }
+});
+window.addEventListener('keyup', e => {
+  const k = KEYMAP[e.code];
+  if (k) { keys[k] = false; e.preventDefault(); }
+});
+window.addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
+
+/* 触屏 */
+(function setupTouch() {
+  const pad = document.getElementById('pad');
+  const mk = (label, key, x, y) => {
+    const b = document.createElement('button');
+    b.textContent = label;
+    b.style.cssText = `position:absolute;left:${x}px;top:${y}px;width:48px;height:48px;`;
+    b.addEventListener('touchstart', e => { e.preventDefault(); if (!keys[key]) pressed[key] = true; keys[key] = true; });
+    b.addEventListener('touchend', e => { e.preventDefault(); keys[key] = false; });
+    pad.appendChild(b);
+  };
+  mk('←', 'left', 0, 50); mk('→', 'right', 100, 50);
+  mk('↑', 'up', 50, 0); mk('↓', 'down', 50, 100);
+  document.querySelectorAll('#touch .acts button').forEach(b => {
+    const k = b.dataset.k;
+    b.addEventListener('touchstart', e => { e.preventDefault(); if (!keys[k]) pressed[k] = true; keys[k] = true; });
+    b.addEventListener('touchend', e => { e.preventDefault(); keys[k] = false; });
+  });
+})();
+
+/* ---------- 音效（Web Audio 合成，无外部资源） ---------- */
+let actx = null;
+function audio() {
+  if (!actx) { try { actx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { } }
+  return actx;
+}
+function sfx(type) {
+  const ac = audio(); if (!ac) return;
+  const t = ac.currentTime;
+  const o = ac.createOscillator(), g = ac.createGain();
+  o.connect(g); g.connect(ac.destination);
+  if (type === 'shoot') {
+    o.type = 'square'; o.frequency.setValueAtTime(880, t);
+    o.frequency.exponentialRampToValueAtTime(220, t + 0.08);
+    g.gain.setValueAtTime(0.06, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.08);
+    o.start(t); o.stop(t + 0.09);
+  } else if (type === 'hit') {
+    o.type = 'sawtooth'; o.frequency.setValueAtTime(200, t);
+    o.frequency.exponentialRampToValueAtTime(40, t + 0.15);
+    g.gain.setValueAtTime(0.12, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+    o.start(t); o.stop(t + 0.17);
+  } else if (type === 'jump') {
+    o.type = 'triangle'; o.frequency.setValueAtTime(300, t);
+    o.frequency.exponentialRampToValueAtTime(700, t + 0.12);
+    g.gain.setValueAtTime(0.07, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
+    o.start(t); o.stop(t + 0.14);
+  } else if (type === 'power') {
+    o.type = 'square';
+    [523, 659, 784, 1046].forEach((f, i) => o.frequency.setValueAtTime(f, t + i * 0.06));
+    g.gain.setValueAtTime(0.08, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.3);
+    o.start(t); o.stop(t + 0.32);
+  } else if (type === 'die') {
+    o.type = 'sawtooth'; o.frequency.setValueAtTime(400, t);
+    o.frequency.exponentialRampToValueAtTime(30, t + 0.5);
+    g.gain.setValueAtTime(0.14, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.55);
+    o.start(t); o.stop(t + 0.56);
+  } else if (type === 'boom') {
+    o.type = 'noise' in o ? 'sawtooth' : 'sawtooth';
+    o.frequency.setValueAtTime(120, t);
+    o.frequency.exponentialRampToValueAtTime(20, t + 0.4);
+    g.gain.setValueAtTime(0.18, t); g.gain.exponentialRampToValueAtTime(0.001, t + 0.45);
+    o.start(t); o.stop(t + 0.46);
+  }
+}
+</script>
+</body>
+</html>

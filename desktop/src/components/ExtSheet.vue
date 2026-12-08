@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { nextTick, onMounted, ref } from 'vue'
 import { toast } from '../lib/state'
 import {
   loadHooks, saveHookApi, toggleHookApi, deleteHookApi,
@@ -13,8 +13,10 @@ const tab = ref<'hooks' | 'commands'>('hooks')
 const hooks = ref<Hook[]>([])
 const commands = ref<SlashCommand[]>([])
 const loading = ref(false)
-const editingHook = ref<Hook | null>(null)
-const editingCmd = ref<SlashCommand | null>(null)
+const hookFormOpen = ref(false)
+const cmdFormOpen = ref(false)
+const hookNameInput = ref<HTMLInputElement | null>(null)
+const cmdNameInput = ref<HTMLInputElement | null>(null)
 
 const hookForm = ref({ id: '', name: '', event: 'pre_tool' as Hook['event'], matcher: '*', command: '', timeout: 10, enabled: true })
 const cmdForm = ref({ id: '', name: '', desc: '', content: '', enabled: true })
@@ -32,17 +34,21 @@ async function refresh() {
 onMounted(refresh)
 
 function editHook(h?: Hook) {
-  editingHook.value = h || null
+  hookFormOpen.value = true
   hookForm.value = h
     ? { id: h.id, name: h.name, event: h.event, matcher: h.matcher, command: h.command, timeout: h.timeout, enabled: h.enabled }
     : { id: '', name: '', event: 'pre_tool', matcher: '*', command: '', timeout: 10, enabled: true }
+  nextTick(() => hookNameInput.value?.focus())
 }
 function editCmd(c?: SlashCommand) {
-  editingCmd.value = c || null
+  cmdFormOpen.value = true
   cmdForm.value = c
     ? { id: c.id, name: c.name, desc: c.desc, content: c.content, enabled: c.enabled }
     : { id: '', name: '', desc: '', content: '', enabled: true }
+  nextTick(() => cmdNameInput.value?.focus())
 }
+function closeHookForm() { hookFormOpen.value = false }
+function closeCmdForm() { cmdFormOpen.value = false }
 
 async function saveHook() {
   const f = hookForm.value
@@ -50,7 +56,7 @@ async function saveHook() {
   const r = await saveHookApi({ ...f, id: f.id || undefined })
   if (!r.ok) { toast(r.error || '保存失败'); return }
   toast('钩子已保存')
-  editHook(undefined)
+  closeHookForm()
   await refresh()
 }
 async function saveCmd() {
@@ -59,7 +65,7 @@ async function saveCmd() {
   const r = await saveCommandApi({ ...f, id: f.id || undefined })
   if (!r.ok) { toast(r.error || '保存失败'); return }
   toast('命令已保存')
-  editCmd(undefined)
+  closeCmdForm()
   await refresh()
 }
 
@@ -103,10 +109,10 @@ async function delCmd(c: SlashCommand) {
           <button class="mini-btn" @click="editHook()">+ 新建钩子</button>
         </div>
 
-        <div v-if="editingHook" class="es-form">
+        <div v-if="hookFormOpen" class="es-form" @keydown.esc="closeHookForm">
           <div class="es-row">
             <label>名称</label>
-            <input v-model="hookForm.name" placeholder="如：写完自动格式化" />
+            <input ref="hookNameInput" v-model="hookForm.name" placeholder="如：写完自动格式化" />
           </div>
           <div class="es-row">
             <label>时机</label>
@@ -131,7 +137,7 @@ async function delCmd(c: SlashCommand) {
           </div>
           <div class="es-form-actions">
             <button class="mini-btn primary" @click="saveHook">保存</button>
-            <button class="mini-btn" @click="editHook(undefined)">取消</button>
+            <button class="mini-btn" @click="closeHookForm">取消</button>
           </div>
         </div>
 
@@ -164,10 +170,10 @@ async function delCmd(c: SlashCommand) {
           <button class="mini-btn" @click="editCmd()">+ 新建命令</button>
         </div>
 
-        <div v-if="editingCmd" class="es-form">
+        <div v-if="cmdFormOpen" class="es-form" @keydown.esc="closeCmdForm">
           <div class="es-row">
             <label>命令名</label>
-            <input v-model="cmdForm.name" placeholder="review（输入时带 /）" />
+            <input ref="cmdNameInput" v-model="cmdForm.name" placeholder="review（输入时带 /）" />
           </div>
           <div class="es-row">
             <label>说明</label>
@@ -179,7 +185,7 @@ async function delCmd(c: SlashCommand) {
           </div>
           <div class="es-form-actions">
             <button class="mini-btn primary" @click="saveCmd">保存</button>
-            <button class="mini-btn" @click="editCmd(undefined)">取消</button>
+            <button class="mini-btn" @click="closeCmdForm">取消</button>
           </div>
         </div>
 

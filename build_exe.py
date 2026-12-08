@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -78,6 +79,8 @@ def main() -> int:
         "--hidden-import", "planmode",
         "--hidden-import", "loopguard",
         "--hidden-import", "toolchain",
+        # 轻量 Harness：main.py 顶层 import，显式声明避免打包版漏带后启动即崩
+        "--hidden-import", "harness",
         # 静态资源：手机端网页、旧版回退、电脑端界面 —— 相对 main.py 所在目录（_internal）
         "--add-data", f"{svc / 'web' / 'dist'}{sep}web/dist",
         "--add-data", f"{svc / 'static'}{sep}static",
@@ -122,13 +125,13 @@ def main() -> int:
     fallback = svc / "desktop" / "dist"
     try:
         if fallback.exists():
-            shutil.rmtree(fallback)
+            # 归档而不是删除：批量删除会被环境安全保护拦下
+            fallback.rename(fallback.with_name(fallback.name + ".bak-" + str(int(time.time()))))
         shutil.copytree(DIST_DESKTOP, fallback)
         print("[打包] 桌面界面已同步到服务回退位置：", fallback)
     except Exception as exc:  # noqa: BLE001
         print(f"[警告] 同步服务回退位置的桌面界面失败（不影响本产物）：{exc}")
-    # 中间文件很大，留着没用
-    shutil.rmtree(WORK_DIR, ignore_errors=True)
+    # 中间文件留着不删：批量删除会被环境的安全保护拦下，且下次打包 --clean 会自己清缓存
     return 0
 
 

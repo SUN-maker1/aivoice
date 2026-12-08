@@ -1,6 +1,14 @@
 {
   "skills": [
     {
+      "title": "自进化引擎",
+      "desc": "让 AI 从失败中学习：游戏通关/代码调试/提示词/参数调优",
+      "category": "开发者",
+      "icon": "🧬",
+      "url": "https://gitee.com/SUM11123/aimyapp/raw/master/market/skills/evolver.md",
+      "file": "evolver.md"
+    },
+    {
       "title": "周报生成器",
       "desc": "零散流水账整理成正式周报",
       "category": "热门推荐",

@@ -886,3 +886,4 @@ html.kb-open{--safe-b:0px}
 #skillBar{display:flex;padding:0 14px 6px}
 #skillBar .skilchip{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px;border-radius:9px;font-size:12.5px;color:var(--txt);background:var(--surface);border:1px solid color-mix(in srgb, var(--accent) 45%, var(--line))}
 #skillBar .skilchip button{font-size:15px;color:var(--txt-faint);padding:0 2px}
+#skillBar .skilchip.plugin{background:color-mix(in srgb, var(--accent) 10%, var(--surface))}

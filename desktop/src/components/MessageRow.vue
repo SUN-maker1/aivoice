@@ -7,6 +7,7 @@ import { speak } from '../lib/tts'
 import { toast, activeConv, activeWorkspace, ui, type Source, type Usage } from '../lib/state'
 import { apiHeaders, withToken } from '../lib/api'
 import { setPanelTab } from '../lib/shell'
+import { humanizeToolNames } from '../lib/toolText'
 
 const props = withDefaults(
   defineProps<{
@@ -15,6 +16,8 @@ const props = withDefaults(
   ts?: number
   images?: string[]
   files?: { name: string; chars: number; truncated?: boolean; text?: string }[]
+  /** 本条消息引用过的技能名（对话记录里展示用了哪个技能） */
+  skill?: string
   sources?: Source[] | null
   wsFiles?: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[]
   error?: string
@@ -104,33 +107,36 @@ function stripFakeToolText(s: string) {
     .replace(/(?:[A-Za-z_][\w.]*\s*)?<(?:arg_key|arg_value|tool_call)[^>\n]*>[\s\S]*$/g, '')
     .replace(/<\/?(tool_call|arg_key|arg_value)[^>\n]*>/g, '')
 }
+
+/** 裸工具名也换成中文：模型正文/思考里写「我调用 ws_read_file」时不该露出英文实现细节 */
+function humanize(s: string): string {
+  return humanizeToolNames(s)
+    .replace(/\b(?:读取文件|写入文件|修改文件|批量替换|查看目录|执行命令)\s*(?:\([^)]{0,200}\)|[<（][^>）]{0,200}[>）])/g, (m) => m.replace(/\s*[\(（<][\s\S]*$/, ''))
+}
 /* 思考过程清洗：工具调用的原始标记、英文的「I'll call the tool」、裸的 <tool_call>
    都不该给用户看——工具调用已经在时间线里展示了，思考区再显示一遍很吵。 */
 function cleanReasoning(s: string) {
-  return stripFakeToolText(s || '')
+  return humanize(stripFakeToolText(s || ''))
     .split('\n')
     .filter((line) => !/^\s*(?:工具调用|tool call|using tool|calling tool)\s*$/i.test(line.trim()))
     .filter((line) => !/^\s*(?:I'll|I will|Let me) (?:call|use) (?:the )?\w+ tool/i.test(line.trim()))
+    // 工具截断/反复读文件这类过程抱怨，不是给用户的结论，不进思考区
+    .filter((line) => !/(?:工具|读取|输出|文件).{0,12}截断/.test(line))
+    .filter((line) => !/^\s*(?:先|现在|继续)?(?:并行|分段)?(?:读取|读一下|抓|定位|确认).{0,40}(?:文件|代码|函数|行)/.test(line.trim()))
+    // 英文思考行不展示（模型偶尔用英文推理，用户看不懂也没必要看）
+    .filter((line) => {
+      const t = line.trim()
+      if (!t) return true
+      const latin = (t.match(/[A-Za-z]/g) || []).length
+      return latin / t.length < 0.55
+    })
     .join('\n')
     .replace(/<\|?\/?\s*DSML[^>]*>/gi, '')
     .replace(/\b(?:ws_\w+|show_widget|todo_write)\s*[<(]/g, '')
 }
-const cleanContent = computed(() => stripFakeToolText(props.content || ''))
+const cleanContent = computed(() => humanize(stripFakeToolText(props.content || '')))
 const renderStream = createStreamMarkdownRenderer()
 const hasText = computed(() => !!cleanContent.value.trim())
-/* 置顶大块 = 第一段思考（Kimi 式：开头一个大思考过程，之后的思考是时间线里的普通行） */
-const thinkTopText = computed(() => {
-  if (!props.reasoning) return ''
-  const segs = props.thinkSegs || []
-  if (segs.length && segs[0].text != null) return cleanReasoning(segs[0].text || '')
-  return cleanReasoning(props.reasoning)
-})
-const thinkTopLines = computed(() =>
-  thinkTopText.value
-    .split('\n')
-    .map((s) => s.trim())
-    .filter((s) => s && !/^(thinking|thought|思考)$/i.test(s)),
-)
 /* 时间线里每段「思考过程」展开自己的那段文本；老数据没有分段文本时回退整份思考链 */
 function thinkSegLines(row: { segText?: string }) {
   const src = cleanReasoning(row.segText != null ? row.segText : props.reasoning || '')
@@ -346,7 +352,7 @@ function summarize(rows: OpsRow[]): string {
    事件用 tl（发生时的正文长度）插回当时的文本位置：
    文本块 → 操作组（一行汇总，可展开）→ 文本块 → …… 流式时逐条出现，不再一次性全堆在顶部 */
 type MsgBlock =
-  | { kind: 'text'; html: string }
+  | { kind: 'text'; html: string; raw: string }
   | { kind: 'ops'; rows: OpsRow[]; summary: string; active?: boolean; key: string }
 const chunkCache = new Map<string, string>()
 function renderChunk(text: string, key: string): string {
@@ -356,7 +362,7 @@ function renderChunk(text: string, key: string): string {
   const k = `${key}:${text.length}:${h}`
   let html = chunkCache.get(k)
   if (html === undefined) {
-    html = mdToHtml(stripFakeToolText(text))
+    html = mdToHtml(humanize(stripFakeToolText(text)))
     chunkCache.set(k, html)
   }
   return html
@@ -398,7 +404,7 @@ const blocks = computed<MsgBlock[]>(() => {
     const tl = Math.min(Math.max(rows[i].tl ?? 0, prev), raw.length)
     const head = stripFakeToolText(raw.slice(prev, tl))
     if (head.trim() && !isTrivialText(head)) {
-      out.push({ kind: 'text', html: renderChunk(raw.slice(prev, tl), `${prev}:${tl}`) })
+      out.push({ kind: 'text', html: renderChunk(raw.slice(prev, tl), `${prev}:${tl}`), raw: raw.slice(prev, tl) })
     }
     const grp: OpsRow[] = [rows[i]]
     i++
@@ -410,9 +416,9 @@ const blocks = computed<MsgBlock[]>(() => {
     prev = tl
   }
   const tail = raw.slice(prev)
-  const tailClean = stripFakeToolText(tail)
+  const tailClean = humanize(stripFakeToolText(tail))
   if (tailClean.trim() && !isTrivialText(tailClean)) {
-    out.push({ kind: 'text', html: props.streaming ? renderStream(tailClean) : renderChunk(tail, `${prev}:end`) })
+    out.push({ kind: 'text', html: props.streaming ? renderStream(tailClean) : renderChunk(tail, `${prev}:end`), raw: tail })
   }
   // 正在执行的工具：追加到末尾操作组（Kimi 式蓝点慢闪运行行）
   const SHOW_TOOL_STATUS = false  // 工具执行过程不展示给用户（内部记录即可）
@@ -472,36 +478,66 @@ const blocks = computed<MsgBlock[]>(() => {
   }
   return out
 })
-const cleanNote = computed(() => (props.note || '').replace(/[…]+$/, '').trim())
 
-/* 操作组展开状态（Kimi Code 式）：
-   - 正在干活的组自动展开；进入下一步、组关闭后就保持关闭，不再自动弹开
-   - 完成的组永远只是一行汇总，由用户手动点开/收起（按稳定 key 记忆，块位置变化不影响） */
-const grpUserOpen = ref(new Set<string>())
-const grpUserClosed = ref(new Set<string>())
-function isGrpOpen(blk: { active?: boolean; key: string }): boolean {
-  if (grpUserOpen.value.has(blk.key)) return true
-  if (grpUserClosed.value.has(blk.key)) return false
-  // 流式期间所有操作组保持展开：旧逻辑只有「当前活跃组」展开，
-  // 而 active 会随着思考/正文/工具交替来回切换 → 组被反复展开又收回（页面上下乱跳）。
-  // 这里改成 WorkBuddy 式：干活过程中一直摊开，等回答结束再统一收成一行汇总。
-  return props.streaming || !!blk.active
+/* ===== 过程折叠（WorkBuddy 式）=====
+   一个大折叠行装下所有工具/思考；展开后是扁平小点，不再套 step / ops 两层。
+   开合状态只由用户决定（不再随步骤数量/流式状态自动变化），避免内容来回收放。
+   正文永远渲染在折叠行外面，绝不因步骤增多或工具执行而消失。 */
+const wfAggOpen = ref(false)
+function onWfAggToggle(e: Event) {
+  wfAggOpen.value = (e.target as HTMLDetailsElement).open
 }
-function onGrpToggle(blk: { active?: boolean; key: string }, e: Event) {
-  const open = (e.target as HTMLDetailsElement).open
-  if (open === isGrpOpen(blk)) return // 程序性开合的回声，不是用户操作
-  const so = new Set(grpUserOpen.value)
-  const sc = new Set(grpUserClosed.value)
-  if (open) {
-    so.add(blk.key)
-    sc.delete(blk.key)
-  } else {
-    so.delete(blk.key)
-    if (blk.active) sc.add(blk.key) // 用户手动收起了正在干活的组：尊重，不再自动展开
+type OpsBlock = Extract<MsgBlock, { kind: 'ops' }>
+type TextBlock = Extract<MsgBlock, { kind: 'text' }>
+const opsBlocks = computed<OpsBlock[]>(() => blocks.value.filter((b): b is OpsBlock => b.kind === 'ops'))
+const textBlocks = computed<TextBlock[]>(() => blocks.value.filter((b): b is TextBlock => b.kind === 'text'))
+
+/* 展开后的扁平小点：同一动作反复出现 ≥3 次（轮询类工具）合并成一行 ×N；
+   相邻同动作同目标也合并。避免「执行已下发 / 预览状态」交替刷屏几十行。 */
+const flatRows = computed<OpsRow[]>(() => {
+  const all = opsBlocks.value.flatMap((b) => b.rows)
+  const keyOf = (r: OpsRow) => `${r.kind}|${r.verb}|${r.target}`
+  const freq = new Map<string, number>()
+  for (const r of all) freq.set(keyOf(r), (freq.get(keyOf(r)) || 0) + 1)
+  const out: OpsRow[] = []
+  for (const r of all) {
+    const k = keyOf(r)
+    if ((freq.get(k) || 0) >= 3) {
+      const hit = out.find((x) => keyOf(x) === k)
+      if (hit) {
+        hit.count = (hit.count || 1) + 1
+        hit.dur += r.dur || 0
+        continue
+      }
+      out.push({ ...r, count: 1 })
+      continue
+    }
+    const last = out[out.length - 1]
+    if (last && !last.running && !r.running && keyOf(last) === k) {
+      last.count = (last.count || 1) + 1
+      last.dur += r.dur || 0
+      continue
+    }
+    out.push({ ...r })
   }
-  grpUserOpen.value = so
-  grpUserClosed.value = sc
-}
+  return out
+})
+
+/* 折叠行摘要：过程行的分类计数 + 总时长 */
+const stepAgg = computed(() => {
+  const rows = opsBlocks.value.flatMap((b) => b.rows)
+  const counts = new Map<string, number>()
+  let dur = 0
+  let failed = 0
+  for (const r of rows) {
+    counts.set(r.kind, (counts.get(r.kind) || 0) + 1)
+    dur += r.dur || 0
+    if (r.ok === false) failed++
+  }
+  const parts = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k, v]) => `${k} ${v}`).join(' · ')
+  return { parts, dur, failed, active: opsBlocks.value.some((b) => b.active) }
+})
+const cleanNote = computed(() => (props.note || '').replace(/[…]+$/, '').trim())
 
 /* ===== 实时状态行（AutoClaw 式）：亮字标签 + 输出预览暗字，长文向左滚动、亮带左→右扫过 =====
    思考期间它是唯一的「正在思考」指示：置顶思考块此间隐藏（结束时以「思考过程 · Ns」出现），
@@ -514,13 +550,27 @@ const thinkLive = computed(
     !props.editRunning &&
     (props.thinking || cleanNote.value === '正在思考' || (!!props.reasoning && !props.reasoningDur)),
 )
-const wlLabel = computed(() => (thinkLive.value ? '正在思考' : cleanNote.value))
+/* 正文停顿检测：工具执行/思考期间没有新字进来时，正文不显示半截内容，
+   只留一行「正在思考」状态（用户明确要求：正文卡住绝对不允许）。 */
+const lastTextAt = ref(Date.now())
+const nowTick = ref(Date.now())
+watch(() => props.content, () => { lastTextAt.value = Date.now() })
+const bodyClock = window.setInterval(() => { nowTick.value = Date.now() }, 500)
+onUnmounted(() => window.clearInterval(bodyClock))
+const textPaused = computed(
+  () => props.streaming && (!!props.runningTool || !!props.editRunning || nowTick.value - lastTextAt.value > 1500),
+)
+const wlLabel = computed(() => (thinkLive.value || textPaused.value ? '正在思考' : cleanNote.value))
 /** 思考预览：思考链尾部一行（跟 AutoClaw 状态行一样滚动着看） */
 const wlPreview = computed(() => {
   if (!thinkLive.value || !props.reasoning) return ''
-  const tail = props.reasoning.slice(-110)
+  const tail = cleanReasoning(props.reasoning.slice(-260)).slice(-110)
   const nl = tail.indexOf('\n')
-  return (nl >= 0 ? tail.slice(nl + 1) : tail).replace(/\s+/g, ' ').trim()
+  const line = (nl >= 0 ? tail.slice(nl + 1) : tail).replace(/\s+/g, ' ').trim()
+  // 模型用英文思考时不要把英文过程漏给用户：整行英文就退回中文状态词
+  const latin = (line.match(/[A-Za-z]/g) || []).length
+  if (line && latin / line.length > 0.6) return '正在处理…'
+  return line
 })
 /* 溢出测量：超出多少就左滚多少（写进 --wl-shift，keyframes 首尾停留循环）。
    预览在流式增长，节流重算，动画里的 var() 会实时取新值 */
@@ -579,9 +629,8 @@ function rowDoing(row: OpsRow): boolean {
    3) 正文已经出来 → 状态行收起，别在正文下面再挂一条。
    WorkBuddy 截图里也只有一条聚合状态，不会每件事都单独说一篇。 */
 const showWorkLive = computed(() => {
-  if (!(props.streaming && !hasText.value)) return false
-  if (props.runningTool || props.editRunning) return false
-  // 思考态（含刚发送、首字未出的空档）由这里显示「正在思考」；其余状态照旧跟 note 走
+  // 正文停顿（工具/思考/首字未出）时只显示这行轻量状态，不让半截正文看起来卡死
+  if (!(props.streaming && (textPaused.value || !hasText.value))) return false
   return !!(wlLabel.value || wlPreview.value)
 })
 
@@ -991,6 +1040,7 @@ const usageTitle = computed(() => {
     @contextmenu.prevent="openMenu"
   >
     <div class="bubble">
+      <div v-if="skill" class="skill-ref">📘 使用了技能：{{ skill }}</div>
       <div v-if="files && files.length" class="file-chips">
         <span v-for="(f, i) in files" :key="i" class="file-chip">📄 {{ f.name }} · {{ f.chars }} 字</span>
       </div>
@@ -1024,57 +1074,39 @@ const usageTitle = computed(() => {
     @contextmenu.prevent="openMenu"
   >
     <div class="assistant-body">
-      <!-- 思考过程（置顶，Kimi 式）：静态时长、可展开思考链。流式思考中不渲染（状态行独占「正在思考」），
-           思考一结束（正文开始/耗时定格）才出现，避免同一时刻两处都在说「思考中」 -->
-      <details v-if="reasoning && !thinkLive" class="think-top">
-        <summary>
-          <span class="tt-ico" aria-hidden="true">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0-3.6 10.8c.5.4.8 1 .8 1.6V17h5.6v-1.6c0-.6.3-1.2.8-1.6A6 6 0 0 0 12 3z" /><path d="M10 20h4" /></svg>
-          </span>
-          <span>思考过程{{ reasoningDur ? ` · ${fmtDur(reasoningDur)}` : ' ' }}</span>
-          <svg class="tt-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6" /></svg>
-        </summary>
-        <div class="tt-body">
-          <div v-for="(line, i) in thinkTopLines" :key="i" class="tt-line">{{ line }}</div>
-        </div>
-      </details>
-
       <!-- 交错时间线：文本段与操作流水按发生顺序交替。
            Kimi Code 式分组：正在干活的组展开逐行显示；做完的组收成一行汇总（点开可回看） -->
       <div v-for="(wg, wi) in (props.widgets || [])" :key="'wg' + wi" class="wd-card">
         <div class="wd-head"><span class="wd-dot"></span>{{ wg.title }}</div>
         <div class="wd-body" v-html="cleanWidget(wg.code)"></div>
       </div>
-      <template v-for="(blk, bi) in blocks" :key="blk.kind === 'ops' ? blk.key : 't' + bi">
-        <div v-if="blk.kind === 'text'" class="md" v-html="blk.html"></div>
-        <details
-          v-else
-          class="ops"
-          :class="{ active: blk.active }"
-          :open="isGrpOpen(blk)"
-          @toggle="onGrpToggle(blk, $event)"
-        >
-          <summary class="ops-sum">
-            <span class="ops-sum-t" :class="{ 'st-shimmer': blk.active }">{{ blk.summary }}</span>
-            <svg class="ops-sum-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
-          </summary>
-          <div class="ops-body">
-            <details
-              v-for="(row, i) in blk.rows"
-              :key="i"
-              v-bind="rowOpenAttr(row)"
-              class="op-row"
-              :class="[
-                `k-${row.kind}`,
-                {
-                  think: row.kind === '思考',
-                  fail: row.ok === false,
-                  'no-detail': !hasDetail(row),
-                  live: blk.active && i === blk.rows.length - 1,
-                  doing: rowDoing(row),
-                },
-              ]"
-            >
+      <!-- 过程：一个大折叠行（默认收起），点开是扁平小点；正文在折叠行外面，永远可见 -->
+      <details v-if="opsBlocks.length" class="wf-agg" :open="wfAggOpen" @toggle="onWfAggToggle">
+        <summary class="wf-agg-sum">
+          <span>过程</span>
+          <span v-if="stepAgg.parts" class="wf-agg-parts">· {{ stepAgg.parts }}</span>
+          <span v-if="stepAgg.failed" class="wf-agg-fail">· {{ stepAgg.failed }} 项失败</span>
+          <span v-if="stepAgg.dur" class="wf-agg-dur">· {{ fmtDur(stepAgg.dur) }}</span>
+          <span v-if="streaming && stepAgg.active" class="wf-agg-live">进行中</span>
+          <svg class="wf-agg-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+        </summary>
+        <div class="wf-agg-body">
+          <details
+            v-for="(row, i) in flatRows"
+            :key="i"
+            v-bind="rowOpenAttr(row)"
+            class="op-row"
+            :class="[
+              `k-${row.kind}`,
+              {
+                think: row.kind === '思考',
+                fail: row.ok === false,
+                'no-detail': !hasDetail(row),
+                live: streaming && i === flatRows.length - 1,
+                doing: rowDoing(row),
+              },
+            ]"
+          >
               <summary @click="!hasDetail(row) && $event.preventDefault()">
                 <span class="act-ico" aria-hidden="true">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path :d="kindIcon(row.kind)" /></svg>
@@ -1139,9 +1171,11 @@ const usageTitle = computed(() => {
                 <div v-else class="od-cap">{{ row.label }}</div>
               </div>
             </details>
-          </div>
-        </details>
-      </template>
+        </div>
+      </details>
+
+      <!-- 正文：始终可见（不因步骤数量、工具执行或流式暂停而折叠/消失） -->
+      <div v-for="(blk, i) in textBlocks" :key="'tx' + i" class="md" v-html="blk.html"></div>
 
       <!-- AutoClaw 式实时状态行：收起 = 亮字标签 + 预览滚动扫光；点开下拉看完整实时输出 -->
       <details v-if="showWorkLive" class="work-live" @toggle="onWlToggle">
@@ -1374,6 +1408,114 @@ const usageTitle = computed(() => {
 }
 .tt-line + .tt-line {
   margin-top: 3px;
+}
+
+/* ===== 过程汇总（WorkBuddy 式）：多步只给一行平铺文字，不用胶囊框、不逐条铺开 ===== */
+.wf-agg {
+  margin: 7px 0;
+}
+.wf-agg > summary.wf-agg-sum {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--txt-dim);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.wf-agg > summary.wf-agg-sum::-webkit-details-marker {
+  display: none;
+}
+.wf-agg > summary.wf-agg-sum:hover {
+  color: var(--txt);
+}
+.wf-agg-parts,
+.wf-agg-dur {
+  color: var(--txt-faint);
+  font-variant-numeric: tabular-nums;
+}
+.wf-agg-fail {
+  color: var(--danger, #d9534f);
+}
+.wf-agg-live {
+  flex: none;
+  font-size: 10.5px;
+  line-height: 16px;
+  padding: 0 6px;
+  border-radius: 8px;
+  color: var(--accent-text);
+  background: rgba(var(--accent-rgb), 0.14);
+}
+.wf-agg-chev {
+  flex: none;
+  transition: transform 0.15s var(--ease);
+}
+.wf-agg[open] > summary.wf-agg-sum .wf-agg-chev {
+  transform: rotate(180deg);
+}
+.wf-agg-body {
+  margin: 4px 0 2px 2px;
+  padding-left: 10px;
+  border-left: 1px solid var(--line);
+}
+.wf-agg.single > summary.wf-agg-sum {
+  display: none;
+}
+.wf-agg.single .wf-agg-body {
+  margin-left: 0;
+  padding-left: 0;
+  border-left: 0;
+}
+.step {
+  margin: 3px 0;
+}
+.step > summary.step-sum {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--txt-faint);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+}
+.step > summary.step-sum::-webkit-details-marker {
+  display: none;
+}
+.step > summary.step-sum:hover,
+.step.active > summary.step-sum {
+  color: var(--txt-dim);
+}
+.step.answer > summary.step-sum {
+  display: none;
+}
+.step-txt {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.step-dur {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+.step-chev {
+  flex: none;
+  transition: transform 0.15s var(--ease);
+}
+.step[open] > summary.step-sum .step-chev {
+  transform: rotate(180deg);
+}
+.step-body {
+  margin: 2px 0 2px 2px;
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
+}
+.step.answer .step-body {
+  margin-left: 0;
+  padding-left: 0;
+  border-left: 0;
 }
 
 /* ===== 操作流水（WorkBuddy 式：扁平一行，线性图标 + 文字 + ⌄展开箭头） =====
@@ -1934,6 +2076,21 @@ const usageTitle = computed(() => {
 .msg :deep(.bubble),
 .msg :deep(.md) {
   transition: transform 0.16s cubic-bezier(0.2, 0.8, 0.2, 1), filter 0.16s, opacity 0.16s;
+}
+.skill-ref {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  background: rgba(94, 129, 244, 0.14);
+  border: 1px solid rgba(94, 129, 244, 0.28);
+  font-size: 12.5px;
+  color: #9db4ff;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .file-chips {
   display: flex;

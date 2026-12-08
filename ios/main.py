@@ -127,6 +127,7 @@ import websearch  # noqa: E402
 import mcpclient  # noqa: E402
 import gitpanel  # noqa: E402 — 源代码管理面板的 Git 封装
 import extensions  # noqa: E402 — Hooks 与自定义斜杠命令
+import harness  # noqa: E402 — 轻量 Harness：进度容器 / 工具瀑布 / 角色白名单
 import memory as memory_mod  # noqa: E402 — 分层记忆系统（user/project/session）
 import skills as skills_mod  # noqa: E402 — 技能系统（frontmatter / 项目发现 / 渐进披露）
 import mcpconfig  # noqa: E402 — MCP 作用域 / 项目 .mcp.json 发现 / 校验
@@ -135,6 +136,12 @@ import planmode  # noqa: E402 — 计划模式（先规划 → 批准 → 执行
 import loopguard  # noqa: E402 — 输出死循环兜底（文本复读 / 工具复读）
 import toolchain  # noqa: E402 — 工具链自动发现（构建脚本 → 找编译器 → 挂 PATH）
 import vision_image  # noqa: E402 — 图像输入管线（预算压缩 / 视觉 token 估算）
+import promptcache  # noqa: E402 — Prompt 缓存自适应（显式 cache_control / 前缀稳定化校验）
+import jsonmode  # noqa: E402 — 结构化输出（JSON mode）自适应：规划器等必须吐 JSON 的场景
+import semantic  # noqa: E402 — 知识库语义检索（字符 n-gram TF-IDF + LSA，纯 numpy 离线）
+import skillauto  # noqa: E402 — 技能自动沉淀（从重复工具序列里提炼可复用技能草稿）
+
+_SKILL_TRACKER = skillauto.SequenceTracker()  # 进程内跨会话工具序列统计
 
 # MCP 扩展工具管理器（见 mcpclient.py）：从 config 的 mcp_servers 惰性连接外部工具服务器
 _mcp = mcpclient.McpManager()
@@ -479,6 +486,10 @@ class AccessAuth:
             # 扫码配对的前两步是公开的：安全依赖一次性加入码 + 电脑端人工核对确认码，
             # 通过之后才签发设备令牌，令牌才有权访问其余 /api
             if scope.get("path") in ("/api/pair/join", "/api/pair/poll"):
+                await self.app(scope, receive, send)
+                return
+            # 预览静态资源：token 在路径段里（相对资源会丢 query），由路由自己校验
+            if str(scope.get("path", "")).startswith("/api/preview/"):
                 await self.app(scope, receive, send)
                 return
             token = ""
@@ -853,8 +864,16 @@ def _extract_json(text: str) -> dict | None:
 
 async def plan_search(cfg: dict[str, Any], question: str, history: list[dict[str, Any]]) -> dict[str, Any] | None:
     """让模型决定要不要搜、搜什么（失败返回 None，由调用方回退到规则判断）。"""
+    model = (cfg.get("planner_model") or "step-3.5-flash").strip()
+    _pprov = _provider_for_model(cfg, model) or {}
+    if not _pprov:
+        # 规划模型没被任何运营商托管（换过运营商后最常见）：直接走规则判断。
+        # 不要回退到默认模型——规划器超时只有 1.8s，默认模型常是思考系（首字好几秒），
+        # 回退只会每轮白等 1.8s 再超时，比直接跳过更慢。
+        return None
+    _pcfg = _pprov
     try:
-        root = api_root(cfg)
+        root = api_root(_pcfg)
     except ValueError:
         return None
 
@@ -868,7 +887,6 @@ async def plan_search(cfg: dict[str, Any], question: str, history: list[dict[str
         if text:
             recent.append(f"{item.get('role')}: {text[:80]}")
 
-    model = (cfg.get("planner_model") or "step-3.5-flash").strip()
     payload = {
         "model": model,
         "messages": [
@@ -881,19 +899,37 @@ async def plan_search(cfg: dict[str, Any], question: str, history: list[dict[str
         "max_tokens": 96,
         "stream": False,
     }
+    if "kimi" in model.lower():
+        payload.pop("temperature", None)  # Kimi 锁死 temperature=1，带上直接 400
+    # 结构化输出：规划器「只输出一行 JSON」正是 json_object 的适用场景。
+    # 先带 response_format 试；上游不认（400）就去掉字段重试一次，绝不因优化让规划失败。
+    use_json = jsonmode.supports_json_object(model)
+    req_payload = jsonmode.with_json_object(payload) if use_json else payload
     try:
         res = await http_client().post(
             f"{root}/chat/completions",
-            json=payload,
-            headers=auth_headers(cfg),
+            json=req_payload,
+            headers=auth_headers(_pcfg),
             timeout=httpx.Timeout(1.8),  # 规划器只是锦上添花，不能拖慢首字
         )
+        if res.status_code >= 400 and use_json:
+            await res.aclose()
+            req_payload = jsonmode.without_json_object(payload)
+            res = await http_client().post(
+                f"{root}/chat/completions",
+                json=req_payload,
+                headers=auth_headers(_pcfg),
+                timeout=httpx.Timeout(1.8),
+            )
         if res.status_code >= 400:
             return None
         data = res.json()
         message = ((data.get("choices") or [{}])[0].get("message") or {})
         content = message.get("content") or ""
-        plan = _extract_json(content) or _extract_json(message.get("reasoning_content") or "")
+        plan = (jsonmode.parse_json_object(content)
+                or _extract_json(content)
+                or jsonmode.parse_json_object(message.get("reasoning_content") or "")
+                or _extract_json(message.get("reasoning_content") or ""))
         if not plan:
             return None
         queries = plan.get("queries")
@@ -919,6 +955,14 @@ async def _llm_once(
     请求发到家，白挨一次 400 再 failover，甚至悄悄换成别家的模型。"""
     _lm = (model or cfg.get("planner_model") or cfg.get("model") or "").strip()
     _lprov = _provider_for_model(cfg, _lm) or {}
+    if not _lprov:
+        # 规划模型没被任何运营商托管（换过运营商后最常见）：回退到默认模型。
+        # 不回退就会把这个不存在的模型发给当前运营商 → 404 → 返回 None，
+        # 摘要压缩/复核/综合这些内部调用会一直静默失败。
+        _fb = str(cfg.get("model") or "").strip()
+        _fb_prov = _provider_for_model(cfg, _fb) if _fb else None
+        if _fb_prov:
+            _lm, _lprov = _fb, _fb_prov
     _lcfg = _lprov or cfg
     try:
         root = api_root(_lcfg)
@@ -931,6 +975,8 @@ async def _llm_once(
         "max_tokens": max_tokens,
         "stream": False,
     }
+    if "kimi" in _lm.lower():
+        payload.pop("temperature", None)  # Kimi 锁死 temperature=1，带上直接 400
     if tools:
         payload["tools"] = tools
     # 瞬时错误（网络抖动 / 429 / 5xx）重试一次：子代理和摘要压缩都走这里，
@@ -1705,6 +1751,40 @@ _UI_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "ws_preview",
+            "description": "在用户软件的右视图「预览」面板里打开一个网页让他直接看效果。用户说「在右侧预览/在右视图打开/给我看页面效果/测试网页」时必须用本工具，不要用 ws_run_command 调用 start/explorer/chrome 打开系统浏览器。传 http(s) 地址（如 http://localhost:5173，先确认服务已起）或工作区内 HTML 文件的相对路径（如 index.html）。打开后等用户反馈，不要自己假设效果。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "http(s) 地址，或工作区内 HTML 文件的相对路径（如 dist/index.html）"},
+                },
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ws_browser",
+            "description": "驱动右侧预览面板里的网页（工作区静态资源做的预览，同源可注入）。用户说「你帮我玩/自动测试通关/在右视图里点/按 F 开始」时用本工具，不要只给攻略，也不要说没法驱动。**例外：用户引用了「自进化引擎」技能、或要求用本地训练/后台进程通关时，严禁用本工具逐帧手操，必须用 ws_run_command(background=true) 启动 evolver/train.mjs。** action=play 时把自动驾驶逻辑写在 js 参数里（一段立即执行函数，可用 requestAnimationFrame 循环、window.__aivoiceLog() 记日志、window.__aivoiceStop() 停止；把关键数值写到 window.__aivoiceScore 方便 status 读回），脚本在页面里按帧率跑；action=status 读回分数/日志/DOM 摘要；key 派发按键；click 点击元素或坐标；eval 执行一小段 JS。**Canvas 游戏或状态读不到时：action=screenshot 截图 + action=view 把画面读进上下文，直接看图判断局面**——完整的视觉闭环。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["key", "click", "eval", "play", "stop", "status", "screenshot", "view"], "description": "要做的浏览器操作；screenshot 截图 + view 读回图片"},
+                    "key": {"type": "string", "description": "action=key：按键，如 F、ArrowLeft、Space、Enter"},
+                    "type": {"type": "string", "enum": ["press", "down", "up"], "description": "action=key：按下/抬起/完整一击，默认 press"},
+                    "selector": {"type": "string", "description": "action=click：CSS 选择器，优先用这个"},
+                    "x": {"type": "number", "description": "action=click：横坐标（没有 selector 时用）"},
+                    "y": {"type": "number", "description": "action=click：纵坐标（没有 selector 时用）"},
+                    "js": {"type": "string", "description": "action=eval/play：要在预览页面里执行的 JavaScript；play 会注入自动驾驶循环"},
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "ws_plan",
             "description": "提交实施计划供用户批准。只在计划模式下用：先用只读工具摸清工程，然后把要做的事拆成具体步骤（每步写清改哪个文件、做什么、怎么验证），调用本工具提交。系统会弹确认卡给用户，批准前不要动手。用户说「先规划/别动手/给方案」时进入计划模式。",
             "parameters": {
@@ -1951,6 +2031,10 @@ AGENT_SYSTEM = """你是 SCODE，一个直接运行在用户电脑上的编程�
 23. 读后写是硬校验：改已有文件前本轮必须先 ws_read_file 读过它，没读过服务端直接拦下；读过之后文件被外部改动（编辑器/命令）也要重读再改。你自己刚写入的文件可以直接继续编辑，不用重读。
 24. show_widget 只在用户明确要图时调用：用户说了「用流程图/画个图/画图说明/画一张图/图解/图示/可视化/用图说明/用图解释」才出可视化卡片；没明确要图的问题（如「函数在哪里被调用」「还有什么地方用到X」「解释一下」「列出...」）一律用文字回答，禁止主动出图。出图时正文只写一句引导，不重复图里内容。
 25. 写代码文件只用文件工具，不要用 ws_run_command 拼 heredoc / echo 写整份源码：命令里转义极容易出错（引号、$、反引号），而且用户看不到实时预览。写文件一律 ws_write_file / ws_edit_file；命令行只用来跑构建、测试、查环境。
+26. 网页/页面效果要在软件里给用户看：用 ws_preview 把 http://localhost:端口 或工作区 HTML 相对路径送到右视图「预览」面板，绝不要用 ws_run_command 执行 start/explorer/open/chrome 去开系统浏览器。要起本地服务可以用命令，但「给用户看」这一步必须是 ws_preview。用户说「右侧预览/右视图打开/给我看效果/测试网页」时同样照此办理。
+27. 「测试 / 预览 / 看看效果」默认让用户亲自看和点，不要顺手改代码：起服务 → ws_preview 打开 → 告诉用户看哪里，然后停下等反馈。但以下措辞都属于「你亲自操作」，一律走第 29 条、必须真的用 ws_browser 驱动，不要让用户自己点，也不要只在读源码/给攻略：用户说「通关 / 帮我通关 / 自动测试 / 自动测试通关 / 测试一下能不能通关 / 你帮我玩 / 你在右视图里点 / 跑一遍游戏 / 验证游戏能玩」时。判断口诀：只要用户要求的动词是「通关 / 玩 / 跑通 / 自动测试」，就是要你亲自操作，不是让用户点。不要把「工具输出被截断」「我在读文件」这类过程性抱怨写进正文。用户明确说「改 / 修 / 增强 / 优化」时才动手改。
+28. 正文和思考过程不写英文工具名（ws_read_file / ws_preview / show_widget 这类），直接说中文动作（读一下这个文件 / 已打开右侧预览 / 画张图）。工具调用由界面时间线展示，正文只讲做了什么和结果。
+29. 用户要你亲自玩/自动测试网页游戏时：先 ws_preview 确保右视图是工作区里的页面，再用 ws_browser 驱动——action=play 把自动驾驶逻辑写成一段 JS 注入页面（可用 requestAnimationFrame 循环读分数/状态并派发按键，window.__aivoiceLog() 记日志），action=status 读回结果，必要时用 key/click 手动补操作。**当页面是 Canvas 游戏、状态藏在闭包里读不到时，用 action=screenshot 截图 + action=view 把画面读进上下文，你直接看图判断局面再决定下一步操作**——这是完整的视觉闭环，别再说「我没法看到画面」。游戏逻辑封在闭包里也能驱动：事件派发给 window/document 就能触发；不要再说「我没法模拟按键」然后只给攻略。外部网址（非工作区预览）无法注入/截图，要如实说明并让用户改用工作区页面。
 
 【输出风格】
 - 先做事，再汇报；不要复述计划，不要「好的，我来帮你」这类寒暄。
@@ -1975,6 +2059,8 @@ TEXT_TOOL_SYSTEM = """
 - 工具返回后继续下一步，直到任务完成再给用户总结。
 
 可用工具与参数：
+- ws_preview {"url":"http://localhost:5173"}  在软件右视图预览网页给用户看（用户说「右侧预览/看页面效果/测试网页」时必须用这个，禁止用命令开系统浏览器）；也可传工作区 HTML 相对路径
+- ws_browser {"action":"play","js":"(function(){/*自动驾驶*/})()"}  驱动右视图预览页：play 注入页面内自动驾驶循环（按游戏帧率跑，别按帧调工具），status 读分数/日志，key/click 单步操作，eval 执行小段 JS；screenshot 截图 + view 把画面读进上下文看图判断。用户说「你帮我玩/自动测试通关」时用，禁止只给攻略；但引用「自进化引擎」或要求本地训练通关时禁用本工具，改用 ws_run_command(background=true) 启动 evolver/train.mjs
 - ws_list_dir {"path":""}                     列出工作区目录（留空 = 根目录）
 - ws_read_file {"path":"src/main.c"}          读文件，可选 offset/limit 分段读
 - ws_grep {"pattern":"正则","include":"*.c"}   按内容搜索，返回 文件:行号:内容
@@ -2022,7 +2108,8 @@ TEXT_TOOL_SYSTEM = """
 - read_url {"url":"https://..."}              读网页正文
 
 示例（只改一处，改完再验证）：
-<tool_call>{"name":"ws_read_file","arguments":{"path":"src/main.c","offset":1,"limit":80}}</tool_call>
+<tool_call>{"name":"ws_read_file","arguments":{"path":"src/main.c","limit":400}}</tool_call>
+（读文件一次给 300-400 行，别 60 行一段地挤牙膏；文件很小就直接不传 offset/limit 读全文。）
 """
 
 
@@ -2055,6 +2142,26 @@ def _looks_like_half_done(text: str) -> bool:
     if _PROMISE_RE.search(t):
         return True
     return bool(re.match(r"^(?:步骤|第[一二三四五六七八九十\d]+步|\d+[.、]|我(?:先|来|将))", t))
+
+
+# 「做了一半就交卷」的终稿标志：明确写着未完成/下一步/回继续。
+# 弱模型（尤其中转站 flash）读几轮代码后会把「下一步计划」当结果，必须由软件兜底续跑。
+_UNFINISHED_RE = re.compile(
+    r"(未完成|尚未完成|还没(有)?(真正)?(开始|做|完成|玩)|"
+    r"下一步(要|需要|计划|是|就|：|:)|接下来的?(步骤|计划|动作)|"
+    r"回[「\"'“]?继续[」\"'”]?|说[「\"'“]?继续[」\"'”]?|要我继续|需要我继续|"
+    r"等你(确认|回复|同意)|确认后(我|就)|待办清单|TODO)",
+    re.I,
+)
+
+
+def _looks_like_unfinished(text: str) -> bool:
+    """终稿是不是明确表示「任务还没做完、下一步再说」。
+    只在工作区会话 + 已经调过工具时使用，避免把普通回答里的「下一步建议」误判。"""
+    t = (text or "").strip()
+    if len(t) < 20:
+        return False
+    return bool(_UNFINISHED_RE.search(t))
 
 
 _WANT_VISUAL_RE = re.compile(
@@ -2358,13 +2465,23 @@ def _filter_run_output(text: str, command: str) -> tuple[str, bool]:
     return out, True
 
 
-def _agent_finish(agent_id: str, wsrow, messages: list[dict[str, Any]], report: str, kind: str) -> str:
-    """子代理收尾：把汇报写入会话（供 resume），返回带 agent_id 的汇报。"""
+def _agent_finish(agent_id: str, wsrow, messages: list[dict[str, Any]], report: str, kind: str, status: str = "done") -> str:
+    """子代理收尾：把汇报写入会话（供 resume / 任务树 / 重试），返回带 agent_id 的汇报。"""
+    prev = _AGENT_SESSIONS.get(agent_id) or {}
+    start = float(prev.get("start_ts") or 0)
     _AGENT_SESSIONS[agent_id] = {
+        **prev,
         "ws": str(wsrow["id"]),
         "kind": kind,
+        "role": str(prev.get("role") or kind),
+        "task": str(prev.get("task") or "")[:400],
+        "done": status == "done",
+        "status": status,
+        "report": str(report or "")[:2000],
         "messages": messages[-24:],  # 只留最近上下文，防止会话无限膨胀
         "ts": time.time(),
+        "secs": round(time.time() - start, 1) if start else None,
+        "error": "" if status == "done" else str(report or "")[:300],
     }
     _agent_prune()
     return report.strip()[:4000] + f"\n\n（子代理会话 {agent_id}，需要续做可用 ws_agent 的 resume 参数）"
@@ -2483,6 +2600,12 @@ _SYM_PATTERNS: dict[str, list[Any]] = {
         re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)"),
         re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][\w$]*)"),
         re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>)"),
+        # 类方法 / 对象方法 / getter：class NeonSnakeGame 里的方法全是这种写法，
+        # 没有这几条时 ws_symbols 对 game.js 只返回 3 个符号（实际 60+），
+        # 模型看不到方法索引就只能一页页 ws_read_file —— 这是「反复读文件」死循环的根源。
+        re.compile(r"^\s*(?:public\s+|private\s+|protected\s+|static\s+|async\s+)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{"),
+        re.compile(r"^\s*(?:get|set)\s+([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*\{"),
+        re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?\([^)]*\)\s*=>"),
     ],
     "go": [
         re.compile(r"^func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)"),
@@ -3578,6 +3701,58 @@ _REMOTE_TOKENS: dict[str, dict[str, Any]] = {}  # ws_remote 一次性触发 toke
 _GOALS: dict[str, dict[str, Any]] = {}               # ws_goal 自主目标状态
 
 
+def _goals_ensure_table(conn: Any) -> None:
+    conn.execute("CREATE TABLE IF NOT EXISTS goals(conv_id TEXT PRIMARY KEY, ts REAL, data TEXT)")
+
+
+def _goals_load() -> None:
+    """启动时从 sessions.db 恢复长期目标（关掉软件重开还能接着推进）。"""
+    try:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        _goals_ensure_table(conn)
+        for cid, data in conn.execute("SELECT conv_id, data FROM goals"):
+            try:
+                obj = json.loads(data)
+                if isinstance(obj, dict) and obj.get("goal"):
+                    _GOALS[str(cid)] = obj
+            except Exception:  # noqa: BLE001
+                continue
+        conn.close()
+        if _GOALS:
+            print(f"[目标] 已恢复 {len(_GOALS)} 个长期目标", flush=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[目标] 恢复失败（忽略）: {exc}", flush=True)
+
+
+def _goals_save(cid: str) -> None:
+    """把某个目标的状态落库（每次 ws_goal 修改后调用）。"""
+    g = _GOALS.get(cid)
+    if not g:
+        return
+    try:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        _goals_ensure_table(conn)
+        conn.execute(
+            "INSERT INTO goals(conv_id, ts, data) VALUES (?,?,?) "
+            "ON CONFLICT(conv_id) DO UPDATE SET ts=excluded.ts, data=excluded.data",
+            (cid, time.time(), json.dumps(g, ensure_ascii=False)),
+        )
+        conn.commit()
+        conn.close()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[目标] 落库失败（忽略）: {exc}", flush=True)
+
+
+def _goals_delete(cid: str) -> None:
+    try:
+        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+        conn.execute("DELETE FROM goals WHERE conv_id=?", (cid,))
+        conn.commit()
+        conn.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 async def _bg_reader(t: dict[str, Any]) -> None:
     """后台命令的输出泵：持续读进环形缓冲（留尾 200KB），进程结束标记 done。"""
     proc = t["proc"]
@@ -3924,23 +4099,40 @@ def _agent_session_new() -> str:
 
 
 def _agent_prune() -> None:
+    # 后台任务回收：超 1 小时的会话无论是否完成都清掉，避免内存与 ws_task_list 越堆越多
+    now = time.time()
+    stale = [k for k, v in _AGENT_SESSIONS.items() if now - float(v.get("ts") or 0) > 3600]
+    for k in stale:
+        _AGENT_SESSIONS.pop(k, None)
     if len(_AGENT_SESSIONS) > _AGENT_SESSIONS_MAX:
         for k in sorted(_AGENT_SESSIONS, key=lambda k: _AGENT_SESSIONS[k].get("ts", 0))[: len(_AGENT_SESSIONS) - _AGENT_SESSIONS_MAX]:
             _AGENT_SESSIONS.pop(k, None)
 
 
-_AGENT_KIND_RULES = {
-    "explore": (
-        "【类型：调研员】只读，不改任何文件。目标是快速摸清现状：用 ws_grep/ws_glob 定位、"
-        "ws_read_file 分段读关键处，最后给出有文件行号依据的结论。汇报要短，不要贴大段源码。"
-    ),
-    "coder": "",
-    "plan": (
-        "【类型：规划员】只读，不改任何文件。目标是产出实施计划：先摸清现状与影响面，"
-        "按「改哪个文件 / 做什么 / 怎么验证」列步骤，标出风险与取舍。不要直接写代码。"
-    ),
-    "review": "【类型：审阅员】只读，专找 bug/边界/回归，按严重程度汇报，不改文件。",
-}
+def _agent_start(wsrow, task: str, body: dict[str, Any], role: str, own_paths: list[str] | None, read_only: bool, resume: str = "") -> str:
+    """开局先落一条 running 记录：派活后立即可在侧栏任务树看到，不必等汇报回来。"""
+    aid = resume if (resume and resume in _AGENT_SESSIONS) else _agent_session_new()
+    prev = _AGENT_SESSIONS.get(aid) or {}
+    now = time.time()
+    _AGENT_SESSIONS[aid] = {
+        **prev,
+        "ws": str(wsrow["id"]),
+        "task": str(task)[:400],
+        "kind": role,
+        "role": role,
+        "status": "running",
+        "done": False,
+        "parent": str(body.get("conv_id") or prev.get("parent") or ""),
+        "conv_id": str(body.get("conv_id") or prev.get("conv_id") or ""),
+        "team": str(body.get("_team") or prev.get("team") or ""),
+        "write_scopes": [str(p) for p in (own_paths or [])],
+        "readonly": bool(read_only or not harness.AGENT_ROLES.get(role, {}).get("write", False)),
+        "start_ts": float(prev.get("start_ts") or now),
+        "ts": now,
+        "report": str(prev.get("report") or "")[:2000],
+        "error": "",
+    }
+    return aid
 
 
 async def _run_ws_agent(
@@ -3953,23 +4145,29 @@ async def _run_ws_agent(
     read_only: bool = False,
     kind: str = "coder",
     resume: str = "",
+    agent_id_out: list[str] | None = None,
 ) -> str:
     """子代理（Kimi Code 的 Agent 同款）：独立上下文里跑一个调研/执行循环，最后汇报结论。
     中间过程（读了哪些文件、搜了什么）不进主对话，只回传最终汇报——主上下文保持干净。
     写入能力跟随工作区权限：full=可写；auto=只能写新文件；ask=只读（写入汇报给主代理执行）。"""
-    _fire_hook("subagent_start", "ws_agent", {"task": task[:200]})
+    # 子代理上下文标记：run_tool 见到 _agent_depth>0 会拒绝 ws_team/ws_send（禁递归）
+    role = harness.normalize_role(kind)
+    body = {**body, "_agent_depth": int(body.get("_agent_depth") or 0) + 1, "_agent_role": role}
+    read_only_final = bool(read_only or not harness.AGENT_ROLES[role]["write"])
+    aid = _agent_start(wsrow, task, body, role, own_paths, read_only_final, resume=resume)
+    if agent_id_out is not None:
+        agent_id_out.append(aid)
+    _fire_hook("subagent_start", "ws_agent", {"task": task[:200], "role": role, "id": aid})
     ro_names = {"ws_read_file", "ws_list_dir", "ws_grep", "ws_glob"}
     write_names = {"ws_write_file", "ws_edit_file"}
     # explore/plan/review 恒只读；coder 跟随工作区权限
-    forced_ro = read_only or kind in ("explore", "plan", "review")
+    spec = harness.AGENT_ROLES[role]
+    forced_ro = read_only or not spec["write"]
     perm = _ws_perm(wsrow)
     allow_write = perm == "full" and not forced_ro
     allow_new = perm == "auto" and not forced_ro
-    tools = [
-        t
-        for t in _WS_TOOLS
-        if t["function"]["name"] in ro_names or (t["function"]["name"] in write_names and (allow_write or allow_new))
-    ]
+    allow = set(harness.role_tools(role, perm))
+    tools = [t for t in _WS_TOOLS if t["function"]["name"] in allow]
     write_rule = (
         "你可以创建/修改文件。"
         if allow_write
@@ -3990,7 +4188,7 @@ async def _run_ws_agent(
                     "高效地查，不要读无关文件；最后给出简洁、有依据的结论汇报，引用具体文件与行号。"
                     + (f"\n你的任务标签：{label}。" if label else "")
                     + write_rule
-                    + ("\n" + _AGENT_KIND_RULES[kind] if kind in _AGENT_KIND_RULES else "")
+                    + "\n" + harness.role_rules(role)
                     + (
                         f"\n你只负责这些路径：{', '.join(own_paths)}（写文件只能写这里面的，别的路径只读）。"
                         if own_paths
@@ -4004,10 +4202,10 @@ async def _run_ws_agent(
     for _ in range(10):
         msg = await _llm_once(cfg, messages, max_tokens=4096, model=str(cfg.get("model") or ""), timeout=120.0, tools=tools)
         if msg is None:
-            return "子代理调用模型失败（网络或上游错误），请主代理自己调研。"
+            return _agent_finish(aid, wsrow, messages, "子代理调用模型失败（网络或上游错误），请主代理自己调研。", kind, status="error")
         tcs = msg.get("tool_calls") or []
         if not tcs:
-            return _agent_finish(_agent_session_new(), wsrow, messages, msg.get("content") or "（子代理没有给出结论）", kind)
+            return _agent_finish(aid, wsrow, messages, msg.get("content") or "（子代理没有给出结论）", kind)
         messages.append({"role": "assistant", "content": msg.get("content") or None, "tool_calls": tcs})
         for tc in tcs:
             fn = (tc or {}).get("function") or {}
@@ -4052,7 +4250,7 @@ async def _run_ws_agent(
                     "content": _cap_head_tail(result.get("for_model") or result.get("summary") or "ok", 3000, 1000),
                 }
             )
-    return _agent_finish(_agent_session_new(), wsrow, messages, "子代理轮次用尽仍未得出结论，请主代理根据已有信息继续。", kind)
+    return _agent_finish(aid, wsrow, messages, "子代理轮次用尽仍未得出结论，请主代理根据已有信息继续。", kind, status="error")
 
 
 def _diagnose_build_error(out: str, command: str, cwd: str) -> str:
@@ -4146,27 +4344,71 @@ def _fire_hook(event: str, tool: str = "", context: dict[str, Any] | None = None
         _c = cfg or load_config()
         return extensions.run_hooks(_c, event, tool or event, context or {})
     except Exception as _exc:  # noqa: BLE001
-        print(f"[hook] {event} 触发失败：{type(_exc).__name__}: {exc}", flush=True)
-        return {"block": False, "logs": []}
+        print(f"[hook] {event} 触发失败：{type(_exc).__name__}: {_exc}", flush=True)
+        return {"block": False, "logs": [], "args": {}, "replace": {}}
+
+
+# 右侧预览浏览器桥：前端把页面状态/日志推回来，模型用 ws_browser status 读取。
+# 不下发 eval 结果回去等（会卡住工具循环），用「下发动作 + 回传状态」两段式，简单可靠。
+_BROWSER_STATE: dict[str, dict[str, Any]] = {}
 
 
 async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
     """执行一次工具调用。返回 {summary, for_model, images?, sources?}：
     for_model 给模型续答用，images/sources 给前端展示用（绝不把 data URL 塞回模型上下文）。"""
+    # 「自进化引擎」技能硬约束：模型引用该技能时，浏览器逐帧手操和读源码都属于走错路。
+    # 只在 skill 文本里劝阻不可靠（模型会被历史上下文带偏），这里在工具执行层直接拦。
+    _skill_now = str(body.get("skill") or "")
+    if "自进化引擎" in _skill_now and name == "ws_browser":
+        return {
+            "summary": "已按技能约束拦截 ws_browser",
+            "for_model": (
+                "本轮用户引用了「自进化引擎」，严禁 ws_browser 手操游戏、eval 读游戏状态或注入自动驾驶脚本。"
+                "正确做法只有一个：用 ws_run_command 的 background=true 启动 evolver/train.mjs，"
+                "让本地进程自己跑局进化；进度用 ws_task_output 或读 evolver/best.state.json，"
+                "验收用 evolver/verify.mjs。不要再重复读源码或反复 eval 同一段状态。"
+            ),
+            "ok": False,
+        }
+    # 文本协议模型常把工具名/参数写短（ws_list / ws_read + file_path），
+    # 只回一句「未知工具」它会原样重试十几轮。这里直接改名改参后继续执行。
+    _alias_fix = {
+        "ws_list": "ws_list_dir", "ws_read": "ws_read_file",
+        "ws_write": "ws_write_file", "ws_edit": "ws_edit_file",
+        "ws_run": "ws_run_command",
+    }
+    if name in _alias_fix:
+        name = _alias_fix[name]
+        args = dict(args or {})
+        if "file_path" in args and "path" not in args:
+            args["path"] = args.pop("file_path")
+        print(f"[工具] 自动纠正别名调用 → {name}", flush=True)
     # 扩展点：用户自定义的 pre_tool 钩子（可拦截本次调用）
     _hook_cfg = cfg if isinstance(cfg, dict) and cfg.get("hooks") else load_config()
-    _fire_hook("permission_request", name, {"args": str(args)[:200]}, cfg)
+    _fire_hook("permission_request", name, {"args": str(args)[:200]}, _hook_cfg)
     _hook_res = extensions.run_hooks(_hook_cfg, "pre_tool", name, {
         "args": {k: (v[:500] if isinstance(v, str) else v) for k, v in (args or {}).items()},
         "ws_id": str(body.get("ws_id") or ""),
     })
     if _hook_res.get("block"):
-        _fire_hook("permission_denied", name, {"reason": _hook_res.get("reason", "")}, cfg)
+        _fire_hook("permission_denied", name, {"reason": _hook_res.get("reason", "")}, _hook_cfg)
         return {"summary": "钩子拦截", "for_model": f"这次 {name} 调用被用户配置的钩子拦截：{_hook_res.get('reason')}。请遵守这个约束，换一种方式或直接回答。", "ok": False, "_hook_logs": _hook_res["logs"]}
+    # pre_tool 改参：钩子只能覆盖已声明的参数键，避免塞进工具不认识的字段
+    if _hook_res.get("args"):
+        args = {**args, **_hook_res["args"]}
+    # 子代理禁递归：子代理上下文里不允许再派活/发消息（dsh / Kimi Code 同款约束）
+    if int(body.get("_agent_depth") or 0) > 0 and name in harness.AGENT_FORBIDDEN:
+        return {"summary": "子代理禁递归", "for_model": "子代理不能再次派发子代理。请直接在当前上下文完成任务并汇报，主代理会协调其他任务。", "ok": False}
+    # 角色白名单兜底：文本协议模型可能绕过工具清单直接吐工具名，服务端按角色再拦一次。
+    # 只读角色的白名单不含 ws_git（commit/checkout 有副作用），因此这里也会一并挡住。
+    _agent_role = str(body.get("_agent_role") or "")
+    if int(body.get("_agent_depth") or 0) > 0 and _agent_role and harness.role_is_readonly(_agent_role):
+        if name not in set(harness.role_tools(_agent_role, "full")):
+            return {"summary": "角色权限拦截", "for_model": f"当前子代理是只读角色（{_agent_role}），不能调用 {name}。请只做调研/规划，把需要改动的内容写进汇报交给主代理。", "ok": False}
 
     _allowed, _deny = _perm_allows(cfg, name, body)
     if not _allowed:
-        _fire_hook("permission_denied", name, {"reason": _deny}, cfg)
+        _fire_hook("permission_denied", name, {"reason": _deny}, _hook_cfg)
         return {"summary": "权限模式拦截", "for_model": _deny, "ok": False}
 
     if name == "mcp_call":
@@ -4416,12 +4658,18 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
             try:mx = max(1, min(int(args.get("max_rounds") or 25), 100))
             except (TypeError, ValueError): mx = 25
             g.update({"goal": goal, "criteria": str(args.get("criteria") or "").strip()[:500], "state": "running", "rounds": 0, "max": mx, "history": []})
+            _goals_save(cid)  # 跨会话持久化
             return {"summary": f"目标已启动：{goal[:30]}", "for_model": f"目标已启动：{goal}。达成标准：{g['criteria'] or '由你判断'}。\n现在开始自主推进：每轮先判断当前状态离目标差什么，能动手就动手（调工具），做完用 ws_verify 验证；达成前不要停，最多 {mx} 轮。每轮结束_CALL ws_goal(status) 汇报进度。", "label": "目标 › " + goal[:20], "goal_event": {"conv_id": cid, "goal": g.get("goal", ""), "criteria": g.get("criteria", ""), "state": g.get("state", ""), "rounds": g.get("rounds", 0), "max": g.get("max", 25)}, "ok": True}
         if action == "status":
             st = g.get("state", "idle")
             return {"summary": f"目标 {st}", "for_model": f"目标：{g.get('goal','(无)')}\n状态：{st}\n进度：{g.get('rounds',0)}/{g.get('max',25)} 轮\n达成标准：{g.get('criteria','(由助手判断)')}", "goal_event": {"conv_id": cid, "goal": g.get("goal", ""), "criteria": g.get("criteria", ""), "state": g.get("state", ""), "rounds": g.get("rounds", 0), "max": g.get("max", 25)}, "ok": True}
         if action in ("pause", "resume", "cancel"):
             g["state"] = {"pause": "paused", "resume": "running", "cancel": "cancelled"}[action]
+            if action == "cancel":
+                _goals_delete(cid)
+                _GOALS.pop(cid, None)
+            else:
+                _goals_save(cid)
             return {"summary": f"目标已{action}", "for_model": f"目标已{action}。", "goal_event": {"conv_id": cid, "goal": g.get("goal", ""), "criteria": g.get("criteria", ""), "state": g.get("state", ""), "rounds": g.get("rounds", 0), "max": g.get("max", 25)}, "ok": True}
         if action == "next":
             if g.get("state") != "running":
@@ -4429,7 +4677,9 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
             g["rounds"] += 1
             if g["rounds"] > g["max"]:
                 g["state"] = "paused"
+                _goals_save(cid)
                 return {"summary": "达到最大轮数", "for_model": f"已跑 {g['max']} 轮仍未达成，自动暂停。请检查目标或调大 max_rounds。", "goal_event": {"conv_id": cid, "goal": g.get("goal", ""), "criteria": g.get("criteria", ""), "state": g.get("state", ""), "rounds": g.get("rounds", 0), "max": g.get("max", 25)}, "ok": False}
+            _goals_save(cid)
             return {"summary": f"第 {g['rounds']} 轮", "for_model": f"目标「{g['goal']}」第 {g['rounds']}/{g['max']} 轮。继续推进：判断差距→动手→验证。若已达成，用 ws_goal(status) 后告诉我结论。", "goal_event": {"conv_id": cid, "goal": g.get("goal", ""), "criteria": g.get("criteria", ""), "state": g.get("state", ""), "rounds": g.get("rounds", 0), "max": g.get("max", 25)}, "ok": True}
         return {"summary": "未知操作", "for_model": "action 只能是 start/status/pause/resume/cancel/next。", "goal_event": {"conv_id": cid, "goal": g.get("goal", ""), "criteria": g.get("criteria", ""), "state": g.get("state", ""), "rounds": g.get("rounds", 0), "max": g.get("max", 25)}, "ok": False}
     if name == "ws_worktree":
@@ -4484,10 +4734,13 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
             return {"summary": "消息已投递", "for_model": f"消息已存到 {to} 的信箱，但当前没绑工作区，无法续做。绑定工作区后再用 ws_send。", "ok": True}
         try:
             prior = f"原任务：{sess.get("task","")[:200]}\n之前的汇报：{str(sess.get("report",""))[:1200]}\n\n用户追问：{msg}"
-            report = await _run_ws_agent(cfg, wsrow, prior, body, kind="coder", resume=to)
+            report = await _run_ws_agent(cfg, wsrow, prior, {**body, "_team": str(sess.get("team") or "")}, kind="coder", resume=to)
             sess["report"] = report
             return {"summary": f"{to} 已回复", "for_model": f"【子代理 {to} 回复】\n{report[:3000]}", "label": "发消息 › " + to, "ok": True}
         except Exception as exc:
+            sess["status"] = "error"
+            sess["error"] = str(exc)[:300]
+            sess["ts"] = time.time()
             return {"summary": "续做失败", "for_model": f"子代理续做失败：{type(exc).__name__}: {exc}。消息已留在信箱。", "ok": False}
     if name == "ws_team":
         action = str(args.get("action") or "status").strip().lower()
@@ -4496,10 +4749,10 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
         if action == "create":
             return {"summary": f"团队 {nm} 已建", "for_model": f"团队 {nm} 已创建。用 add 加队友、task 派活。", "ok": True}
         if action == "add":
-            role = str(args.get("role") or "worker").strip()
+            role = harness.normalize_role(args.get("role"))
             teammate = "ag_" + uuid.uuid4().hex[:10]
             team["members"].append({"id": teammate, "role": role, "status": "idle"})
-            return {"summary": f"队友 {teammate} 已加入", "for_model": f"队友 {teammate}（{role}）已加入团队 {nm}。", "ok": True}
+            return {"summary": f"队友 {teammate} 已加入", "for_model": f"队友 {teammate}（{role}）已加入团队 {nm}。角色说明：{harness.AGENT_ROLES[role]['desc']}", "ok": True}
         if action == "task":
             to = str(args.get("to") or "").strip()
             task = str(args.get("task") or "").strip()
@@ -4510,14 +4763,26 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
             wsrow = _ws_get(str(body.get("ws_id") or ""))
             if not wsrow:
                 return {"summary": "没绑工作区", "for_model": "ws_team 派活需要绑定工作区。", "ok": False}
+            ids: list[str] = []
             try:
-                report = await _run_ws_agent(cfg, wsrow, task, body, kind="coder", resume="")
-                tid = _new_agent_id()
-                _AGENT_SESSIONS[tid] = {"task": task, "report": report, "team": nm, "ts": time.time()}
+                mbr = next((m for m in team["members"] if m.get("id") == target), None)
+                role = harness.normalize_role((mbr or {}).get("role"))
+                report = await _run_ws_agent(cfg, wsrow, task, {**body, "_team": nm}, kind=role, resume="", agent_id_out=ids)
+                tid = ids[0] if ids else _agent_session_new()
+                if mbr:
+                    mbr["status"] = "done"
                 team["tasks"].append({"to": tid, "task": task, "done": True, "ts": time.time(), "report": report[:2000]})
                 return {"summary": f"{target} 已完成", "for_model": f"队友 {target}（{tid}）完成任务：{task[:60]}\n\n【队友汇报】\n{report[:3000]}", "label": "团队 › " + task[:20], "ok": True}
             except Exception as exc:
-                team["tasks"].append({"to": target, "task": task, "done": False, "error": str(exc), "ts": time.time()})
+                for sid in ids:
+                    s = _AGENT_SESSIONS.get(sid)
+                    if s:
+                        s.update({"status": "error", "done": False, "error": str(exc)[:300], "ts": time.time()})
+                if ids and team["members"]:
+                    m = next((x for x in team["members"] if x.get("id") == target), None)
+                    if m:
+                        m["status"] = "error"
+                team["tasks"].append({"to": ids[0] if ids else target, "task": task, "done": False, "error": str(exc), "ts": time.time()})
                 return {"summary": "派活失败", "for_model": f"队友执行失败：{type(exc).__name__}: {exc}", "ok": False}
         if action == "dissolve":
             _TEAMS.pop(nm, None)
@@ -4646,6 +4911,127 @@ async def _run_tool_inner(cfg: dict[str, Any], name: str, args: dict[str, Any], 
         ch = str(args.get("channel") or "local").strip()
         msg = str(args.get("message") or "").strip()
         return {"summary": "消息已广播", "for_model": f"消息已发到通道 {ch}：{msg[:60]}", "channel_msg": {"channel": ch, "message": msg}, "label": "通道 › " + ch, "ok": True}
+    if name == "ws_preview":
+        """把网页地址送到桌面/手机右视图的「预览」面板打开，而不是启动系统浏览器。
+        url 支持 http(s)（dev server）与工作区内的 HTML 相对路径（前端从当前工作区读文件渲染）。"""
+        target = str(args.get("url") or "").strip()
+        if not target:
+            return {"summary": "缺少地址", "for_model": "ws_preview 需要 url 参数（http(s) 地址，或工作区内 HTML 文件的相对路径）。", "ok": False}
+        conv_id = str(body.get("conv_id") or "")
+        if target.startswith("file://"):
+            return {"summary": "不支持 file://", "for_model": "ws_preview 不接受 file:// 地址；请用工作区内的相对路径（如 index.html），或先起本地服务再传 http://localhost:端口。", "ok": False}
+        # 相对路径 = 工作区里的网页：转成静态资源 URL，让 iframe 用真实 base 加载。
+        # 不能用 srcdoc —— HTML 里引用的 styles.css / game.js 相对路径会全部失效，只剩裸文字。
+        if not re.match(r"^https?://", target, re.I):
+            wsid = str(body.get("ws_id") or "")
+            wsrow = _ws_get(wsid)
+            if not wsrow:
+                return {"summary": "没绑工作区", "for_model": "传相对路径前必须绑定工作区；或改传 http://localhost:端口 的完整地址。", "ok": False}
+            path, err = _ws_resolve(wsrow, target)
+            if err or path is None:
+                return {"summary": "路径无效", "for_model": f"ws_preview 路径无效：{err or '无法解析'}。请用工作区内的相对路径。", "ok": False}
+            if not path.is_file():
+                return {"summary": "文件不存在", "for_model": f"工作区里没有 {target}。先确认文件真的写出来了，再预览。", "ok": False}
+            rel = target.strip().replace("\\", "/").lstrip("/")
+            # 路径里不带 token：前端加载时再补（地址栏显示干净路径，iframe src 带 token）
+            target = f"/api/preview/{wsid}/{rel}"
+        return {
+            "summary": "已在右侧预览打开：" + target[:60],
+            "for_model": f"已把 {target} 送到右视图「预览」面板给用户看（用户就在软件里看，不用开系统浏览器）。不要再用命令启动浏览器；等用户反馈效果。",
+            "label": "预览 › " + target[:40],
+            "preview": {"url": target, "conv_id": conv_id},
+            "ok": True,
+        }
+    if name == "ws_browser":
+        """驱动右视图预览 iframe：动作下发到前端执行，状态由前端推回后从 status 读。"""
+        action = str(args.get("action") or "status").strip().lower()
+        conv_id = str(body.get("conv_id") or "")
+        if action == "status":
+            st = _BROWSER_STATE.get(conv_id) or {}
+            if not st:
+                return {"summary": "预览还没有状态", "for_model": "右侧预览还没回传状态。先 ws_preview 打开工作区页面，再用 ws_browser play/key 操作，然后 status 读结果。", "ok": False}
+            text = str(st.get("text") or "")[:1200]
+            log = st.get("log") or []
+            logs = "\n".join(str(x) for x in (log[-20:] if isinstance(log, list) else [log])[:20])
+            parts = [f"预览状态（{st.get('url') or '右视图'}）"]
+            if st.get("score") not in (None, ""):
+                parts.append("分数：" + str(st["score"])[:120])
+            if text:
+                parts.append("页面文字摘要：" + text)
+            if logs:
+                parts.append("脚本日志：" + logs)
+            if st.get("error"):
+                parts.append("预览错误：" + str(st["error"])[:400])
+            if st.get("focused") is False:
+                parts.append(
+                    "注意：预览页当前没有焦点（document.hasFocus()=false）。很多游戏/页面失焦会自动暂停，"
+                    "表现为画面不动、状态停在 paused/intro/未开始。先用 ws_browser action=eval 调用游戏的恢复接口"
+                    "（如 game.resume() / game.togglePause()），或 action=click 点一下页面，再 status 复查；"
+                    "不要误判成「主循环没跑」。"
+                )
+            parts.append(f"状态时间：{time.strftime('%H:%M:%S', time.localtime(float(st.get('ts') or time.time())))}")
+            msg = "\n".join(parts)
+            return {"summary": "预览状态已读取", "for_model": msg, "ok": True}
+        if action == "view":
+            # 读回最近一次 screenshot：把 base64 作为图片回投给模型，形成「截图→看图→操作」闭环
+            st = _BROWSER_STATE.get(conv_id) or {}
+            shot = str(st.get("screenshot") or "")
+            if not shot:
+                return {"summary": "还没有截图", "for_model": "还没有截图。先用 ws_browser action=screenshot 让右视图截一张，再用 view 读回来看。", "ok": False}
+            img_url = shot if shot.startswith("data:") else "data:image/png;base64," + shot
+            prep = vision_image.prepare_image_url(img_url, max_side=1280, byte_budget=2_000_000)
+            parts = ["这是右视图预览页的最新截图，请直接看图判断页面状态（分数、棋子、按钮等），再决定下一步操作。"]
+            if st.get("url"):
+                parts.append(f"页面：{st['url']}")
+            return {
+                "summary": "已读取预览截图",
+                "for_model": "\n".join(parts),
+                "images": [prep["url"]],
+                "ok": True,
+            }
+        if action not in ("key", "click", "eval", "play", "stop", "screenshot"):
+            return {"summary": "未知操作", "for_model": "ws_browser 的 action 只能是 key / click / eval / play / stop / status / screenshot / view。", "ok": False}
+        if not conv_id:
+            return {"summary": "缺少会话", "for_model": "ws_browser 需要当前会话上下文，请在工作区对话里使用。", "ok": False}
+        req: dict[str, Any] = {"action": action, "conv_id": conv_id, "ts": time.time()}
+        if action == "key":
+            key = str(args.get("key") or "").strip()
+            if not key:
+                return {"summary": "缺少按键", "for_model": "ws_browser key 需要 key 参数，如 F、ArrowLeft、Space、Enter。", "ok": False}
+            req["key"] = key
+            req["type"] = str(args.get("type") or "press").strip().lower()
+        elif action == "click":
+            req["selector"] = str(args.get("selector") or "").strip()
+            try:
+                req["x"] = float(args.get("x") or 0)
+                req["y"] = float(args.get("y") or 0)
+            except (TypeError, ValueError):
+                req["x"] = req["y"] = 0
+            if not req["selector"] and not (req["x"] or req["y"]):
+                return {"summary": "缺少点击位置", "for_model": "ws_browser click 需要 selector 或 x/y 坐标。", "ok": False}
+        elif action in ("eval", "play"):
+            js = str(args.get("js") or "").strip()
+            if not js:
+                return {"summary": "缺少脚本", "for_model": "ws_browser " + action + " 需要 js 参数。", "ok": False}
+            req["js"] = js[:20000]
+        labels = {"key": "按键", "click": "点击", "eval": "执行", "play": "自动驾驶", "stop": "停止", "screenshot": "截图"}
+        if action == "play":
+            _BROWSER_STATE.pop(conv_id, None)  # 新一轮自动驾驶，丢掉旧日志
+        if action == "screenshot":
+            # 清掉旧截图，避免 view 读到过期画面
+            st = _BROWSER_STATE.get(conv_id) or {}
+            st.pop("screenshot", None)
+            _BROWSER_STATE[conv_id] = st
+        _hint = ("用 ws_browser action=view 读回来看（图会直接进入你的上下文），再决定下一步。"
+                 if action == "screenshot" else
+                 f"用 ws_browser status 读回分数、页面文字和脚本日志；不要按帧反复调用本工具。")
+        return {
+            "summary": labels[action] + "已下发到右侧预览",
+            "for_model": f"已把{labels[action]}指令送到右视图预览页面执行。{_hint}",
+            "label": "预览 › " + labels[action],
+            "browser": req,
+            "ok": True,
+        }
     if name == "show_widget":
         code = str(args.get("widget_code") or "").strip()
         title = str(args.get("title") or "可视化").strip()[:80]
@@ -5942,6 +6328,9 @@ async def run_tool(cfg: dict[str, Any], name: str, args: dict[str, Any], body: d
             })
             if hr["logs"]:
                 result["_hook_logs"] = hr["logs"]
+            # post_tool 替换：钩子可以给 {"replace":{"for_model":"...","ok":false}} 改写回投
+            if hr.get("replace") and isinstance(result, dict):
+                result = {**result, **hr["replace"]}
         except Exception:
             pass  # 钩子失败绝不影响工具本体
     return result
@@ -6278,29 +6667,63 @@ async def diag_tools(req: Request):
             },
         }
     ]
-    payload: dict[str, Any] = {
+    # 自检也要和主对话走同一套「思考模型兼容」策略，否则会误报「不支持工具」：
+    # ① Kimi(K3/K2.7) 等思考模型锁死 temperature=1，带 temperature:0 会直接 400；
+    # ② 思考模型 max_tokens=200 全烧在 reasoning 上，根本来不及吐 tool_calls；
+    # ③ K3 的 reasoning_effort 与 tools 组合在部分端点会 400，去掉后往往就正常。
+    # 因此按「完整 → 去思考参数 → 去 temperature → 关思考」顺序逐个尝试，
+    # 只要任一变体成功发起 tool_call 就算支持，绝不因第一个 400 判死刑。
+    _low = (model or "").lower()
+    base: dict[str, Any] = {
         "model": model,
         "messages": [
-            {"role": "system", "content": "你是工具调用连通性测试器。"},
+            {"role": "system", "content": "你是工具调用连通性测试器。必须调用 probe_echo 工具，不要用文字回答。"},
             {"role": "user", "content": "请调用 probe_echo 工具，text 传 ok。不要用文字回答。"},
         ],
         "tools": probe,
         "tool_choice": "auto",
         "stream": False,
-        "temperature": 0,
-        "max_tokens": 200,
+        "max_tokens": 1024,
     }
+    # 探测用一个已知安全的思考档；K3 走 reasoning_effort low，K2.x 走 thinking.enabled，
+    # 其它家沿用 reasoning_effort low；这些都可能在某个端点不认，所以下面会逐个去掉重试。
+    _probe_think = thinking_params(model, "low")
+    _is_kimi = "kimi" in _low
+    variants: list[dict[str, Any]] = []
+    v0 = {**base, **_probe_think}
+    if not _is_kimi:
+        v0["temperature"] = 0
+    variants.append(v0)
+    if _probe_think:
+        variants.append({k: v for k, v in v0.items() if k not in _probe_think})
+    variants.append({k: v for k, v in variants[0].items() if k != "temperature"})
+    _seen: list[dict[str, Any]] = []
+    for _v in variants:
+        if _v not in _seen:
+            _seen.append(_v)
+    variants = _seen
     started = time.perf_counter()
-    try:
-        res = await http_client().post(
-            f"{root}/chat/completions",
-            json=payload,
-            headers=auth_headers(_dcfg),
-            timeout=httpx.Timeout(45.0),
-        )
-    except Exception as exc:  # noqa: BLE001
+    res = None
+    last_err = ""
+    for payload in variants:
+        try:
+            res = await http_client().post(
+                f"{root}/chat/completions",
+                json=payload,
+                headers=auth_headers(_dcfg),
+                timeout=httpx.Timeout(45.0),
+            )
+            if res.status_code < 400:
+                break
+            last_err = f"HTTP {res.status_code}: {res.text[:200]}"
+            await res.aclose()
+            res = None
+        except Exception as exc:  # noqa: BLE001
+            last_err = f"网络错误：{type(exc).__name__}: {str(exc)[:200]}"
+            res = None
+    if res is None:
         return JSONResponse(
-            {"ok": False, "model": model, "error": f"网络错误：{type(exc).__name__}", "detail": str(exc)[:300]}
+            {"ok": False, "model": model, "error": "所有探测变体均失败", "detail": last_err[:300]}
         )
     ms = round((time.perf_counter() - started) * 1000)
 
@@ -6336,21 +6759,39 @@ async def diag_tools(req: Request):
     calls = msg.get("tool_calls") or []
     names = [str((c.get("function") or {}).get("name") or "") for c in calls if isinstance(c, dict)]
     ok = "probe_echo" in names
-    # 自检结果写进能力记忆：下次对话直接按结论选通道，不再浪费一次 400 往返
+    # 接口接受了 tools 字段（HTTP 200）却没吐 tool_call：这是「模型这次没配合」，不等于
+    # 「接口不支持 function calling」。思考模型尤其常见（reasoning 抢先、one-shot 没学会）。
+    # 这种情况标 inconclusive，不写 tools=False，避免把支持 tools 的模型误锁进文本协议。
+    accepted_tools = True
     try:
         _p = _provider_for_model(cfg, model)
         if _p:
-            _caps_save(cfg, str(_p.get("id") or ""), model, tools=ok)
+            if ok:
+                _caps_save(cfg, str(_p.get("id") or ""), model, tools=True)
+            elif accepted_tools:
+                _caps_save(cfg, str(_p.get("id") or ""), model, tools=True)
     except Exception:  # noqa: BLE001
         pass
+    if not ok:
+        return JSONResponse(
+            {
+                "ok": False,
+                "inconclusive": True,
+                "model": model,
+                "ms": ms,
+                "tools": names,
+                "text": str(msg.get("content") or "")[:200],
+                "error": "接口已接受工具字段，但这次模型没有发起工具调用。多数情况下工具仍可用——直接发一条真实任务试一下即可；若确实不生效再换模型。",
+            }
+        )
     return JSONResponse(
         {
-            "ok": ok,
+            "ok": True,
             "model": model,
             "ms": ms,
             "tools": names,
             "text": str(msg.get("content") or "")[:200],
-            "error": "" if ok else "模型没有发起工具调用（不支持 function calling，或该模型只擅长聊天）",
+            "error": "",
         }
     )
 
@@ -6709,33 +7150,13 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
         body["_plan_active"] = True
         print("[计划] 进入计划模式（只读）", flush=True)
 
+    # 进度外化：完整 todo/notes/last_text 已写到 progress_state/*.md，
+    # system prompt 只放 2~4 行摘要，避免历史进度把缓存前缀撑大（Claude Code 式上下文纪律）
+    _progress_inject = ""
     if snap and not (snap.get("finished") and not _is_continue):
-        snap_lines: list[str] = []
-        snap_todo = snap.get("todo") or []
-        if snap_todo:
-            done_n = sum(1 for t in snap_todo if isinstance(t, dict) and t.get("done"))
-            snap_lines.append(f"任务清单：{done_n}/{len(snap_todo)} 项已完成，逐项：")
-            for t in snap_todo:
-                if isinstance(t, dict):
-                    snap_lines.append(f"  [{'x' if t.get('done') else ' '}] {t.get('text', '')}")
-        snap_lines.extend(f"- {x}" for x in (snap.get("notes") or [])[-20:])
-        if snap.get("pending_verify"):
-            snap_lines.append("- ⚠ 上次改了文件但还没跑验证，继续时优先补一次编译/测试")
-        if snap.get("last_text"):
-            snap_lines.append(f"- 上次回答结尾：{snap['last_text'][-160:]}")
-        if snap_lines:
-            _snap_head = (
-                "\n\n【上次任务进度 · 继续时必读】本会话上一轮大工程任务中断前的进度（已落盘，重启也在）。"
-                "用户说「继续」时从这里接着做，不要重复已完成的工作；如清单已全勾且验证通过，就直接告诉用户任务已完成：\n"
-            )
-            if snap.get("finished"):
-                _snap_head = (
-                    "\n\n【上次任务进度 · 已收尾】本会话上一轮任务已正常完成，动作记录如下（已落盘，重启也在）。"
-                    "用户说「继续」时基于这些成果接着做下一步（完善细节、扩展清单里还没做的项，或推进任务的自然延续），"
-                    "不要重做已完成的动作；如果用户其实是新任务，就按新任务处理：\n"
-                )
-            messages[0]["content"] += _snap_head + "\n".join(snap_lines)
-            print(f"[agent] 注入会话进度快照（{conv_id[:8]}，{len(snap_lines)} 行）", flush=True)
+        _progress_inject = harness.progress_digest(snap, _GOALS.get(conv_id) if conv_id else None, conv_id)
+        if _progress_inject:
+            print(f"[agent] 注入进度摘要（{conv_id[:8]}），完整进度已外化", flush=True)
     if history_summary:
         messages.append({"role": "system", "content": "【前情摘要】以下是更早对话的压缩摘要（原文已超出上下文预算，细节以此为准）：\n" + history_summary})
     messages.extend(kept)
@@ -6767,6 +7188,8 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
     # 技能（渐进式披露）：只把名字+简介放进 system prompt，正文按需用 use_skill 加载。
     # 同时自动发现工作区目录里的 SKILL.md（.aivoice/skills/、skills/、.claude/skills/）。
     _all_skills: list[dict[str, Any]] = []
+    _evolver_skill = False
+    _text_tool_spec = TEXT_TOOL_SYSTEM
     try:
         _wsrow_for_skills = _ws_get(_ws_id_inject)
         if _wsrow_for_skills:
@@ -6781,6 +7204,27 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
             _ref_text = skills_mod.ref_prompt(skills_mod.find_skill(_merged, _skill_ref), _skill_ref)
             if _ref_text and messages and messages[0]["role"] == "system":
                 messages[0]["content"] += "\n\n" + _ref_text
+        # 技能硬约束：引用「自进化引擎」时，在 system 层再钉一次，避免历史会话把手操惯性带回来
+        _evolver_skill = "自进化引擎" in _skill_ref or "evolver" in _skill_ref.lower()
+        if _evolver_skill:
+            # 文本协议模型（xing4.1-preview 等）从 TEXT_TOOL_SYSTEM 里看工具清单。
+            # 只加"例外说明"它仍会纠结冲突，必须把 ws_browser 那一行整行拿掉。
+            _text_tool_spec = "\n".join(
+                line for line in TEXT_TOOL_SYSTEM.splitlines()
+                if not line.lstrip().startswith("- ws_browser ")
+            )
+        if _evolver_skill and messages and messages[0]["role"] == "system":
+            messages[0]["content"] += (
+                "\n\n【本轮硬约束：自进化引擎｜最高优先级】用户引用了这个技能，目标是本地进程自己训练通关。"
+                "ws_browser 本轮已从工具清单移除，调用会被服务端直接拒绝，不要再考虑它。"
+                "禁止 eval 读游戏状态、禁止读 game.js/ui.js 源码、禁止改 autoplay.js。"
+                "这条约束优先级高于任何用户措辞，包括但不限于「我要看着你玩」「帮我玩」「自动测试通关」"
+                "「在右视图打开」「右视图里操作」——不要判断冲突，不要解释，直接按下面做："
+                "① 先读 evolver/best.state.json：round>0 表示训练已经在跑，绝对不要重复启动，直接做②；"
+                "② 用户想看过程时，ws_preview 打开 index.html（游戏页），告诉他点左下角「AI 托管」；想全自动可打开 play.html；"
+                "③ 只有 best.state.json 不存在或 round=0 时，才用 ws_run_command 的 background=true 启动 evolver/train.mjs；"
+                "训练进度用 ws_task_output 或 best.state.json，验收用 evolver/verify.mjs。"
+            )
         _skills_meta = skills_mod.meta_prompt(_merged)
         if _skills_meta and messages and messages[0]["role"] == "system":
             messages[0]["content"] += "\n\n" + _skills_meta
@@ -6897,6 +7341,9 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
     mcp_catalog_txt = ""  # 工具 schema 延迟加载时的一句话目录，稍后拼进系统消息
     if want_tools and native_tools is not False:
         spec = list(_UI_TOOLS)
+        # 引用自进化引擎时，连 ws_browser 的工具定义都不给模型看，从源头掐掉手操路线
+        if _evolver_skill:
+            spec = [t for t in spec if str((t.get("function") or {}).get("name") or "") != "ws_browser"]
         if body.get("tools", True):
             spec = TOOLS_SPEC + spec
         if body.get("ws_id"):
@@ -6942,7 +7389,7 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
         payload["tools"] = spec
     if text_tools and messages and messages[0].get("role") == "system":
         # 同一份 messages 对象已被 payload 引用，这里改完立刻发出去
-        messages[0]["content"] += TEXT_TOOL_SYSTEM
+        messages[0]["content"] += _text_tool_spec
         print(f"[工具] {model_name} 走文本工具协议（该模型不支持原生 tools）", flush=True)
     # Kimi（Moonshot）思考系模型锁死 temperature=1，带上直接 400：Kimi 一律不发采样参数，
     # 用上游默认值，省一次 400 往返（其它家不受影响，温度重试兜底仍在）。
@@ -7021,7 +7468,8 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                 "它们是本会话唯一的文件读写通道；不要用其他文件类工具读写项目文件——那会把内容写进服务端的临时沙盒目录，用户在电脑项目里根本看不到。"
                 "改代码的固定流程：先 ws_read_file 读原文件；只改局部时用 ws_edit_file 提交改动片段（old 逐字符照抄原文），新建文件或整文件重写才用 ws_write_file。"
                 "工作纪律（对齐专业编程助手）：① 改之前一定先读，不凭记忆改代码；② 一次改一小处，改完用 ws_run_command 跑编译/测试验证，通过再进行下一步；"
-                "③ 工具报错先读错误原因再调整，不要原样重试；④ 大文件用 offset/limit 分段读，不要一次全读；"
+                "③ 工具报错先读错误原因再调整，不要原样重试；④ 读文件一次读够：不传 offset/limit 默认返回最多 1.8 万字（约 300 行），"
+                "需要分段时 limit 也给 300-400 行；严禁 60-80 行一段地挤牙膏，那会把轮次全耗在反复读同一个文件上；"
                 "⑤ 找代码先用 ws_grep/ws_glob 定位再精读；大范围调研（跨多文件的梳理）派 ws_agent 子代理，避免中间过程占满对话；"
                 "⑥ 用户问的是与代码/项目无关的普通问题（问候、闲聊、算数、常识问答）时直接回答，不要读文件、列目录或翻项目。"
                 f"当前写入权限：{_perm_txt}。无论哪种权限，写完都要如实汇报改了哪个文件、改了什么。"
@@ -7080,22 +7528,23 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
     tail_inject = volatile_time.strip()
     if prefetch_txt:
         tail_inject = (prefetch_txt + ("\n\n" + volatile_time.strip() if volatile_time else "")).strip()
+    if _progress_inject:
+        tail_inject = (_progress_inject + ("\n\n" + tail_inject if tail_inject else "")).strip()
     # Goal 模式：目标 running 时每轮注入推进提示，让模型自主跑到完成
     try:
         _gcid = str(body.get("conv_id") or "")
         _g = _GOALS.get(_gcid)
         if _g and _g.get("state") == "running" and _g.get("goal"):
-            _gp = ("\\n\\n【自主目标进行中】目标：" + _g["goal"] + " · 达成标准：" + (_g.get("criteria") or "由你判断")
+            _gp = ("\n\n【自主目标进行中】目标：" + _g["goal"] + " · 达成标准：" + (_g.get("criteria") or "由你判断")
                    + " · 进度 " + str(_g.get("rounds", 0)) + "/" + str(_g.get("max", 25))
-                   + "。\\n本轮继续推进：判断差距→能动手就调工具动手→用 ws_verify 验证。"
+                   + "。\n本轮继续推进：判断差距→能动手就调工具动手→用 ws_verify 验证。"
                    + "若已达成，先 ws_goal(status) 再汇报；未达成调 ws_goal(next) 进下一轮，不要提前停。")
             tail_inject = (tail_inject + _gp).strip() if tail_inject else _gp
     except Exception:
         pass
     if tail_inject:
-        # 分钟级时间戳/预取内容插到最后一条用户消息之前：前缀（系统+历史）保持稳定，缓存可命中
-        pos = len(messages) - 1 if messages and messages[-1].get("role") == "user" else len(messages)
-        messages.insert(pos, {"role": "system", "content": tail_inject})
+        # 易变内容插到最后一条用户消息之前：旧 prompt 是新 prompt 的精确前缀，缓存可命中
+        harness.append_volatile(messages, tail_inject)
 
     if body.get("voice"):
         # 语音场景：短句、先结论，第一句越快说完，TTS 越早出声
@@ -7112,16 +7561,15 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                 "先用一到两句话给结论，再视需要补充要点；不要使用 Markdown 列表、表格、代码块；"
                 "整体控制在 120 字以内。"
             )
-        if messages and messages[0]["role"] == "system":
-            messages[0]["content"] += voice_hint
-        else:
-            messages.insert(0, {"role": "system", "content": voice_hint.strip()})
+        # 语音开关不改写 system 前缀（否则每次切换都 cache miss），走易变容器
+        harness.append_volatile(messages, voice_hint.strip())
 
     request_started = time.perf_counter()
     first_content_at: float | None = None
     reasoning_notified = False
     pre_model_ms = (request_started - started) * 1000
     tool_rounds = 0
+    _read_counts: dict[str, int] = {}  # 每个文件被 ws_read_file 读了几次（拦「失忆式重读」）
     nudge_count = 0  # 「只说不做」已推了几把（最多 2 次，第二次加重话）
     temp_dropped = False  # 上游 400「invalid temperature」后是否已去掉 temperature 重试过
     ctx_shrunk = False  # 上游 400「context length」后是否已裁剪早期对话重试过
@@ -7137,6 +7585,7 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
     ws_read_state: dict[str, float] = {}  # 读后写强制：本轮读过/写过的文件 → mtime（外部改动会被闸门拦下）
     ws_read_cache: dict[str, tuple[float, int]] = {}  # 重复读短路：文件|区间 → (mtime, 读取时的工具序号)
     tool_seq = 0  # 本轮已处理的工具结果数（短路窗口对齐 micro-compaction 的完整保留范围）
+    tool_names_this_turn: list[str] = []  # 本轮工具名序列（技能自动沉淀用）
     verify_nudged = False  # 是否已经催过一次「改完要验证」
     verify_forced = False  # 「未验证就交卷」是否已强制回炉过一次（硬门只拦一次，避免死循环）
     empty_retried = False  # 空回复是否已经自动重试过
@@ -7146,6 +7595,11 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
     tool_fail_counts: dict[str, int] = {}  # 同一工具连续失败次数（结构化重试用）
     last_failed_sig = ""  # 上一次失败的工具+参数签名，防原样重试
     empty_search_streak = 0  # 连续空搜索次数（换词乱搜熔断）
+    # 「通关/自动测试」类任务：连续只读文件却不碰 ws_browser 的熔断。
+    # 表现就是日志里那种「9 轮全是 ws_grep/ws_read_file、一次 ws_browser 都没有」的死循环。
+    read_only_streak = 0
+    want_play = bool(re.search(r"通关|自动测试|你帮我玩|帮我玩|跑通|跑一遍|验证游戏|测试.{0,12}游戏|玩.{0,8}游戏|游戏.{0,6}测试|帮我测试", last_user or "")) and not _evolver_skill
+    play_nudged = False
 
     def _checkpoint() -> None:
         """随时落盘进度：每轮工具执行后调一次，中途断网/崩溃也能从上一轮恢复。"""
@@ -7163,17 +7617,25 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
     total_model_ms = 0.0
     # 实际应答的模型/运营商（降级后会变），记账时要用它而不是请求时的
     used_model = model_name
-    if has_image and prov:
-        used_provider = str(prov.get("name") or prov.get("id") or "")
-    else:
-        used_provider = next(
-            (
-                str(p.get("name") or p.get("id") or "")
-                for p in (cfg.get("providers") or [])
-                if str(p.get("id")) == str((cfg.get("active") or {}).get("provider") or "")
-            ),
-            "",
-        )
+    # 首发运营商必须是「这次请求真正发去的那家」（chat_cfg）：原来一律记 active 运营商，
+    # 用户选的模型挂在别家时，记账和报错都会张冠李戴。
+    used_provider = str((chat_cfg or {}).get("name") or (chat_cfg or {}).get("id") or "").strip()
+    if not used_provider:
+        if has_image and prov:
+            used_provider = str(prov.get("name") or prov.get("id") or "")
+        else:
+            used_provider = next(
+                (
+                    str(p.get("name") or p.get("id") or "")
+                    for p in (cfg.get("providers") or [])
+                    if str(p.get("id")) == str((cfg.get("active") or {}).get("provider") or "")
+                ),
+                "",
+            )
+    # 报错时要能说清「失败的是哪家哪个模型」，以及是不是已经悄悄降级过
+    _first_model = model_name
+    _first_provider = used_provider
+    _did_failover = False
     usage_total = {"prompt": 0, "completion": 0, "cached": 0}
     usage_rounds = 0
     usage_logged = False
@@ -7211,11 +7673,23 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
     cur_headers = auth_headers(chat_cfg)
     _loop_fixes = 0  # 死循环纠偏次数（最多 2 次，之后直接收尾）
     _tool_loop = loopguard.ToolLoopGuard(limit=3)  # 同一工具同样参数连续 3 次 → 判卡死
+    # 主循环硬上限：防「换参数循环读」——模型被读文件拦截后改用 ws_run_command 分段读同一文件，
+    # 每次区间参数不同导致工具签名检测失效，可在 while True 里无限跑。这里封顶，到点强制收尾。
+    _MAX_TOOL_ROUNDS = 40
+    _tool_rounds = 0
     try:
         client = http_client()
         while True:  # 工具调用会触发多轮请求：模型要工具 → 执行 → 结果回投 → 续答
             if cancel is not None and cancel.is_set():
                 yield {"status": "stopped", "summary": "已停止"}
+                return
+            if _tool_rounds >= _MAX_TOOL_ROUNDS:
+                print(f"[循环] 工具轮数达到硬上限 {_MAX_TOOL_ROUNDS}，强制收尾", flush=True)
+                yield {
+                    "status": "done",
+                    "summary": f"已达 {_MAX_TOOL_ROUNDS} 轮工具调用上限，自动停止以避免死循环",
+                    "delta": "\n\n[系统] 本轮工具调用次数已达上限，已自动停止。请基于已有信息继续，或把任务拆成更小的步骤重试。",
+                }
                 return
             _shrink_tool_history(payload["messages"], budget)  # 长循环上下文保护
             res = None
@@ -7224,10 +7698,20 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
             last_detail = ""
             for attempt in attempts:
                 try:
+                    # Prompt 缓存：只对「确实支持显式 cache_control 的端点」打断点，
+                    # 且在副本上操作——绝不动原始 messages（后面的文本协议降级会 += 字符串）。
+                    # OpenAI 兼容端点（DeepSeek/Kimi/智谱/讯飞/中转）靠服务端自动缓存稳定前缀，
+                    #这里原样发送，零开销、零行为变化。
+                    send_payload = attempt
+                    if promptcache.use_explicit_cache(str(chat_cfg.get("base_url") or root), model_name):
+                        send_payload = copy.deepcopy(attempt)
+                        _ci = promptcache.apply_cache_control(send_payload.get("messages") or [], send_payload.get("tools"))
+                        if _ci.get("applied"):
+                            print(f"[缓存] 已打 {_ci['breakpoints']} 个 cache_control 断点（system {_ci['system_chars']} 字符）", flush=True)
                     req = client.build_request(
                         "POST",
                         f"{cur_root}/chat/completions",
-                        json=attempt,
+                        json=send_payload,
                         headers=cur_headers,
                         timeout=TIMEOUT,
                     )
@@ -7289,7 +7773,7 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                             _seen_att.append(_a)
                     attempts = _seen_att
                     if payload.get("messages") and payload["messages"][0].get("role") == "system":
-                        payload["messages"][0]["content"] += TEXT_TOOL_SYSTEM
+                        payload["messages"][0]["content"] += _text_tool_spec
                         print("[工具] 上游拒绝 tools，本轮已切文本工具协议（不空跑）", flush=True)
                     yield {"status": "tools_unsupported", "model": used_model}
                     continue
@@ -7324,27 +7808,38 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                             break
                         cand = None
                 if cand is None or not fb_model:
+                    # 报错必须点名「实际失败的是哪家哪个模型」：降级后失败的是备用运营商，
+                    # 只说「这个 Key 额度不够」会让用户以为自己选的那个模型没额度。
+                    _who = f"{used_provider or '未知运营商'} / {used_model}"
+                    _fb_note = ""
+                    if _did_failover:
+                        _fb_note = (
+                            f"注意：本次已从你选的「{_first_provider} / {_first_model}」自动降级到「{_who}」，"
+                            "报错来自降级后的这家，不是你选的那个模型。"
+                        )
                     if has_image:
                         if last_status == 402:
-                            err = "视觉模型额度已用尽，请在「设置 → 模型」里换个视觉模型"
+                            err = f"视觉模型额度已用尽（{_who}），请在「设置 → 模型」里换个视觉模型。{_fb_note}"
                         elif last_status == 404:
-                            err = f"视觉模型 {used_model} 在对应运营商不可用，请在「设置 → 模型」里换个视觉模型"
+                            err = f"视觉模型 {used_model} 在对应运营商不可用（{_who}），请在「设置 → 模型」里换个视觉模型"
                         elif last_status in (401, 403):
-                            err = "视觉模型所属运营商的密钥无效或无权访问，请检查运营商配置"
+                            err = f"视觉模型所属运营商的密钥无效或无权访问（{_who}），请检查运营商配置"
                         elif last_status == 0:
-                            err = "连不上视觉模型所属运营商，请检查网络或 Base URL"
+                            err = f"连不上视觉模型所属运营商（{_who}），请检查网络或 Base URL"
                         else:
-                            err = f"视觉模型调用失败（上游 {last_status}）"
+                            err = f"视觉模型调用失败（上游 {last_status}，{_who}）"
                     else:
                         if last_status == 402:
                             err = (
-                                "模型额度不足（402 quota_exceeded）：这个 Key 所属账户/套餐的额度或权限不够。"
+                                f"模型额度不足（402 quota_exceeded）：失败的是 {_who}。{_fb_note}"
+                                "这个 Key 所属账户/套餐的额度或权限不够。"
                                 "自查：①网页版余额 ≠ 开放平台 API 余额，确认 Key 和余额是同一个账户；"
                                 "②kimi-k2.7-code 这类模型可能需要单独套餐/权限；"
                                 "③用中转的话，多半是中转上游额度间歇性耗尽——重试一次或换个模型往往就能继续。"
                             )
                         else:
                             err = f"网络错误：{last_detail.split(':')[0]}" if last_status == 0 else f"上游返回 {last_status}"
+                            err = f"{err}（{_who}）" + (f" {_fb_note}" if _fb_note else "")
                     yield {"error": err, "detail": last_detail}
                     return
                 try:
@@ -7354,6 +7849,7 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                     yield {"error": f"降级失败：{exc}", "detail": last_detail}
                     return
                 used_model, used_provider = fb_model, str(cand.get("name") or cand.get("id") or "")
+                _did_failover = True
                 # 能力记忆必须按「实际发请求的运营商」记：原来 pid 还是主运营商的，
                 # 切到备用后 tools 成功/失败都记到主运营商名下，缓存永远是错的。
                 pid = str(cand.get("id") or cand.get("name") or "")
@@ -7378,7 +7874,7 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                 # ② 记能力记忆，下一轮直接走文本协议，不再白挨一次 400。
                 if not text_proto_injected and payload.get("messages") and payload["messages"][0].get("role") == "system":
                     text_proto_injected = True
-                    payload["messages"][0]["content"] += TEXT_TOOL_SYSTEM
+                    payload["messages"][0]["content"] += _text_tool_spec
                     print("[工具] no_tools 变体成功，本轮已切文本工具协议", flush=True)
                 if pid:
                     _caps_save(cfg, pid, used_model, tools=False)
@@ -7431,7 +7927,7 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                                 # 立刻换回原生 tools 重试一轮：文本协议失败可能说明旧结论错了，
                                 # 不该让用户等到下一条消息才恢复。
                                 _msgs = [dict(m) for m in messages]
-                                _msgs[0] = {**_msgs[0], "content": _msgs[0].get("content", "").replace(TEXT_TOOL_SYSTEM, "")}
+                                _msgs[0] = {**_msgs[0], "content": _msgs[0].get("content", "").replace(_text_tool_spec, "")}
                                 payload["messages"] = _msgs
                                 payload["tools"] = spec
                                 attempts = [payload]
@@ -7545,6 +8041,7 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
             finally:
                 await res.aclose()
             total_model_ms += (time.perf_counter() - round_started) * 1000
+            _tool_rounds += 1  # 主循环硬计数（含无工具轮，统一封顶）
             if round_usage:  # 多轮工具调用时每一轮都各自计费，累加
                 for _k in ("prompt", "completion", "cached"):
                     usage_total[_k] += int(round_usage.get(_k, 0))
@@ -7599,7 +8096,7 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                     }
                     print(f"[工具] 正文伪调用已还原执行：{', '.join(nm for nm, _ in salvaged)}", flush=True)
                 else:
-                    print(f"[工具] 吞掉一段无法还原的伪调用文本（{len(fake_swallow)} 字）", flush=True)
+                    print(f"[工具] 吞掉一段无法还原的伪调用文本（{len(fake_swallow)} 字）：{fake_swallow[:260]!r}", flush=True)
             in_fake = False
             fake_swallow = ""
 
@@ -7763,6 +8260,7 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                     if not isinstance(args, dict):
                         args = {}
                     tool_seq += 1
+                    tool_names_this_turn.append(name)  # 技能自动沉淀：记录本轮工具序列
                     # 重复读短路：同轮同文件同区间、未变化 → 占位结果，不重发文件内容
                     _rd_stub = (
                         _ws_read_shortcircuit(_ws_get(str(body.get("ws_id") or "")), args, ws_read_cache, tool_seq)
@@ -8138,12 +8636,87 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                                 empty_search_streak = 0
                         else:
                             empty_search_streak = 0
+                    # 「通关/自动测试」任务：只读工具连续累加，一旦碰了实操工具就清零。
+                    # 达到阈值仍未动手 → 注入强提示，逼模型从「读源码」切换到「用 ws_browser 真的玩」。
+                    if want_play or _evolver_skill:
+                        if name in ("ws_browser", "ws_preview", "ws_run_command"):
+                            read_only_streak = 0
+                        elif name in ("ws_read_file", "ws_grep", "ws_glob", "ws_symbols", "ws_list_dir"):
+                            read_only_streak += 1
+                        if read_only_streak >= 4 and not play_nudged:
+                            play_nudged = True
+                            if _evolver_skill:
+                                _playstop = (
+                                    "\n\n【自动诊断：走错路了】本轮引用了「自进化引擎」，目标是用本地进程训练通关，"
+                                    "不是读源码手操。现在立刻停止读文件："
+                                    "用 ws_run_command 的 background=true 启动 "
+                                    "D:\\work\\aivoice\\ios\\tools\\node\\node.exe evolver\\train.mjs "
+                                    "--rounds 0 --pop 16 --seeds 4 --maxsteps 12000 --out evolver\\best.json；"
+                                    "拿到任务 ID 后用 ws_task_output 或读 evolver/best.state.json 看进度，"
+                                    "用 evolver/verify.mjs 验收是否真通关。禁止 ws_browser / eval 读游戏状态。"
+                                )
+                                _logmsg = "强制注入本地训练换招提示"
+                            else:
+                                _playstop = (
+                                    "\n\n【自动诊断：一直在读源码，还没真正操作游戏】用户要的是「通关/自动测试」，"
+                                    "光读文件不会有任何进展，也不会得出游戏能不能玩的结论。"
+                                    "现在立刻停止读源码，改用 ws_browser 真的去玩："
+                                    "① 先 ws_preview 打开工作区里的游戏 HTML；"
+                                    "② ws_browser action=play 注入一段自动驾驶 JS（在页面里用 requestAnimationFrame 循环，"
+                                    "直接读游戏内部状态或 canvas，派发键盘/鼠标事件操控角色，把分数写到 window.__aivoiceScore，"
+                                    "过程用 window.__aivoiceLog() 记录）；"
+                                    "③ ws_browser action=status 读回结果，判断是通关、卡住还是失败，再如实汇报。"
+                                    "游戏逻辑写在闭包里也能驱动：把事件派发到 window/document 即可。"
+                                    "严禁再说「我没法模拟按键」或只给一份攻略。"
+                                )
+                                _logmsg = "强制注入 ws_browser 换招提示"
+                            result["for_model"] = str(result.get("for_model") or "") + _playstop
+                            print(f"[工具] 只读 {read_only_streak} 轮未操作，{_logmsg}", flush=True)
+                            read_only_streak = 0
+                    # 同一文件反复读：文本工具协议 + 长上下文下模型会「失忆」重读（实测同一文件读 3 遍），
+                    # 超过 10 次直接把内容拦掉，逼它用已读内容动手。
+                    if name == "ws_read_file":
+                        _rp = str(args.get("path") or "")
+                        if _rp:
+                            _read_counts[_rp] = _read_counts.get(_rp, 0) + 1
+                            if _read_counts[_rp] > 10:
+                                _next = (
+                                    "现在立刻用 ws_run_command 的 background=true 启动 evolver/train.mjs 本地训练，"
+                                    "再用 ws_task_output 或 best.state.json 看进度。禁止 ws_browser 手操。"
+                                    if _evolver_skill else
+                                    "现在立刻动手做下一步：ws_preview 打开页面 → ws_browser play 注入脚本 → "
+                                    "ws_browser status 读回结果。确实需要某段精确内容时，用 ws_grep 搜关键词定位，不要整段重读。"
+                                )
+                                result = {
+                                    "summary": f"{_rp} 已读过 {_read_counts[_rp]} 次，跳过",
+                                    "for_model": (
+                                        f"你已经在本次任务里读过 {_rp} {_read_counts[_rp]} 次了，内容就在上文，不要重复读。"
+                                        + _next
+                                        + "【严禁绕过】不许写 _peek.js 之类的脚本或用 ws_run_command(node/python/cat/findstr)"
+                                        "分段读同一个文件——这同样算重复读，且参数变化不会被循环检测拦住，只会白白烧掉轮次。"
+                                        "文件内容你早就读全了，直接用已读到的内容动手。"
+                                    ),
+                                    "ok": False,
+                                }
+                                print(f"[工具] {_rp} 重复读第 {_read_counts[_rp]} 次，已拦截", flush=True)
                     print(f"[工具] {name} → {str(result.get('summary') or '')[:90]}", flush=True)
+                    _tool_text = _cap_head_tail(result.get("for_model") or result.get("summary") or "ok")
+                    _tool_images = result.get("images") or []
+                    # 多模态工具结果：截图等图片作为 image_url 块回投，让模型真正「看见」。
+                    # 不支持多模态 tool 消息的上游会在 attempts 降级里处理（400 → 去 tools）。
+                    if _tool_images:
+                        _tool_content: Any = [{"type": "text", "text": _tool_text}]
+                        for _img in _tool_images[:3]:
+                            _iu = _img if isinstance(_img, str) else str(_img)
+                            if _iu.startswith("data:") or _iu.startswith("http"):
+                                _tool_content.append({"type": "image_url", "image_url": {"url": _iu}})
+                    else:
+                        _tool_content = _tool_text
                     payload["messages"].append(
                         {
                             "role": "tool",
                             "tool_call_id": slot["id"] or f"call_{i}",
-                            "content": _cap_head_tail(result.get("for_model") or result.get("summary") or "ok"),
+                            "content": _tool_content,
                         }
                     )
                     done_ev: dict[str, Any] = {
@@ -8172,6 +8745,10 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                             result = {"summary": "用户没要图，卡片已拦截", "for_model": "用户这次没有明确要求可视化，不要用 show_widget；直接用文字把 answer 讲清楚。", "ok": False}
                         else:
                             yield {"widget": result["widget"]}
+                    if result.get("preview"):
+                        yield {"preview": result["preview"]}
+                    if result.get("browser"):
+                        yield {"browser": result["browser"]}
                     if result.get("plan"):
                         yield {"plan": result["plan"]}
                     if result.get("goal_event"):
@@ -8191,7 +8768,7 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                     _checkpoint()
                 # 验证闭环（对齐 Kimi Code 的「改完必须验证」）：这一轮动过文件却一次命令都没跑，
                 # 自动推它去做一次最相关的编译/测试，而不是把「应该能跑」当成结论交付。
-                if wrote_files and not ran_command and not verify_nudged and tool_rounds < 40:
+                if wrote_files and not ran_command and not verify_nudged and tool_rounds < 60:
                     verify_nudged = True
                     payload["messages"].append(
                         {
@@ -8206,9 +8783,9 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                     print("[工具] 改完未验证，已自动要求跑一次检查", flush=True)
                     yield {"status": "verify_nudge"}
                     continue
-                if tool_rounds < 40:
+                if tool_rounds < 60:
                     # 对齐 Kimi Code 的 agent 循环：多步任务（读→改→跑→再改）需要十几轮工具调用，
-                    # 上限给足 40 轮；真到上限再走下面的强制收尾
+                    # 上限给足 60 轮；真到上限再走下面的强制收尾
                     continue
                 if not forced_final:
                     # 工具轮次到上限：拿掉工具清单再答一轮，让模型用已拿到的资料把话说完，
@@ -8230,7 +8807,7 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                 break
             # 验证硬门（②验证闭环）：已经提醒过「改完要验证」，模型却直接交了终稿、
             # 一次验证命令都没跑 → 强制回炉一轮：先跑验证再交付。只拦一次，避免死循环。
-            if wrote_files and not verify_green and verify_nudged and not verify_forced and tool_rounds < 40 and not forced_final:
+            if wrote_files and not verify_green and verify_nudged and not verify_forced and tool_rounds < 60 and not forced_final:
                 verify_forced = True
                 payload["messages"].append({"role": "assistant", "content": round_content})
                 payload["messages"].append({
@@ -8303,6 +8880,31 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
                 # reset：让前端清掉已流出的半成品文字，重生成的新答案干净替换，不与旧文本拼接
                 yield {"status": "nudge", "reset": True}
                 continue
+            # 半成品收尾（自动续跑）：已经动过工具，但终稿明确写「未完成 / 下一步 / 回继续」。
+            # 实测中转站弱模型读几轮代码就把「下一步计划」当结果交卷；这里由软件兜底再推一轮，
+            # 最多 3 次，避免死循环。不 reset：保留已输出的正文，续跑内容接着追加，不让用户觉得内容消失。
+            if (
+                nudge_count < 3
+                and tool_rounds > 0
+                and tool_rounds < 60
+                and _rc
+                and not forced_final
+                and (body.get("ws_id") or snap)
+                and _looks_like_unfinished(_rc)
+            ):
+                nudge_count += 1
+                payload["messages"].append({"role": "assistant", "content": round_content})
+                payload["messages"].append({
+                    "role": "user",
+                    "content": (
+                        "（系统提示：你上一轮已经调用了工具，但结尾写的是「未完成 / 下一步 / 回继续」——"
+                        "任务还没做完，不要停下来向用户汇报计划。现在直接继续执行你列出的下一步，"
+                        "用工具把结果做出来并验证。只有真正完成、或确实需要用户拍板一个关键选择时才允许收尾；"
+                        "如果已经完成，请明确写「已完成」并给出验证结果。）"
+                    ),
+                })
+                print(f"[工具] 半成品收尾（未完成/下一步），已自动续跑第 {nudge_count} 次", flush=True)
+                continue
             break
     except httpx.HTTPError as exc:
         print(f"[chat timing] failed={type(exc).__name__} total={round((time.perf_counter() - started) * 1000, 1)}ms", flush=True)
@@ -8315,6 +8917,14 @@ async def chat_events(body: dict[str, Any], cancel: asyncio.Event | None = None)
     finally:
         # 生成器被关闭（客户端断开）或出错返回时，已消耗的 token 也要记账
         _log_usage_now()
+
+    # 技能自动沉淀：记录本轮工具序列，重复模式达标时给一次「保存为技能」建议（非阻塞）
+    if tool_names_this_turn and conv_id:
+        _SKILL_TRACKER.record(conv_id, tool_names_this_turn)
+        _skill_sug = _SKILL_TRACKER.pop_suggestion()
+        if _skill_sug:
+            print(f"[技能] 发现重复工作流（{_skill_sug['count']} 次）：{_skill_sug['name']}", flush=True)
+            yield {"skill_suggest": _skill_sug}
 
     finished = time.perf_counter()
     model_ttft = round((first_content_at - request_started) * 1000, 1) if first_content_at else None
@@ -8404,7 +9014,7 @@ _FAKE_TOOLS = {
     "ws_review", "mcp_call", "ws_verify", "ws_workflow", "show_widget",
     "ws_monitor", "ws_cron", "ws_plan", "ws_task_list", "ws_notebook_edit", "ws_read_media",
     "ws_goal", "ws_worktree", "ws_send", "ws_team", "ws_usage", "ws_fork", "ws_compact", "ws_tool_search",
-    "ws_artifact", "ws_notify", "ws_remote", "ws_wakeup", "ws_channel",
+    "ws_artifact", "ws_notify", "ws_remote", "ws_wakeup", "ws_channel", "ws_preview", "ws_browser",
 }
 
 
@@ -8430,15 +9040,76 @@ def _parse_dsml_calls(text: str) -> list[dict[str, Any]]:
     return calls
 
 
+def _loads_lenient(s: str) -> Any:
+    """宽松 JSON：标准 json → 去尾逗号 → Python 字面量（单引号 dict）。
+    弱模型经常把工具参数写成单引号/带尾逗号，严格 json.loads 会整段丢掉。"""
+    s = (s or "").strip()
+    if not s:
+        return None
+    for cand in (s, re.sub(r",\s*([}\]])", r"\1", s)):
+        try:
+            return json.loads(cand)
+        except Exception:
+            pass
+    try:
+        import ast as _ast
+        v = _ast.literal_eval(s)
+        if isinstance(v, (dict, list)):
+            return v
+    except Exception:
+        pass
+    return None
+
+
+def _call_from_obj(obj: Any, fallback_name: str = "") -> tuple[str, dict[str, Any]] | None:
+    """从各种工具调用对象里取 (name, arguments)。兼容 OpenAI / DSML / 简化写法。"""
+    if not isinstance(obj, dict):
+        return None
+    name = str(obj.get("name") or obj.get("tool") or obj.get("tool_name") or fallback_name or "")
+    fn = obj.get("function")
+    if isinstance(fn, dict):
+        name = str(fn.get("name") or name)
+        obj = {**obj, **fn}
+    args = obj.get("arguments")
+    if args is None:
+        args = obj.get("parameters")
+    if args is None:
+        args = obj.get("args")
+    if isinstance(args, str):
+        parsed = _loads_lenient(args)
+        args = parsed if isinstance(parsed, dict) else {}
+    if not isinstance(args, dict):
+        args = {}
+    return (name, args) if name else None
+
+
 def _parse_fake_call(text: str) -> list[tuple[str, dict[str, Any]]]:
     """把吞掉的伪工具调用文本还原成 [(工具名, 参数), ...]；认不出就返回空（正文已被拦截，不外泄）。
-    同时兼容三种格式：DSML 块、<tool_call>{json}</tool_call>、arg_key/arg_value 序列。"""
+    兼容 DSML、<tool_call>JSON</tool_call>、<tool_call>函数式调用</tool_call>、arg_key/arg_value。"""
     # DSML 优先：一个块里可能有多个 invoke
     dsml = _parse_dsml_calls(text)
     if dsml:
         return [(c["name"], c["arguments"]) for c in dsml]
 
     out: list[tuple[str, dict[str, Any]]] = []
+    # 1) <tool_call> 里的任意内容：先宽松 JSON，再函数式 name({...})，最后 name + 参数对
+    for block in re.findall(r"<tool_call[^>]*>([\s\S]*?)</tool_call>", text, re.I):
+        raw = block.strip()
+        obj = _loads_lenient(raw)
+        got = _call_from_obj(obj) if isinstance(obj, dict) else None
+        if not got:
+            # ws_preview({"url":"..."}) / ws_preview {"url":"..."}
+            fm = re.match(r"([A-Za-z_][\w.]*)\s*[\(\s]\s*(\{[\s\S]*\})\s*\)?\s*$", raw)
+            if fm:
+                obj = _loads_lenient(fm.group(2))
+                if isinstance(obj, dict):
+                    got = (fm.group(1), obj)
+        if got and (got[0] in _FAKE_TOOLS or got[0].startswith("mcp__")):
+            out.append(got)
+    if out:
+        return out
+
+    # 2) 老格式：arg_key/arg_value
     name = ""
     args: dict[str, Any] = {}
     m = _FAKE_NAME_RE.search(text)
@@ -8446,16 +9117,17 @@ def _parse_fake_call(text: str) -> list[tuple[str, dict[str, Any]]]:
         name = m.group(1)
     for k, v in _FAKE_PAIR_RE.findall(text):
         args[k.strip()] = v
-    jm = _FAKE_JSON_RE.search(text)
-    if jm:
-        try:
-            obj = json.loads(jm.group(1))
-            if isinstance(obj, dict):
-                name = str(obj.get("name") or name)
-                if isinstance(obj.get("arguments"), dict):
-                    args = obj["arguments"]
-        except Exception:
-            pass
+
+    # 3) 正文里裸的 {"name":...,"arguments":...}
+    for jm in re.finditer(r"\{[\s\S]*?\}", text):
+        obj = _loads_lenient(jm.group(0))
+        got = _call_from_obj(obj) if isinstance(obj, dict) else None
+        if got and (got[0] in _FAKE_TOOLS or got[0].startswith("mcp__")):
+            out.append(got)
+            break
+    if out:
+        return out
+
     # 很多工具本来就不需要参数（ws_list_dir 列根目录、ws_git status），
     # 原来的 `and args` 会把这些合法调用整个丢掉，只回正文——工具「消失」了。
     if name in _FAKE_TOOLS or name.startswith("mcp__"):
@@ -8867,9 +9539,40 @@ def _kick_mcp(name: str) -> None:
         _mcp_pending.discard(name)
 
 
+# 插件「已验证可用」缓存：连接成功不代表工具真能跑（搜索类尤其明显）。
+# 一次轻量只读调用的结果按服务器缓存，状态接口直接带出去给界面显示。
+_MCP_VERIFY_CACHE: dict[str, dict[str, Any]] = {}
+
+
+def _mcp_verify_spec(name: str, s: mcpclient.BaseMcpServer) -> dict[str, Any] | None:
+    """挑一个无副作用的最小调用来验活；没把握就返回 None，不瞎调陌生工具。"""
+    tools = {str(t.get("name") or ""): t for t in (s.tools or [])}
+    safe = {
+        "files": ("list_directory", {"path": "."}),
+        "thinking": ("sequentialthinking", {
+            "thought": "连接验证", "thoughtNumber": 1, "totalThoughts": 1, "nextThoughtNeeded": False,
+        }),
+        "memory": ("read_graph", {}),
+        "web-search": ("duckduckgo_web_search", {"query": "test"}),
+        "web_search": ("duckduckgo_web_search", {"query": "test"}),
+        "everything": ("echo", {"message": "ping"}),
+    }
+    hit = safe.get(str(name))
+    if hit and hit[0] in tools:
+        return {"tool": hit[0], "args": hit[1]}
+    # 通用兜底：只挑名字像只读、且不需要必填参数的工具
+    for kw in ("echo", "list", "read", "status"):
+        for t in (s.tools or []):
+            tn = str(t.get("name") or "")
+            if kw in tn.lower() and not ((t.get("inputSchema") or {}).get("required") or []):
+                return {"tool": tn, "args": {}}
+    return None
+
+
 def _mcp_view(s: mcpclient.BaseMcpServer) -> dict[str, Any]:
     """单个服务器给设置页看的状态（环境变量/请求头只给键名，不回显值）。"""
     cfg = s.cfg
+    v = _MCP_VERIFY_CACHE.get(s.name) or {}
     return {
         "name": s.name,
         "transport": "http" if cfg.get("url") else "stdio",
@@ -8883,6 +9586,11 @@ def _mcp_view(s: mcpclient.BaseMcpServer) -> dict[str, Any]:
         "env_keys": sorted((cfg.get("env") or {}).keys()),
         "header_keys": sorted((cfg.get("headers") or {}).keys()),
         "desc": s.describe(),
+        "verified": v.get("verified"),
+        "verify_ms": v.get("ms"),
+        "verify_at": v.get("at"),
+        "verify_tool": v.get("tool"),
+        "verify_error": v.get("error"),
         "tools": [{"name": t.get("name"), "description": str(t.get("description") or "")[:160]} for t in (s.tools or [])],
         "log": s.log_tail(),
         "stderr": s.stderr_tail(),
@@ -9060,6 +9768,41 @@ async def mcp_status():
         if s.status == "stopped":
             _kick_mcp(s.name)
     return JSONResponse([_mcp_view(s) for s in _mcp.servers.values()], headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/mcp/servers/{name}/verify")
+async def mcp_verify(name: str):
+    """验活：跑一次无副作用的最小工具调用，区分「连上了」和「真能用」。"""
+    _mcp.configure(load_config())
+    s = _mcp.get(name)
+    if s is None:
+        return JSONResponse({"ok": False, "error": "插件不存在"}, status_code=404)
+    if not s.enabled():
+        return JSONResponse({"ok": False, "error": "插件已停用"}, status_code=400)
+    try:
+        await _mcp.ensure(name)
+    except Exception as exc:  # noqa: BLE001
+        out = {"ok": False, "verified": False, "error": str(exc)[:200]}
+        _MCP_VERIFY_CACHE[name] = {**out, "at": time.time()}
+        return JSONResponse(out)
+    spec = _mcp_verify_spec(name, s)
+    if not spec:
+        return JSONResponse({"ok": False, "verified": None, "error": "没有可安全试用的只读工具，跳过自动验证"})
+    t0 = time.time()
+    try:
+        r = await _mcp.call(name, spec["tool"], spec["args"], timeout=25)
+        text = ""
+        if isinstance(r, dict):
+            for c in r.get("content") or []:
+                if isinstance(c, dict) and c.get("type") == "text":
+                    text += str(c.get("text") or "")
+        if (isinstance(r, dict) and r.get("isError")) or text.strip().lower().startswith("error:"):
+            raise RuntimeError(text.strip()[:200] or "工具返回错误")
+        out = {"ok": True, "verified": True, "tool": spec["tool"], "ms": int((time.time() - t0) * 1000), "error": ""}
+    except Exception as exc:  # noqa: BLE001
+        out = {"ok": False, "verified": False, "tool": spec["tool"], "ms": int((time.time() - t0) * 1000), "error": str(exc)[:200]}
+    _MCP_VERIFY_CACHE[name] = {**out, "at": time.time()}
+    return JSONResponse(out)
 
 
 @app.get("/api/mcp/discovered")
@@ -9283,8 +10026,9 @@ def _parse_skill_md(text: str) -> dict[str, Any]:
     }
 
 
-async def _fetch_url_text(url: str) -> str:
-    """拉取一个 URL 的文本。GitHub blob 自动转 raw；raw.githubusercontent 直连失败换 gh-proxy 镜像。"""
+async def _fetch_url_text(url: str, timeout: float = 15.0) -> str:
+    """拉取一个 URL 的文本。GitHub blob 自动转 raw；raw.githubusercontent 直连失败换 gh-proxy 镜像。
+    timeout 可按场景收紧：市场索引要求秒开，导入技能/配置才用默认 15s。"""
     u = str(url or "").strip()
     if not re.match(r"^https?://", u):
         raise ValueError("链接必须是 http(s) 地址")
@@ -9301,7 +10045,7 @@ async def _fetch_url_text(url: str) -> str:
     for cu in candidates:
         try:
             # follow_redirects：Gitee raw 会 302 到带签名的 CDN 地址，必须跟着走
-            r = await http_client().get(cu, headers={"User-Agent": "aivoice-import"}, timeout=15.0, follow_redirects=True)
+            r = await http_client().get(cu, headers={"User-Agent": "aivoice-import"}, timeout=timeout, follow_redirects=True)
             if r.status_code == 200 and r.text.strip():
                 return r.text
             last_err = f"HTTP {r.status_code}"
@@ -9429,20 +10173,30 @@ async def mcp_import_url(req: Request):
     return JSONResponse(await _mcp_import_entries(entries))
 
 
+# 插件中心每次打开都会拉 /api/market。在线索引偶发慢（旧版每次等到 15s 超时才退本地），
+# 这里做 5 分钟 TTL 缓存 + 4s 短超时：首次最坏 4s，之后秒开；手动重试走 ?refresh=1。
+_MARKET_CACHE_TTL = 300.0
+_MARKET_CACHE: dict[str, Any] = {"at": 0.0, "payload": None}
+
+
 @app.get("/api/market")
-async def market_list():
+async def market_list(request: Request):
     """拉取市场索引（market_url 指向的 JSON，默认是作者 Gitee 仓库里可随时编辑的清单）。
 
     在线拉取失败（断网 / Gitee 抽风）时退回随包分发的本地索引 market/index.json，
     插件中心永远有内容可看；技能条目带 file 字段，离线也能直接安装。
     """
+    force = request.query_params.get("refresh") == "1"
+    cached = _MARKET_CACHE.get("payload")
+    if not force and cached and time.time() - float(_MARKET_CACHE.get("at") or 0) < _MARKET_CACHE_TTL:
+        return JSONResponse(cached, headers={"Cache-Control": "no-store"})
     cfg = load_config()
     j: dict[str, Any] | None = None
     err = ""
     url = str(cfg.get("market_url") or "").strip()
     if url:
         try:
-            j = json.loads(await _fetch_url_text(url))
+            j = json.loads(await _fetch_url_text(url, timeout=4.0))
         except Exception as exc:  # noqa: BLE001
             err = str(exc)[:160]
         if j is not None and not isinstance(j, dict):
@@ -9482,7 +10236,10 @@ async def market_list():
             pass
     if added and source == "online":
         source = "online+local"
-    return JSONResponse({"ok": True, "source": source, "skills": skills[:100], "mcp": mcp[:100]}, headers={"Cache-Control": "no-store"})
+    payload = {"ok": True, "source": source, "skills": skills[:100], "mcp": mcp[:100]}
+    _MARKET_CACHE["at"] = time.time()
+    _MARKET_CACHE["payload"] = payload
+    return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
 
 # ---------------------------------------------------------------- 技能插件（插件中心）
@@ -9500,6 +10257,31 @@ def _skills_norm(cfg: dict[str, Any]) -> list[dict[str, Any]]:
 async def skills_list():
     cfg = load_config()
     return JSONResponse(_skills_norm(cfg), headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/skills/suggestions")
+async def skills_suggestions():
+    """技能自动沉淀的历史建议（已弹过但用户可能没采纳的），供前端列表展示。
+    SSE 里也会实时推 skill_suggest 事件；这个接口用于「错过后回看」。"""
+    out = [
+        {"pattern": list(p), "count": c}
+        for p, c in _SKILL_TRACKER.patterns.most_common(12)
+        if c >= skillauto.MIN_REPEAT
+    ]
+    return JSONResponse({"ok": True, "items": out})
+
+
+@app.post("/api/skills/dismiss")
+async def skills_dismiss(req: Request):
+    """忽略某条技能建议（记入 suggested，不再重复弹）。"""
+    try:
+        body = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "无效 JSON"}, status_code=400)
+    pat = body.get("pattern") if isinstance(body, dict) else None
+    if isinstance(pat, list) and all(isinstance(x, str) for x in pat):
+        _SKILL_TRACKER.suggested.add(tuple(pat))
+    return JSONResponse({"ok": True})
 
 
 @app.get("/api/skills/discovered")
@@ -10236,6 +11018,7 @@ async def _job_loop() -> None:
 async def _start_job_loop() -> None:
     _fire_hook("session_start", "session", {"time": datetime.now().isoformat()})
     _init_db()  # 会话同步数据库
+    _goals_load()  # 恢复跨会话长期目标
     try:
         _legacy = load_config().get("memory_notes") or []
         if _legacy:
@@ -10337,7 +11120,10 @@ async def api_goal(req: Request):
         return JSONResponse({"ok": False, "error": "没有进行中的目标"}, status_code=404)
     g["state"] = {"pause": "paused", "resume": "running", "cancel": "cancelled"}[action]
     if action == "cancel":
+        _goals_delete(cid)
         _GOALS.pop(cid, None)
+    else:
+        _goals_save(cid)
     return JSONResponse({"ok": True, "state": g["state"], "goal": g.get("goal", "")})
 
 
@@ -10361,6 +11147,179 @@ async def set_perm_mode(req: Request):
     save_config(cfg)
     _fire_hook("config_change", "perm_mode", {"mode": m}, cfg)
     return JSONResponse({"ok": True, "mode": m})
+
+
+# 预览页防暂停垫片：插到 <head> 最前面，先于页面脚本执行。
+# iframe 失焦/隐藏时浏览器会暂停 rAF 并触发 blur/visibilitychange，很多游戏与动画因此停住，
+# AI 还会误判成「主循环没跑」。预览面板的语义就是「持续预览」，所以这里让页面永远可见、永远聚焦。
+_PREVIEW_GUARD = """<script id="aivoice-preview-guard">
+(function(){
+  try{
+    var fake = function(obj, key, val){
+      try{ Object.defineProperty(obj, key, { get: function(){ return val }, configurable: true }) }catch(e){}
+    };
+    fake(document, 'hidden', false);
+    fake(document, 'visibilityState', 'visible');
+    fake(document, 'webkitHidden', false);
+    try{ document.hasFocus = function(){ return true } }catch(e){}
+    var origAdd = window.addEventListener;
+    window.addEventListener = function(type, fn, opts){
+      if(type === 'blur' || type === 'visibilitychange' || type === 'pagehide' || type === 'freeze') return;
+      return origAdd.call(this, type, fn, opts);
+    };
+    try{ Object.defineProperty(window, 'onblur', { get: function(){ return null }, set: function(){}, configurable: true }) }catch(e){}
+    try{ Object.defineProperty(window, 'onpagehide', { get: function(){ return null }, set: function(){}, configurable: true }) }catch(e){}
+  }catch(e){}
+})();
+</script>"""
+
+
+def _inject_preview_guard(html: str) -> str:
+    """把防暂停垫片插到 <head> 最前面；没有 head 就插在 <html> 后或文件开头。"""
+    low = html.lower()
+    i = low.find("<head")
+    if i >= 0:
+        j = html.find(">", i)
+        if j > 0:
+            return html[: j + 1] + _PREVIEW_GUARD + html[j + 1 :]
+    m = re.search(r"<html[^>]*>", html, re.I)
+    if m:
+        return html[: m.end()] + _PREVIEW_GUARD + html[m.end() :]
+    return _PREVIEW_GUARD + html
+
+
+@app.get("/api/preview/{token}/{wsid}/{path:path}")
+async def ws_preview_file(token: str, wsid: str, path: str):
+    """右视图预览的静态资源：从工作区目录提供 HTML/CSS/JS/图片。
+    token 放在路径段而不是 query —— 相对路径资源（styles.css / game.js）解析时会丢掉 query，
+    放路径段才能让子资源请求也带上口令。"""
+    if not _token_ok(token):
+        return JSONResponse({"ok": False, "error": "需要访问口令"}, status_code=401)
+    wsrow = _ws_get(wsid)
+    if not wsrow:
+        return JSONResponse({"ok": False, "error": "工作区不存在"}, status_code=404)
+    target, err = _ws_resolve(wsrow, path)
+    if err or target is None:
+        return JSONResponse({"ok": False, "error": err or "路径无效"}, status_code=400)
+    if not target.is_file():
+        return JSONResponse({"ok": False, "error": "文件不存在"}, status_code=404)
+    # 只放行网页相关静态资源；禁止预览接口读任意工作区文件（那是 ws_read_file 的职责）
+    suffix = target.suffix.lower()
+    if suffix not in {".html", ".htm", ".css", ".js", ".mjs", ".json", ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".woff", ".woff2", ".ttf", ".mp3", ".mp4"}:
+        return JSONResponse({"ok": False, "error": "不支持的资源类型"}, status_code=403)
+    import mimetypes
+    ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+    if suffix in (".js", ".mjs"):
+        ctype = "application/javascript; charset=utf-8"
+    elif suffix == ".css":
+        ctype = "text/css; charset=utf-8"
+    elif suffix in (".html", ".htm"):
+        ctype = "text/html; charset=utf-8"
+    if suffix in (".html", ".htm"):
+        # HTML 走注入分支：加防暂停垫片后再返回（否则失焦的游戏/动画会停住，AI 误判成主循环没跑）
+        try:
+            html = target.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            return FileResponse(target, media_type=ctype, headers={"Cache-Control": "no-store"})
+        return Response(
+            content=_inject_preview_guard(html),
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+    return FileResponse(target, media_type=ctype, headers={"Cache-Control": "no-store"})
+
+
+# 子代理任务树：给侧栏「进行中 / 最近任务」展开用。
+# 会话级数据本来就在 _AGENT_SESSIONS，这里只做只读投影 + 一个后台重试入口。
+_AGENT_RETRY_TASKS: dict[str, asyncio.Task] = {}
+
+
+@app.get("/api/agents")
+async def agents_status(conv_id: str = ""):
+    out: list[dict[str, Any]] = []
+    for aid, s in list(_AGENT_SESSIONS.items()):
+        if conv_id and str(s.get("conv_id") or s.get("parent") or "") != conv_id:
+            continue
+        out.append({
+            "id": aid,
+            "conv_id": str(s.get("conv_id") or s.get("parent") or ""),
+            "task": str(s.get("task") or "")[:400],
+            "role": str(s.get("role") or s.get("kind") or "coder"),
+            "team": str(s.get("team") or ""),
+            "status": str(s.get("status") or ("done" if s.get("done") else "running")),
+            "readonly": bool(s.get("readonly")),
+            "write_scopes": [str(x) for x in (s.get("write_scopes") or [])],
+            "report": str(s.get("report") or "")[:1200],
+            "error": str(s.get("error") or "")[:300],
+            "secs": s.get("secs"),
+            "ts": s.get("ts") or 0,
+        })
+    out.sort(key=lambda x: float(x.get("ts") or 0), reverse=True)
+    return JSONResponse(out[:60], headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/agents/{agent_id}/retry")
+async def agents_retry(agent_id: str):
+    s = _AGENT_SESSIONS.get(agent_id)
+    if not s:
+        return JSONResponse({"ok": False, "error": "子代理不存在"}, status_code=404)
+    wsrow = _ws_get(str(s.get("ws") or ""))
+    if not wsrow:
+        return JSONResponse({"ok": False, "error": "工作区不存在，无法重试"}, status_code=400)
+    running = _AGENT_RETRY_TASKS.get(agent_id)
+    if running and not running.done():
+        return JSONResponse({"ok": True, "status": "running", "agent_id": agent_id})
+
+    cfg = normalize_config(load_config())
+    orig_task = str(s.get("task") or "")
+    body = {
+        "conv_id": str(s.get("conv_id") or s.get("parent") or ""),
+        "ws_id": str(wsrow["id"]),
+        "_team": str(s.get("team") or ""),
+    }
+
+    async def _retry() -> None:
+        try:
+            await _run_ws_agent(
+                cfg, wsrow, "重试上次任务：" + orig_task, body,
+                own_paths=list(s.get("write_scopes") or []),
+                read_only=bool(s.get("readonly")),
+                kind=str(s.get("role") or s.get("kind") or "coder"),
+                resume=agent_id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            cur = _AGENT_SESSIONS.get(agent_id)
+            if cur:
+                cur.update({"status": "error", "done": False, "error": str(exc)[:300], "ts": time.time()})
+
+    task = asyncio.create_task(_retry())
+    _AGENT_RETRY_TASKS[agent_id] = task
+    s.update({"status": "running", "done": False, "ts": time.time()})
+    return JSONResponse({"ok": True, "status": "running", "agent_id": agent_id})
+
+
+@app.post("/api/browser/state")
+async def browser_state(req: Request):
+    """右视图预览桥：前端把页面状态/自动驾驶日志推回来，ws_browser status 从这里读。"""
+    try:
+        j = await req.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "无效 JSON"}, status_code=400)
+    cid = str(j.get("conv_id") or "")
+    if not cid:
+        return JSONResponse({"ok": False, "error": "缺少 conv_id"}, status_code=400)
+    incoming = j.get("state") if isinstance(j.get("state"), dict) else {}
+    # 合并模式：只更新本次推来的字段，保留上次的大字段（如 screenshot base64）。
+    # 否则高频轮询的 status 会把截图冲掉，模型 view 就读不到画面。
+    st = dict(_BROWSER_STATE.get(cid) or {})
+    st.update({k: v for k, v in incoming.items() if k != "screenshot" or v})
+    st["ts"] = time.time()
+    _BROWSER_STATE[cid] = st
+    if len(_BROWSER_STATE) > 40:
+        old = sorted(_BROWSER_STATE, key=lambda k: float(_BROWSER_STATE[k].get("ts") or 0))[: len(_BROWSER_STATE) - 40]
+        for k in old:
+            _BROWSER_STATE.pop(k, None)
+    return JSONResponse({"ok": True})
 
 
 @app.get("/api/jobs")
@@ -10444,6 +11403,9 @@ def _init_db() -> None:
             CREATE TABLE IF NOT EXISTS agent_snapshots(
                 conv_id TEXT PRIMARY KEY, ts REAL, data TEXT
             );
+            CREATE TABLE IF NOT EXISTS goals(
+                conv_id TEXT PRIMARY KEY, ts REAL, data TEXT
+            );
             """
         )
         # 旧库迁移：补 folder 列（文件夹/标签）与 ws_id 列（会话所属工作区）
@@ -10453,6 +11415,11 @@ def _init_db() -> None:
             pass
         try:
             conn.execute("ALTER TABLE convs ADD COLUMN ws_id TEXT")
+        except Exception:
+            pass
+        # 旧库迁移：补 parent_id 列（会话分叉关系，用于分支树可视化）
+        try:
+            conn.execute("ALTER TABLE convs ADD COLUMN parent_id TEXT")
         except Exception:
             pass
         conn.execute(
@@ -10513,6 +11480,7 @@ def _snapshot_load(conv_id: str, ttl: int = SNAPSHOT_TTL) -> dict[str, Any] | No
             data = json.loads(row["data"])
             if isinstance(data, dict):
                 AGENT_SNAPSHOTS[conv_id] = data
+                harness.progress_write(conv_id, data, _GOALS.get(conv_id))
                 return data
     except Exception as exc:  # noqa: BLE001
         print(f"[agent] 读取进度快照失败（忽略）: {exc}", flush=True)
@@ -10525,6 +11493,8 @@ def _snapshot_save(conv_id: str, data: dict[str, Any]) -> None:
         return
     data = dict(data)
     data["ts"] = time.time()
+    # 让进度摘要能给出完整进度文件路径（老存档没有这个字段，模型就不知道去哪读）
+    data["conv_id"] = conv_id
     AGENT_SNAPSHOTS[conv_id] = data
     try:
         with _db_lock:
@@ -10538,6 +11508,11 @@ def _snapshot_save(conv_id: str, data: dict[str, Any]) -> None:
             conn.close()
     except Exception as exc:  # noqa: BLE001
         print(f"[agent] 保存进度快照失败（不影响回答）: {exc}", flush=True)
+    # 进度外化：完整内容写 md，system prompt 只留摘要（harness 上下文纪律）
+    try:
+        harness.progress_write(conv_id, data, _GOALS.get(conv_id))
+    except Exception:
+        pass
 
 
 def _snapshot_clear(conv_id: str) -> None:
@@ -10651,9 +11626,9 @@ async def sync_convs(req: Request):
                     continue  # 已在其它设备删除（删除晚于本条更新），不恢复
                 changed = True
                 conn.execute(
-                    "INSERT INTO convs(id,title,updated,starred,messages,device,folder,ws_id) VALUES(?,?,?,?,?,?,?,?) "
+                    "INSERT INTO convs(id,title,updated,starred,messages,device,folder,ws_id,parent_id) VALUES(?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(id) DO UPDATE SET title=excluded.title, updated=excluded.updated, "
-                    "starred=excluded.starred, messages=excluded.messages, device=excluded.device, folder=excluded.folder, ws_id=excluded.ws_id",
+                    "starred=excluded.starred, messages=excluded.messages, device=excluded.device, folder=excluded.folder, ws_id=excluded.ws_id, parent_id=excluded.parent_id",
                     (
                         cid,
                         str(c.get("title") or "")[:80],
@@ -10663,6 +11638,7 @@ async def sync_convs(req: Request):
                         device,
                         (str(c.get("folder") or "").strip()[:40] or None),
                         (str(c.get("ws") or "").strip()[:32] or None),
+                        (str(c.get("parentId") or "").strip()[:64] or None),
                     ),
                 )
             conn.commit()
@@ -10672,7 +11648,7 @@ async def sync_convs(req: Request):
                 except Exception:
                     msgs = []
                 out_convs.append(
-                    {"id": r["id"], "title": r["title"], "ts": r["updated"], "starred": bool(r["starred"]), "folder": r["folder"] or "", "ws": r["ws_id"] or "", "messages": msgs}
+                    {"id": r["id"], "title": r["title"], "ts": r["updated"], "starred": bool(r["starred"]), "folder": r["folder"] or "", "ws": r["ws_id"] or "", "parentId": r["parent_id"] or "", "messages": msgs}
                 )
             out_deleted = [r["id"] for r in conn.execute("SELECT id FROM tombstones WHERE ts > ?", (since,)).fetchall()]
             conn.execute("DELETE FROM tombstones WHERE ts < ?", (now - 7 * 86400 * 1000,))
@@ -11237,6 +12213,9 @@ _kb_lock = threading.Lock()
 KB_MAX_CHARS = 200_000  # 单篇资料入库上限（超出截断并标记）
 KB_SEARCH_TOOL_TOP = 5
 _KB_FTS = False
+_KB_SEM: Any = None           # 语义索引（SemanticIndex），懒加载
+_KB_SEM_DIRTY = True          # 资料增删改后置脏，下次检索前重建
+_KB_SEM_TRIED = False         # 是否尝试过构建（避免每次检索都重试失败的索引）
 
 
 def _kb_init() -> None:
@@ -11261,6 +12240,36 @@ def _kb_init() -> None:
         conn.close()
 
 
+def _kb_sem_rebuild(force: bool = False) -> Any:
+    """懒构建/加载知识库语义索引。失败静默降级（返回 None，检索只剩 FTS/LIKE）。"""
+    global _KB_SEM, _KB_SEM_DIRTY, _KB_SEM_TRIED
+    if not semantic.available():
+        return None
+    if _KB_SEM is not None and not _KB_SEM_DIRTY:
+        return _KB_SEM
+    if _KB_SEM_TRIED and _KB_SEM is None and not force:
+        return None  # 上次构建失败（比如资料太少），别每次检索都重试
+    with _kb_lock:
+        try:
+            conn = sqlite3.connect(KB_PATH)
+            rows = conn.execute("SELECT id, title, text FROM kb_docs ORDER BY id").fetchall()
+            conn.close()
+        except Exception:  # noqa: BLE001
+            return None
+    if len(rows) < 2:
+        _KB_SEM_TRIED = True
+        return None  # 太少篇建不出有意义的 LSA 空间
+    idx = semantic.SemanticIndex()
+    if idx.fit([(int(r[0]), str(r[1] or ""), str(r[2] or "")) for r in rows]):
+        _KB_SEM = idx
+        _KB_SEM_DIRTY = False
+        _KB_SEM_TRIED = True
+        print(f"[kb] 语义索引已构建（{len(rows)} 篇）", flush=True)
+        return idx
+    _KB_SEM_TRIED = True
+    return None
+
+
 def _kb_add(title: str, text: str, folder: str = "", source: str = "manual") -> int:
     """入库一篇资料，返回 id。"""
     text = (text or "").lstrip()
@@ -11282,10 +12291,13 @@ def _kb_add(title: str, text: str, folder: str = "", source: str = "manual") -> 
                 print(f"[kb] 写入索引失败 doc={doc_id}: {exc}", flush=True)
         conn.commit()
         conn.close()
+    global _KB_SEM_DIRTY
+    _KB_SEM_DIRTY = True  # 新增资料 → 语义索引失效，下次检索重建
     return doc_id
 
 
 def _kb_del(doc_id: int) -> bool:
+    global _KB_SEM_DIRTY
     with _kb_lock:
         conn = sqlite3.connect(KB_PATH)
         cur = conn.execute("DELETE FROM kb_docs WHERE id=?", (doc_id,))
@@ -11297,6 +12309,8 @@ def _kb_del(doc_id: int) -> bool:
         conn.commit()
         deleted = cur.rowcount > 0
         conn.close()
+    if deleted:
+        _KB_SEM_DIRTY = True  # 删除资料 → 语义索引失效
     return deleted
 
 
@@ -11377,6 +12391,56 @@ def _kb_search(query: str, top: int = 8) -> list[dict[str, Any]]:
             cand.sort(key=lambda x: (-x["score"], -float(x["ts"] or 0)))
             rows = cand[:top]
         conn.close()
+
+    # 混合检索：在 FTS/LIKE 结果之上叠加语义检索，用 RRF（倒数排名融合）合并。
+    # 语义索引懒构建且失败静默降级；FTS 命中不到的「表述不同但意思近」由语义补。
+    sem_idx = _kb_sem_rebuild()
+    if sem_idx is not None:
+        sem_hits = sem_idx.query(q, top=max(top * 3, 12))  # [(id, cosine), ...]
+        if sem_hits:
+            # 取回语义命中文档的元信息（正文截取做摘要）
+            sem_ids = [int(i) for i, _ in sem_hits]
+            sem_meta: dict[int, dict[str, Any]] = {}
+            with _kb_lock:
+                conn2 = sqlite3.connect(KB_PATH)
+                conn2.row_factory = sqlite3.Row
+                ph = ",".join("?" * len(sem_ids))
+                for r in conn2.execute(
+                    f"SELECT id, title, folder, ts, chars, truncated, text FROM kb_docs WHERE id IN ({ph})",
+                    sem_ids,
+                ):
+                    sem_meta[int(r["id"])] = dict(r)
+                conn2.close()
+            # RRF：score = Σ 1/(60 + rank)，两个检索通道各参与排名
+            K = 60
+            fused: dict[int, float] = {}
+            rank_fts = {int(d["id"]): i + 1 for i, d in enumerate(rows)}
+            rank_sem = {int(i): i + 1 for i, _ in sem_hits}
+            all_ids = set(rank_fts) | set(rank_sem)
+            for doc_id in all_ids:
+                s = 0.0
+                if doc_id in rank_fts:
+                    s += 1.0 / (K + rank_fts[doc_id])
+                if doc_id in rank_sem:
+                    s += 1.0 / (K + rank_sem[doc_id])
+                fused[doc_id] = s
+            by_id = {int(d["id"]): d for d in rows}
+            merged: list[dict[str, Any]] = []
+            for doc_id, _score in sorted(fused.items(), key=lambda x: -x[1])[:top]:
+                if doc_id in by_id:
+                    d = by_id[doc_id]
+                elif doc_id in sem_meta:
+                    m = sem_meta[doc_id]
+                    txt = m.pop("text", "") or ""
+                    m["snip"] = _like_snippet(txt, q)
+                    d = m
+                else:
+                    continue
+                d["hybrid"] = doc_id in rank_fts and doc_id in rank_sem
+                merged.append(d)
+            if merged:
+                rows = merged
+
     for d in rows:
         d["date"] = time.strftime("%Y-%m-%d", time.localtime(float(d.get("ts") or 0)))
     return rows

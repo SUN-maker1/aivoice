@@ -1,0 +1,883 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Kimitanchishe · 极限霓虹贪吃蛇</title>
+<style>
+:root{
+  --bg0:#000000;
+  --bg1:#08080a;
+  --bg2:#101014;
+  --red:#ff0033;
+  --red-dim:#7a0018;
+  --line:rgba(255,0,51,.26);
+  --line-soft:rgba(255,255,255,.08);
+  --cyan:#00e5ff;
+  --magenta:#ff0033;
+  --lime:#00e5ff;
+  --gold:#ffc400;
+  --purple:#a78bfa;
+  --text:#e8e8ea;
+  --dim:#6e6e76;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;}
+html,body{
+  margin:0;padding:0;height:100%;
+  background:
+    radial-gradient(ellipse at 50% -20%, rgba(255,0,51,.10) 0%, transparent 55%),
+    linear-gradient(180deg, #0b0b0d 0%, var(--bg0) 60%);
+  color:var(--text);
+  font-family:"Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  overflow:hidden;
+  user-select:none;
+  font-weight:400;
+}
+body::before{
+  content:"";position:fixed;inset:0;pointer-events:none;z-index:0;
+  background:
+    linear-gradient(transparent 96%, rgba(255,0,51,.05) 96%) 0 0/100% 28px,
+    linear-gradient(90deg, transparent 96%, rgba(255,255,255,.02) 96%) 0 0/28px 100%;
+  animation:gridshimmer 26s linear infinite;
+}
+@keyframes gridshimmer{to{background-position:0 28px,28px 0;}}
+#wrap{
+  position:relative;z-index:1;
+  height:100%;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:10px;padding:8px;
+}
+#titlebar{
+  position:relative;
+  font-size:clamp(24px,5vw,40px);font-weight:500;letter-spacing:8px;text-indent:8px;
+  color:#fff;padding-bottom:8px;
+}
+#titlebar::after{
+  content:"";position:absolute;left:50%;bottom:0;transform:translateX(-50%);
+  width:64px;height:2px;background:var(--red);
+  box-shadow:0 0 12px rgba(255,0,51,.7);
+}
+#subtitle{font-size:11px;color:var(--dim);letter-spacing:4px;text-transform:uppercase;}
+#hud{
+  display:flex;flex-wrap:wrap;gap:0;justify-content:center;align-items:stretch;
+  background:rgba(255,255,255,.02);
+  border:1px solid var(--line-soft);border-left:2px solid var(--red);
+  border-radius:0;
+  padding:8px 14px;
+  max-width:96vw;
+}
+.stat{display:flex;flex-direction:column;align-items:center;justify-content:center;min-width:62px;text-align:center;padding:0 10px;}
+.stat .k{font-size:9px;color:var(--dim);letter-spacing:2px;text-transform:uppercase;}
+.stat .v{font-size:19px;font-weight:500;color:#fff;font-variant-numeric:tabular-nums;}
+.stat.gold .v{color:var(--gold);}
+.stat.magenta .v{color:var(--red);}
+.stat.lime .v{color:#fff;}
+.stat.purple .v{color:var(--purple);}
+.sep{width:1px;background:var(--line-soft);margin:2px 0;}
+#buffbar{
+  display:flex;gap:6px;flex-wrap:wrap;justify-content:center;align-items:center;
+  min-height:24px;
+}
+.buff{
+  font-size:10px;padding:3px 10px;border-radius:0;
+  border:1px solid currentColor;border-left-width:2px;
+  background:rgba(0,0,0,.5);
+  white-space:nowrap;letter-spacing:1px;
+}
+#topbar{
+  display:flex;gap:6px;flex-wrap:wrap;justify-content:center;
+  margin-bottom:2px;
+}
+.topbtn{
+  font-family:inherit;font-size:11px;padding:6px 14px;border-radius:0;
+  border:1px solid var(--line-soft);color:var(--dim);
+  background:transparent;cursor:pointer;
+  letter-spacing:2px;transition:.15s;
+}
+.topbtn:hover{color:#fff;border-color:var(--red);background:rgba(255,0,51,.08);}
+.topbtn.gold{border-color:var(--line);color:var(--red);}
+.topbtn.gold:hover{background:var(--red);color:#000;border-color:var(--red);}
+#stage{
+  position:relative;
+  width:min(92vw, 92vh, 580px);
+  aspect-ratio:1;
+  border-radius:0;
+  overflow:hidden;
+  background:#050506;
+  border:1px solid var(--line);
+  box-shadow:0 0 0 1px rgba(0,0,0,.9),0 18px 60px rgba(0,0,0,.9),0 0 40px rgba(255,0,51,.10);
+}
+canvas{display:block;width:100%;height:100%;}
+#stage::after{
+  content:"";position:absolute;inset:0;pointer-events:none;
+  background:
+    repeating-linear-gradient(0deg, rgba(0,0,0,.22) 0 1px, transparent 1px 3px),
+    radial-gradient(ellipse at center, transparent 55%, rgba(0,0,0,.55) 100%);
+  mix-blend-mode:multiply;
+}
+#overlay{
+  position:absolute;inset:0;z-index:10;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;
+  gap:14px;padding:24px;text-align:center;
+  background:rgba(0,0,0,.92);backdrop-filter:blur(4px);
+  border-radius:0;
+}
+#overlay.hidden{display:none;}
+#ovTitle{
+  font-size:clamp(22px,5vw,34px);font-weight:500;color:#fff;
+  letter-spacing:6px;text-indent:6px;
+  padding-bottom:10px;border-bottom:2px solid var(--red);
+}
+#ovSub{font-size:12px;color:var(--dim);max-width:400px;line-height:1.9;letter-spacing:.5px;}
+#ovStats{font-size:12px;color:var(--gold);line-height:1.8;font-variant-numeric:tabular-nums;}
+#ovAchieves{
+  display:grid;grid-template-columns:repeat(auto-fit,minmax(78px,1fr));gap:6px;
+  max-width:400px;font-size:10px;text-align:center;
+}
+.achieve{
+  padding:7px 4px;border-radius:0;border:1px solid var(--line-soft);
+  background:transparent;color:var(--dim);letter-spacing:1px;
+}
+.achieve.unlocked{border-color:var(--red);background:rgba(255,0,51,.10);color:#fff;}
+.btn{
+  font-family:inherit;font-size:13px;font-weight:500;letter-spacing:4px;text-indent:4px;
+  padding:12px 34px;border-radius:0;
+  border:1px solid var(--red);color:#fff;
+  background:var(--red);cursor:pointer;
+  transition:.15s;
+}
+.btn:hover{background:#ff1a45;box-shadow:0 0 24px rgba(255,0,51,.45);}
+.btn:active{transform:translateY(1px);}
+.btn.gold{border-color:var(--gold);color:#000;background:var(--gold);}
+.btn.gold:hover{background:#ffd633;box-shadow:0 0 24px rgba(255,196,0,.4);}
+.btn.magenta{border-color:var(--red);color:#fff;background:transparent;}
+.btn.magenta:hover{background:rgba(255,0,51,.14);box-shadow:0 0 24px rgba(255,0,51,.35);}
+#shop{
+  position:absolute;inset:0;z-index:9;
+  display:none;flex-direction:column;gap:10px;padding:14px;
+  background:rgba(0,0,0,.96);border-radius:0;overflow-y:auto;
+  backdrop-filter:blur(4px);
+}
+#shop.show{display:flex;}
+#shopHeader{display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding-bottom:8px;border-bottom:1px solid var(--line);}
+#shopTitle{font-size:13px;font-weight:500;color:#fff;letter-spacing:3px;}
+#shopWallet{font-size:12px;font-weight:500;color:var(--gold);font-variant-numeric:tabular-nums;}
+#shopClose{font-family:inherit;font-size:11px;cursor:pointer;padding:5px 12px;border-radius:0;
+  border:1px solid var(--line-soft);color:var(--dim);background:transparent;letter-spacing:1px;}
+#shopClose:hover{color:#fff;border-color:var(--red);}
+.shopSec{font-size:9px;letter-spacing:3px;color:var(--dim);margin-top:6px;text-transform:uppercase;}
+#skinGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(84px,1fr));gap:6px;}
+.skin{
+  border:1px solid var(--line-soft);border-radius:0;padding:7px;cursor:pointer;
+  background:transparent;text-align:center;transition:.15s;
+}
+.skin:hover{border-color:var(--red);background:rgba(255,0,51,.07);}
+.skin.owned{border-color:rgba(255,255,255,.18);}
+.skin.equipped{border-color:var(--red);background:rgba(255,0,51,.14);}
+.skin .sw{height:20px;border-radius:0;margin-bottom:5px;}
+.skin .nm{font-size:10px;font-weight:400;color:var(--text);letter-spacing:.5px;}
+.skin .pr{font-size:10px;color:var(--gold);margin-top:2px;}
+.skin .pr.own{color:var(--dim);}
+#shopMsg{font-size:10px;min-height:14px;color:var(--red);text-align:center;letter-spacing:1px;}
+#controls{
+  display:flex;gap:12px;flex-wrap:wrap;justify-content:center;align-items:center;
+}
+#dpad{
+  display:grid;grid-template-columns:repeat(3,52px);grid-template-rows:repeat(3,52px);gap:4px;
+}
+.dbtn{
+  border:1px solid var(--line-soft);border-radius:0;background:rgba(255,255,255,.02);
+  color:var(--dim);font-size:20px;display:flex;align-items:center;justify-content:center;
+  cursor:pointer;user-select:none;transition:.1s;font-weight:400;
+}
+.dbtn:active{background:var(--red);color:#000;border-color:var(--red);}
+.dbtn.blank{visibility:hidden;}
+#hint{
+  font-size:10px;color:var(--dim);text-align:center;line-height:2;max-width:90vw;letter-spacing:.5px;
+}
+kbd{background:rgba(255,255,255,.05);border:1px solid var(--line-soft);border-radius:0;padding:1px 5px;font-family:"Consolas","Courier New",monospace;font-size:10px;color:var(--text);}
+@media (max-width:720px){
+  #dpad{display:grid;}
+  #hint{font-size:9px;}
+  #hud{gap:0;padding:6px 8px;}
+  .stat{min-width:52px;padding:0 6px;}
+  .stat .v{font-size:16px;}
+}
+@media (min-width:721px){
+  #dpad{display:none;}
+}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="titlebar">KIMITANCHISHE</div>
+  <div id="subtitle">Neon Snake · Collect · Evolve · Outrun</div>
+
+  <div id="topbar">
+    <button class="topbtn gold" id="shopBtn">商店</button>
+    <button class="topbtn" id="rankBtn">排行</button>
+    <button class="topbtn" id="settingBtn">设置</button>
+  </div>
+
+  <div id="hud">
+    <div class="stat"><span class="k">得分</span><span class="v" id="score">0</span></div>
+    <div class="sep"></div>
+    <div class="stat gold"><span class="k">最高分</span><span class="v" id="best">0</span></div>
+    <div class="sep"></div>
+    <div class="stat magenta"><span class="k">长度</span><span class="v" id="len">3</span></div>
+    <div class="sep"></div>
+    <div class="stat lime"><span class="k">连击</span><span class="v" id="combo">x1</span></div>
+    <div class="sep"></div>
+    <div class="stat purple"><span class="k">等级</span><span class="v" id="level">1</span></div>
+    <div class="sep"></div>
+    <div class="stat gold"><span class="k">金币</span><span class="v" id="coins">0</span></div>
+  </div>
+
+  <div id="buffbar"></div>
+
+  <div id="stage">
+    <canvas id="game" width="600" height="600"></canvas>
+    <div id="shop">
+      <div id="shopHeader">
+        <div id="shopTitle">霓虹商店</div>
+        <div id="shopWallet">0</div>
+        <button id="shopClose">关闭</button>
+      </div>
+      <div class="shopSec">蛇身皮肤（永久解锁）</div>
+      <div id="skinGrid"></div>
+      <div id="shopMsg"></div>
+    </div>
+    <div id="overlay">
+      <div id="ovTitle">KIMITANCHISHE</div>
+      <div id="ovSub">吃掉闪耀的食物，躲避障碍与自己的身体<br>收集强力道具，冲击连击，突破自我极限</div>
+      <div id="ovStats"></div>
+      <div id="ovAchieves"></div>
+      <button class="btn" id="startBtn">开始冒险</button>
+    </div>
+  </div>
+
+  <div id="controls">
+    <div id="dpad">
+      <div class="dbtn blank"></div><div class="dbtn" data-dir="up">▲</div><div class="dbtn blank"></div>
+      <div class="dbtn" data-dir="left">◀</div><div class="dbtn" data-dir="down">▼</div><div class="dbtn" data-dir="right">▶</div>
+    </div>
+  </div>
+
+  <div id="hint">
+    <div><kbd>↑↓←→</kbd> / <kbd>WASD</kbd> / <kbd>IJKL</kbd> 移动 · <kbd>空格</kbd> 暂停 · <kbd>R</kbd> 重开 · <kbd>M</kbd> 静音</div>
+    <div>吃 <span style="color:var(--gold)">★</span> 金币 · 吃 <span style="color:var(--cyan)">⚡</span> 加速 · 吃 <span style="color:var(--purple)">◆</span> 道具 · 躲 <span style="color:var(--red)">█</span> 障碍</div>
+  </div>
+</div>
+
+<script>
+(function(){
+'use strict';
+
+const cvs=document.getElementById('game'), ctx=cvs.getContext('2d');
+const COLS=24, ROWS=24, CELL=cvs.width/COLS;
+const $=id=>document.getElementById(id);
+const ui={
+  titlebar:$('titlebar'),score:$('score'),best:$('best'),len:$('len'),level:$('level'),combo:$('combo'),coins:$('coins'),
+  buffbar:$('buffbar'),overlay:$('overlay'),ovTitle:$('ovTitle'),ovSub:$('ovSub'),ovStats:$('ovStats'),ovAchieves:$('ovAchieves'),
+  startBtn:$('startBtn'),shop:$('shop'),shopWallet:$('shopWallet'),shopMsg:$('shopMsg'),skinGrid:$('skinGrid'),
+  shopBtn:$('shopBtn'),shopClose:$('shopClose'),shopHeader:$('shopHeader'),rankBtn:$('rankBtn'),settingBtn:$('settingBtn')
+};
+
+let state='menu';
+let snake, dir, nextDir, food, specials, obstacles, particles, floaters;
+let score=0, coins=0, combo=1, comboTimer=0, level=1, tick=0, baseSpeed=0, speed=0;
+let buffs={ghost:0,magnet:0,slow:0,shield:0,blind:0,chaos:0};
+let best=+(localStorage.getItem('kmt_best')||0);
+let wallet=+(localStorage.getItem('kmt_wallet')||0);
+let owned=JSON.parse(localStorage.getItem('kmt_owned')||'["classic"]');
+let skinId=localStorage.getItem('kmt_skin')||'classic';
+let diffId=localStorage.getItem('kmt_diff')||'normal';
+let achievements=JSON.parse(localStorage.getItem('kmt_achieve')||'{}');
+let muted=localStorage.getItem('kmt_muted')==='true';
+let shake=0, flash=0;
+
+const SKINS={
+  classic:{name:'ROG 红',price:0,c1:'#ffffff',c2:'#ff0033',c3:'#ffffff',glow:'#ff0033'},
+  toxic:{name:'毒液绿',price:60,c1:'#eaffd0',c2:'#39ff14',c3:'#0f8a2f',glow:'#39ff14'},
+  magma:{name:'熔岩橙',price:120,c1:'#fff3d6',c2:'#ff8a00',c3:'#ff2d00',glow:'#ff6a00'},
+  ice:{name:'冰霜蓝',price:180,c1:'#ffffff',c2:'#7fd8ff',c3:'#2b6cff',glow:'#7fd8ff'},
+  void:{name:'虚空紫',price:260,c1:'#f0d9ff',c2:'#b388ff',c3:'#6a1bff',glow:'#b388ff'},
+  gold:{name:'黄金蛇',price:400,c1:'#fffbe0',c2:'#ffd23f',c3:'#c98a00',glow:'#ffd23f'},
+  rainbow:{name:'彩虹蛇',price:600,c1:'#ffffff',c2:'#ff2fd6',c3:'#00f0ff',glow:'#ff2fd6',rainbow:true},
+  neon:{name:'超级霓虹',price:999,c1:'#00ffff',c2:'#ff00ff',c3:'#00ff00',glow:'#ff00ff',super:true}
+};
+
+const DIFFS={
+  relax:{name:'超轻松',speed:5,obs:0.5,label:'无压力模式',score:0.5},
+  easy:{name:'轻松',speed:7,obs:1.2,label:'慢速 · 少障碍',score:0.75},
+  normal:{name:'普通',speed:9,obs:2,label:'标准节奏',score:1.0},
+  hard:{name:'困难',speed:12,obs:3,label:'高速 · 多障碍',score:1.5},
+  extreme:{name:'极限',speed:15,obs:4.5,label:'超高速 · 密布',score:2.0},
+  hell:{name:'地狱',speed:18,obs:6,label:'死亡模式',score:3.0}
+};
+
+const POWERS={
+  ghost:{color:'#b388ff',icon:'👻',name:'幽灵穿身',dur:600,desc:'穿过障碍和身体'},
+  magnet:{color:'#00f0ff',icon:'🧲',name:'磁力吸附',dur:500,desc:'食物自动靠近'},
+  slow:{color:'#39ff14',icon:'🐌',name:'时间减缓',dur:400,desc:'世界放慢50%'},
+  shield:{color:'#ffd23f',icon:'🛡️',name:'护盾',dur:0,desc:'免伤一次'},
+  shrink:{color:'#ff2fd6',icon:'✂️',name:'缩短身体',dur:0,desc:'身体缩到5格'},
+  blind:{color:'#ff3b5c',icon:'🌑',name:'盲目',dur:200,desc:'反向控制'},
+  chaos:{color:'#ff6b9d',icon:'🌀',name:'混沌',dur:300,desc:'食物乱飞'},
+  x2coin:{color:'#ffd23f',icon:'💰',name:'双倍金币',dur:400,desc:'金币翻倍'},
+  rapid:{color:'#ff2fd6',icon:'💥',name:'连射',dur:350,desc:'食物频繁出现'},
+  regen:{color:'#00ff00',icon:'🔄',name:'再生',dur:0,desc:'吃食物恢复身体'}
+};
+
+const ACHIEVE=[
+  {id:'first',name:'初生之蛇',desc:'玩一局游戏'},
+  {id:'100score',name:'十分钟王',desc:'得分达到100'},
+  {id:'10len',name:'长蛇阵',desc:'身体长度达到10'},
+  {id:'combo10',name:'连击大师',desc:'连击达到x10'},
+  {id:'coin100',name:'富翁',desc:'获得100金币'},
+  {id:'skin5',name:'时尚达人',desc:'解锁5种皮肤'},
+  {id:'hell',name:'地狱勇士',desc:'地狱难度活3秒'},
+  {id:'allpower',name:'无所不能',desc:'同时拥有所有增益'},
+];
+
+let actx=null;
+function audio(){
+  if(!actx){try{actx=new (window.AudioContext||window.webkitAudioContext)();}catch(e){}}
+  return actx;
+}
+function beep(freq,dur,type,vol,slide){
+  if(muted) return;
+  dur=dur||0.08; type=type||'square'; vol=vol==null?0.04:vol; slide=slide||0;
+  const a=audio(); if(!a) return;
+  const o=a.createOscillator(), g=a.createGain();
+  o.type=type; o.frequency.setValueAtTime(freq,a.currentTime);
+  if(slide) o.frequency.exponentialRampToValueAtTime(Math.max(40,freq+slide),a.currentTime+dur);
+  g.gain.setValueAtTime(vol,a.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.0001,a.currentTime+dur);
+  o.connect(g); g.connect(a.destination); o.start(); o.stop(a.currentTime+dur);
+}
+
+const SFX={
+  eat:()=>beep(680,0.07,'square',0.05,220),
+  coin:()=>{beep(1047,0.06,'triangle',0.06);setTimeout(()=>beep(1319,0.08,'triangle',0.06),50);},
+  power:()=>{beep(523,0.08,'sawtooth',0.05);setTimeout(()=>beep(784,0.1,'sawtooth',0.05),70);},
+  die:()=>beep(220,0.4,'sawtooth',0.07,-200),
+  levelup:()=>[523,659,784,1047].forEach((f,i)=>setTimeout(()=>beep(f,0.1,'square',0.05),i*80)),
+  turn:()=>beep(330,0.03,'square',0.02),
+  hit:()=>beep(1046,0.12,'square',0.06,-300)
+};
+
+const rnd=(a,b)=>a+Math.random()*(b-a);
+const ri=(a,b)=>Math.floor(rnd(a,b+1));
+
+function cellFree(x,y,ignoreTail){
+  for(let i=0;i<snake.length;i++){
+    if((!ignoreTail||i<snake.length-1)&&snake[i].x===x&&snake[i].y===y) return false;
+  }
+  for(let i=0;i<obstacles.length;i++){
+    if(obstacles[i].x===x&&obstacles[i].y===y) return false;
+  }
+  if(food&&food.x===x&&food.y===y) return false;
+  for(let s of specials) if(s.x===x&&s.y===y) return false;
+  return true;
+}
+
+function freeCell(){
+  for(let i=0;i<500;i++){
+    const x=ri(0,COLS-1),y=ri(0,ROWS-1);
+    if(cellFree(x,y,true)) return {x,y};
+  }
+  return null;
+}
+
+function addParticles(x,y,color,n,spd){
+  n=n||16; spd=spd||2.5;
+  for(let i=0;i<n;i++){
+    const a=rnd(0,Math.PI*2),s=rnd(0.5,spd);
+    particles.push({x:(x+0.5)*CELL,y:(y+0.5)*CELL,vx:Math.cos(a)*s,vy:Math.sin(a)*s,life:1,color,size:rnd(1.5,4)});
+  }
+}
+
+function addFloater(x,y,text,color){
+  floaters.push({x:(x+0.5)*CELL,y:(y+0.5)*CELL,text,color,life:1});
+}
+
+function spawnFood(){
+  const c=freeCell();
+  if(c) food={x:c.x,y:c.y,born:tick,pulse:0};
+}
+
+function maybeSpawnSpecial(){
+  if(specials.length>3||Math.random()>0.18) return;
+  const c=freeCell();
+  if(!c) return;
+  const keys=Object.keys(POWERS);
+  const k=keys[ri(0,keys.length-1)];
+  specials.push({x:c.x,y:c.y,type:k,born:tick,ttl:ri(80,140)});
+}
+
+function buildObstacles(){
+  obstacles=[];
+  const n=Math.min(Math.floor((2+level*2.5)*DIFFS[diffId].obs),40);
+  for(let i=0;i<n;i++){
+    const horiz=Math.random()<0.5, len=ri(2,5);
+    let x=ri(2,COLS-3), y=ri(2,ROWS-3);
+    for(let j=0;j<len;j++){
+      if(!cellFree(x,y,true)) break;
+      obstacles.push({x,y});
+      if(horiz) x++; else y++;
+    }
+  }
+}
+
+function init(){
+  snake=[{x:11,y:11},{x:10,y:11},{x:9,y:11}];
+  dir={x:1,y:0};
+  nextDir={x:1,y:0};
+  food=null;
+  specials=[];
+  particles=[];
+  floaters=[];
+  score=0;
+  combo=1;
+  comboTimer=0;
+  level=1;
+  tick=0;
+  baseSpeed=DIFFS[diffId].speed;
+  speed=baseSpeed;
+  buffs={ghost:0,magnet:0,slow:0,shield:0,blind:0,chaos:0};
+  shake=0;
+  flash=0;
+  buildObstacles();
+  spawnFood();
+  state='play';
+  updateUI();
+}
+
+function update(){
+  tick++;
+  if(tick%2===0 && Math.random()<0.3) maybeSpawnSpecial();
+
+  speed=baseSpeed*(buffs.slow>0?0.5:1);
+  if(tick%(Math.round(12/speed))===0){
+    const realDir=buffs.blind>0?{x:-nextDir.x,y:-nextDir.y}:nextDir;
+    if(realDir.x!==-dir.x||realDir.y!==-dir.y) dir=realDir;
+
+    const head=snake[0];
+    let nx=head.x+dir.x, ny=head.y+dir.y;
+
+    if(buffs.chaos>0 && Math.random()<0.3){
+      const dirs=[{x:1,y:0},{x:-1,y:0},{x:0,y:1},{x:0,y:-1}];
+      const d=dirs[ri(0,3)];
+      nx=head.x+d.x; ny=head.y+d.y;
+    }
+
+    let hitObstacle=false, hitSelf=false;
+    if(nx<0||nx>=COLS||ny<0||ny>=ROWS) hitObstacle=true;
+    for(let o of obstacles) if(o.x===nx&&o.y===ny){hitObstacle=true;break;}
+    for(let i=0;i<snake.length;i++) if(snake[i].x===nx&&snake[i].y===ny){hitSelf=true;break;}
+
+    if((hitObstacle||hitSelf)&&buffs.shield>0){
+      buffs.shield=0;
+      shake=8;
+      SFX.hit();
+    }else if(hitObstacle||hitSelf){
+      SFX.die();
+      end();
+      return;
+    }
+
+    snake.unshift({x:nx,y:ny});
+
+    if(food&&food.x===nx&&food.y===ny){
+      SFX.eat();
+      score+=10*combo*DIFFS[diffId].score;
+      combo++;
+      comboTimer=180;
+      addParticles(nx,ny,'#ff0033',20,3);
+      addFloater(nx,ny,'+'+10*combo,SKINS[skinId].glow);
+      food=null;
+      if(combo%5===0) SFX.levelup();
+      if(score%100<10) level++;
+    }else{
+      snake.pop();
+    }
+
+    for(let s of specials){
+      if(s.x===nx&&s.y===ny){
+        const p=POWERS[s.type];
+        buffs[s.type]=(s.type==='shield'||s.type==='shrink'||s.type==='regen')?buffs[s.type]+1:p.dur;
+        SFX.power();
+        addParticles(nx,ny,p.color,25,2.5);
+        addFloater(nx,ny,p.name,p.color);
+        specials=specials.filter(x=>x!==s);
+        if(s.type==='coin'){
+          coins+=5;
+        }else if(s.type==='x2coin'){
+          coins+=10;
+        }else if(s.type==='rapid'){
+          for(let i=0;i<2;i++) spawnFood();
+        }else if(s.type==='regen'){
+          if(snake.length>5) for(let i=0;i<5;i++) snake.pop();
+        }else if(s.type==='shrink'){
+          while(snake.length>5) snake.pop();
+        }
+        break;
+      }
+    }
+
+    if(!food) spawnFood();
+  }
+
+  comboTimer--;
+  if(comboTimer<=0) combo=Math.max(1,combo-0.05);
+
+  for(let key in buffs){
+    if(buffs[key]>0) buffs[key]--;
+  }
+
+  for(let p of particles){
+    p.x+=p.vx; p.y+=p.vy; p.vy+=0.1;
+    p.life-=0.02; p.size*=0.95;
+  }
+  particles=particles.filter(p=>p.life>0);
+
+  for(let f of floaters){
+    f.y-=1.5; f.life-=0.02;
+  }
+  floaters=floaters.filter(f=>f.life>0);
+
+  for(let s of specials) s.ttl--;
+  specials=specials.filter(s=>s.ttl>0);
+
+  shake=Math.max(0,shake-0.5);
+  flash=Math.max(0,flash-0.03);
+}
+
+function end(){
+  state='menu';
+  if(score>best){
+    best=score;
+    localStorage.setItem('kmt_best',best);
+    wallet+=Math.floor(score/10);
+  }
+  wallet+=Math.floor(coins/5);
+  localStorage.setItem('kmt_wallet',wallet);
+  updateShop();
+  checkAchievements();
+  updateUI();
+}
+
+function checkAchievements(){
+  if(!achievements.first){achievements.first=true;updateAchieve('first');}
+  if(score>=100 && !achievements.score100){achievements.score100=true;updateAchieve('100score');}
+  if(snake.length>=10 && !achievements.len10){achievements.len10=true;updateAchieve('10len');}
+  if(combo>=10 && !achievements.combo10){achievements.combo10=true;updateAchieve('combo10');}
+  if(coins>=100 && !achievements.coin100){achievements.coin100=true;updateAchieve('coin100');}
+  if(owned.length>=5 && !achievements.skin5){achievements.skin5=true;updateAchieve('skin5');}
+  if(diffId==='hell'&&tick>=180 && !achievements.hell){achievements.hell=true;updateAchieve('hell');}
+  let buffCount=0;
+  for(let key in buffs) if(buffs[key]>0) buffCount++;
+  if(buffCount>=Object.keys(POWERS).length && !achievements.allpower){achievements.allpower=true;updateAchieve('allpower');}
+  localStorage.setItem('kmt_achieve',JSON.stringify(achievements));
+}
+
+function updateAchieve(id){
+  const a=ACHIEVE.find(x=>x.id===id);
+  if(a) addFloater(COLS/2,ROWS/2,'★ '+a.name,'#ffc400');
+}
+
+function draw(){
+  ctx.fillStyle='#07070a';
+  ctx.fillRect(0,0,cvs.width,cvs.height);
+
+  // 网格：极淡红线，ROG 风底纹
+  ctx.strokeStyle='rgba(255,0,51,.075)';
+  ctx.lineWidth=1;
+  ctx.beginPath();
+  for(let i=1;i<COLS;i++){
+    ctx.moveTo(i*CELL+.5,0); ctx.lineTo(i*CELL+.5,cvs.height);
+    ctx.moveTo(0,i*CELL+.5); ctx.lineTo(cvs.width,i*CELL+.5);
+  }
+  ctx.stroke();
+
+  const shakeX=shake*(Math.random()-0.5);
+  const shakeY=shake*(Math.random()-0.5);
+  ctx.save();
+  ctx.translate(shakeX,shakeY);
+
+  ctx.fillStyle=SKINS[skinId].c2;
+  ctx.shadowColor=SKINS[skinId].glow;
+  ctx.shadowBlur=8;
+  for(let i=0;i<snake.length;i++){
+    const seg=snake[i];
+    const x=seg.x*CELL+2;
+    const y=seg.y*CELL+2;
+    const w=CELL-4, h=CELL-4;
+    ctx.globalAlpha=i===0?1:0.7+0.3*Math.sin(tick*0.1+i);
+    ctx.fillRect(x,y,w,h);
+    if(i===0){
+      ctx.globalAlpha=1;
+      ctx.strokeStyle=SKINS[skinId].c3;
+      ctx.lineWidth=1.5;
+      ctx.strokeRect(x,y,w,h);
+    }
+  }
+  ctx.globalAlpha=1;
+  ctx.shadowBlur=0;
+
+  if(buffs.shield>0){
+    ctx.strokeStyle='rgba(255,210,63,0.8)';
+    ctx.lineWidth=2;
+    ctx.globalAlpha=0.6;
+    for(let s of snake){
+      ctx.strokeRect(s.x*CELL+1,s.y*CELL+1,CELL-2,CELL-2);
+    }
+    ctx.globalAlpha=1;
+  }
+
+  ctx.fillStyle='#ff0033';
+  ctx.globalAlpha=0.55;
+  for(let o of obstacles){
+    ctx.fillRect(o.x*CELL+2,o.y*CELL+2,CELL-4,CELL-4);
+  }
+  ctx.globalAlpha=1;
+
+  if(food){
+    ctx.fillStyle='#ffd23f';
+    ctx.shadowColor='rgba(255,210,63,0.8)';
+    ctx.shadowBlur=12;
+    const scale=0.8+0.2*Math.sin(tick*0.08);
+    ctx.fillRect(food.x*CELL+CELL*(1-scale)/2,food.y*CELL+CELL*(1-scale)/2,CELL*scale,CELL*scale);
+    ctx.shadowBlur=0;
+  }
+
+  for(let s of specials){
+    const p=POWERS[s.type];
+    ctx.fillStyle=p.color;
+    ctx.shadowColor=p.color;
+    ctx.shadowBlur=10;
+    const rot=tick*0.05;
+    ctx.save();
+    ctx.translate((s.x+0.5)*CELL,(s.y+0.5)*CELL);
+    ctx.rotate(rot);
+    ctx.font='20px "Segoe UI Emoji",Arial';
+    ctx.textAlign='center';
+    ctx.textBaseline='middle';
+    ctx.fillText(p.icon,0,0);
+    ctx.restore();
+  }
+  ctx.shadowBlur=0;
+
+  for(let p of particles){
+    ctx.fillStyle=p.color;
+    ctx.globalAlpha=p.life;
+    ctx.beginPath();
+    ctx.arc(p.x,p.y,p.size,0,Math.PI*2);
+    ctx.fill();
+  }
+  ctx.globalAlpha=1;
+
+  for(let f of floaters){
+    ctx.globalAlpha=f.life;
+    ctx.font='13px "Segoe UI",Arial';
+    ctx.textAlign='center';
+    ctx.fillStyle=f.color;
+    ctx.fillText(f.text,f.x,f.y);
+  }
+  ctx.globalAlpha=1;
+
+  if(flash>0){
+    ctx.fillStyle='rgba(255,255,255,'+flash*0.5+')';
+    ctx.fillRect(0,0,cvs.width,cvs.height);
+  }
+
+  ctx.restore();
+}
+
+function updateUI(){
+  ui.score.textContent=Math.floor(score);
+  ui.best.textContent=best;
+  ui.len.textContent=snake.length;
+  ui.combo.textContent='x'+Math.floor(combo);
+  ui.level.textContent=level;
+  ui.coins.textContent=coins;
+
+  ui.buffbar.innerHTML='';
+  for(let key in buffs){
+    if(buffs[key]>0){
+      const p=POWERS[key];
+      const dur=Math.ceil(buffs[key]);
+      const div=document.createElement('div');
+      div.className='buff';
+      div.style.color=p.color;
+      div.textContent=p.name+' '+dur;
+      ui.buffbar.appendChild(div);
+    }
+  }
+}
+
+function setupShop(){
+  ui.shopWallet.textContent=wallet;
+  ui.skinGrid.innerHTML='';
+  for(let id in SKINS){
+    const skin=SKINS[id];
+    const isOwned=owned.includes(id);
+    const isEq=skinId===id;
+    const div=document.createElement('div');
+    div.className='skin';
+    if(isOwned) div.classList.add('owned');
+    if(isEq) div.classList.add('equipped');
+    const preview=document.createElement('div');
+    preview.className='sw';
+    preview.style.background=skin.c2;
+    preview.style.boxShadow='0 0 8px '+skin.glow;
+    div.appendChild(preview);
+    const nm=document.createElement('div');
+    nm.className='nm';
+    nm.textContent=skin.name;
+    div.appendChild(nm);
+    if(isOwned){
+      const pr=document.createElement('div');
+      pr.className='pr own';
+      pr.textContent='已拥有';
+      div.appendChild(pr);
+      div.onclick=()=>{
+        skinId=id;
+        localStorage.setItem('kmt_skin',id);
+        setupShop();
+        updateUI();
+      };
+    }else{
+      const pr=document.createElement('div');
+      pr.className='pr';
+      pr.textContent=skin.price+' 金币';
+      div.appendChild(pr);
+      div.onclick=()=>{
+        if(wallet>=skin.price){
+          wallet-=skin.price;
+          owned.push(id);
+          localStorage.setItem('kmt_wallet',wallet);
+          localStorage.setItem('kmt_owned',JSON.stringify(owned));
+          setupShop();
+          ui.shopMsg.textContent='✓ 解锁成功！';
+          setTimeout(()=>{ui.shopMsg.textContent='';},2000);
+        }else{
+          ui.shopMsg.textContent='⚠ 金币不足';
+          setTimeout(()=>{ui.shopMsg.textContent='';},1500);
+        }
+      };
+    }
+    ui.skinGrid.appendChild(div);
+  }
+}
+
+function updateShop(){
+  ui.shopWallet.textContent=wallet;
+}
+
+function setupDiff(){
+  document.querySelectorAll('.diff').forEach(btn=>{
+    btn.onclick=()=>{
+      diffId=btn.dataset.diff;
+      localStorage.setItem('kmt_diff',diffId);
+      document.querySelectorAll('.diff').forEach(b=>b.classList.remove('on'));
+      btn.classList.add('on');
+    };
+  });
+}
+
+function setupOverlay(){
+  ui.startBtn.onclick=()=>{
+    ui.overlay.classList.add('hidden');
+    init();
+  };
+}
+
+function showOverlay(){
+  ui.ovTitle.textContent='KIMITANCHISHE · 终局';
+  let stats='';
+  if(best===score) stats+='🌟 新高分！ '+score+'<br>';
+  stats+='长度: '+snake.length+' | 连击: '+Math.floor(combo)+'x<br>';
+  stats+='金币: '+coins+' | 总资产: '+wallet;
+  ui.ovStats.innerHTML=stats;
+
+  ui.ovAchieves.innerHTML='';
+  for(let a of ACHIEVE){
+    const div=document.createElement('div');
+    div.className='achieve';
+    if(achievements[a.id]) div.classList.add('unlocked');
+    div.title=a.desc;
+    div.textContent=achievements[a.id]?a.name:'???';
+    ui.ovAchieves.appendChild(div);
+  }
+
+  ui.overlay.classList.remove('hidden');
+  ui.startBtn.textContent='再来一局';
+}
+
+document.addEventListener('keydown',e=>{
+  if(state!=='play') return;
+  const key=e.key.toUpperCase();
+  if(key==='ARROWUP'||key==='W'||key==='I') {nextDir={x:0,y:-1};SFX.turn();}
+  else if(key==='ARROWDOWN'||key==='S'||key==='K') {nextDir={x:0,y:1};SFX.turn();}
+  else if(key==='ARROWLEFT'||key==='A'||key==='J') {nextDir={x:-1,y:0};SFX.turn();}
+  else if(key==='ARROWRIGHT'||key==='D'||key==='L') {nextDir={x:1,y:0};SFX.turn();}
+  else if(key===' ') {state=state==='play'?'pause':'play';}
+  else if(key==='R') init();
+  else if(key==='M') {muted=!muted;localStorage.setItem('kmt_muted',muted);}
+});
+
+document.querySelectorAll('.dbtn[data-dir]').forEach(btn=>{
+  btn.addEventListener('click',e=>{
+    if(state!=='play') return;
+    const dir=e.target.dataset.dir;
+    if(dir==='up') nextDir={x:0,y:-1};
+    else if(dir==='down') nextDir={x:0,y:1};
+    else if(dir==='left') nextDir={x:-1,y:0};
+    else if(dir==='right') nextDir={x:1,y:0};
+    SFX.turn();
+  });
+});
+
+ui.shopBtn.onclick=()=>{
+  if(ui.shop.classList.contains('show')){
+    ui.shop.classList.remove('show');
+  }else{
+    setupShop();
+    ui.shop.classList.add('show');
+  }
+};
+
+ui.shopClose.onclick=()=>{
+  ui.shop.classList.remove('show');
+};
+
+ui.rankBtn.onclick=()=>{
+  alert('排行榜\n\n🥇 个人最高分: '+best+'\n💰 总资产: '+wallet+'\n🐍 皮肤收集: '+owned.length+'/'+Object.keys(SKINS).length);
+};
+
+ui.settingBtn.onclick=()=>{
+  const msg=muted?'静音已开启\n':'静音已关闭\n';
+  alert('设置\n\n'+msg+'按 M 键快速切换');
+};
+
+ui.startBtn.textContent='开始冒险';
+setupShop();
+setupOverlay();
+showOverlay();
+
+function loop(){
+  if(state==='play') update();
+  draw();
+  updateUI();
+  requestAnimationFrame(loop);
+}
+
+loop();
+
+})();
+</script>
+</body>
+</html>

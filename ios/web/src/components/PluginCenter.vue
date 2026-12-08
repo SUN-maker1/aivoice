@@ -17,6 +17,7 @@ import {
   toggleMcpServer,
   delMcpServer,
   reconnectMcpServer,
+  verifyMcpServer,
   type Skill,
   type MarketSkillEntry,
   type MarketMcpEntry,
@@ -64,23 +65,13 @@ onUnmounted(() => {
 
 async function refreshAll() {
   loading.value = true
-  try {
-    skills.value = await loadSkills()
-  } catch {
-    /* 静默 */
-  }
-  try {
-    mcpServers.value = await loadMcp()
-  } catch {
-    /* 静默 */
-  }
-  try {
-    presets.value = await loadMcpPresets()
-  } catch {
-    /* 静默 */
-  }
-  loading.value = false
+  // 市场索引与本地数据并行拉：在线源慢也不挡住整页；本地三个接口并发，谁失败都不拖别人
   void ensureMarket()
+  const [sk, mc, ps] = await Promise.allSettled([loadSkills(), loadMcp(), loadMcpPresets()])
+  if (sk.status === 'fulfilled') skills.value = sk.value
+  if (mc.status === 'fulfilled') mcpServers.value = mc.value
+  if (ps.status === 'fulfilled') presets.value = ps.value
+  loading.value = false
 }
 
 async function refreshQuiet() {
@@ -97,12 +88,12 @@ async function refreshQuiet() {
 }
 
 /* ---- 市场 ---- */
-async function ensureMarket() {
-  if (mkt.loading) return
+async function ensureMarket(force = false) {
+  if (mkt.loading && !force) return
   mkt.loading = true
   mkt.err = ''
   try {
-    const r = await loadMarket()
+    const r = await loadMarket(force)
     mkt.skills = r.skills || []
     mkt.mcp = r.mcp || []
     mkt.source = r.source || 'online'
@@ -115,7 +106,7 @@ async function ensureMarket() {
 function retryMarket() {
   mkt.skills = []
   mkt.mcp = []
-  void ensureMarket()
+  void ensureMarket(true)
 }
 
 async function installSkillEntry(e: MarketSkillEntry) {
@@ -178,9 +169,16 @@ async function chatWithEntry(e: MarketSkillEntry) {
     busy[key] = false
   }
 }
-function askPlugin(title: string) {
-  state.prefill = { text: `用「${title}」插件`, seq: (state.prefill?.seq || 0) + 1 }
+/* 问一问：不再往输入框塞「用「XX」插件」纯文本，改成 WorkBuddy 式引用胶囊（带图标） */
+function askPlugin(title: string, icon = '🧩', desc = '') {
+  state.pendingSkill = { name: title, desc, kind: 'plugin', icon }
+  toast(`已引用插件「${title}」，回对话直接提问即可`)
   closeSkills()
+}
+/* 已装 MCP 卡用内部 name（files / thinking），显示名和图标要从 presets 反查 */
+function presetMeta(name: string) {
+  const p = presets.value.find((x) => x.name === name)
+  return { title: p?.title || name, icon: (p && PRESET_ICON[p.id]) || '🧩' }
 }
 
 /* ---- 已装状态 ---- */
@@ -268,6 +266,18 @@ async function onReconnect(s: McpServer) {
     toast(e.message || '重连失败')
   } finally {
     busy['rc:' + s.name] = false
+  }
+}
+async function onVerify(s: McpServer) {
+  busy['vf:' + s.name] = true
+  try {
+    const r = await verifyMcpServer(s.name)
+    await refreshQuiet()
+    toast(r.verified === true ? `验证通过 · ${r.ms ?? 0}ms（${r.tool || '工具'}）` : `验证失败：${r.error || '工具调用没通过'}`, r.verified === true ? 2600 : 5200)
+  } catch (e: any) {
+    toast(e.message || '验证请求失败')
+  } finally {
+    busy['vf:' + s.name] = false
   }
 }
 async function onDelMcp(s: McpServer) {
@@ -562,6 +572,11 @@ async function onDelSkill(s: Skill) {
               <div class="pc-ico" :class="grad(s.name)">{{ s.transport === 'http' ? '☁️' : '🧩' }}</div>
               <div class="pc-main">
                 <b>{{ s.name }} <i class="dot" :class="s.status" /></b>
+                <span
+                  class="pc-vfy"
+                  :class="s.verified === true ? 'ok' : s.verified === false ? 'bad' : ''"
+                  :title="s.verified === true ? `工具已跑通${s.verify_ms ? ' · ' + s.verify_ms + 'ms' : ''}` : (s.verified === false ? `连接成功但工具没跑通：${s.verify_error || ''}` : '还没验证工具是否真能用')"
+                >{{ s.verified === true ? '已验证' : s.verified === false ? '验证失败' : '仅连接' }}</span>
                 <span class="pc-desc">
                   {{ s.desc || (s.transport === 'http' ? '远程服务' : '本地进程') }} · {{ s.tools.length }} 个工具
                   <template v-if="s.status === 'error'"> · {{ s.error?.slice(0, 40) }}</template>
@@ -571,6 +586,23 @@ async function onDelSkill(s: Skill) {
                 </button>
               </div>
               <div class="pc-acts">
+                <button
+                  class="pc-plus"
+                  :class="{ busy: busy['vf:' + s.name] }"
+                  :disabled="!!busy['vf:' + s.name] || !s.enabled || s.status !== 'running'"
+                  title="验证工具是否真能用（不只是连上）"
+                  @click="onVerify(s)"
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" /><path d="M9 12l2 2 4-4" /></svg>
+                </button>
+                <button
+                  class="pc-plus"
+                  :disabled="!s.enabled || s.status !== 'running'"
+                  :title="s.enabled && s.status === 'running' ? '问一问（引用插件）' : '插件未连接或未启用，先恢复连接'"
+                  @click="() => { const m = presetMeta(s.name); askPlugin(m.title, m.icon, s.desc) }"
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" /></svg>
+                </button>
                 <button class="pc-plus" :class="{ on: s.enabled }" :title="s.enabled ? '点击停用' : '点击启用'" @click="onToggleMcp(s)">
                   <svg v-if="s.enabled" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
                   <svg v-else width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
@@ -593,9 +625,6 @@ async function onDelSkill(s: Skill) {
                 <span class="pc-desc">{{ p.desc }}</span>
               </div>
               <span v-if="mcpNames.has(p.name)" class="pc-installed">已接入</span>
-              <button class="pc-plus" title="问一问（填到输入框）" @click="askPlugin(p.title)">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" /></svg>
-              </button>
               <button v-if="!mcpNames.has(p.name)" class="pc-plus" :class="{ busy: busy['pr:' + p.id] }" :title="busy['pr:' + p.id] ? '接入中…' : '安装 ' + p.title" :disabled="busy['pr:' + p.id]" @click="addPreset(p)">
                 <svg v-if="busy['pr:' + p.id]" class="pc-spin" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.2-8.56" /></svg>
                 <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg>
@@ -615,9 +644,6 @@ async function onDelSkill(s: Skill) {
                   <span class="pc-desc">{{ e.desc }}</span>
                 </div>
                 <span v-if="isInstalledMcp(e)" class="pc-installed">已安装</span>
-                <button class="pc-plus" title="问一问（填到输入框）" @click="askPlugin(e.title)">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" /></svg>
-                </button>
                 <button v-if="!isInstalledMcp(e)" class="pc-plus" :class="{ busy: busy['mc:' + e.title] }" :title="busy['mc:' + e.title] ? '安装中…' : '安装 ' + e.title" :disabled="busy['mc:' + e.title]" @click="installMcpEntry(e)">
                   <svg v-if="busy['mc:' + e.title]" class="pc-spin" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12a9 9 0 1 1-6.2-8.56" /></svg>
                   <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg>
@@ -1039,6 +1065,27 @@ async function onDelSkill(s: Skill) {
   padding: 4px 9px;
   border-radius: 8px;
   background: rgba(var(--w-rgb), 0.06);
+}
+/* 验活徽标：已验证 / 仅连接 / 验证失败 */
+.pc-vfy {
+  display: inline-flex;
+  align-self: flex-start;
+  font-size: 10.5px;
+  line-height: 1;
+  padding: 3px 6px;
+  margin-bottom: 4px;
+  border-radius: 6px;
+  color: var(--txt-faint);
+  background: rgba(var(--w-rgb), 0.06);
+  cursor: help;
+}
+.pc-vfy.ok {
+  color: #7ecb8a;
+  background: rgba(126, 203, 138, 0.12);
+}
+.pc-vfy.bad {
+  color: #e0786c;
+  background: rgba(224, 120, 108, 0.12);
 }
 .pc-link {
   font-size: 12px;

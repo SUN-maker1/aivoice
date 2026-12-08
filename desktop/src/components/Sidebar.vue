@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { state, saveStore, newConv, toast, ui, type Conv, type Workspace } from '../lib/state'
-import { openSettings, openWsSheet, openSkills, closeSkills, loadWorkspaces, pairDevices, apiHeaders, withToken } from '../lib/api'
+import { state, saveStore, newConv, startNewChat, toast, ui, liveFor, clearJobs, aborts, type Conv, type Workspace, type LiveState, type JobRecord } from '../lib/state'
+import { openSettings, openWsSheet, openSkills, closeSkills, loadWorkspaces, pairDevices, apiHeaders, withToken, loadAgents, retryAgentApi, cancelChat, type AgentRow } from '../lib/api'
 import { shell, openPalette, toggleRemotePage, setSbW, SB_W_DEFAULT } from '../lib/shell'
 import Icon from './Icon.vue'
 
@@ -14,11 +14,15 @@ import Icon from './Icon.vue'
 onMounted(() => {
   void loadWorkspaces()
   void pollPhones()
+  void pollAgents()
   phoneTimer = setInterval(() => void pollPhones(), 15000)
+  agentTimer = setInterval(() => void pollAgents(), 5000)
 })
 let phoneTimer: ReturnType<typeof setInterval> | undefined
+let agentTimer: ReturnType<typeof setInterval> | undefined
 onUnmounted(() => {
   if (phoneTimer) clearInterval(phoneTimer)
+  if (agentTimer) clearInterval(agentTimer)
 })
 
 /* ---------------- 宽度拖拽（右边缘）：双击复位 ---------------- */
@@ -59,6 +63,56 @@ async function pollPhones() {
     phoneOnline.value = list.filter((d) => d.online).length
   } catch {
     /* 静默 */
+  }
+}
+
+/* ---------------- 子代理任务树（进行中 / 最近任务下方可展开） ---------------- */
+const agentRows = ref<AgentRow[]>([])
+const agentOpen = ref(new Set<string>())
+const agentsByConv = computed(() => {
+  const m: Record<string, AgentRow[]> = {}
+  for (const a of agentRows.value) {
+    if (a.status === 'retried') continue
+    ;(m[a.conv_id] || (m[a.conv_id] = [])).push(a)
+  }
+  return m
+})
+function agentsFor(convId: string): AgentRow[] {
+  return agentsByConv.value[convId] || []
+}
+async function pollAgents() {
+  agentRows.value = await loadAgents()
+}
+function toggleAgentGroup(convId: string) {
+  const s = new Set(agentOpen.value)
+  if (s.has(convId)) s.delete(convId)
+  else s.add(convId)
+  agentOpen.value = s
+}
+const ROLE_CN: Record<string, string> = { coder: '实现', explore: '摸清', plan: '规划', review: '审阅' }
+function agentRoleText(a: AgentRow): string {
+  return ROLE_CN[a.role] || a.role
+}
+function agentScopeText(a: AgentRow): string {
+  if (a.readonly) return '只读'
+  if (!a.write_scopes?.length) return '可写'
+  return '限写 ' + a.write_scopes.join('、')
+}
+function agentIcon(status: string): string {
+  if (status === 'running') return '·'
+  if (status === 'error') return '!'
+  return '✓'
+}
+async function retryAgent(id: string) {
+  try {
+    const r = await retryAgentApi(id)
+    if (!r.ok) toast(r.error || '重试失败')
+    else {
+      toast('已重新派发子任务')
+      void pollAgents()
+    }
+  } catch (e: any) {
+    toast(e?.message || '重试失败')
   }
 }
 
@@ -240,6 +294,120 @@ function toggleGroup(label: string) {
 
 const hasPlain = computed(() => state.convs.some((c) => !c.ws))
 
+/* ---------------- 会话分支树（ws_fork 产生的父子关系） ----------------
+   列表视图按文件夹分组；分支树视图按 parentId 还原「谁分叉出谁」，可逐支折叠。 */
+const treeMode = ref(localStorage.getItem('aivoice.treeMode') === '1')
+function toggleTreeMode() {
+  treeMode.value = !treeMode.value
+  localStorage.setItem('aivoice.treeMode', treeMode.value ? '1' : '0')
+}
+const collapsedBranches = ref<Set<string>>(new Set())
+function toggleBranch(id: string) {
+  const s = new Set(collapsedBranches.value)
+  if (s.has(id)) s.delete(id)
+  else s.add(id)
+  collapsedBranches.value = s
+}
+interface TreeRow { c: Conv; depth: number; hasKids: boolean; last: boolean; parentTitle: string }
+const treeSource = computed(() => {
+  let list = [...state.convs]
+  const ff = state.folderFilter
+  if (ff === '__ungrouped__') list = list.filter((c) => !c.folder)
+  else if (ff) list = list.filter((c) => c.folder === ff)
+  return list.sort((a, b) => (b.ts || 0) - (a.ts || 0))
+})
+const branchRows = computed<TreeRow[]>(() => {
+  const list = treeSource.value
+  const byId = new Map(list.map((c) => [c.id, c]))
+  const kids = new Map<string, Conv[]>()
+  const roots: Conv[] = []
+  for (const c of list) {
+    const p = c.parentId && c.parentId !== c.id ? byId.get(c.parentId) : null
+    if (p) {
+      const arr = kids.get(p.id) || []
+      arr.push(c)
+      kids.set(p.id, arr)
+    } else {
+      roots.push(c)
+    }
+  }
+  const out: TreeRow[] = []
+  const visit = (c: Conv, depth: number, last: boolean, seen: Set<string>) => {
+    const p = c.parentId ? byId.get(c.parentId) : null
+    out.push({ c, depth, hasKids: (kids.get(c.id)?.length || 0) > 0, last, parentTitle: p?.title || '' })
+    if (seen.has(c.id) || collapsedBranches.value.has(c.id)) return
+    const nextSeen = new Set(seen)
+    nextSeen.add(c.id)
+    const cs = [...(kids.get(c.id) || [])].sort((a, b) => (b.ts || 0) - (a.ts || 0))
+    cs.forEach((k, i) => visit(k, depth + 1, i === cs.length - 1, nextSeen))
+  }
+  roots.forEach((r, i) => visit(r, 0, i === roots.length - 1, new Set()))
+  return out
+})
+function treePrefix(row: TreeRow): string {
+  if (!row.depth) return ''
+  return '   '.repeat(row.depth - 1) + (row.last ? '└─ ' : '├─ ')
+}
+
+/* ---------------- 进行中：所有活跃会话的实时状态（WorkBuddy 式全局任务面板） ----------------
+   数据全来自 lives / pendingConfirm，纯展示；点条目跳到那个对话。 */
+const runningJobs = computed(() => {
+  const out: { c: Conv; lv: LiveState; waiting: boolean }[] = []
+  for (const id of state.streamingConvIds) {
+    const c = state.convs.find((x) => x.id === id)
+    if (!c) continue
+    const lv = liveFor(id)
+    out.push({
+      c,
+      lv,
+      waiting: !!state.pendingConfirm && state.pendingConfirm.convId === id,
+    })
+  }
+  // 等待确认的优先排前面
+  return out.sort((a, b) => Number(b.waiting) - Number(a.waiting))
+})
+/* 全局任务面板里直接停止任意一个对话：断服务端 agent 循环 + 断该对话的本地连接。
+   与输入框停止按钮走同一条路径，只是按 convId 定位而不是当前对话。 */
+function stopJob(convId: string, ev: Event) {
+  ev.stopPropagation()
+  cancelChat(null, convId)
+  aborts[convId]?.abort()
+  toast('已停止该任务')
+}
+function jobLabel(lv: LiveState): string {
+  if (lv.prep?.path) return '写入 ' + lv.prep.path.split(/[\\/]/).pop()
+  if (lv.runningTool?.label) return lv.runningTool.label
+  if (lv.bashRunning) return '命令执行中'
+  if (lv.editRunning) return '编辑中'
+  if (lv.thinking || lv.reasoningSec > 0) return '思考中'
+  if (lv.streaming) return '生成中'
+  return '处理中'
+}
+function jobTodo(lv: LiveState): string {
+  if (!lv.todo?.length) return ''
+  const done = lv.todo.filter((t) => t.done).length
+  return `${done}/${lv.todo.length}`
+}
+
+/* 已结束任务：按状态分组（完成 / 失败 / 已停止），默认折叠只显示最近几条 */
+const jobsOpen = ref(true)
+const jobGroups = computed(() => {
+  const g: { key: JobRecord['status']; label: string; items: JobRecord[] }[] = [
+    { key: 'error', label: '失败', items: [] },
+    { key: 'stopped', label: '已停止', items: [] },
+    { key: 'done', label: '已完成', items: [] },
+  ]
+  for (const j of state.recentJobs) g.find((x) => x.key === j.status)?.items.push(j)
+  return g.filter((x) => x.items.length)
+})
+function jobTime(ts: number) {
+  const d = Date.now() - ts
+  if (d < 60_000) return '刚刚'
+  if (d < 3_600_000) return Math.floor(d / 60_000) + ' 分钟前'
+  if (d < 86_400_000) return Math.floor(d / 3_600_000) + ' 小时前'
+  return relTime(ts)
+}
+
 /* ---------------- 操作 ---------------- */
 function pick(id: string) {
   state.activeId = id
@@ -247,8 +415,7 @@ function pick(id: string) {
 }
 
 function newChat() {
-  const ff = state.folderFilter
-  newConv(ff && ff !== '__ungrouped__' ? ff : undefined)
+  startNewChat(state.folderFilter)
 }
 
 function star(id: string, e: Event) {
@@ -302,6 +469,100 @@ function onPhone() {
     </nav>
 
     <div class="sb-divider"></div>
+
+    <!-- 进行中：全局任务面板（只在有活跃会话时出现） -->
+    <div v-if="runningJobs.length" class="sb-running">
+      <div class="sb-run-head">
+        <span class="sb-run-pulse"></span>
+        <span>进行中</span>
+        <em>{{ runningJobs.length }}</em>
+      </div>
+      <template v-for="j in runningJobs" :key="j.c.id">
+        <div
+          class="sb-run-item"
+          :class="{ act: j.c.id === state.activeId, wait: j.waiting }"
+          role="button"
+          tabindex="0"
+          @click="pick(j.c.id)"
+          @keydown.enter="pick(j.c.id)"
+        >
+          <span class="sb-run-top">
+            <span class="sb-run-title">{{ j.c.title || '新对话' }}</span>
+            <span v-if="j.waiting" class="sb-run-wait">待确认</span>
+            <button class="sb-run-stop" title="停止该任务" @click="stopJob(j.c.id, $event)" @keydown.stop>■</button>
+          </span>
+          <span class="sb-run-label">{{ jobLabel(j.lv) }}</span>
+          <span class="sb-run-meta">
+            <span>{{ j.lv.elapsedSec }}s</span>
+            <span v-if="jobTodo(j.lv)">任务 {{ jobTodo(j.lv) }}</span>
+            <span v-if="j.lv.wsFiles?.length">文件 {{ j.lv.wsFiles.length }}</span>
+          </span>
+          <span v-if="jobTodo(j.lv)" class="sb-run-bar">
+            <i :style="{ width: (100 * j.lv.todo!.filter((t) => t.done).length / j.lv.todo!.length) + '%' }"></i>
+          </span>
+        </div>
+        <div v-if="agentsFor(j.c.id).length" class="sb-agents">
+          <button class="sb-agents-head" @click="toggleAgentGroup(j.c.id)">
+            <Icon name="chevron-right" :size="10" :class="{ open: agentOpen.has(j.c.id) }" />
+            <span>子任务 {{ agentsFor(j.c.id).length }}</span>
+          </button>
+          <template v-if="agentOpen.has(j.c.id)">
+            <div v-for="a in agentsFor(j.c.id)" :key="a.id" class="sb-agent" :class="a.status">
+              <span class="sb-agent-ico">{{ agentIcon(a.status) }}</span>
+              <span class="sb-agent-main">
+                <span class="sb-agent-task" :title="a.task">{{ a.task }}</span>
+                <span class="sb-agent-meta">{{ agentRoleText(a) }} · {{ agentScopeText(a) }}<template v-if="a.secs"> · {{ a.secs }}s</template></span>
+              </span>
+              <button v-if="a.status === 'error' || a.status === 'done'" class="sb-agent-retry" title="重试子任务" @click.stop="retryAgent(a.id)">↻</button>
+            </div>
+          </template>
+        </div>
+      </template>
+    </div>
+
+    <!-- 最近任务：完成 / 失败 / 已停止，结束不消失 -->
+    <div v-if="state.recentJobs.length" class="sb-history">
+      <div class="sb-hist-head">
+        <button class="sb-hist-toggle" @click="jobsOpen = !jobsOpen">
+          <Icon name="chevron-right" :size="11" :class="{ open: jobsOpen }" />
+          <span>最近任务</span><em>{{ state.recentJobs.length }}</em>
+        </button>
+        <button class="sb-hist-clear" title="清空历史" @click="clearJobs()"><Icon name="trash" :size="12" /></button>
+      </div>
+      <template v-if="jobsOpen">
+        <div v-for="g in jobGroups" :key="g.key" class="sb-hist-group">
+          <div class="sb-hist-label" :class="g.key">{{ g.label }} · {{ g.items.length }}</div>
+          <template v-for="j in g.items.slice(0, 8)" :key="j.convId + j.ts">
+            <button
+              class="sb-hist-item"
+              :class="g.key"
+              :title="j.note || j.title"
+              @click="pick(j.convId)"
+            >
+              <span class="sb-hist-ico">{{ g.key === 'done' ? '✓' : g.key === 'error' ? '!' : '■' }}</span>
+              <span class="sb-hist-title">{{ j.title }}</span>
+              <span class="sb-hist-meta">{{ jobTime(j.ts) }}<template v-if="j.secs"> · {{ j.secs }}s</template><template v-if="j.todoAll"> · {{ j.todoDone }}/{{ j.todoAll }}</template></span>
+            </button>
+            <div v-if="agentsFor(j.convId).length" class="sb-agents hist">
+              <button class="sb-agents-head" @click="toggleAgentGroup(j.convId)">
+                <Icon name="chevron-right" :size="10" :class="{ open: agentOpen.has(j.convId) }" />
+                <span>子任务 {{ agentsFor(j.convId).length }}</span>
+              </button>
+              <template v-if="agentOpen.has(j.convId)">
+                <div v-for="a in agentsFor(j.convId)" :key="a.id" class="sb-agent" :class="a.status">
+                  <span class="sb-agent-ico">{{ agentIcon(a.status) }}</span>
+                  <span class="sb-agent-main">
+                    <span class="sb-agent-task" :title="a.task">{{ a.task }}</span>
+                    <span class="sb-agent-meta">{{ agentRoleText(a) }} · {{ agentScopeText(a) }}<template v-if="a.secs"> · {{ a.secs }}s</template></span>
+                  </span>
+                  <button v-if="a.status === 'error' || a.status === 'done'" class="sb-agent-retry" title="重试子任务" @click.stop="retryAgent(a.id)">↻</button>
+                </div>
+              </template>
+            </div>
+          </template>
+        </div>
+      </template>
+    </div>
 
     <div class="sb-scroll">
       <!-- 工作区：一级工作区，二级对话 -->
@@ -390,10 +651,13 @@ function onPhone() {
         </div>
       </div>
 
-      <!-- 对话：按文件夹分组（WorkBuddy 式，组名带文件夹图标可折叠） -->
-      <div v-if="plain.length || !state.workspaces.length" class="sb-sec">
+      <!-- 对话：列表按文件夹分组；「分支」模式按分叉关系还原会话树 -->
+      <div v-if="treeSource.length || !state.workspaces.length" class="sb-sec">
         <div class="sb-sec-head">
           <span>对话</span>
+          <button class="sb-tree-toggle" :title="treeMode ? '切回列表' : '按分叉关系显示会话树'" @click="toggleTreeMode">
+            {{ treeMode ? '列表' : '分支' }}
+          </button>
           <select
             v-if="folderNames.length"
             class="sb-filter"
@@ -406,6 +670,38 @@ function onPhone() {
             <option v-for="f in folderNames" :key="f" :value="f">{{ f }}</option>
           </select>
         </div>
+        <template v-if="treeMode">
+          <div
+            v-for="row in branchRows"
+            :key="row.c.id"
+            class="sb-item sb-tree-item"
+            :class="{ act: row.c.id === state.activeId }"
+            :title="row.parentTitle ? '分叉自「' + row.parentTitle + '」' : ''"
+            @click="pick(row.c.id)"
+            @contextmenu="onConvMenu($event, row.c)"
+          >
+            <button
+              v-if="row.hasKids"
+              class="sb-tree-caret"
+              :title="collapsedBranches.has(row.c.id) ? '展开分支' : '折叠分支'"
+              @click.stop="toggleBranch(row.c.id)"
+            >{{ collapsedBranches.has(row.c.id) ? '▸' : '▾' }}</button>
+            <span v-else class="sb-tree-caret ph">·</span>
+            <span class="sb-tree-prefix">{{ treePrefix(row) }}</span>
+            <span v-if="row.parentTitle" class="sb-tree-fork" title="分叉">⑂</span>
+            <span class="t">{{ row.c.title || '新对话' }}</span>
+            <span v-if="state.streamingConvIds.includes(row.c.id)" class="sb-spin" title="正在处理"></span>
+            <span v-else class="sb-time">{{ relTime(row.c.ts) }}</span>
+            <span class="acts">
+              <button title="收藏" @click="star(row.c.id, $event)"><Icon name="star" :size="13" /></button>
+              <button class="danger" title="删除" @click="del(row.c.id, $event)"><Icon name="close" :size="13" /></button>
+            </span>
+          </div>
+          <div v-if="!branchRows.length" class="sb-empty">
+            {{ hasPlain ? '当前筛选下没有对话' : '还没有对话。点上方「新对话」开始。' }}
+          </div>
+        </template>
+        <template v-else>
         <template v-for="g in groups" :key="g.label">
           <!-- 只有一个「最近」组时不显示分组行，直接列会话（WorkBuddy 式）；有文件夹时才分组折叠 -->
           <div v-if="groups.length > 1" class="sb-group" @click="toggleGroup(g.label)">
@@ -445,6 +741,7 @@ function onPhone() {
         <div v-if="!plain.length" class="sb-empty">
           {{ hasPlain ? '当前筛选下没有对话' : '还没有普通对话。点上方「新对话」开始。' }}
         </div>
+        </template>
       </div>
     </div>
 
@@ -539,6 +836,65 @@ function onPhone() {
   background: rgba(var(--accent-rgb), 0.42);
 }
 
+
+/* 进行中：全局任务面板 */
+.sb-running { flex: none; padding: 8px 10px 10px; border-bottom: 1px solid var(--line); }
+.sb-run-head { display: flex; align-items: center; gap: 7px; padding: 0 6px 6px; font-size: 12px; font-weight: 500; color: var(--txt-dim); }
+.sb-run-head em { margin-left: auto; font-style: normal; font-size: 10px; padding: 1px 6px; border-radius: 8px; background: rgba(var(--accent-rgb), .14); color: var(--accent); }
+.sb-run-pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); animation: sbrun 1.2s ease-in-out infinite; }
+@keyframes sbrun { 0%,100% { opacity: .35 } 50% { opacity: 1 } }
+.sb-run-item { display: flex; flex-direction: column; gap: 4px; width: 100%; padding: 8px 9px; border-radius: var(--radius-s); text-align: left; cursor: pointer; }
+.sb-run-item:hover { background: rgba(var(--w-rgb), .06); }
+.sb-run-item.act { background: rgba(var(--accent-rgb), .09); }
+.sb-run-item.wait { border-left: 2px solid #e5a03b; }
+.sb-run-top { display: flex; align-items: center; gap: 6px; }
+.sb-run-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--txt); }
+.sb-run-wait { flex: none; font-size: 10px; color: #e5a03b; }
+.sb-run-stop { flex: none; width: 18px; height: 18px; line-height: 1; font-size: 9px; border-radius: 4px; color: var(--txt-dim); opacity: 0; transition: opacity .15s; }
+.sb-run-item:hover .sb-run-stop, .sb-run-stop:focus-visible { opacity: 1; }
+.sb-run-stop:hover { background: rgba(220, 80, 80, .16); color: #e06a6a; }
+.sb-run-label { font-size: 11.5px; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-run-meta { display: flex; gap: 10px; font-size: 10.5px; color: var(--txt-dim); }
+.sb-run-bar { display: block; height: 3px; border-radius: 2px; background: rgba(var(--w-rgb), .1); overflow: hidden; }
+.sb-run-bar i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
+
+/* 子代理任务树：挂在「进行中 / 最近任务」条目下面，默认折叠 */
+.sb-agents { margin: 0 0 4px 12px; padding-left: 8px; border-left: 1px solid var(--line); }
+.sb-agents.hist { margin-left: 6px; }
+.sb-agents-head { display: flex; align-items: center; gap: 4px; padding: 2px 4px; font-size: 10.5px; color: var(--txt-dim); }
+.sb-agents-head svg { transition: transform .15s; }
+.sb-agents-head svg.open { transform: rotate(90deg); }
+.sb-agent { display: flex; align-items: flex-start; gap: 6px; padding: 3px 4px; border-radius: 5px; font-size: 11px; color: var(--txt-dim); }
+.sb-agent-ico { flex: none; width: 11px; text-align: center; font-size: 11px; }
+.sb-agent.running .sb-agent-ico { color: var(--accent); }
+.sb-agent.error .sb-agent-ico { color: #d9534f; }
+.sb-agent.done .sb-agent-ico { color: #61afef; }
+.sb-agent-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.sb-agent-task { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--txt); }
+.sb-agent-meta { font-size: 10px; color: var(--txt-faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-agent-retry { flex: none; font-size: 13px; line-height: 1; color: var(--txt-faint); opacity: .7; }
+.sb-agent-retry:hover { opacity: 1; color: var(--accent); }
+
+/* 最近任务历史 */
+.sb-history { flex: none; padding: 8px 10px 10px; border-bottom: 1px solid var(--line); }
+.sb-hist-head { display: flex; align-items: center; }
+.sb-hist-toggle { display: flex; align-items: center; gap: 5px; flex: 1; font-size: 11.5px; color: var(--txt-dim); }
+.sb-hist-toggle .chev.open { transform: rotate(90deg); }
+.sb-hist-toggle em { font-style: normal; font-size: 10px; padding: 1px 6px; border-radius: 8px; background: rgba(var(--w-rgb), .08); }
+.sb-hist-clear { color: var(--txt-dim); opacity: .6; }
+.sb-hist-clear:hover { opacity: 1; color: var(--danger, #d9534f); }
+.sb-hist-group { margin-top: 8px; }
+.sb-hist-label { padding: 0 6px 3px; font-size: 10.5px; color: var(--txt-dim); }
+.sb-hist-label.error { color: #d9534f; }
+.sb-hist-label.stopped { color: #e5a03b; }
+.sb-hist-item { display: flex; align-items: center; gap: 6px; width: 100%; padding: 5px 6px; border-radius: var(--radius-s); text-align: left; }
+.sb-hist-item:hover { background: rgba(var(--w-rgb), .06); }
+.sb-hist-ico { flex: none; width: 13px; text-align: center; font-size: 11px; color: var(--txt-dim); }
+.sb-hist-item.done .sb-hist-ico { color: #61afef; }
+.sb-hist-item.error .sb-hist-ico { color: #d9534f; font-weight: 500; }
+.sb-hist-item.stopped .sb-hist-ico { color: #e5a03b; }
+.sb-hist-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11.5px; color: var(--txt); }
+.sb-hist-meta { flex: none; font-size: 10px; color: var(--txt-dim); }
 
 /* 操作区：普通导航行（WorkBuddy 式，无描边按钮、无快捷键标签） */
 .sb-nav {
@@ -998,5 +1354,66 @@ function onPhone() {
   font-weight: 600;
   color: var(--accent-text);
   min-width: 12px;
+}
+.sb-foot-item .ins-ico {
+  flex: none;
+  width: 16px;
+  text-align: center;
+  font-size: 15px;
+  color: var(--txt-dim);
+}
+
+/* 会话分支树 */
+.sb-tree-toggle {
+  flex: none;
+  height: 20px;
+  padding: 0 7px;
+  margin-left: auto;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+.sb-tree-toggle:hover {
+  color: var(--txt);
+  background: rgba(var(--w-rgb), 0.07);
+}
+.sb-sec-head .sb-tree-toggle + .sb-filter {
+  margin-left: 6px;
+}
+.sb-tree-item {
+  gap: 4px;
+  min-height: 30px;
+}
+.sb-tree-caret {
+  flex: none;
+  width: 14px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 18px;
+  cursor: pointer;
+}
+.sb-tree-caret:hover { color: var(--txt); }
+.sb-tree-caret.ph { cursor: default; opacity: 0.45; }
+.sb-tree-prefix {
+  flex: none;
+  white-space: pre;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 11px;
+  color: var(--muted);
+  opacity: 0.55;
+}
+.sb-tree-fork {
+  flex: none;
+  font-size: 12px;
+  color: var(--accent-text);
+  opacity: 0.8;
 }
 </style>

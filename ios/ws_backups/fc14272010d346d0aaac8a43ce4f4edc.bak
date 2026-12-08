@@ -1,0 +1,162 @@
+// 魂斗罗无头模拟测试：mock 浏览器环境，驱动游戏全流程
+const fs = require('fs');
+const html = fs.readFileSync('contra.html', 'utf8');
+const start = html.indexOf('<script>') + 8;
+const end = html.lastIndexOf('</script>');
+let js = html.substring(start, end);
+
+// 暴露内部对象供测试驱动
+js += '\nglobalThis.__game = game; globalThis.__keys = keys; globalThis.__pressed = pressed; globalThis.__LEVELS = LEVELS;';
+
+// ---- mock 浏览器环境 ----
+const noop = () => {};
+const ctx2d = new Proxy({}, {
+  get: (t, p) => {
+    if (p === 'canvas') return { width: 960, height: 540 };
+    return typeof p === 'string' ? noop : undefined;
+  },
+  set: () => true
+});
+const canvasEl = { width: 960, height: 540, getContext: () => ctx2d };
+global.document = {
+  getElementById: (id) => {
+    if (id === 'game') return canvasEl;
+    return { appendChild: noop, style: {}, dataset: {} };
+  },
+  querySelectorAll: () => [],
+  createElement: () => ({ style: {}, appendChild: noop, addEventListener: noop, textContent: '' })
+};
+global.window = { addEventListener: noop, AudioContext: undefined, webkitAudioContext: undefined };
+global.requestAnimationFrame = noop;
+
+// 执行游戏脚本
+try {
+  eval(js);
+} catch (e) {
+  console.log('LOAD_ERR:', e.message, '\n', e.stack);
+  process.exit(1);
+}
+
+const game = globalThis.__game;
+const keys = globalThis.__keys;
+const pressed = globalThis.__pressed;
+if (!game || !keys) { console.log('NO_GAME'); process.exit(1); }
+
+// ---- 测试驱动 ----
+let errors = 0;
+function step(n, label) {
+  for (let i = 0; i < n; i++) {
+    try { game.update(); game.draw(); }
+    catch (e) { console.log(`ERR @${label} frame ${i}:`, e.message, '\n', e.stack); errors++; return false; }
+  }
+  return true;
+}
+function tap(k) { pressed[k] = true; }
+function hold(k, frames) { keys[k] = true; step(frames, k); keys[k] = false; }
+
+console.log('=== 1. 标题界面 ===');
+console.log('初始状态:', game.state);
+step(5, 'title');
+tap('start'); step(1, 'start');
+console.log('按开始后状态:', game.state, '(期望 playing)');
+if (game.state !== 'playing') { console.log('FAIL: 未进入 playing'); errors++; }
+
+console.log('\n=== 2. 移动与跳跃 ===');
+const x0 = game.player.x;
+hold('right', 30);
+console.log(`向右移动: x ${x0.toFixed(0)} -> ${game.player.x.toFixed(0)}`, game.player.x > x0 ? 'OK' : 'FAIL');
+if (game.player.x <= x0) errors++;
+const y0 = game.player.y;
+tap('jump'); step(3, 'jump');
+console.log(`跳跃: y ${y0.toFixed(0)} -> ${game.player.y.toFixed(0)}`, game.player.y < y0 ? 'OK(上升)' : 'CHECK');
+hold('left', 10);
+console.log('向左移动 OK, x =', game.player.x.toFixed(0));
+
+console.log('\n=== 3. 射击 ===');
+const b0 = game.bullets.length;
+keys.fire = true; step(5, 'fire'); keys.fire = false;
+console.log(`射击产生子弹: ${b0} -> ${game.bullets.length}`, game.bullets.length > b0 ? 'OK' : 'FAIL');
+if (game.bullets.length <= b0) errors++;
+
+console.log('\n=== 4. 武器道具 ===');
+game.player.weapon = 'spread'; game.player.weaponTime = 100;
+keys.fire = true; step(3, 'spread'); keys.fire = false;
+const spreadBullets = game.bullets.length;
+console.log(`散弹一次多发: ${spreadBullets} 颗子弹`, spreadBullets >= 3 ? 'OK' : 'CHECK');
+game.player.weapon = 'laser'; game.player.weaponTime = 100;
+keys.fire = true; step(2, 'laser'); keys.fire = false;
+console.log('激光射击 OK');
+
+console.log('\n=== 5. 敌人与碰撞 ===');
+console.log('当前敌人数:', game.enemies.length);
+// 传送玩家到敌人旁测试碰撞伤害
+if (game.enemies.length > 0) {
+  const e = game.enemies[0];
+  game.player.x = e.x; game.player.y = e.y;
+  game.player.invuln = 0;
+  const lives0 = game.player.lives;
+  step(2, 'enemyhit');
+  console.log(`接触敌人掉命: ${lives0} -> ${game.player.lives}`, game.player.lives < lives0 ? 'OK' : 'CHECK(可能已无敌)');
+}
+// 测试击杀敌人
+game.player.invuln = 999;
+if (game.enemies.length > 0) {
+  const e = game.enemies[0];
+  const hp0 = e.hp;
+  e.hit();
+  console.log(`敌人受击: hp ${hp0} -> ${e.hp}`, e.hp < hp0 ? 'OK' : 'FAIL');
+  if (e.hp >= hp0) errors++;
+}
+
+console.log('\n=== 6. Boss 战 ===');
+game.spawnBoss(game.level);
+console.log('Boss 已生成:', !!game.boss, '类型:', game.boss && game.boss.type);
+step(120, 'bossenter'); // 等待入场
+console.log('Boss 入场完成:', !game.boss.entering ? 'OK' : 'CHECK');
+// 模拟攻击 Boss 直到击败
+let guard = 0;
+while (game.boss && !game.boss.dead && guard < 500) {
+  game.boss.hit();
+  game.boss.update(game);
+  step(1, 'bossfight');
+  guard++;
+}
+console.log(`Boss 被击败: ${game.boss ? game.boss.dead : 'N/A'} (攻击 ${guard} 次)`);
+console.log('击败后状态:', game.state, '(期望 levelclear)');
+if (game.state !== 'levelclear') { console.log('FAIL: Boss 击败后未进入 levelclear'); errors++; }
+
+console.log('\n=== 7. 关卡推进 ===');
+step(160, 'levelclear-wait');
+console.log('关卡结算后状态:', game.state, '关卡索引:', game.levelIndex);
+if (game.levelIndex === 1 && game.state === 'playing') console.log('进入第 2 关 OK');
+else if (game.state === 'victory') console.log('直接胜利（若为最后一关）');
+
+console.log('\n=== 8. 玩家死亡与重生 ===');
+game.player.invuln = 0;
+game.player.die();
+console.log(`死亡: lives ${game.player.lives}, dead=${game.player.dead}`);
+step(95, 'respawn');
+console.log(`重生: dead=${game.player.dead}`, !game.player.dead ? 'OK' : 'CHECK');
+
+console.log('\n=== 9. 游戏结束 ===');
+game.player.lives = 1;
+game.player.invuln = 0;
+game.player.die();
+step(95, 'gameover');
+console.log('生命耗尽后状态:', game.state, '(期望 gameover)');
+if (game.state !== 'gameover') { console.log('FAIL: 未进入 gameover'); errors++; }
+step(70, 'gameover-wait');
+tap('start'); step(1, 'restart');
+console.log('重新开始后状态:', game.state, '(期望 title)');
+if (game.state !== 'title') { console.log('FAIL: 未返回 title'); errors++; }
+
+console.log('\n=== 10. 三关数据完整性 ===');
+globalThis.__LEVELS.forEach((L, i) => {
+  const ok = L.platforms.length > 0 && L.enemySpawns.length > 0 && L.boss;
+  console.log(`关卡${i + 1} ${L.name}: 平台${L.platforms.length} 敌人${L.enemySpawns.length} Boss=${L.boss}`, ok ? 'OK' : 'FAIL');
+  if (!ok) errors++;
+});
+
+console.log('\n========== 测试结果 ==========');
+if (errors === 0) { console.log('ALL_PASS ✓ 全流程无运行时异常'); process.exit(0); }
+else { console.log(`FAILURES: ${errors}`); process.exit(1); }

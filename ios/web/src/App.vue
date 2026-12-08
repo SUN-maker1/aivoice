@@ -722,6 +722,8 @@ onUnmounted(() => {
 
         :files="m.files"
 
+        :skill="m.skill"
+
         :sources="m.sources"
 
         :ws-files="m.wsFiles"

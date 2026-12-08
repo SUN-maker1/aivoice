@@ -78,6 +78,18 @@ export async function postConfig(body: Record<string, any>) {
   return { ok: res.ok && !!j?.ok, error: j?.error || '', body: j }
 }
 
+/** 预览地址补全访问口令：iframe 不能带 header，且相对资源会丢 query，
+ *  所以 token 必须放进路径段（/api/preview/{wsid}/x.css → /api/preview/{token}/{wsid}/x.css）。 */
+export function previewUrl(url: string): string {
+  const u = String(url || '').trim()
+  if (!u) return u
+  if (/^https?:\/\//i.test(u)) return u
+  const token = state.accessToken || ''
+  const m = /^\/api\/preview\/([^/]+)\/(.*)$/.exec(u)
+  if (m && token) return `/api/preview/${encodeURIComponent(token)}/${m[1]}/${m[2]}`
+  return withToken(u)
+}
+
 export async function loadProviders() {
   try {
     const { res, body } = await jsonFetch('/api/providers')
@@ -230,6 +242,16 @@ export function closeSkills() {
   if (!ui.settings && !ui.modelSheet && !ui.toolSheet && !ui.kbSheet && !ui.fsSheet && !ui.wsSheet && !ui.pair && !ui.drawer) {
     ui.scrim = false
   }
+}
+
+/* ---------------- 洞察中心：成本仪表盘 / 任务中心 ---------------- */
+export function openInsight(tab: 'cost' | 'jobs' = 'cost') {
+  ui.insightTab = tab
+  ui.insight = true
+  shell.page = 'chat'
+}
+export function closeInsight() {
+  ui.insight = false
 }
 
 export function closeSettings() {
@@ -918,6 +940,12 @@ export interface McpServer {
   env_keys: string[]
   header_keys: string[]
   desc: string
+  /** 验活状态：true=工具真跑通过，false=连上但调用失败，null/undefined=还没验 */
+  verified?: boolean | null
+  verify_ms?: number
+  verify_at?: number
+  verify_tool?: string
+  verify_error?: string
   tools: McpTool[]
   log: string[]
   stderr: string[]
@@ -1014,10 +1042,34 @@ export interface MarketMcpEntry {
   config: Record<string, unknown>
 }
 
-export async function loadMarket() {
-  const { res, body } = await jsonFetch('/api/market')
-  if (!res.ok || !body?.ok) throw new Error(body?.error || 'HTTP ' + res.status)
-  return body as { ok: boolean; source?: string; skills: MarketSkillEntry[]; mcp: MarketMcpEntry[] }
+export interface MarketIndex {
+  ok: boolean
+  source?: string
+  skills: MarketSkillEntry[]
+  mcp: MarketMcpEntry[]
+}
+
+/** 会话内缓存：插件中心反复开关不该反复等在线索引；刷新按钮传 force=true 绕过 */
+const MARKET_TTL = 5 * 60_000
+let marketCache: { at: number; data: MarketIndex } | null = null
+let marketPending: Promise<MarketIndex> | null = null
+
+export async function loadMarket(force = false): Promise<MarketIndex> {
+  if (!force && marketCache && Date.now() - marketCache.at < MARKET_TTL) return marketCache.data
+  if (!force && marketPending) return marketPending
+  const p = (async () => {
+    const { res, body } = await jsonFetch('/api/market' + (force ? '?refresh=1' : ''))
+    if (!res.ok || !body?.ok) throw new Error(body?.error || 'HTTP ' + res.status)
+    const data = body as MarketIndex
+    marketCache = { at: Date.now(), data }
+    return data
+  })()
+  marketPending = p
+  try {
+    return await p
+  } finally {
+    if (marketPending === p) marketPending = null
+  }
 }
 
 export async function loadMcp(): Promise<McpServer[]> {
@@ -1071,6 +1123,14 @@ export async function toggleMcpServer(name: string) {
 export async function reconnectMcpServer(name: string) {
   return postJson<{ ok: boolean; error: string; status: string; tools: string[] }>(
     `/api/mcp/servers/${encodeURIComponent(name)}/reconnect`,
+    {},
+  )
+}
+
+/** 验活：跑一次只读工具，返回是否真的可用（不只是连上） */
+export function verifyMcpServer(name: string) {
+  return postJson<{ ok: boolean; verified?: boolean | null; tool?: string; ms?: number; error?: string }>(
+    `/api/mcp/servers/${encodeURIComponent(name)}/verify`,
     {},
   )
 }
@@ -1390,4 +1450,36 @@ export function validateMcpApi(entry: McpEntry) {
 }
 export function setMcpScopeApi(name: string, scope: 'user' | 'project', wsId: string) {
   return postJson<{ ok: boolean; error?: string }>(`/api/mcp/servers/${encodeURIComponent(name)}/scope`, { scope, ws_id: wsId })
+}
+
+/* ---------------- 子代理任务树（侧栏「进行中 / 最近任务」展开用） ---------------- */
+export interface AgentRow {
+  id: string
+  conv_id: string
+  task: string
+  role: string
+  team: string
+  status: string
+  readonly: boolean
+  write_scopes: string[]
+  report: string
+  error: string
+  secs: number | null
+  ts: number
+}
+export async function loadAgents(): Promise<AgentRow[]> {
+  try {
+    const { body } = await jsonFetch('/api/agents')
+    return Array.isArray(body) ? (body as AgentRow[]) : []
+  } catch {
+    return []
+  }
+}
+export function retryAgentApi(id: string) {
+  return postJson<{ ok: boolean; error?: string; status?: string }>(`/api/agents/${encodeURIComponent(id)}/retry`, {})
+}
+
+/** 右视图浏览器桥：把预览页的状态/自动驾驶日志推回服务端，供 ws_browser status 读取 */
+export function pushBrowserState(convId: string, state: Record<string, any>) {
+  return postJson<{ ok: boolean }>('/api/browser/state', { conv_id: convId, state })
 }

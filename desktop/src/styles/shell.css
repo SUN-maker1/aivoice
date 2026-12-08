@@ -402,6 +402,20 @@ kbd {
   margin-left: auto;
   margin-right: auto;
 }
+/* 右面板打开：对话列在「剩余可用宽度」里居中，而不是钉在无面板时的原位置。
+   之前的公式用 100vw 反推原居中偏移，导致面板展开后左侧留一大块空白。
+   现在面板展开时消息列与输入卡都在剩余空间里正常居中，视觉更饱满。 */
+@media (min-width: 1181px) {
+  .main-row.has-panel #messages {
+    margin-left: auto;
+    margin-right: auto;
+  }
+  .main-row.has-panel .center #composer .cp-card,
+  .main-row.has-panel .center #composer .cp-under {
+    margin-left: auto;
+    margin-right: auto;
+  }
+}
 
 /* ---------------- 空会话：标题 + 输入卡作为一个整体垂直居中（Kimi Code 式首屏） ----------------
    #scroller 与 #composer 是兄弟节点，靠上下 auto margin 把这一组推到视口中间，
@@ -519,11 +533,23 @@ kbd {
   background: rgba(0, 0, 0, 0.06);
 }
 
-/* 窄窗口：侧栏变窄、留白收紧 */
+/* 窄窗口：侧栏变窄、留白收紧；右面板改为浮层，不再挤压正视图 */
 @media (max-width: 1180px) {
   :root {
     --sb-w: 232px;
     --panel-w: 320px;
+  }
+  .main-row {
+    position: relative;
+  }
+  .main-row .rp {
+    position: absolute;
+    right: 0;
+    top: 0;
+    bottom: 0;
+    width: var(--panel-w);
+    z-index: 40;
+    box-shadow: -10px 0 30px rgba(0, 0, 0, 0.28);
   }
 }
 @media (max-width: 980px) {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { state, toast, newConv, activeConv, saveStore } from '../lib/state'
+import { state, toast, startNewChat, activeConv, saveStore } from '../lib/state'
 import { apiHeaders, withToken } from '../lib/api'
 import { shell, toggleSidebar, togglePanel } from '../lib/shell'
 import Icon from './Icon.vue'
@@ -22,8 +22,7 @@ const wsName = computed(() => {
 /* ---------------- 新对话 ---------------- */
 function onNew() {
   // 不中止当前生成：老对话在后台继续跑，新对话并行开聊
-  const ff = state.folderFilter
-  newConv(ff && ff !== '__ungrouped__' ? ff : undefined)
+  startNewChat(state.folderFilter)
 }
 
 /* ---------------- 重命名（就地编辑） ---------------- */

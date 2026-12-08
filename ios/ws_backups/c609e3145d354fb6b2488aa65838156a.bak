@@ -1,0 +1,193 @@
+// autoplay.js — 自动驾驶贪吃蛇通关脚本
+// 注入方式：在 index.html 加载后，通过浏览器工具注入此脚本
+// 不手动 tick，依赖 ui.js 的 requestAnimationFrame 循环驱动游戏
+(function () {
+  'use strict';
+  const D = window.KIMITAN_DATA;
+  const COLS = D.COLS, ROWS = D.ROWS;
+  const log = [];
+  window.__aivoiceLog = function (msg) { log.push(`[${new Date().toISOString().slice(11, 23)}] ${msg}`); if (log.length > 300) log.shift(); };
+  window.__aivoicePlayLog = log;
+
+  let restarting = false;
+  let lastLogTime = 0;
+  let stuckCount = 0;
+  let lastHead = '';
+
+  // BFS 寻路：避开蛇身、墙、敌人，找最近核心
+  // 返回从蛇头到目标的路径（每步是 [dx, dy]）
+  function bfs(game, fromX, fromY) {
+    const snake = game.snake;
+    const bodySet = new Set(snake.map(s => `${s.x},${s.y}`));
+    const wallSet = new Set(game.walls.map(w => `${w.x},${w.y}`));
+    const enemySet = new Set();
+    for (const e of game.enemies) {
+      const ex = Math.floor(e.x), ey = Math.floor(e.y);
+      enemySet.add(`${ex},${ey}`);
+      if (ex > 0) enemySet.add(`${ex - 1},${ey}`);
+      if (ex < COLS - 1) enemySet.add(`${ex + 1},${ey}`);
+      if (ey > 0) enemySet.add(`${ex},${ey - 1}`);
+      if (ey < ROWS - 1) enemySet.add(`${ex},${ey + 1}`);
+    }
+    if (game.boss) {
+      const bx = Math.floor(game.boss.x), by = Math.floor(game.boss.y);
+      for (let dx = -2; dx <= 2; dx++) for (let dy = -2; dy <= 2; dy++) enemySet.add(`${bx + dx},${by + dy}`);
+    }
+
+    const blocked = (x, y) => {
+      if (x < 0 || x >= COLS || y < 0 || y >= ROWS) return true;
+      const key = `${x},${y}`;
+      if (bodySet.has(key) && !(x === fromX && y === fromY)) return true;
+      if (wallSet.has(key)) return true;
+      if (enemySet.has(key)) return true;
+      return false;
+    };
+
+    // 找最近核心/棱镜
+    let goal = null, bestDist = Infinity;
+    for (const p of game.pickups) {
+      if (p.type !== 'core' && p.type !== 'prism') continue;
+      const d = Math.abs(p.x - fromX) + Math.abs(p.y - fromY);
+      if (d < bestDist) { bestDist = d; goal = p; }
+    }
+    if (!goal) {
+      for (const p of game.pickups) {
+        const d = Math.abs(p.x - fromX) + Math.abs(p.y - fromY);
+        if (d < bestDist) { bestDist = d; goal = p; }
+      }
+    }
+    if (!goal) return null;
+
+    // BFS 从目标回溯到蛇头，路径是 goal -> ... -> head
+    const queue = [[goal.x, goal.y, []]];
+    const visited = new Set([`${goal.x},${goal.y}`]);
+    const dirs = [[0, -1], [0, 1], [-1, 0], [1, 0]];
+    while (queue.length > 0) {
+      const [cx, cy, path] = queue.shift();
+      if (cx === fromX && cy === fromY) {
+        // 反转路径并取反每步，得到 head -> goal 的方向
+        return path.map(s => [-s[0], -s[1]]).reverse();
+      }
+      for (const [dx, dy] of dirs) {
+        const nx = cx + dx, ny = cy + dy;
+        const key = `${nx},${ny}`;
+        if (visited.has(key)) continue;
+        if (blocked(nx, ny) && !(nx === fromX && ny === fromY)) continue;
+        visited.add(key);
+        queue.push([nx, ny, [...path, [dx, dy]]]);
+      }
+    }
+    return null;
+  }
+
+  // 主决策：BFS 寻路 + queueDirection 注入方向
+  function decide(game) {
+    if (game.state !== 'playing') return;
+
+    const head = game.snake[0];
+    const path = bfs(game, head.x, head.y);
+
+    if (path && path.length > 0) {
+      // 找第一个不同于当前方向且非反向的步骤
+      const last = game.turnQueue.length ? game.turnQueue[game.turnQueue.length - 1] : game.direction;
+      for (const step of path) {
+        if (step[0] === last.x && step[1] === last.y) continue;       // 同向，跳过
+        if (step[0] === -last.x && step[1] === -last.y) continue;     // 反向，跳过
+        game.queueDirection(step[0], step[1]);
+        break;
+      }
+    }
+
+    // BOSS 战：用 pulse 打
+    if (game.boss) {
+      if (game.energy >= 45 && (game.cooldowns.pulse || 0) <= 0) {
+        game.useSkill('pulse');
+      }
+      const dist = Math.hypot(game.boss.x - head.x, game.boss.y - head.y);
+      if (dist < 3 && game.energy >= 35 && (game.cooldowns.phase || 0) <= 0) {
+        game.useSkill('phase');
+      }
+    }
+
+    // 前方危险时放技能
+    const dir = game.direction;
+    const nx = head.x + dir.x, ny = head.y + dir.y;
+    const danger = nx < 0 || nx >= COLS || ny < 0 || ny >= ROWS
+      || game.walls.some(w => w.x === nx && w.y === ny)
+      || game.snake.slice(0, -1).some(s => s.x === nx && s.y === ny);
+    if (danger) {
+      if (game.energy >= 35 && (game.cooldowns.phase || 0) <= 0) {
+        game.useSkill('phase');
+      } else if (game.energy >= 25 && (game.cooldowns.dash || 0) <= 0) {
+        game.useSkill('dash');
+      }
+    }
+  }
+
+  // 处理升级弹窗
+  function handleUpgrade(game) {
+    if (game.state !== 'upgrade') return;
+    const cards = document.querySelectorAll('[data-upgrade]');
+    if (cards.length > 0) {
+      cards[0].click();
+      window.__aivoiceLog(`升级选择: ${cards[0].dataset.upgrade}`);
+    }
+  }
+
+  // 处理结束
+  function handleEnd(game) {
+    if ((game.state === 'gameover' || game.state === 'victory') && !restarting) {
+      restarting = true;
+      window.__aivoiceLog(`游戏结束: ${game.state}, score=${Math.round(game.score)}, level=${game.level}, cores=${game.totalCores}`);
+      setTimeout(() => {
+        window.KIMITAN_UI.launch('odyssey');
+        window.__aivoiceLog('自动重开');
+        restarting = false;
+      }, 2000);
+    }
+  }
+
+  // 驱动循环（只决策，不 tick）
+  function driver() {
+    const game = window.kimitanGame;
+    if (!game) return;
+
+    if (game.state === 'playing') {
+      decide(game);
+
+      // 检测卡住：蛇头位置连续 10 拍不变
+      const headKey = `${game.snake[0].x},${game.snake[0].y}`;
+      if (headKey === lastHead) {
+        stuckCount++;
+        if (stuckCount === 10) {
+          window.__aivoiceLog(`卡住在 ${headKey}，尝试放技能脱困`);
+          if (game.energy >= 35 && (game.cooldowns.phase || 0) <= 0) game.useSkill('phase');
+          else if (game.energy >= 25 && (game.cooldowns.dash || 0) <= 0) game.useSkill('dash');
+        }
+      } else {
+        stuckCount = 0;
+      }
+      lastHead = headKey;
+    }
+
+    handleUpgrade(game);
+    handleEnd(game);
+
+    // 记录进度（每 2 秒一次）
+    const now = performance.now();
+    if (now - lastLogTime > 2000) {
+      lastLogTime = now;
+      window.__aivoiceLog(`state=${game.state} level=${game.level} cores=${game.cores}/${game.quota} score=${Math.round(game.score)} len=${game.snake.length} boss=${game.boss ? 'Y' : 'N'} energy=${Math.round(game.energy)} head=(${game.snake[0].x},${game.snake[0].y})`);
+    }
+  }
+
+  // 启动
+  window.__aivoicePlay = function () {
+    window.KIMITAN_UI.launch('odyssey');
+    window.__aivoiceLog('自动驾驶启动: odyssey 模式');
+    setInterval(driver, 16);
+  };
+
+  // 自动启动
+  window.__aivoicePlay();
+})();

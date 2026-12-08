@@ -1,0 +1,610 @@
+{
+  "task": "unknown",
+  "totalRuns": 6,
+  "successes": 0,
+  "successRate": 0,
+  "failureDistribution": {
+    "combat": 5,
+    "timeout": 1
+  },
+  "topFailure": {
+    "cause": "combat",
+    "count": 5
+  },
+  "knownLessons": [],
+  "representativeFailures": {
+    "combat": [
+      {
+        "seed": 1000,
+        "cause": "combat",
+        "score": 7768,
+        "tail": [
+          {
+            "t": 3830,
+            "action": {
+              "dx": 0,
+              "dy": -1
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 2,
+              "score": 7168,
+              "cores": 4,
+              "quota": 13,
+              "totalCores": 14,
+              "head": "{对象}",
+              "snake": "[19项]",
+              "direction": "{对象}",
+              "pickups": "[2项]",
+              "walls": "[11项]",
+              "enemies": "[4项]",
+              "energy": 40,
+              "energyMax": 100,
+              "cooldowns": "{对象}",
+              "shields": 0,
+              "cols": 40,
+              "rows": 25,
+              "steps": 3563
+            }
+          },
+          {
+            "t": 3840,
+            "action": {
+              "dx": 0,
+              "dy": -1
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 2,
+              "score": 7168,
+              "cores": 4,
+              "quota": 13,
+              "totalCores": 14,
+              "head": "{对象}",
+              "snake": "[19项]",
+              "direction": "{对象}",
+              "pickups": "[2项]",
+              "walls": "[11项]",
+              "enemies": "[4项]",
+              "energy": 41,
+              "energyMax": 100,
+              "cooldowns": "{对象}",
+              "shields": 0,
+              "cols": 40,
+              "rows": 25,
+              "steps": 3573
+            }
+          },
+          {
+            "t": 3850,
+            "action": {
+              "dx": 0,
+              "dy": -1
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 2,
+              "score": 7168,
+              "cores": 4,
+              "quota": 13,
+              "totalCores": 14,
+              "head": "{对象}",
+              "snake": "[19项]",
+              "direction": "{对象}",
+              "pickups": "[2项]",
+              "walls": "[11项]",
+              "enemies": "[4项]",
+              "energy": 42,
+              "energyMax": 100,
+              "cooldowns": "{对象}",
+              "shields": 0,
+              "cols": 40,
+              "rows": 25,
+              "steps": 3583
+            }
+          },
+          {
+            "t": 3860,
+            "action": {
+              "dx": 1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 2,
+              "score": 7768,
+              "cores": 5,
+              "quota": 13,
+              "totalCores": 15,
+              "head": "{对象}",
+              "snake": "[21项]",
+              "direction": "{对象}",
+              "pickups": "[3项]",
+              "walls": "[11项]",
+              "enemies": "[4项]",
+              "energy": 78,
+              "energyMax": 100,
+              "cooldowns": "{对象}",
+              "shields": 0,
+              "cols": 40,
+              "rows": 25,
+              "steps": 3593
+            }
+          },
+          {
+            "t": 3870,
+            "action": {
+              "dx": 1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 2,
+              "score": 7768,
+              "cores": 5,
+              "quota": 13,
+              "totalCores": 15,
+              "head": "{对象}",
+              "snake": "[21项]",
+              "direction": "{对象}",
+              "pickups": "[3项]",
+              "walls": "[11项]",
+              "enemies": "[4项]",
+              "energy": 79,
+              "energyMax": 100,
+              "cooldowns": "{对象}",
+              "shields": 0,
+              "cols": 40,
+              "rows": 25,
+              "steps": 3603
+            }
+          }
+        ]
+      },
+      {
+        "seed": 1001,
+        "cause": "combat",
+        "score": 9745,
+        "tail": [
+          {
+            "t": 3610,
+            "action": {
+              "dx": 1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 2,
+              "score": 9745,
+              "cores": 12,
+              "quota": 13,
+              "totalCores": 22,
+              "head": "{对象}",
+              "snake": "[27项]",
+              "direction": "{对象}",
+              "pickups": "[4项]",
+              "walls": "[9项]",
+              "enemies": "[4项]",
+              "energy": 100,
+              "energyMax": 100,
+              "cooldowns": "{对象}",
+              "shields": 0,
+              "cols": 40,
+              "rows": 25,
+              "steps": 3343
+            }
+          },
+          {
+            "t": 3620,
+            "action": {
+              "dx": 1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 2,
+              "score": 9745,
+              "cores": 12,
+              "quota": 13,
+              "totalCores": 22,
+              "head": "{对象}",
+              "snake": "[27项]",
+              "direction": "{对象}",
+              "pickups": "[4项]",
+              "walls": "[9项]",
+              "enemies": "[4项]",
+              "energy": 100,
+              "energyMax": 100,
+              "cooldowns": "{对象}",
+              "shields": 0,
+              "cols": 40,
+              "rows": 25,
+              "steps": 3353
+            }
+          },
+          {
+            "t": 3630,
+            "action": {
+              "dx": 1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 2,
+              "score": 9745,
+              "cores": 12,
+              "quota": 13,
+              "totalCores": 22,
+              "head": "{对象}",
+              "snake": "[27项]",
+              "direction": "{对象}",
+              "pickups": "[4项]",
+              "walls": "[9项]",
+              "enemies": "[4项]",
+              "energy": 100,
+              "energyMax": 100,
+              "cooldowns": "{对象}",
+              "shields": 0,
+              "cols": 40,
+              "rows": 25,
+              "steps": 3363
+            }
+          },
+          {
+            "t": 3640,
+            "action": {
+              "dx": 1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 2,
+              "score": 9745,
+              "cores": 12,
+              "quota": 13,
+              "totalCores": 22,
+              "head": "{对象}",
+              "snake": "[27项]",
+              "direction": "{对象}",
+              "pickups": "[4项]",
+              "walls": "[9项]",
+              "enemies": "[4项]",
+              "energy": 100,
+              "energyMax": 100,
+              "cooldowns": "{对象}",
+              "shields": 0,
+              "cols": 40,
+              "rows": 25,
+              "steps": 3373
+            }
+          },
+          {
+            "t": 3650,
+            "action": {
+              "dx": 1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 2,
+              "score": 9745,
+              "cores": 12,
+              "quota": 13,
+              "totalCores": 22,
+              "head": "{对象}",
+              "snake": "[27项]",
+              "direction": "{对象}",
+              "pickups": "[4项]",
+              "walls": "[9项]",
+              "enemies": "[4项]",
+              "energy": 100,
+              "energyMax": 100,
+              "cooldowns": "{对象}",
+              "shields": 0,
+              "cols": 40,
+              "rows": 25,
+              "steps": 3383
+            }
+          }
+        ]
+      },
+      {
+        "seed": 1002,
+        "cause": "combat",
+        "score": 7438,
+        "tail": [
+          {
+            "t": 2240,
+            "action": {
+              "dx": -1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 2,
+              "score": 7438,
+              "cores": 2,
+              "quota": 13,
+              "totalCores": 12,
+              "head": "{对象}",
+              "snake": "[16项]",
+              "direction": "{对象}",
+              "pickups": "[2项]",
+              "walls": "[13项]",
+              "enemies": "[2项]",
+              "energy": 79,
+              "energyMax": 120,
+              "cooldowns": "{对象}",
+              "shields": 0,
+              "cols": 40,
+              "rows": 25,
+              "steps": 1973
+            }
+          },
+          {
+            "t": 2250,
+            "action": {
+              "dx": -1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 2,
+              "score": 7438,
+              "cores": 2,
+              "quota": 13,
+              "totalCores": 12,
+              "head": "{对象}",
+              "snake": "[16项]",
+              "direction": "{对象}",
+              "pickups": "[2项]",
+              "walls": "[13项]",
+              "enemies": "[2项]",
+              "energy": 80,
+              "energyMax": 120,
+              "cooldowns": "{对象}",
+              "shields": 0,
+              "cols": 40,
+              "rows": 25,
+              "steps": 1983
+            }
+          },
+          {
+            "t": 2260,
+            "action": {
+              "dx": -1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 2,
+              "score": 7438,
+              "cores": 2,
+              "quota": 13,
+              "totalCores": 12,
+              "head": "{对象}",
+              "snake": "[16项]",
+              "direction": "{对象}",
+              "pickups": "[2项]",
+              "walls": "[13项]",
+              "enemies": "[2项]",
+              "energy": 81,
+              "energyMax": 120,
+              "cooldowns": "{对象}",
+              "shields": 0,
+              "cols": 40,
+              "rows": 25,
+              "steps": 1993
+            }
+          },
+          {
+            "t": 2270,
+            "action": {
+              "dx": -1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 2,
+              "score": 7438,
+              "cores": 2,
+              "quota": 13,
+              "totalCores": 12,
+              "head": "{对象}",
+              "snake": "[16项]",
+              "direction": "{对象}",
+              "pickups": "[2项]",
+              "walls": "[13项]",
+              "enemies": "[2项]",
+              "energy": 82,
+              "energyMax": 120,
+              "cooldowns": "{对象}",
+              "shields": 0,
+              "cols": 40,
+              "rows": 25,
+              "steps": 2003
+            }
+          },
+          {
+            "t": 2280,
+            "action": {
+              "dx": -1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 2,
+              "score": 7438,
+              "cores": 2,
+              "quota": 13,
+              "totalCores": 12,
+              "head": "{对象}",
+              "snake": "[16项]",
+              "direction": "{对象}",
+              "pickups": "[2项]",
+              "walls": "[13项]",
+              "enemies": "[2项]",
+              "energy": 83,
+              "energyMax": 120,
+              "cooldowns": "{对象}",
+              "shields": 0,
+              "cols": 40,
+              "rows": 25,
+              "steps": 2013
+            }
+          }
+        ]
+      }
+    ],
+    "timeout": [
+      {
+        "seed": 1005,
+        "cause": "timeout",
+        "score": 18561,
+        "tail": [
+          {
+            "t": 6360,
+            "action": {
+              "dx": 0,
+              "dy": -1
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 3,
+              "score": 18561,
+              "cores": 14,
+              "quota": 16,
+              "totalCores": 37,
+              "head": "{对象}",
+              "snake": "[30项]",
+              "direction": "{对象}",
+              "pickups": "[5项]",
+              "walls": "[13项]",
+              "enemies": "[4项]",
+              "energy": 81,
+              "energyMax": 100,
+              "cooldowns": "{对象}",
+              "shields": 1,
+              "cols": 40,
+              "rows": 25,
+              "steps": 5959
+            }
+          },
+          {
+            "t": 6370,
+            "action": {
+              "dx": -1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 3,
+              "score": 18561,
+              "cores": 14,
+              "quota": 16,
+              "totalCores": 37,
+              "head": "{对象}",
+              "snake": "[30项]",
+              "direction": "{对象}",
+              "pickups": "[5项]",
+              "walls": "[13项]",
+              "enemies": "[4项]",
+              "energy": 82,
+              "energyMax": 100,
+              "cooldowns": "{对象}",
+              "shields": 1,
+              "cols": 40,
+              "rows": 25,
+              "steps": 5969
+            }
+          },
+          {
+            "t": 6380,
+            "action": {
+              "dx": -1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 3,
+              "score": 18561,
+              "cores": 14,
+              "quota": 16,
+              "totalCores": 37,
+              "head": "{对象}",
+              "snake": "[30项]",
+              "direction": "{对象}",
+              "pickups": "[5项]",
+              "walls": "[13项]",
+              "enemies": "[4项]",
+              "energy": 83,
+              "energyMax": 100,
+              "cooldowns": "{对象}",
+              "shields": 1,
+              "cols": 40,
+              "rows": 25,
+              "steps": 5979
+            }
+          },
+          {
+            "t": 6390,
+            "action": {
+              "dx": -1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 3,
+              "score": 18561,
+              "cores": 14,
+              "quota": 16,
+              "totalCores": 37,
+              "head": "{对象}",
+              "snake": "[30项]",
+              "direction": "{对象}",
+              "pickups": "[5项]",
+              "walls": "[13项]",
+              "enemies": "[4项]",
+              "energy": 84,
+              "energyMax": 100,
+              "cooldowns": "{对象}",
+              "shields": 1,
+              "cols": 40,
+              "rows": 25,
+              "steps": 5989
+            }
+          },
+          {
+            "t": 6400,
+            "action": {
+              "dx": -1,
+              "dy": 0
+            },
+            "snapshot": {
+              "state": "playing",
+              "level": 3,
+              "score": 18561,
+              "cores": 14,
+              "quota": 16,
+              "totalCores": 37,
+              "head": "{对象}",
+              "snake": "[30项]",
+              "direction": "{对象}",
+              "pickups": "[5项]",
+              "walls": "[13项]",
+              "enemies": "[4项]",
+              "energy": 85,
+              "energyMax": 100,
+              "cooldowns": "{对象}",
+              "shields": 1,
+              "cols": 40,
+              "rows": 25,
+              "steps": 5999
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "coachPrompt": "【任务】本轮 6 次尝试，成功 0 次，成功率 0%。\n失败分布：combat=5, timeout=1\n首要问题是「combat」，出现 5 次。请针对这个原因修改策略脚本。\n请输出：1) 新的策略脚本（完整 decide 函数）；2) 新增的教训条目（如有）。"
+}

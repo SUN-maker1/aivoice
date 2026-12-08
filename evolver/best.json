@@ -1,0 +1,24 @@
+{
+  "genes": {
+    "bossPulseEnergy": 13.887479194845858,
+    "bossPulseRange": 3.6247321879017704,
+    "bossPhaseEnergy": 23.55658975730329,
+    "bossPhaseRange": 5.342254613357614,
+    "bossDashEnergy": 25.02941995227839,
+    "bossDashRange": 3.2499540012591623,
+    "bossKeepDist": 1.7727556693916156,
+    "bossEnemyPenalty": 2.336021195583802,
+    "enemyNearRange": 1.572438856812955,
+    "normalPhaseEnergy": 45.138140921919295,
+    "normalPulseEnergy": 28.56167564259614,
+    "enemyPenalty": 4.246622642725647,
+    "foodWeight": 1.4783113292495544
+  },
+  "eval": {
+    "fitness": 63693,
+    "avgScore": 23693,
+    "bestLevel": 4,
+    "wins": 0
+  },
+  "at": "2026-12-08T07:12:43.924Z"
+}

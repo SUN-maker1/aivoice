@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { state, newConv, toast } from '../lib/state'
+import { state, startNewChat, toast } from '../lib/state'
 import { openSettings, openSkills } from '../lib/api'
 import { shell, toggleSidebar, togglePanel, setPanelTab, openPalette, toggleRemotePage } from '../lib/shell'
 import Logo from './Logo.vue'
@@ -31,8 +31,7 @@ function run(it: Item) {
 
 function newChat() {
   if (state.streaming) state.abort?.abort()
-  const ff = state.folderFilter
-  newConv(ff && ff !== '__ungrouped__' ? ff : undefined)
+  startNewChat(state.folderFilter)
 }
 
 function edit(cmd: string) {
@@ -42,13 +41,6 @@ function edit(cmd: string) {
     toast('这个操作当前不可用')
   }
 }
-
-const curConv = computed(() => state.convs.find((c) => c.id === state.activeId) || null)
-const curWs = computed(() => state.workspaces.find((w) => w.id === curConv.value?.ws) || null)
-const permLabel = computed(() => {
-  const m = String(state.cfg?.perm_mode || 'default')
-  return ({ default: '默认权限', plan: '计划模式', auto: '自动放行', bypass: '完全放行' } as Record<string, string>)[m] || m
-})
 
 const menus = computed<{ key: MenuKey; label: string; items: Item[] }[]>(() => [
   {
@@ -163,15 +155,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div class="tb-context">
-      <span class="tb-conv-title">{{ curConv?.title || '新对话' }}</span>
-      <span v-if="curWs" class="tb-ws"><span class="tb-dot"></span>{{ curWs.name }}</span>
-    </div>
-
     <div class="tb-space" />
-    <div class="tb-status" :title="permLabel">
-      <span class="tb-dot" :class="permLabel === '计划模式' ? 'warn' : ''"></span>{{ permLabel }}
-    </div>
   </header>
 
   <Teleport to="body">
@@ -413,10 +397,4 @@ onUnmounted(() => {
 }
 
 .tb-menu-toggle{display:inline-flex;align-items:center;gap:5px;padding:0 10px}
-.tb-context{display:flex;align-items:center;gap:10px;min-width:0;margin-left:4px}
-.tb-conv-title{font-size:12.5px;color:var(--txt-dim);max-width:320px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.tb-ws{display:inline-flex;align-items:center;gap:5px;font-size:11.5px;color:var(--txt-faint);padding:2px 8px;border:1px solid var(--line);border-radius:20px;white-space:nowrap}
-.tb-status{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--txt-faint);padding-right:4px;white-space:nowrap}
-.tb-dot{width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none}
-.tb-dot.warn{background:#e5c07b}
 </style>
