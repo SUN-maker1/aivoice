@@ -204,7 +204,7 @@ function pinThinkBox(el: HTMLElement | null | undefined, force = false) {
 }
 function onThinkDetailToggle(e: Event) {
   const det = e.target as HTMLDetailsElement
-  if (det?.open) {
+  if (det?.open && det.classList.contains('think')) {
     const box = det.querySelector<HTMLElement>('.op-detail')
     nextTick(() => pinThinkBox(box, true))
   }
@@ -1785,6 +1785,7 @@ const usageTitle = computed(() => {
 .op-row.think .op-detail {
   max-height: 260px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 /* 无内容的行：纯状态行，不可展开（不再展开出一句重复的话） */
 .op-row.no-detail > summary {
@@ -2292,6 +2293,7 @@ const usageTitle = computed(() => {
   border-left: 2px solid var(--line-strong);
   max-height: 260px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 /* 运行中的写入行：详情里直接滚出正在生成的内容（不再单独占一张卡，避免上下跳） */
 .wp-body {
