@@ -1,4 +1,5 @@
 /** 消息时间戳显示：同一天只显示时间，跨天显示日期分隔 */
+import { t, lang } from './i18n'
 
 function startOfDay(ts: number): number {
   const d = new Date(ts)
@@ -15,10 +16,17 @@ export function dayLabel(ts: number): string {
   const today = startOfDay(Date.now())
   const day = startOfDay(ts)
   const diff = Math.round((today - day) / 86400000)
-  if (diff === 0) return '今天'
-  if (diff === 1) return '昨天'
+  if (diff === 0) return t('今天')
+  if (diff === 1) return t('昨天')
   const d = new Date(ts)
-  const week = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][d.getDay()]
+  if (lang.value === 'en') {
+    const isThisYear = d.getFullYear() === new Date().getFullYear()
+    const opts: Intl.DateTimeFormatOptions = isThisYear
+      ? { month: 'short', day: 'numeric' }
+      : { year: 'numeric', month: 'short', day: 'numeric' }
+    return d.toLocaleDateString('en-US', opts)
+  }
+  const week = [t('周日'), t('周一'), t('周二'), t('周三'), t('周四'), t('周五'), t('周六')][d.getDay()]
   const isThisYear = d.getFullYear() === new Date().getFullYear()
   // 一周内的近期消息只显示月日和星期；更早的补上年份
   if (isThisYear && diff < 7) return `${d.getMonth() + 1}月${d.getDate()}日 ${week}`

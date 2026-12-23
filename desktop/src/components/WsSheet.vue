@@ -1,30 +1,23 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
 import { computed, ref, watch } from 'vue'
-import { state, ui, toast, newConv, activeConv, saveStore, WS_PERM_OPTS, type Workspace, type WsPerm } from '../lib/state'
-import {
-  closeWsSheet,
-  openCodeViewer,
-  createWorkspace,
-  deleteWorkspace,
-  listFs,
-  pickFolderNative,
-  setWsPerm,
-  setWsGroup,
-  setWsRules,
-} from '../lib/api'
-import { useSheetDrag } from '../lib/sheetDrag'
-import { timeLabel as fmtTimeShort } from '../lib/time'
-import { sendMessage } from '../lib/chat'
+import { state, ui, toast, saveStore, activeConv, type Workspace } from '../lib/state'
+import { closeWsSheet, createWorkspace, deleteWorkspace, listFs, loadWorkspaces, pickFolderNative } from '../lib/api'
+import UiSheet from './ui/UiSheet.vue'
+import { shell } from '../lib/shell'
+import Icon from './Icon.vue'
+import UiIconButton from './ui/UiIconButton.vue'
 
-/* mode：list=一级工作区列表（展开二级对话）；browse=新建工作区（浏览电脑文件夹） */
+/* mode：list=工作区列表（新增 / 删除）；form=新建工作区；browse=浏览电脑文件夹 */
 const mode = ref<'list' | 'form' | 'browse'>('list')
-/* 新建项目表单：名称 + 目录（目录从 browse 模式挑选后回填） */
+/* 新建工作区表单：名称 + 目录（目录从 browse 模式挑选后回填） */
 const formName = ref('')
 const formPath = ref('')
 const formSaving = ref(false)
-const expanded = ref('') // 当前展开的工作区 id
-const confirmDel = ref('')
-let confirmTimer: ReturnType<typeof setTimeout> | null = null
+
+/* 删除确认：点行尾 × 先弹确认，确认后才真正移除（只解除登记，不动磁盘文件） */
+const delTarget = ref<Workspace | null>(null)
+const deleting = ref(false)
 
 const currentWs = computed(() => activeConv()?.ws || '')
 
@@ -51,7 +44,6 @@ async function loadFs(path: string) {
 }
 
 function startBrowse() {
-  // 新建项目表单（目录挑完再回来）
   mode.value = 'form'
   formName.value = ''
   formPath.value = ''
@@ -78,6 +70,12 @@ async function openPicker() {
   }
 }
 
+/* 目录行显示的短名（取最后一段），长路径放 title，界面紧凑 */
+function dirBase(p: string) {
+  const parts = String(p || '').replace(/[\\/]+$/, '').split(/[\\/]/)
+  return parts[parts.length - 1] || p
+}
+
 function pickFolder() {
   if (!fsPath.value) return
   formPath.value = fsPath.value
@@ -95,13 +93,20 @@ async function createProject() {
   try {
     const w = await createWorkspace(formPath.value, formName.value || undefined)
     if (!w) return
-    toast('已创建「' + w.name + '」')
+    toast(t('已添加工作区「') + w.name + '」')
+    formName.value = ''
+    formPath.value = ''
     mode.value = 'list'
-    expanded.value = w.id
-    newConv(undefined, w)
-    closeWsSheet()
   } catch (e: any) {
-    toast(e?.message || '创建失败')
+    // 网络层失败（服务重启 / 连接断开）时 TypeError 的 message 只有 "Failed to fetch"，
+    // 对用户没有任何信息量：换成能看懂的话，并顺手把工作区列表重新拉一遍。
+    const raw = String(e?.message || '')
+    if (/failed to fetch|networkerror|load failed/i.test(raw)) {
+      toast(t('连接不上本地服务（可能正在重启），请稍后重试'))
+      void loadWorkspaces()
+    } else {
+      toast(raw || t('创建失败'))
+    }
   } finally {
     formSaving.value = false
   }
@@ -111,329 +116,154 @@ function openDir(e: { path: string; dir: boolean }) {
   if (e.dir) void loadFs(e.path)
 }
 
-
-function toggleExpand(id: string) {
-  expanded.value = expanded.value === id ? '' : id
+/* ---------------- 删除工作区：× → 确认 → 删除 ---------------- */
+function askDelete(w: Workspace) {
+  delTarget.value = w
 }
 
-function switchConv(id: string) {
-  if (state.streaming) {
-    toast('正在生成回答，稍后再切换')
-    return
-  }
-  state.activeId = id
-  closeWsSheet()
-}
-
-function newWsConv(w: Workspace) {
-  newConv(undefined, w)
-  closeWsSheet()
-}
-
-/* 把当前对话绑到这个工作区：老对话也能享受工作区读写（之前只有新建对话才有绑定） */
-function bindCurrent(w: Workspace) {
-  if (currentWs.value === w.id) return
-  const c = activeConv()
-  if (!c) {
-    toast('没有当前对话，点「＋ 新建对话」先开一个')
-    return
-  }
-  if (state.streaming) {
-    toast('正在生成回答，稍后再切换')
-    return
-  }
-  c.ws = w.id
-  c.wsName = w.name
-  saveStore()
-  toast('当前对话已绑定「' + w.name + '」，AI 现在能读写这个文件夹')
-  closeWsSheet()
-}
-
-function browseFiles(w: Workspace) {
-  openCodeViewer(w.id, '', true)
-}
-/* 一键工程体检：把当前对话绑到该工作区（如需），关闭面板后直接发出体检指令 */
-function healthCheck(w: Workspace) {
-  if (state.streaming) {
-    toast('正在生成回答，稍后再试')
-    return
-  }
-  let c = activeConv()
-  if (!c) {
-    c = newConv(undefined, w)
-  } else if (c.ws !== w.id) {
-    c.ws = w.id
-    c.wsName = w.name
-    saveStore()
-  }
-  if (!c || c.ws !== w.id) {
-    toast('工作区绑定失败，请重试')
-    return
-  }
-  closeWsSheet()
-  toast('开始体检「' + w.name + '」…')
-  void sendMessage(
-    '请对这个工作区做一次「工程体检」（只读检查，不要修改任何文件）：\n' +
-      '1) 用 ws_list_dir 看根目录结构、读 README/依赖清单，两三句话概括这是个什么工程、怎么构建运行；\n' +
-      '2) 找出构建/测试/自检命令，用 ws_run_command 实际跑一次（挑 60 秒内能完成的；没有就说明原因），耗时长的用 background=true 转后台再用 ws_task_output 查结果；\n' +
-      '3) 用 ws_grep 抽查隐患：TODO/FIXME 密度、疑似硬编码的密钥或口令、明显可疑的代码；\n' +
-      '4) 最后给一份简短报告：工程概况 / 体检结果（通过项、问题项）/ 建议的下一步。'
-  )
-}
-
-function del(w: Workspace) {
-  if (confirmDel.value !== w.id) {
-    confirmDel.value = w.id
-    if (confirmTimer) clearTimeout(confirmTimer)
-    confirmTimer = setTimeout(() => (confirmDel.value = ''), 3000)
-    return
-  }
-  confirmDel.value = ''
-  deleteWorkspace(w.id)
-    .then(() => toast('已解除工作区（电脑上的文件不受影响）'))
-    .catch((e) => toast(e?.message || '删除失败'))
-}
-
-/* 写入权限：跟工作区走，服务端持久化 */
-async function setPerm(w: Workspace, v: WsPerm) {
+async function doDelete() {
+  const w = delTarget.value
+  if (!w || deleting.value) return
+  deleting.value = true
   try {
-    await setWsPerm(w.id, v)
-    toast('「' + w.name + '」写入权限：' + (WS_PERM_OPTS.find((o) => o.v === v)?.n || v))
+    await deleteWorkspace(w.id)
+    // 工作区没了，绑定它的对话回到普通对话列表，别在侧栏里凭空消失
+    let changed = false
+    for (const c of state.convs) {
+      if (c.ws === w.id) {
+        delete c.ws
+        delete c.wsName
+        changed = true
+      }
+    }
+    if (changed) saveStore(true)
+    delTarget.value = null
+    toast(t('已删除工作区「') + w.name + t('」（电脑上的文件不受影响）'))
   } catch (e: any) {
-    toast(e?.message || '设置失败')
+    toast(e?.message || t('删除失败'))
+  } finally {
+    deleting.value = false
   }
-}
-
-/* 权限规则：allow/ask/deny，首条命中生效（Kimi Code 式）；改动即保存，失败才提示 */
-function addRule(w: Workspace) {
-  if (!w.rules) w.rules = []
-  w.rules.push({ tool: '*', pattern: '', action: 'ask' })
-}
-function delRule(w: Workspace, i: number) {
-  w.rules?.splice(i, 1)
-  void saveRules(w)
-}
-async function saveRules(w: Workspace) {
-  try {
-    // 空白通配的行还没填完，不同步到服务端（本地保留编辑中状态）
-    await setWsRules(w.id, (w.rules || []).filter((r) => r.pattern.trim()))
-  } catch (e: any) {
-    toast(e?.message || '规则保存失败')
-  }
-}
-
-/* 分组：有名字的组在前按名排，未分组垫底 */
-const grpFor = ref('')
-const groupDraft = ref('')
-const groupedWs = computed(() => {
-  const map = new Map<string, Workspace[]>()
-  for (const w of state.workspaces) {
-    const k = (w.grp || '').trim()
-    const arr = map.get(k)
-    if (arr) arr.push(w)
-    else map.set(k, [w])
-  }
-  const keys = [...map.keys()].sort((a, b) => (a === '' ? 1 : b === '' ? -1 : a.localeCompare(b, 'zh-CN')))
-  return keys.map((k) => ({ gname: k, items: map.get(k)! }))
-})
-
-async function saveGrp(w: Workspace) {
-  const g = groupDraft.value.trim()
-  try {
-    await setWsGroup(w.id, g)
-    grpFor.value = ''
-    toast(g ? '已归入「' + g + '」' : '已移出分组')
-  } catch (e: any) {
-    toast(e?.message || '设置失败')
-  }
-}
-
-function convsOf(wsid: string) {
-  return state.convs.filter((c) => c.ws === wsid).slice(0, 30)
 }
 
 function back() {
-    if (mode.value === 'browse') {
-      mode.value = 'form'
-      return
-    }
-    // form（新建项目）的取消 = 直接关面板
-    closeWsSheet()
+  if (mode.value === 'browse') {
+    mode.value = 'form'
+    return
   }
+  // form（新建工作区）的取消 = 直接关面板
+  closeWsSheet()
+}
 
-function sheetEl() {
-/* 侧栏「＋」直达新建项目表单 */
+/* 打开面板：侧栏「＋」直达新建表单，其余入口都是列表（管理） */
 watch(
   () => ui.wsSheet,
   (open) => {
-    if (open && (ui as any).wsQuickAdd) {
+    if (!open) return
+    delTarget.value = null
+    if ((ui as any).wsQuickAdd) {
       mode.value = 'form'
       formName.value = ''
       formPath.value = ''
       ;(ui as any).wsQuickAdd = false
+    } else {
+      mode.value = 'list'
     }
   },
 )
-  return document.getElementById('wsSheet')
-}
-const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
+
 </script>
 
 <template>
-  <div id="wsSheet" class="sheet" :class="{ open: ui.wsSheet }" :inert="!ui.wsSheet">
-    <div class="sheet-head" @pointerdown="onHeadDown">
-      <button class="icon-btn" aria-label="关闭" @click="back">
+  <UiSheet
+    id="wsSheet"
+    :open="ui.wsSheet"
+    :class="{ 'with-sb': shell.sidebar }"
+    :title="mode === 'browse' ? t('选择目录') : mode === 'form' ? t('新建工作区') : t('工作区')"
+    :head-right="mode !== 'form'"
+    bare
+    @close="closeWsSheet"
+  >
+    <template #head-left>
+      <UiIconButton :label="t('关闭')" @click="back">
         <svg v-if="mode === 'browse'" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7" /></svg>
         <svg v-else width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
-      </button>
-      <h2>{{ mode === 'browse' ? '选择目录' : mode === 'form' ? '新建项目' : '工作区' }}</h2>
-      <span style="width: 40px"></span>
-    </div>
+      </UiIconButton>
+    </template>
 
-    <!-- 一级：工作区列表（展开后是二级：该工作区下的对话） -->
+    <!-- 工作区列表：只做文件夹管理（新增 / 删除），不再展开二级内容 -->
     <div v-if="mode === 'list'" class="ws-body">
       <p class="ws-lead">
-        工作区 = 电脑上一个开放给 AI 的文件夹。绑定后 AI 可以读代码、改文件（写盘前都要你确认）。
+        {{ t('工作区 = 电脑上一个开放给 AI 的文件夹。点行尾 × 可移除，电脑上的文件不会被删除。') }}
       </p>
 
-      <template v-for="grpRow in groupedWs" :key="grpRow.gname || '__none__'">
-        <div v-if="grpRow.gname" class="ws-group-head">{{ grpRow.gname }} · {{ grpRow.items.length }}</div>
-        <div v-for="w in grpRow.items" :key="w.id" class="ws-card" :class="{ cur: currentWs === w.id }">
-        <button class="ws-row" @click="toggleExpand(w.id)">
-          <span class="ws-ico">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
-          </span>
-          <span class="ws-txt">
-            <b>{{ w.name }}</b>
-            <small>{{ w.path }}</small>
-          </span>
-          <span class="ws-meta">
-            <template v-if="w.exists === false"><i class="ws-missing">文件夹不在了</i></template>
-            <template v-else>{{ w.n }} 个对话</template>
-          </span>
-          <svg class="ws-chev" :class="{ open: expanded === w.id }" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
-        </button>
-
-        <!-- 二级：该工作区下的对话 -->
-        <div v-if="expanded === w.id" class="ws-conv-list">
-          <button
-            v-for="c in convsOf(w.id)"
-            :key="c.id"
-            class="ws-conv"
-            :class="{ cur: c.id === state.activeId }"
-            @click="switchConv(c.id)"
-          >
-            <span class="wc-dot" v-if="c.id === state.activeId"></span>
-            <span class="wc-title">{{ c.title }}</span>
-            <span class="wc-time">{{ fmtTimeShort(c.ts) }}</span>
-          </button>
-          <div v-if="!convsOf(w.id).length" class="ws-empty">还没有对话，点下面新建一个</div>
-
-          <div class="ws-actions">
-            <button class="ws-btn" :class="{ primary: currentWs !== w.id }" :disabled="currentWs === w.id" @click="bindCurrent(w)">{{ currentWs === w.id ? '✓ 当前对话' : '绑到当前对话' }}</button>
-            <button class="ws-btn" @click="newWsConv(w)">＋ 新建对话</button>
-            <button class="ws-btn" @click="browseFiles(w)">浏览文件</button>
-            <button class="ws-btn check" @click="healthCheck(w)">🩺 工程体检</button>
-            <button class="ws-btn danger" @click="del(w)">{{ confirmDel === w.id ? '确认解除' : '解除' }}</button>
-          </div>
-
-          <!-- 写入权限：默认（每次确认）/ 自动审核 / 完全访问 -->
-          <div class="ws-perm">
-            <span class="ws-perm-label">写入权限</span>
-            <div class="ws-perm-seg">
-              <button
-                v-for="p in WS_PERM_OPTS"
-                :key="p.v"
-                class="ws-perm-btn"
-                :class="{ on: (w.perm || 'ask') === p.v }"
-                @click="setPerm(w, p.v)"
-              >{{ p.s }}</button>
-            </div>
-          </div>
-
-          <!-- 权限规则（Kimi Code 式 allow/ask/deny）：按工具 + 路径/命令通配，首条命中生效，优先于权限档位 -->
-          <div class="ws-rules">
-            <div class="ws-rules-head">
-              <span class="ws-perm-label">权限规则</span>
-              <button class="ws-rule-add" @click="addRule(w)">＋ 添加</button>
-            </div>
-            <div v-for="(r, ri) in w.rules || []" :key="ri" class="ws-rule-row">
-              <select v-model="r.tool" class="ws-rule-sel" @change="saveRules(w)">
-                <option value="*">全部工具</option>
-                <option value="ws_write_file">写入</option>
-                <option value="ws_edit_file">编辑</option>
-                <option value="ws_run_command">命令</option>
-              </select>
-              <input
-                v-model="r.pattern"
-                class="ws-rule-input"
-                placeholder="路径/命令通配，如 src/** 或 npm *"
-                @keyup.enter="saveRules(w)"
-                @blur="saveRules(w)"
-              />
-              <select v-model="r.action" class="ws-rule-sel act" @change="saveRules(w)">
-                <option value="allow">允许</option>
-                <option value="ask">询问</option>
-                <option value="deny">拒绝</option>
-              </select>
-              <button class="ws-rule-del" title="删除规则" @click="delRule(w, ri)">×</button>
-            </div>
-            <p v-if="!(w.rules || []).length" class="ws-rules-empty">没有规则时按上面的档位执行；规则首条命中生效，优先于档位。</p>
-          </div>
-
-          <!-- 分组：归到自定义分组，列表按分组小标题折叠展示 -->
-          <div class="ws-grp-row">
-            <button class="ws-btn" @click="grpFor = grpFor === w.id ? '' : w.id; groupDraft = w.grp || ''">分组{{ w.grp ? '：' + w.grp : '' }}</button>
-            <template v-if="grpFor === w.id">
-              <input v-model="groupDraft" class="ws-grp-input" maxlength="20" placeholder="分组名（留空 = 不分组）" @keyup.enter="saveGrp(w)" />
-              <button class="ws-btn primary" @click="saveGrp(w)">保存</button>
-            </template>
-          </div>
-        </div>
+      <div v-if="!state.workspaces.length" class="ws-none">
+        <b>{{ t('还没有工作区') }}</b>
+        <p>{{ t('点下面的「新建工作区」，从电脑上挑一个文件夹（比如 D:\\firstone\\MB107FW），AI 就能直接帮你改里面的代码。') }}</p>
       </div>
-      </template>
+
+      <div
+        v-for="w in state.workspaces"
+        :key="w.id"
+        class="ws-card"
+        :class="{ cur: currentWs === w.id }"
+        :title="w.path"
+      >
+        <span class="ws-ico">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
+        </span>
+        <span class="ws-txt">
+          <b>{{ w.name }}<i v-if="currentWs === w.id" class="ws-cur">{{ t('当前') }}</i></b>
+          <small>{{ w.path }}</small>
+        </span>
+        <span v-if="w.exists === false" class="ws-missing">{{ t('文件夹不在了') }}</span>
+        <span v-else class="ws-n">{{ w.n }} {{ t('个对话') }}</span>
+        <button class="ws-x" :title="t('删除工作区「') + w.name + '」'" :aria-label="t('删除工作区「') + w.name + '」'" @click="askDelete(w)">
+          <Icon name="close" :size="14" />
+        </button>
+      </div>
 
       <button class="ws-new" @click="startBrowse">
         <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg>
-        新建项目
+        {{ t('新建工作区') }}
       </button>
-      <p class="ws-hint" v-if="!state.workspaces.length">还没有工作区。点上面新建，从电脑上挑一个文件夹（比如 D:\firstone\MB107FW），AI 就能直接帮你改里面的代码。</p>
     </div>
 
-    <!-- 新建项目：Kimi Code 式表单（名称 + 目录拾取） -->
-    <div v-else-if="mode === 'form'" class="ws-body">
+    <!-- 新建工作区：紧凑、左对齐、目录 chip -->
+    <div v-else-if="mode === 'form'" class="ws-body pf-body">
       <div class="pf-field">
-        <label>项目所在主机</label>
-        <div class="pf-host">本机</div>
+        <label>{{ t('工作区名称') }}</label>
+        <input v-model="formName" class="pf-input" maxlength="30" :placeholder="t('输入名称')" />
       </div>
       <div class="pf-field">
-        <label>项目名称</label>
-        <input v-model="formName" class="pf-input" maxlength="30" placeholder="输入名称" />
-      </div>
-      <div class="pf-field">
-        <label>项目目录</label>
-        <button class="pf-pick" :class="{ filled: formPath }" @click="openPicker">
+        <div class="pf-field-top">
+          <label>{{ t('工作区目录') }}</label>
+          <div class="pf-dir-actions">
+            <button class="pf-dir-link" @click="openPicker">{{ t('＋ 选择文件夹') }}</button>
+          </div>
+        </div>
+        <div class="pf-dir-row" :class="{ empty: !formPath }">
           <template v-if="formPath">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
-            <span class="pf-path">{{ formPath }}</span>
-            <span class="pf-change">更换</span>
+            <svg class="pf-dir-ico" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
+            <span class="pf-dir-name" :title="formPath">{{ formName || dirBase(formPath) }}</span>
+            <span class="pf-dir-tag">{{ t('主目录') }}</span>
+            <button class="pf-dir-del" :title="t('清除目录')" @click="formPath = ''">×</button>
           </template>
           <template v-else>
-            <span class="pf-plus">＋</span>
-            <span>点击添加可读写文件夹</span>
+            <button class="pf-dir-add" @click="openPicker">{{ t('＋ 点击添加可读写文件夹') }}</button>
           </template>
-        </button>
+        </div>
       </div>
       <div class="pf-foot">
-        <button class="ws-btn" @click="back">取消</button>
-        <button class="ws-btn primary" :disabled="!formPath || formSaving" @click="createProject">{{ formSaving ? '创建中…' : '创建' }}</button>
+        <button class="ws-btn" @click="back">{{ t('取消') }}</button>
+        <button class="pf-create" :disabled="!formPath || formSaving" @click="createProject">{{ formSaving ? t('创建中…') : t('创建') }}</button>
       </div>
     </div>
     <!-- 浏览电脑文件夹，选一个设为工作区 -->
     <div v-else class="ws-body">
       <div class="fs-crumb">
-        <button v-if="fsUp !== null" class="mini-btn" @click="loadFs(fsUp!)">上一级</button>
-        <span class="fs-path">{{ fsPath || '请选择入口' }}</span>
+        <button v-if="fsUp !== null" class="mini-btn" @click="loadFs(fsUp!)">{{ t('上一级') }}</button>
+        <span class="fs-path">{{ fsPath || t('请选择入口') }}</span>
       </div>
       <div v-if="fsErr" class="fs-err">{{ fsErr }}</div>
       <div class="fs-list">
@@ -449,108 +279,162 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
           <span class="fs-name">{{ e.name }}</span>
           <span v-if="!e.dir && e.size != null" class="fs-size">{{ e.size }} B</span>
         </button>
-        <div v-if="fsLoading" class="fs-note">读取中…</div>
-        <div v-else-if="!fsEntries.length && !fsErr" class="fs-note">（空文件夹）</div>
+        <div v-if="fsLoading" class="fs-note">{{ t('读取中…') }}</div>
+        <div v-else-if="!fsEntries.length && !fsErr" class="fs-note">{{ t('（空文件夹）') }}</div>
       </div>
       <div class="fs-foot">
-        <button class="ws-btn" @click="mode = 'form'">返回</button>
-        <button class="ws-btn primary" :disabled="!fsPath || fsLoading" @click="pickFolder">选择此文件夹</button>
+        <button class="ws-btn" @click="mode = 'form'">{{ t('返回') }}</button>
+        <button class="ws-btn primary" :disabled="!fsPath || fsLoading" @click="pickFolder">{{ t('选择此文件夹') }}</button>
       </div>
     </div>
-  </div>
+
+    <!-- 删除确认：明确告知只解除登记，不动电脑上的文件 -->
+    <div v-if="delTarget" class="ws-confirm" @click.self="delTarget = null">
+      <div class="ws-confirm-box">
+        <b>{{ t('删除工作区？') }}</b>
+        <p>「{{ delTarget.name }}」{{ t('会从列表移除，电脑上的文件夹和文件都不会被删除。') }}</p>
+        <div class="ws-confirm-act">
+          <button class="ws-btn" @click="delTarget = null">{{ t('取消') }}</button>
+          <button class="ws-btn danger" :disabled="deleting" @click="doDelete">{{ deleting ? t('删除中…') : t('删除') }}</button>
+        </div>
+      </div>
+    </div>
+  </UiSheet>
 </template>
 
 <style scoped>
-/* 新建项目表单（Kimi Code 式） */
-.pf-field {
-  margin-bottom: 16px;
-}
+/* 新建工作区表单（左对齐、紧凑、字段间距克制）；标题靠左由 UiSheet 的 headRight=false 控制 */
+.pf-body { padding: 18px 26px calc(22px + var(--safe-b)); }
+.pf-field { margin-bottom: 15px; }
 .pf-field label {
   display: block;
-  margin-bottom: 7px;
+  margin-bottom: 8px;
   font-size: 12.5px;
-  font-weight: 600;
-  color: var(--txt);
-}
-.pf-host {
-  height: 38px;
-  display: flex;
-  align-items: center;
-  padding: 0 12px;
-  border-radius: 10px;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
+  font-weight: 500;
   color: var(--txt-dim);
-  font-size: 13px;
 }
+.pf-field-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+.pf-dir-actions { display: flex; gap: 14px; }
+.pf-dir-link {
+  font-size: 11.5px;
+  color: var(--accent-text);
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 0;
+}
+.pf-dir-link:hover { text-decoration: underline; }
 .pf-input {
   width: 100%;
-  height: 38px;
+  height: 40px;
   padding: 0 12px;
-  border-radius: 10px;
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
   color: var(--txt);
   font-size: 13.5px;
   outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
 }
 .pf-input:focus {
-  border-color: rgba(var(--accent-rgb), 0.6);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(var(--accent-rgb), 0.15);
 }
-.pf-pick {
-  width: 100%;
-  min-height: 96px;
+.pf-dir-row {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  justify-content: center;
-  gap: 6px;
-  padding: 14px;
-  border-radius: 12px;
-  border: 1.5px dashed var(--border-strong);
-  background: var(--surface);
-  color: var(--txt-faint);
-  font-size: 12.5px;
-  transition: border-color 0.15s, color 0.15s;
+  gap: 9px;
+  height: 42px;
+  padding: 0 12px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
 }
-.pf-pick:hover {
-  border-color: rgba(var(--accent-rgb), 0.55);
-  color: var(--txt-dim);
-}
-.pf-pick.filled {
-  flex-direction: row;
-  justify-content: flex-start;
-  gap: 8px;
-  color: var(--txt-dim);
-  border-style: solid;
-  border-color: var(--line);
-}
-.pf-pick .pf-plus {
-  font-size: 20px;
-  line-height: 1;
-}
-.pf-pick .pf-path {
+.pf-dir-ico { flex: none; color: var(--txt-dim); }
+.pf-dir-name {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  text-align: left;
-  font-family: var(--font-mono);
-  font-size: 12px;
+  font-size: 13px;
+  color: var(--txt);
 }
-.pf-pick .pf-change {
+.pf-dir-tag {
   flex: none;
-  font-size: 11.5px;
-  color: var(--accent-text);
+  font-size: 10.5px;
+  color: var(--txt-dim);
+  background: var(--surface-3);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 2px 7px;
 }
+.pf-dir-del {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  background: transparent;
+  border: none;
+  color: var(--txt-faint);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+.pf-dir-del:hover { color: var(--danger); background: rgba(var(--danger-rgb), 0.1); }
+.pf-dir-row.empty { border-style: dashed; justify-content: flex-start; }
+.pf-dir-add {
+  font-size: 12.5px;
+  color: var(--txt-faint);
+  background: none;
+  border: none;
+  cursor: pointer;
+  padding: 0;
+}
+.pf-dir-add:hover { color: var(--accent-text); }
 .pf-foot {
   display: flex;
   justify-content: flex-end;
   gap: 10px;
-  margin-top: 22px;
+  margin-top: 26px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
 }
+/* 取消 / 创建 同一尺寸：固定等宽等高，不要一个胖一个瘦 */
+.pf-foot .ws-btn,
+.pf-foot .pf-create {
+  width: 92px;
+  min-width: 92px;
+  height: 36px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+}
+/* 主按钮：高对比实心，禁用时保留辨识度 */
+.pf-create {
+  border-radius: 9px;
+  border: none;
+  background: var(--txt);
+  color: var(--bg);
+  font-weight: 600;
+  cursor: pointer;
+  transition: opacity 0.15s;
+}
+.pf-create:hover:not(:disabled) { opacity: 0.85; }
+.pf-create:disabled { opacity: 0.32; cursor: not-allowed; }
 
+/* 有侧栏时居中于「内容区」而不是整个窗口：否则 560 宽的弹窗左边缘正好压在侧栏边上，
+   视觉上像贴着左边（Kimi Code 的弹窗是相对内容区居中的） */
+#wsSheet.with-sb {
+  left: calc(50% + var(--sb-w, 0px) / 2);
+  max-width: calc(100vw - var(--sb-w, 0px) - 32px);
+}
 .ws-body {
   flex: 1;
   min-height: 0;
@@ -565,127 +449,44 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
   color: var(--txt-faint);
   margin: 0 2px 12px;
 }
+.ws-none {
+  border: 1.5px dashed var(--line);
+  border-radius: 14px;
+  padding: 22px 18px;
+  text-align: center;
+  color: var(--txt-faint);
+}
+.ws-none b {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--txt-dim);
+  margin-bottom: 6px;
+}
+.ws-none p {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.7;
+}
+
+/* 工作区行：图标 + 名称/路径 + 对话数 + 行尾 × */
 .ws-card {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 10px 8px 10px 12px;
   border: 1px solid var(--line);
-  border-radius: 15px;
+  border-radius: 14px;
   background: var(--surface);
-  margin-bottom: 9px;
-  overflow: hidden;
+  margin-bottom: 8px;
 }
 .ws-card.cur {
   border-color: rgba(var(--accent-rgb), 0.55);
 }
-.ws-group-head {
-  font-size: 11px;
-  letter-spacing: 0.08em;
-  color: var(--txt-faint);
-  margin: 12px 2px 6px;
-}
-.ws-grp-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0 12px 12px;
-  flex-wrap: wrap;
-}
-.ws-grp-input {
-  flex: 1;
-  min-width: 0;
-  height: 30px;
-  border-radius: 8px;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
-  color: var(--txt);
-  font-size: 12.5px;
-  padding: 0 10px;
-  outline: none;
-}
-
-/* 权限规则编辑器（Kimi Code 式 allow/ask/deny） */
-.ws-rules {
-  padding: 8px 6px 0;
-}
-.ws-rules-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  margin-bottom: 5px;
-}
-.ws-rule-add {
-  height: 22px;
-  padding: 0 8px;
-  border-radius: 7px;
-  font-size: 11px;
-  color: var(--accent-text);
-  background: rgba(var(--accent-rgb), 0.1);
-  border: none;
-  cursor: pointer;
-}
-.ws-rule-row {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  margin-bottom: 5px;
-}
-.ws-rule-sel {
-  flex: none;
-  height: 26px;
-  border-radius: 7px;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
-  color: var(--txt-dim);
-  font-size: 11.5px;
-  padding: 0 4px;
-  outline: none;
-}
-.ws-rule-sel.act {
-  width: 62px;
-}
-.ws-rule-input {
-  flex: 1;
-  min-width: 0;
-  height: 26px;
-  border-radius: 7px;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
-  color: var(--txt);
-  font-size: 11.5px;
-  font-family: var(--font-mono);
-  padding: 0 8px;
-  outline: none;
-}
-.ws-rule-del {
-  flex: none;
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  color: var(--txt-faint);
-  font-size: 13px;
-  background: transparent;
-  border: none;
-  cursor: pointer;
-}
-.ws-rule-del:hover {
-  color: var(--danger);
-  background: rgba(var(--danger-rgb), 0.1);
-}
-.ws-rules-empty {
-  margin: 2px 0 4px;
-  font-size: 10.5px;
-  color: var(--txt-faint);
-}
-.ws-row {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  padding: 12px 12px;
-  text-align: left;
-}
 .ws-ico {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
   background: var(--surface-2);
   display: flex;
   align-items: center;
@@ -699,9 +500,23 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
 }
 .ws-txt b {
   display: block;
-  font-size: 14.5px;
+  font-size: 14px;
   font-weight: 600;
-  line-height: 1.3;
+  line-height: 1.35;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ws-cur {
+  margin-left: 7px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 500;
+  color: var(--accent-text);
+  background: rgba(var(--accent-rgb), 0.12);
+  vertical-align: 1px;
 }
 .ws-txt small {
   display: block;
@@ -713,130 +528,104 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
   direction: rtl; /* 长路径从左边截断，保留最右边的目录名 */
   text-align: left;
 }
-.ws-meta {
+.ws-n {
   flex: none;
   font-size: 11.5px;
   color: var(--txt-faint);
 }
 .ws-missing {
+  flex: none;
+  font-size: 11.5px;
   color: #d9534f;
   font-style: normal;
 }
-.ws-chev {
+.ws-x {
   flex: none;
-  color: var(--txt-faint);
-  transition: transform 0.2s;
-}
-.ws-chev.open {
-  transform: rotate(180deg);
-}
-.ws-conv-list {
-  border-top: 1px solid var(--line);
-  padding: 6px 8px 10px;
-  background: var(--surface-2);
-}
-.ws-conv {
-  width: 100%;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 9px 8px;
-  border-radius: 10px;
-  text-align: left;
-}
-.ws-conv:active {
-  background: rgba(var(--w-rgb), 0.06);
-}
-.ws-conv.cur {
-  background: rgba(var(--accent-rgb), 0.12);
-}
-.wc-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--accent);
-  flex: none;
-}
-.wc-title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 13.5px;
-}
-.wc-time {
-  flex: none;
-  font-size: 10.5px;
-  color: var(--txt-faint);
-}
-.ws-empty {
-  font-size: 12px;
-  color: var(--txt-faint);
-  padding: 8px;
-}
-.ws-actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 7px;
-  padding: 6px 4px 0;
-}
-.ws-btn.check {
-  grid-column: 1 / -1;
-  height: 38px;
-  border-color: rgba(var(--accent-rgb), 0.45);
-  color: var(--accent);
-  font-weight: 600;
-}
-.ws-perm {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 6px 0;
-}
-.ws-perm-label {
-  flex: none;
-  font-size: 11px;
-  color: var(--txt-faint);
-}
-.ws-perm-seg {
-  flex: 1;
-  display: flex;
-  gap: 5px;
-}
-.ws-perm-btn {
-  flex: 1;
-  height: 28px;
-  border-radius: 9px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  font-size: 12px;
+  justify-content: center;
   color: var(--txt-dim);
-  white-space: nowrap;
+  background: transparent;
+  border: none;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
 }
-.ws-perm-btn.on {
-  background: var(--accent);
+.ws-x:hover {
+  background: rgba(var(--danger-rgb), 0.12);
+  color: var(--danger);
+}
+
+/* 删除确认浮层 */
+.ws-confirm {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  border-radius: 16px;
+  background: rgba(0, 0, 0, 0.42);
+}
+.ws-confirm-box {
+  width: 100%;
+  max-width: 340px;
+  padding: 16px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  box-shadow: var(--shadow-pop);
+}
+.ws-confirm-box b {
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--txt);
+}
+.ws-confirm-box p {
+  margin: 8px 0 0;
+  font-size: 12.5px;
+  line-height: 1.65;
+  color: var(--txt-dim);
+}
+.ws-confirm-act {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+}
+.ws-confirm-act .ws-btn {
+  height: 34px;
+  padding: 0 16px;
+}
+.ws-btn.danger {
+  background: var(--danger);
   border-color: transparent;
   color: #fff;
   font-weight: 600;
 }
+.ws-btn.danger:disabled {
+  opacity: 0.6;
+}
+
 .ws-btn {
   height: 34px;
+  padding: 0 16px;
   border-radius: 11px;
   background: var(--surface);
   border: 1px solid var(--line);
   font-size: 12.5px;
   color: var(--txt-dim);
   white-space: nowrap;
+  cursor: pointer;
 }
 .ws-btn.primary {
   background: var(--accent);
   border-color: transparent;
   color: #fff;
   font-weight: 600;
-}
-.ws-btn.danger {
-  color: #d9534f;
 }
 .ws-btn:disabled {
   opacity: 0.45;
@@ -854,15 +643,14 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
   align-items: center;
   justify-content: center;
   gap: 8px;
+  cursor: pointer;
 }
 .ws-new:active {
   background: var(--surface);
 }
-.ws-hint {
-  font-size: 11.5px;
-  line-height: 1.6;
-  color: var(--txt-faint);
-  margin: 10px 4px 0;
+.ws-new:hover {
+  border-color: rgba(var(--accent-rgb), 0.5);
+  color: var(--accent-text);
 }
 
 /* 文件夹浏览 */

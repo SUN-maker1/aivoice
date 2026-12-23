@@ -1,6 +1,7 @@
 import { reactive } from 'vue'
+import { t } from './i18n'
 import { listPairRequests, approvePairReq, denyPairReq, type PairReq } from './api'
-import { ui, toast } from './state'
+import { toast } from './state'
 import { shell } from './shell'
 
 /**
@@ -9,7 +10,7 @@ import { shell } from './shell'
  *
  * 请求在服务端有 5 分钟 TTL；这里第一次见到某 req_id 时记下截止时刻，
  * 到点自动从队列移除（弹窗随之消失，与 AutoClaw「9:56 后自动关闭」一致）。
- * 用户正在看「手机连接」面板（PairSheet / 右面板手机页）时不弹窗——面板里已有内联确认卡。
+ * 用户正在看「手机连接」页（远程控制整页）时不弹窗——页面里已有内联确认卡。
  */
 
 export type WatchedReq = PairReq & { deadline: number }
@@ -24,7 +25,7 @@ export const pairWatch = reactive({
 
 /** 用户已在配对面板里看过内联确认卡时，不再重复弹窗 */
 export function pairPanelVisible(): boolean {
-  return ui.pair || shell.page === 'remote'
+  return shell.page === 'remote'
 }
 
 let timer: ReturnType<typeof setInterval> | null = null
@@ -66,8 +67,8 @@ export async function approveWatched(req: WatchedReq): Promise<boolean> {
   try {
     const ok = await approvePairReq(req.req_id)
     pairWatch.pending = pairWatch.pending.filter((r) => r.req_id !== req.req_id)
-    if (ok) toast('已允许 ' + req.name + ' 连接', 2600)
-    else toast('操作失败，请求可能已超时', 3200)
+    if (ok) toast(t('已允许 {name} 连接', { name: req.name }), 2600)
+    else toast(t('操作失败，请求可能已超时'), 3200)
     return ok
   } finally {
     pairWatch.busy = false

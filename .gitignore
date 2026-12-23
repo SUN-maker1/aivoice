@@ -11,7 +11,9 @@ dist-electron-v*/
 dist-electron-diag/
 dist-electron-*/
 electron/backend-bundle/
-electron/backend-bundle.bak-*/
+# 旧规则写成 bak-*/ 带横线，但实际目录是 bak2-/bak3-…（无横线），
+# 导致 5 份旧备份共 5600+ 文件被跟踪、.git 膨胀到 459MB。修正为无横线通配：
+electron/backend-bundle.bak*/
 build-exe/
 node_modules/
 __pycache__/
@@ -47,9 +49,25 @@ gitee-token.txt
 
 # ---- 本机 AI 工作记录，不入库 ----
 .workbuddy-ai/
+# 本机 IDE/代理工具数据目录（不入库；2026-12-16 已移出仓库）
+.zwork/
+.codeartsdoer/
+.workbuddy/
+.zcode/
 
 # ---- 补丁脚本的本机备份 ----
 .backup/
+desktop/.backup/
+
+# ---- 改代码时的临时 .bak（git 历史里有原始版本，不入库） ----
+# 注意：ios/ws_backups/*.bak 是运行时「工作区文件备份」功能的用户数据，
+# 必须保留跟踪，下面反向规则放行。
+*.bak
+*.bak-*
+!ios/ws_backups/*.bak
+
+# 聊天窗口输入/搜索框相对位置锚点缓存（运行时用户缓存）
+ios/cu_anchors.json
 
 # ---- 本地隔离测试实例（含 DB / 证书 / 日志，不入库） ----
 _pctest/
@@ -59,8 +77,45 @@ ios/image-cache/*.txt
 # ---- 本地验证实例（含 config/API key/证书，绝不入库） ----
 _verify_data/
 
+# ---- AI 调试测试残留（含真实 API key / 会话库 / 硬编码本机绝对路径，
+#      换电脑跑不了、也不该入库；测试脚本本身如需保留请手动另存） ----
+_llmtest/
+
+# ---- 从索引移除但保留本地：旧后端备份包（可由 build_exe.py 重建） ----
+# 见上方 bak*/ 规则；这行只是标记，实际清理用 git rm --cached（不删本地文件）
+
 # 工具结果 spill（运行时临时落盘）
 .aivoice-tool-results/
 
 # 生成的 artifact（运行时产物）
 artifacts/
+
+# 本地验证/测试产物（含临时 token、截图、日志，绝不入库）
+_uicheck/
+
+# 代理运行记录（运行时用户数据）
+ios/agents/
+
+# 评测报告（运行时产物，含模型回答与用量）
+server/eval/last-report.*
+
+# ---- 桌面操控运行轨迹与测试浏览器 profile（含屏幕截图、缓存模型，绝不入库） ----
+ios/cu_dual_runs/
+ios/cu_vfs/
+ios/cu_skills/
+_visual_check/
+
+# ---- 本机运行缓存与 SQLite 临时日志（不入库；本地文件保留） ----
+ios/sessions.db-shm
+ios/sessions.db-wal
+ios/cu_apps_cache.json
+ios/cu_latency.jsonl
+ios/desktop-localstorage.json
+ios/electron-shot.png
+ios/skydive-pos.json
+
+# 运行时上传附件与 MCP 产物、构建缓存、误建空文件（不入库，本地保留）
+ios/uploads/
+ios/mcp_files/
+*.tsbuildinfo
+server/{const

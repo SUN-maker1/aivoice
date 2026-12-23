@@ -1,11 +1,16 @@
 <script setup lang="ts">
-import { computed, ref, watch, onUnmounted, nextTick } from 'vue'
-import { mdToHtml, createStreamMarkdownRenderer, escapeHtml, extractCodeBlocks } from '../lib/md'
+import { computed, ref, watch, onMounted, onUnmounted, onBeforeUpdate, onUpdated, nextTick } from 'vue'
+import { mdToHtml, createStreamMarkdownRenderer, dedupeRepeatedParagraphs, escapeHtml, extractCodeBlocks } from '../lib/md'
 import { highlightLines, langOf } from '../lib/codehl'
+import { snapshotScroll, restoreScroll } from '../lib/codeScroll'
+import type { ScrollSnap } from '../lib/codeScroll'
 import { speak } from '../lib/tts'
 import { toast, activeConv, ui, type Source, type Usage } from '../lib/state'
 import { setPanelTab } from '../lib/shell'
-import { humanizeToolNames } from '../lib/toolText'
+import { humanizeToolNames, stripNarration } from '../lib/toolText'
+import { fileBadge } from '../lib/files'
+import ToolDetail from './ToolDetail.vue'
+import type { ToolDetail as ToolDetailT } from '../lib/toolDetail'
 
 const props = withDefaults(
   defineProps<{
@@ -30,16 +35,18 @@ const props = withDefaults(
   /** AI 干活时维护的任务清单 */
   todo?: { text: string; done: boolean }[] | null
   /** 工具活动历史（已完成的一次调用一条） */
-  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[]
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetailT | null }[]
   actions?: boolean
   index?: number
   /** 多版本回答分支：数量/当前指针/各版本预览文本 */
   branchCount?: number
   branchActive?: number
   branchPreviews?: string[]
-  /** 是否是最后一条助手消息（面板里才出现“重新生成”） */
-  canRegen?: boolean
-  /** 本次回答的 token 用量与估算费用 */
+    /** 是否是最后一条助手消息（面板里才出现“重新生成”） */
+    canRegen?: boolean
+    canRetry?: boolean
+    canContinue?: boolean
+    /** 本次回答的 token 用量与估算费用 */
   usage?: Usage | null
   /** 本次回答总耗时（毫秒，前端从发送计到落库） */
   elapsed?: number
@@ -52,7 +59,7 @@ const props = withDefaults(
   /** 长文件写入的实时预览（模型正在生成 content，边生成边显示） */
   prep?: { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number } | null
   /** 思考分段：两次工具调用之间的思考各一段（操作时间线里的「思考过程 · Ns」行） */
-  thinkSegs?: { sec: number; at: number; text?: string; tl?: number }[]
+  thinkSegs?: { sec: number; at: number; text?: string; tl?: number; commentary?: boolean }[]
   /** 可视化卡片（show_widget） */
   widgets?: { title: string; code: string; loading?: string[] }[]
 }>(), {
@@ -60,6 +67,8 @@ const props = withDefaults(
   branchActive: -1,
   branchPreviews: () => [],
   canRegen: false,
+  canRetry: false,
+  canContinue: false,
   reasoningDur: null,
   reasoningSec: 0,
 })
@@ -77,6 +86,7 @@ onUnmounted(() => window.removeEventListener('keydown', onImgPreviewKey))
 
 const emit = defineEmits<{
   (e: 'regenerate'): void
+  (e: 'continue'): void
   (e: 'rewind', index: number): void
   (e: 'fork'): void
   (e: 'edit', index: number, content: string, images?: string[]): void
@@ -119,22 +129,75 @@ function cleanReasoning(s: string) {
     .replace(/<\|?\/?\s*DSML[^>]*>/gi, '')
     .replace(/\b(?:ws_\w+|show_widget|todo_write)\s*[<(]/g, '')
 }
-const cleanContent = computed(() => humanize(stripFakeToolText(props.content || '')))
+const cleanContent = computed(() => {
+  const raw = humanize(stripFakeToolText(props.content || ''))
+  const cleaned = stripNarration(raw)
+  return cleaned.trim() ? cleaned : raw
+})
 const renderStream = createStreamMarkdownRenderer()
 const hasText = computed(() => !!cleanContent.value.trim())
-/* 时间线里每段「思考过程」展开自己的那段文本；老数据没有分段文本时回退整份思考链 */
-function thinkSegLines(row: { segText?: string }) {
+
+/* 代码块滚动位置保持：v-html 每次整体重设会把 .code-body 换成新节点、scrollTop 归零，
+   流式写长代码时用户下滑看已写部分会被反复弹回顶部。更新前记录、更新后按序还原；
+   贴底时继续跟随最新输出，上翻时精确保持位置。块数量变化时放弃还原避免错位。 */
+const assistantEl = ref<HTMLElement | null>(null)
+let codeScrollState: { snaps: Map<string, ScrollSnap>; count: number } | null = null
+function snapshotCodeScroll() {
+  const bodies = assistantEl.value?.querySelectorAll<HTMLElement>('.code-body')
+  codeScrollState = bodies ? snapshotScroll(Array.from(bodies)) : null
+}
+function restoreCodeScroll() {
+  const bodies = assistantEl.value?.querySelectorAll<HTMLElement>('.code-body')
+  if (!bodies) return
+  restoreScroll(Array.from(bodies), codeScrollState)
+}
+onBeforeUpdate(snapshotCodeScroll)
+onUpdated(() => {
+  restoreCodeScroll()
+  mountInlineWidgets()
+})
+/* 时间线里每段「思考过程」展开自己的那段文本；老数据没有分段文本时回退整份思考链。
+   过程行：内容只是标签复述时视为无详情——展开也只是一句重复话，不给箭头（与桌面端同步改） */
+function thinkSegLines(row: { segText?: string; kind?: string }) {
   const src = cleanReasoning(row.segText != null ? row.segText : props.reasoning || '')
-  return src
+  const lines = src
     .split('\n')
     .map((s) => s.trim())
     .filter((s) => s && !/^(thinking|thought|思考)$/i.test(s))
+    // 行内残留的工具名换中文动作词（与桌面端同步改）
+    .map((s) => humanizeToolNames(s))
+  if (row.kind === '过程') {
+    // 归一化：去 markdown 强调符/尾随冒号/空白后再比，避免「**Process notes**」漏网
+    const norm = (s: string) => s.replace(/[*_`~:#·\s]/g, '').toLowerCase()
+    return lines.filter((s) => {
+      const n = norm(s)
+      return n !== '过程说明' && n !== 'processnotes' && n.length > 0
+    })
+  }
+  return lines
+}
+/* 思考链区别度：markdown 渲染（编号列表、行内代码高亮、加粗层次），裸 HTML 片段包成行内代码 */
+function thinkSegHtml(row: { segText?: string; kind?: string }): string {
+  const lines = thinkSegLines(row)
+  const md = lines
+    .map((l) => (/^\s*<\/?[a-z]/i.test(l) ? '`' + l.replace(/`/g, '') + '`' : l))
+    .join('\n')
+  return mdToHtml(md)
 }
 /* 行有没有可展开的内容：没有就只是状态行（不再展开出一句重复的话） */
 /* 运行中的写入行：第一次出现时自动展开看实时内容；用户手动收起后就不再自动顶开
    （每次 prep 更新都重设 open=true 的话，用户刚收起又被弹开，也是一种「跳」） */
-const autoOpenedRows = ref(new Set<number>())
+const autoOpenedRows = ref(new Set<string | number>())
 function rowOpenAttr(row: OpsRow): Record<string, boolean> {
+  // 失败的结构化结果（MCP 报错等）默认展开让人立刻看到原因；手动收起后不再自动顶开
+  if (row.ok === false && row.detail) {
+    const key = `d${row.at}`
+    if (!autoOpenedRows.value.has(key)) {
+      autoOpenedRows.value.add(key)
+      return { open: true }
+    }
+    return {}
+  }
   if (!(row.running && props.prep && props.prep.tail)) return {}
   if (autoOpenedRows.value.has(row.at)) return {}
   autoOpenedRows.value.add(row.at)
@@ -144,9 +207,10 @@ function rowOpenAttr(row: OpsRow): Record<string, boolean> {
 function hasDetail(row: OpsRow): boolean {
   // 正在生成的写入：详情就是实时内容预览（写完自动换成红绿 diff）
   if (row.running && props.prep && props.prep.tail) return true
-  if (row.kind === '命令') return !!(row.cmd || row.out)
+  if (row.kind === '命令' || row.kind === '进展') return !!(row.cmd || row.out)
   if (row.kind === '修改') return !!(row.diff && row.diff.length)
-  if (row.kind === '思考') return thinkSegLines(row).length > 0
+  if (row.detail) return true
+  if (row.kind === '思考' || row.kind === '过程') return thinkSegLines(row).length > 0
   return false
 }
 
@@ -179,12 +243,20 @@ type OpsRow = {
   running?: boolean
   /** 合并了 N 条同类事件（时间线去重：连续思考/同类工具只留一行） */
   count?: number
+  /** 结构化明细（Kimi Code 式卡片：grep 分组 / glob 清单 / read 片段 / MCP 请求结果对照） */
+  detail?: ToolDetailT | null
 }
-/* 第一段思考在置顶大块里，时间线从第二段开始（Kimi 式） */
+/* 思考分段全部进时间线（Kimi/WorkBuddy 式：每段一个可折叠「思考过程」行，和工具行交错）。
+   旧版切掉 segs[0] 指望「置顶大块」，但那个大块已不存在 → 第一段思考被吞。
+   老消息没有 thinkSegs 时用整份 reasoning 兜底成一段（流式中不兜底，避免和实时思考行重复）。 */
 const rowSegs = computed(() => {
   const segs = props.thinkSegs || []
-  if (props.reasoning && segs.length && segs[0].text != null) return segs.slice(1)
-  return segs
+  if (segs.length) return segs
+  if (props.reasoning && !props.streaming) {
+    const sec = Math.max(1, Math.round(Number(props.reasoningDur || props.reasoningSec) || 0))
+    return [{ sec, at: 0, text: props.reasoning }]
+  }
+  return []
 })
 const opsRows = computed<OpsRow[]>(() => {
   // 引用 liveSec（流式中每秒 +1）：让本 computed 每秒重算，
@@ -209,22 +281,29 @@ const opsRows = computed<OpsRow[]>(() => {
       at: a.ts || 0,
       cmd: a.cmd,
       out: a.out,
+      segText: a.kind === '进展' ? String(a.out || '') : undefined,
       exit: a.exit,
       diff: wf?.diff,
       diffTruncated: wf?.diffTruncated,
       added: a.added ?? wf?.added,
       removed: a.removed ?? wf?.removed,
+      detail: a.detail ?? null,
       tl: a.tl ?? 0,
       ok: a.ok !== false,
     })
   }
+  // 真正的思考链段才叫「思考过程」；模型在工具轮之间的过程旁白（commentary）单列为「过程说明」
   for (const sg of rowSegs.value) {
-    rows.push({ kind: '思考', verb: '', target: '思考过程', label: '思考过程', meta: '', dur: sg.sec, at: sg.at, segText: sg.text, tl: sg.tl ?? 0, ok: true })
+    if (sg.commentary) {
+      rows.push({ kind: '过程', verb: '', target: '过程说明', label: '过程说明', meta: '', dur: sg.sec, at: sg.at, segText: sg.text, tl: sg.tl ?? 0, ok: true })
+    } else {
+      rows.push({ kind: '思考', verb: '', target: '思考过程', label: '思考过程', meta: '', dur: sg.sec, at: sg.at, segText: sg.text, tl: sg.tl ?? 0, ok: true })
+    }
   }
   rows.sort((x, y) => (x.at || 0) - (y.at || 0))
   // 时长：到下一个操作的间隔；最后一个在流式中随 liveSec 每秒重算
   for (let i = 0; i < rows.length; i++) {
-    if (rows[i].kind === '思考' && rows[i].dur) continue
+    if ((rows[i].kind === '思考' || rows[i].kind === '过程') && rows[i].dur) continue
     const nextAt = i + 1 < rows.length ? rows[i + 1].at : 0
     const endAt = nextAt || (props.streaming ? Date.now() : props.ts || Date.now())
     const base = rows[i].at || props.ts || Date.now()
@@ -246,15 +325,15 @@ function mergeAdjacent(rows: OpsRow[]): OpsRow[] {
     if (prev && !prev.running && !r.running && sameKind(prev, r)) {
       prev.count = (prev.count || 1) + 1
       prev.dur += r.dur
-      // 详情合并：思考文本拼起来，命令/修改保留最近一次可展开内容
-      if (r.kind === '思考') {
+      // 详情合并：思考/过程说明文本拼起来，命令/修改保留最近一次可展开内容
+      if (r.kind === '思考' || r.kind === '过程') {
         prev.segText = [prev.segText, r.segText].filter(Boolean).join('\n')
       } else if (r.diff && !prev.diff) prev.diff = r.diff
       else if (r.cmd && !prev.cmd) {
         prev.cmd = r.cmd
         prev.out = r.out
         prev.exit = r.exit
-      }
+      } else if (r.detail && !prev.detail) prev.detail = r.detail
       continue
     }
     out.push({ ...r })
@@ -265,6 +344,7 @@ function mergeAdjacent(rows: OpsRow[]): OpsRow[] {
 /** 相邻的「思考」永远合并；工具则要求同类+同目标才合并，免得把不同文件揉成一行 */
 function sameKind(a: OpsRow, b: OpsRow): boolean {
   if (a.kind === '思考' && b.kind === '思考') return true
+  if (a.kind === '过程' && b.kind === '过程') return true
   if (a.kind === '清单' && b.kind === '清单') return true
   return a.kind === b.kind && a.verb === b.verb && a.target === b.target
 }
@@ -298,6 +378,7 @@ function summarize(rows: OpsRow[]): string {
   if (c['生成']) parts.push(`生成 ${c['生成']}`)
   if (c['执行'] || c['MCP']) parts.push(`工具 ${(c['执行'] || 0) + (c['MCP'] || 0)}`)
   if (c['思考']) parts.push(`思考 ${c['思考']}`)
+  if (c['过程']) parts.push(`过程说明 ${c['过程']}`)
   const total = rows.reduce((s, r) => s + (r.dur || 0), 0)
   if (total) parts.push(fmtDur(total))
   return parts.join(' · ') || '处理中'
@@ -317,7 +398,9 @@ function renderChunk(text: string, key: string): string {
   const k = `${key}:${text.length}:${h}`
   let html = chunkCache.get(k)
   if (html === undefined) {
-    html = mdToHtml(humanize(stripFakeToolText(text)))
+    const base = humanize(stripFakeToolText(text))
+    const cleaned = dedupeRepeatedParagraphs(stripNarration(base))
+    html = mdToHtml(cleaned.trim() ? cleaned : dedupeRepeatedParagraphs(base))
     chunkCache.set(k, html)
   }
   return html
@@ -335,6 +418,25 @@ function diffHl(row: OpsRow): string[] {
   return html
 }
 
+/** 工具插入点吸附到句子边界，避免正文被从句子中间劈开（对齐桌面端） */
+function snapToSentence(raw: string, prev: number, tl: number): number {
+  if (tl <= prev) return tl
+  const MAX_SNAP = 24
+  const min = Math.max(prev, tl - MAX_SNAP)
+  const seg = raw.slice(min, tl)
+  for (let i = seg.length - 1; i >= 0; i--) {
+    const ch = seg[i] || ''
+    const next = seg[i + 1] || ''
+    const isBoundary = ch === '。' || ch === '！' || ch === '？' || ch === '；' || ch === '\n' ||
+      ((ch === '.' || ch === '!' || ch === '?') && (!next || /\s/.test(next)))
+    if (isBoundary) {
+      const pos = min + i + 1
+      if (pos > prev) return pos
+    }
+  }
+  return tl
+}
+
 const blocks = computed<MsgBlock[]>(() => {
   const rows = opsRows.value
   const raw = props.content || ''
@@ -342,12 +444,13 @@ const blocks = computed<MsgBlock[]>(() => {
   let prev = 0
   let i = 0
   while (i < rows.length) {
-    const tl = Math.min(Math.max(rows[i].tl ?? 0, prev), raw.length)
+    const rawTl = Math.min(Math.max(rows[i].tl ?? 0, prev), raw.length)
+    const tl = snapToSentence(raw, prev, rawTl)
     const head = stripFakeToolText(raw.slice(prev, tl))
     if (head.trim()) out.push({ kind: 'text', html: renderChunk(raw.slice(prev, tl), `${prev}:${tl}`), raw: raw.slice(prev, tl) })
     const grp: OpsRow[] = [rows[i]]
     i++
-    while (i < rows.length && (rows[i].tl ?? 0) <= tl) {
+    while (i < rows.length && (rows[i].tl ?? 0) <= rawTl) {
       grp.push(rows[i])
       i++
     }
@@ -355,9 +458,11 @@ const blocks = computed<MsgBlock[]>(() => {
     prev = tl
   }
   const tail = raw.slice(prev)
-  const tailClean = stripFakeToolText(tail)
-  if (tailClean.trim()) {
-    out.push({ kind: 'text', html: props.streaming ? renderStream(tailClean) : renderChunk(tail, `${prev}:end`), raw: tail })
+  const tailBase = humanize(stripFakeToolText(tail))
+  const tailCleaned = stripNarration(tailBase)
+  const tailShow = tailCleaned.trim() ? tailCleaned : tailBase
+  if (tailShow.trim()) {
+    out.push({ kind: 'text', html: props.streaming ? renderStream(tailShow) : renderChunk(tail, `${prev}:end`), raw: tail })
   }
   // 正在执行的工具：追加到末尾操作组（Kimi 式蓝点慢闪运行行）
   const SHOW_TOOL_STATUS = false  // 工具执行过程不展示给用户（内部记录即可）
@@ -412,6 +517,15 @@ const blocks = computed<MsgBlock[]>(() => {
     } else {
       out.push({ kind: 'ops', rows: [r], summary: summarize([r]), active: true })
     }
+  }
+  // 结束态：过程记录在上、完整正文作为唯一文本块最后输出（不再被旧 tl 偏移切碎夹进过程行）
+  if (!props.streaming && rows.length) {
+    const outFinal: MsgBlock[] = [{ kind: 'ops', rows, summary: summarize(rows) }]
+    const rawBase = humanize(stripFakeToolText(raw))
+    const rawClean = stripNarration(rawBase)
+    const rawShow = rawClean.trim() ? rawClean : rawBase
+    if (rawShow.trim()) outFinal.push({ kind: 'text', html: renderChunk(raw, '0:end'), raw })
+    return outFinal
   }
   return out
 })
@@ -486,17 +600,25 @@ const thinkLive = computed(
     !props.editRunning &&
     (props.thinking || cleanNote.value === '正在思考' || (!!props.reasoning && !props.reasoningDur)),
 )
-/* 正文停顿检测：工具执行/思考期间没有新字进来时，正文不显示半截内容，
-   只留一行「正在思考」状态（用户明确要求：正文卡住绝对不允许）。 */
+/* 正文停顿检测：工具执行/思考期间没有新字进来时，正文下方出轻量状态行。
+   阈值 4.5s：思考型模型正文段落之间会穿插几秒的 reasoning，1.5s 就切状态行
+   会让正文看起来「断掉又跑去思考」——短间隙保留呼吸光标即可（与桌面端同步改）。 */
 const lastTextAt = ref(Date.now())
 const nowTick = ref(Date.now())
 watch(() => props.content, () => { lastTextAt.value = Date.now() })
 const bodyClock = window.setInterval(() => { nowTick.value = Date.now() }, 500)
 onUnmounted(() => window.clearInterval(bodyClock))
 const textPaused = computed(
-  () => props.streaming && (!!props.runningTool || !!props.editRunning || nowTick.value - lastTextAt.value > 1500),
+  () => props.streaming && (!!props.runningTool || !!props.editRunning || nowTick.value - lastTextAt.value > 4500),
 )
-const wlLabel = computed(() => (thinkLive.value || textPaused.value ? '正在思考' : cleanNote.value))
+const wlLabel = computed(() => {
+  const note = cleanNote.value
+  if (note && note !== '正在思考') return note
+  if (thinkLive.value || textPaused.value) {
+    return props.reasoningSec > 0 ? `正在思考 · ${props.reasoningSec}s` : '正在思考'
+  }
+  return note
+})
 /** 思考预览：思考链尾部一行（跟 AutoClaw 状态行一样滚动着看） */
 const wlPreview = computed(() => {
   if (!thinkLive.value || !props.reasoning) return ''
@@ -589,6 +711,7 @@ watch(
 /* 工具种类 → 线性图标（24 viewBox，13px 渲染）；思考用置顶思考块同款灯泡 */
 const KIND_ICON: Record<string, string> = {
   思考: 'M12 3a6 6 0 0 0-3.6 10.8c.5.4.8 1 .8 1.6V17h5.6v-1.6c0-.6.3-1.2.8-1.6A6 6 0 0 0 12 3z M10 20h4',
+  过程: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z',
   修改: 'M12 20h9 M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z',
   命令: 'M4 17l6-5-6-5 M12 19h8',
   查阅: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14z M21 21l-4.3-4.3',
@@ -749,6 +872,11 @@ function regen() {
   emit('regenerate')
 }
 
+function continueGen() {
+  menu.value = false
+  emit('continue')
+}
+
 /* 工作区文件条目：点行 → 右面板「本轮改动」diff 视图（Kimi Code 式）；
    行尾小图标 → 全屏代码阅读器看当前完整文件 */
 function openWsFile(path: string) {
@@ -793,6 +921,57 @@ function cleanWidget(code: string): string {
   box.querySelectorAll('script,iframe,object,embed,style,link,meta,base,form,input,button,a').forEach((n) => n.remove())
   return box.innerHTML
 }
+
+/* 交互卡片判定：含内联 <script>/<style> 或事件属性的 widget 走沙箱 iframe，
+   才能点按钮、播动画；纯静态 SVG/HTML 仍走 cleanWidget 跟随宿主主题、文字可选中。 */
+function isInteractiveWidget(code: string): boolean {
+  return /<script[\s>]|<style[\s>]|\son[a-z]+\s*=/i.test(String(code || ''))
+}
+/* 沙箱 iframe 文档：sandbox="allow-scripts"（无 allow-same-origin），脚本跑在 opaque origin，
+   碰不到宿主 DOM/Cookie；用 postMessage 上报高度贴合内容。 */
+function widgetSrcDoc(code: string): string {
+  let doc = String(code || '')
+  const bridge = `<script>(function(){function p(){try{parent.postMessage({__aivoice_wg_h:Math.ceil(document.documentElement.scrollHeight)},'*')}catch(e){}}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',p);else p();window.addEventListener('load',p);if(window.ResizeObserver)new ResizeObserver(p).observe(document.body);setTimeout(p,80);setTimeout(p,400)})();<\/script>`
+  const baseCss = '<style>html,body{background:transparent!important;margin:0!important}</style>'
+  if (/<\/head>/i.test(doc)) doc = doc.replace(/<\/head>/i, baseCss + '</head>')
+  else if (/<body[^>]*>/i.test(doc)) doc = doc.replace(/<body[^>]*>/i, (m) => m + baseCss)
+  else doc = baseCss + doc
+  if (/<\/body>/i.test(doc)) return doc.replace(/<\/body>/i, bridge + '</body>')
+  return doc + bridge
+}
+/* 高度上报直接设 DOM 高度：既能作用于 props.widgets 的 iframe，也能作用于
+   从 ```html 代码块挂载的内联卡片，且不触发 Vue 重渲染打断卡片交互。 */
+function onWidgetMessage(e: MessageEvent) {
+  const d = e.data
+  if (!d || typeof d.__aivoice_wg_h !== 'number') return
+  const frames = Array.from(document.querySelectorAll<HTMLIFrameElement>('iframe.wd-frame'))
+  const idx = frames.findIndex((f) => f.contentWindow === e.source)
+  if (idx < 0) return
+  frames[idx].style.height = Math.max(80, Math.min(2000, d.__aivoice_wg_h)) + 'px'
+}
+/* 把 md.ts 预留的 .inline-widget-slot 挂载成 sandbox iframe 交互卡片：
+   模型不走 show_widget、直接吐 ```html 代码块时，也能在对话里点着看效果（WorkBuddy 式）。 */
+function mountInlineWidgets() {
+  if (props.streaming) return
+  const slots = assistantEl.value?.querySelectorAll<HTMLElement>('.inline-widget-slot')
+  slots?.forEach((slot) => {
+    if (slot.dataset.mounted) return
+    const code = slot.dataset.widgetCode || ''
+    if (!code) return
+    slot.dataset.mounted = '1'
+    const frame = document.createElement('iframe')
+    frame.className = 'wd-frame'
+    frame.setAttribute('sandbox', 'allow-scripts')
+    frame.style.height = '220px'
+    frame.srcdoc = widgetSrcDoc(code)
+    slot.appendChild(frame)
+  })
+}
+onMounted(() => {
+  window.addEventListener('message', onWidgetMessage)
+  mountInlineWidgets()
+})
+onUnmounted(() => window.removeEventListener('message', onWidgetMessage))
 
 
 const htmlBlocks = computed(() =>
@@ -929,7 +1108,10 @@ const usageTitle = computed(() => {
     <div class="bubble">
       <div v-if="skill" class="skill-ref">📘 使用了技能：{{ skill }}</div>
       <div v-if="files && files.length" class="file-chips">
-        <span v-for="(f, i) in files" :key="i" class="file-chip">📄 {{ f.name }} · {{ f.chars }} 字</span>
+        <span v-for="(f, i) in files" :key="i" class="file-chip">
+          <span class="fb" :style="{ color: fileBadge(f.name).c, background: `color-mix(in srgb, ${fileBadge(f.name).c} 18%, transparent)` }">{{ fileBadge(f.name).t }}</span>
+          {{ f.name }}
+        </span>
       </div>
       <div v-if="images && images.length" class="ub-imgs">
         <img v-for="(u, i) in images" :key="i" :src="u" alt="点击放大" class="zoomable" @click="openImgPreview(u)" />
@@ -959,12 +1141,8 @@ const usageTitle = computed(() => {
     @pointerleave="onUp"
     @contextmenu.prevent="openMenu"
   >
-    <div class="assistant-body">
+    <div class="assistant-body" ref="assistantEl">
       <!-- 交错时间线：文本段与操作流水按发生顺序交替；操作逐行展示，可展开看详情 -->
-      <div v-for="(wg, wi) in (props.widgets || [])" :key="'wg' + wi" class="wd-card">
-        <div class="wd-head"><span class="wd-dot"></span>{{ wg.title }}</div>
-        <div class="wd-body" v-html="cleanWidget(wg.code)"></div>
-      </div>
       <!-- 过程：一个大折叠行（默认收起），点开是扁平小点；正文在折叠行外面，永远可见 -->
       <details v-if="opsBlocks.length" class="wf-agg" :open="wfAggOpen" @toggle="onWfAggToggle">
         <summary class="wf-agg-sum">
@@ -1008,10 +1186,18 @@ const usageTitle = computed(() => {
                 <svg v-if="hasDetail(row)" class="op-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
               </summary>
               <div v-if="hasDetail(row)" class="op-detail">
-                <template v-if="row.kind === '命令'">
+                <template v-if="row.kind === '进展'">
+                  <div v-for="(ln, li) in thinkSegLines(row)" :key="li" class="progress-line">{{ ln }}</div>
+                </template>
+                <template v-else-if="row.kind === '命令'">
                   <div class="od-cap">命令{{ row.exit != null ? ` · 退出码 ${row.exit}` : '' }}</div>
-                  <pre v-if="row.cmd" class="od-pre">{{ row.cmd }}</pre>
-                  <pre class="od-pre">{{ row.out || '（无输出）' }}</pre>
+                  <div class="cmd-card">
+                    <pre v-if="row.cmd" class="od-pre cmd-card-pre">{{ row.cmd }}</pre>
+                    <pre class="od-pre cmd-card-pre">{{ row.out || '（无输出）' }}</pre>
+                  </div>
+                </template>
+                <template v-else-if="row.detail">
+                  <ToolDetail :detail="row.detail" />
                 </template>
                 <template v-else-if="row.running && prep && prep.tail">
                   <div class="ac-diff">
@@ -1043,8 +1229,8 @@ const usageTitle = computed(() => {
                     </div>
                   </div>
                 </template>
-                <template v-else-if="row.kind === '思考'">
-                  <div class="tt-line" v-for="(line, j) in thinkSegLines(row)" :key="j">{{ line }}</div>
+                <template v-else-if="row.kind === '思考' || row.kind === '过程'">
+                  <div class="think-md md" v-html="thinkSegHtml(row)"></div>
                 </template>
                 <div v-else class="od-cap">{{ row.label }}</div>
               </div>
@@ -1054,6 +1240,19 @@ const usageTitle = computed(() => {
 
       <!-- 正文：始终可见（不因步骤数量、工具执行或流式暂停而折叠/消失） -->
       <div v-for="(blk, i) in textBlocks" :key="'tx' + i" class="md" v-html="blk.html"></div>
+
+      <!-- 可视化卡片（show_widget）：放在正文之后、与正文内联卡片同区，不浮在思考链上方 -->
+      <div v-for="(wg, wi) in (props.widgets || [])" :key="'wg' + wi" class="wd-card">
+        <div class="wd-head"><span class="wd-dot"></span>{{ wg.title }}</div>
+        <iframe
+          v-if="isInteractiveWidget(wg.code)"
+          class="wd-frame"
+          :srcdoc="widgetSrcDoc(wg.code)"
+          sandbox="allow-scripts"
+          style="height: 220px"
+        ></iframe>
+        <div v-else class="wd-body" v-html="cleanWidget(wg.code)"></div>
+      </div>
 
       <!-- AutoClaw 式实时状态行：收起 = 亮字标签 + 预览滚动扫光；点开下拉看完整实时输出 -->
       <details v-if="showWorkLive" class="work-live" @toggle="onWlToggle">
@@ -1129,7 +1328,13 @@ const usageTitle = computed(() => {
 
       <div v-if="sourcesHtml" class="src-holder" v-html="sourcesHtml"></div>
 
-      <div v-if="error" class="err-note">{{ error }}</div>
+      <div v-if="error" class="err-note">
+        <div>{{ error }}</div>
+        <div v-if="canRetry" class="err-actions">
+          <button @click.stop="regen">重试</button>
+          <button v-if="canContinue" @click.stop="continueGen">继续生成</button>
+        </div>
+      </div>
 
       <div v-if="branchCount > 1" class="ver-wrap">
         <div class="ver-nav">
@@ -1268,6 +1473,44 @@ const usageTitle = computed(() => {
 }
 .tt-line + .tt-line {
   margin-top: 3px;
+}
+.think-md.md {
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--txt-dim);
+}
+.think-md.md p,
+.think-md.md li {
+  color: var(--txt-dim);
+  margin: 0 0 0.35em;
+}
+.think-md.md > :last-child {
+  margin-bottom: 0;
+}
+.think-md.md strong {
+  color: var(--txt);
+  font-weight: 600;
+}
+.think-md.md ol,
+.think-md.md ul {
+  margin: 0.2em 0 0.4em;
+  padding-left: 1.35em;
+}
+.think-md.md li {
+  margin-bottom: 0.2em;
+}
+.think-md.md code.inline {
+  font-size: 11px;
+  background: var(--surface-2);
+  color: var(--txt);
+}
+.think-md.md .h1,
+.think-md.md .h2,
+.think-md.md .h3,
+.think-md.md .h4 {
+  font-size: 12.5px;
+  color: var(--txt);
+  margin: 0.35em 0 0.2em;
 }
 
 /* ===== 过程汇总（WorkBuddy 式）：多步只给一行平铺文字，不用胶囊框、不逐条铺开 ===== */
@@ -1549,6 +1792,28 @@ const usageTitle = computed(() => {
   font-size: 10.5px;
   color: var(--txt-faint);
   margin-bottom: 4px;
+}
+/* 命令明细统一包一层底框，内部 pre 去掉各自边框避免双框 */
+.op-row .cmd-card {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #0b0b0d;
+  padding: 4px;
+  max-height: 300px;
+  overflow: auto;
+}
+.op-row .cmd-card-pre {
+  border: 0;
+  background: transparent;
+  margin: 0;
+}
+.op-row .progress-line {
+  padding: 2px 0;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--accent);
 }
 .op-row .od-pre {
   margin: 0 0 6px;
@@ -1877,16 +2142,29 @@ const usageTitle = computed(() => {
 .file-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 5px 10px;
+  gap: 6px;
+  padding: 4px 9px;
   border-radius: 10px;
   background: rgba(var(--w-rgb), 0.08);
   font-size: 12.5px;
   color: var(--txt-dim);
   max-width: 100%;
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
+}
+.file-chip .fb {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 3px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.3px;
 }
 .msg-menu {
   position: absolute;
@@ -2494,7 +2772,7 @@ const usageTitle = computed(() => {
   overflow-anchor: none;
   font-size: 12.5px;
   line-height: 1.6;
-  color: var(--txt-faint);
+  color: var(--txt-dim);
 }
 .reasoning .r-line + .r-line {
   margin-top: 4px;
@@ -2549,4 +2827,6 @@ const usageTitle = computed(() => {
 .wd-body div{overflow-wrap:anywhere}
 .wd-body svg{width:100%;height:auto;display:block}
 .wd-body svg text{font-family:var(--font-sans)}
+.wd-frame{display:block;width:100%;border:0;background:transparent;color-scheme:dark}
+.inline-widget-slot{border:1px solid var(--line);border-radius:12px;background:var(--bg-soft);margin:10px 0;overflow:hidden}
 </style>

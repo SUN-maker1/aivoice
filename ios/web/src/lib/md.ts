@@ -1,7 +1,9 @@
-/** 原版 static/index.html 里的轻量 Markdown 渲染，逐行照搬，保证输出一致 */
+/** Markdown 渲染：marked（GFM 完整语法）+ DOMPurify 消毒，代码块/公式走自定义扩展 */
 
 import katex from 'katex'
-import { highlightLines, langOf } from './codehl'
+import { Marked } from 'marked'
+import DOMPurify from 'dompurify'
+import { highlightLines, highlightLinesStream, createStreamHLCache, langOf, type StreamHLCache } from './codehl'
 
 export function escapeHtml(s: any): string {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string))
@@ -62,11 +64,13 @@ const FENCE_DOT: Record<string, string> = {
 }
 const CODE_MAX_ROWS = 400
 
-function preHtml(rawCode: string, lang: string): string {
+function preHtml(rawCode: string, lang: string, hlCache?: StreamHLCache): string {
+  rawCode = rawCode.replace(/\n$/, '')
   const word = (lang || 'text').toLowerCase()
   const dot = FENCE_DOT[word] || '#6e7681'
   const hlLang = langOf('a.' + word)
-  const rows = highlightLines(rawCode, hlLang)
+  // 流式渲染传入增量缓存：开放代码块逐帧重扫全部行是滚动卡顿主源，只重扫变化的行
+  const rows = hlCache ? highlightLinesStream(rawCode, hlLang, hlCache) : highlightLines(rawCode, hlLang)
   const total = rows.length
   const shown = rows.slice(0, CODE_MAX_ROWS)
   const body = shown
@@ -77,7 +81,13 @@ function preHtml(rawCode: string, lang: string): string {
       ? `<div class="code-more">…还有 ${total - shown.length} 行未显示（完整内容看文件或点复制）</div>`
       : ''
   const label = hlLang === 'txt' ? 'TEXT' : hlLang.toUpperCase()
+  const looksHtml = /^(html?|svg)$/i.test(word) || /<html[\s>]|<!doctype|<svg[\s>]/i.test(rawCode)
+  const isClosed = /<\/html\s*>|<\/svg\s*>/i.test(rawCode)
+  const widgetSlot = looksHtml && isClosed
+    ? `<div class="inline-widget-slot" data-widget-code="${escapeHtml(rawCode)}"></div>`
+    : ''
   return (
+    widgetSlot +
     `<div class="code-block"><div class="code-head">` +
     `<span class="ch-dot" style="background:${dot}"></span><b class="ch-name">${escapeHtml(lang || 'text')}</b>` +
     `<span class="ch-meta">${label} · ${total} 行</span><button class="code-copy" type="button">复制</button></div>` +
@@ -85,123 +95,54 @@ function preHtml(rawCode: string, lang: string): string {
   )
 }
 
-function inline(s: string): string {
-  return s
-    .replace(/`([^`]+)`/g, '<code class="inline">$1</code>')
-    .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-    .replace(/(^|[\s(])\*([^*\n]+)\*/g, '$1<em>$2</em>')
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>')
-    .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener">$2</a>')
+function makeMdParser(hlCache?: StreamHLCache) {
+  const p = new Marked<string>({ gfm: true, breaks: false })
+  p.use({
+    renderer: {
+      heading({ tokens, depth }) {
+        return `<div class="h${depth}">${this.parser.parseInline(tokens)}</div>\n`
+      },
+      code({ text, lang }) {
+        return preHtml(text, lang || '', hlCache)
+      },
+      codespan({ text }) {
+        return `<code class="inline">${escapeHtml(text)}</code>`
+      },
+      link({ href, tokens }) {
+        return `<a href="${escapeHtml(href)}" target="_blank" rel="noopener">${this.parser.parseInline(tokens)}</a>`
+      },
+      table({ header, rows }) {
+        const head = header.map((c) => `<th>${this.parser.parseInline(c.tokens)}</th>`).join('')
+        const body = rows
+          .map((r) => '<tr>' + r.map((c) => `<td>${this.parser.parseInline(c.tokens)}</td>`).join('') + '</tr>')
+          .join('')
+        return `<div class="table-wrap"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>\n`
+      },
+    },
+  })
+  return p
 }
+// 一次性渲染共用的无缓存解析器（稳定前缀/最终全文：整段只扫一次，缓存没有意义）
+const mdParser = makeMdParser()
 
-export function mdToHtml(src: string): string {
+// 增量缓存 → 解析器一一对应（每个流式渲染器一个），避免每帧重建 Marked 实例
+const hlCacheParsers = new WeakMap<StreamHLCache, Marked<string>>()
+export function mdToHtml(src: string, hlCache?: StreamHLCache): string {
+  if (!src) return ''
   const store: string[] = []
-  const mathSrc = extractMathLines((src || '').split('\n'), store).join('\n')
-  const raw = escapeHtml(mathSrc)
-  const rawLines = mathSrc.split('\n')
-  const lines = raw.split('\n')
-  const out: string[] = []
-  let code: string[] | null = null
-  let codeLang = ''
-  let list: 'ul' | 'ol' | null = null
-
-  const closeList = () => {
-    if (list) {
-      out.push(`</${list}>`)
-      list = null
-    }
+  const mathSrc = extractMathLines(src.split('\n'), store).join('\n')
+  let parser = mdParser
+  if (hlCache) {
+    let p = hlCacheParsers.get(hlCache)
+    if (!p) { p = makeMdParser(hlCache); hlCacheParsers.set(hlCache, p) }
+    parser = p
   }
-
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-
-    const fence = line.trim().match(/^```(\w+)?/)
-    if (fence) {
-      if (code === null) {
-        closeList()
-        code = []
-        codeLang = fence[1] || ''
-      } else {
-        out.push(preHtml(code.join('\n'), codeLang))
-        code = null
-        codeLang = ''
-      }
-      continue
-    }
-    if (code !== null) {
-      code.push(rawLines[i] ?? '')
-      continue
-    }
-
-    if (!line.trim()) {
-      closeList()
-      continue
-    }
-
-    const h = line.match(/^(#{1,3})\s+(.*)$/)
-    if (h) {
-      closeList()
-      out.push(`<div class="h${h[1].length}">${inline(h[2])}</div>`)
-      continue
-    }
-    if (/^>\s?/.test(line)) {
-      closeList()
-      out.push(`<blockquote>${inline(line.replace(/^>\s?/, ''))}</blockquote>`)
-      continue
-    }
-    if (/^(-{3,}|\*{3,})$/.test(line.trim())) {
-      closeList()
-      out.push('<hr>')
-      continue
-    }
-
-    // 表格：| a | b | 紧跟 | --- | --- |
-    const isRow = /^\s*\|.*\|\s*$/.test(line)
-    const sep = lines[i + 1] || ''
-    if (isRow && /^\s*\|[\s:|-]*-[\s:|-]*\|\s*$/.test(sep)) {
-      closeList()
-      const cells = (ln: string) =>
-        ln
-          .trim()
-          .replace(/^\||\|$/g, '')
-          .split('|')
-          .map((c) => c.trim())
-      const head = cells(line)
-      const rows: string[][] = []
-      i++ // 跳过分隔行
-      while (i + 1 < lines.length && /^\s*\|.*\|\s*$/.test(lines[i + 1])) {
-        i++
-        rows.push(cells(lines[i]))
-      }
-      let html =
-        '<div class="table-wrap"><table><thead><tr>' +
-        head.map((c) => `<th>${inline(c)}</th>`).join('') +
-        '</tr></thead><tbody>'
-      for (const r of rows) {
-        html += '<tr>' + head.map((_, k) => `<td>${inline(r[k] || '')}</td>`).join('') + '</tr>'
-      }
-      out.push(html + '</tbody></table></div>')
-      continue
-    }
-
-    const ul = line.match(/^\s*[-*+]\s+(.*)$/)
-    const ol = line.match(/^\s*\d+[.)]\s+(.*)$/)
-    if (ul || ol) {
-      const type: 'ul' | 'ol' = ul ? 'ul' : 'ol'
-      if (list !== type) {
-        closeList()
-        out.push(`<${type}>`)
-        list = type
-      }
-      out.push(`<li>${inline((ul || ol)![1])}</li>`)
-      continue
-    }
-    closeList()
-    out.push(`<p>${inline(line)}</p>`)
-  }
-  if (code !== null) out.push(preHtml(code.join('\n'), codeLang))
-  closeList()
-  return subMath(out.join(''), store)
+  const parsed = parser.parse(mathSrc) as string
+  const clean = DOMPurify.sanitize(parsed, {
+    ADD_TAGS: ['details', 'summary'],
+    ADD_ATTR: ['open', 'target'],
+  })
+  return subMath(clean, store)
 }
 
 function riskyBoundary(line: string) {
@@ -227,6 +168,22 @@ function stableMarkdownSplit(src: string) {
     offset += line.length + 1
   }
   return { stable: src.slice(0, stableEnd), tail: src.slice(stableEnd) }
+}
+
+/** 与桌面端一致：熔断后模型常把「已知信息 / 实现计划」整段再吐一遍，按空行切段去重 */
+export function dedupeRepeatedParagraphs(src: string): string {
+  if (!src) return ''
+  const parts = src.split(/\n{2,}/)
+  const seen = new Map<string, number>()
+  const kept: string[] = []
+  for (const part of parts) {
+    const t = part.trim()
+    const norm = t.replace(/\s+/g, '')
+    if (norm.length >= 30 && seen.has(norm)) continue
+    if (norm.length >= 30) seen.set(norm, 1)
+    kept.push(part)
+  }
+  return kept.join('\n\n').trim()
 }
 
 /** 从原始 Markdown 里提取所有围栏代码块（未转义原文），供 Artifacts 预览等使用 */
@@ -255,6 +212,8 @@ export function extractCodeBlocks(src: string): { lang: string; code: string }[]
 export function createStreamMarkdownRenderer() {
   let cachedSource = ''
   let cachedHtml = ''
+  // 尾巴（正在生长的开放代码块）走增量高亮：每帧只重扫变化的行，不再整段重扫
+  const tailHL = createStreamHLCache()
   return (src: string) => {
     if (!src) {
       cachedSource = ''
@@ -275,6 +234,6 @@ export function createStreamMarkdownRenderer() {
       cachedSource = stable
       cachedHtml = html
     }
-    return html + (tail ? mdToHtml(tail) : '')
+    return html + (tail ? mdToHtml(tail, tailHL) : '')
   }
 }

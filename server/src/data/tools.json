@@ -1,0 +1,2517 @@
+{
+ "TOOLS_SPEC": [
+  {
+   "type": "function",
+   "function": {
+    "name": "web_search",
+    "description": "联网搜索实时信息（新闻、价格、天气、版本、赛果、政策等）。当问题涉及实时/最新信息时调用，一次就够了。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string",
+       "description": "搜索词，简洁精准，实体+限定词"
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "generate_image",
+    "description": "根据文字描述生成一张**静态**图片。用户明确想要画图/生成图片/设计图/头像时调用。注意：本工具只能出静态位图——用户要动态图/动画/GIF/可交互效果时**不要调用**，应改用纯代码实现：写 HTML+CSS+JS（或 SVG 动画）到工作区，界面可直接预览。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "prompt": {
+       "type": "string",
+       "description": "画面描述，越具体越好（主体、风格、光线、构图）"
+      }
+     },
+     "required": [
+      "prompt"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "manage_reminders",
+    "description": "创建/查看/取消定时提醒，到点推送通知到用户手机。相对时间（半小时后、明早八点）必须先按系统消息【当前时间】换算成 24 小时制 HH:MM。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "op": {
+       "type": "string",
+       "enum": [
+        "add",
+        "list",
+        "cancel"
+       ],
+       "description": "add=新建，list=查看全部，cancel=取消"
+      },
+      "title": {
+       "type": "string",
+       "description": "提醒内容，如：喝水 / 给老板发周报 / 播报今日新闻"
+      },
+      "time": {
+       "type": "string",
+       "description": "24小时制 HH:MM，如 08:30"
+      },
+      "repeat": {
+       "type": "string",
+       "enum": [
+        "daily",
+        "weekly",
+        "once"
+       ],
+       "description": "daily=每天，weekly=每周指定日，once=只提醒一次；习惯类默认 daily，一次性用 once"
+      },
+      "weekdays": {
+       "type": "array",
+       "items": {
+        "type": "integer"
+       },
+       "description": "repeat=weekly 时必填，1=周一…7=周日"
+      },
+      "ai": {
+       "type": "boolean",
+       "description": "true=到点让 AI 围绕内容生成播报（适合新闻/天气/日报类），false=只推送提醒文字"
+      },
+      "job_id": {
+       "type": "string",
+       "description": "cancel 时必填，来自 list 结果里的 id"
+      }
+     },
+     "required": [
+      "op"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "read_url",
+    "description": "读取一个网页链接的正文内容。用户发来链接并希望了解/总结/分析网页内容时调用。一次读一个链接。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "url": {
+       "type": "string",
+       "description": "要读取的网页地址，https:// 开头"
+      }
+     },
+     "required": [
+      "url"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "search_knowledge",
+    "description": "检索用户的私人资料库（笔记、文档、聊天记录等）。涉及「我的/我说过/我的资料里」的问题先检索再答；检索词 3-8 个字最有效。一次通常就够，最多换词再试一次；没有就如实说，不要编造。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string",
+       "description": "检索关键词，3-8 个字最有效，多个词用空格分隔"
+      },
+      "top": {
+       "type": "integer",
+       "description": "返回片段数，默认 5"
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_sheet_query",
+    "description": "查询用户上传的表格文件（xlsx/xls/csv）原始数据：列出工作表、按行范围读取、按列筛选、求和/计数/均值等统计。当用户问「表格里第几行」「某列的值」「合计/平均/数量」「筛选某条件」时必须用这个工具精确取数，不要靠消息里的文本预览推算。上传附件文本里会给出 file_id。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "file_id": {
+       "type": "string",
+       "description": "附件文本里给出的 file_id，如 sK3x…"
+      },
+      "action": {
+       "type": "string",
+       "enum": [
+        "sheets",
+        "columns",
+        "rows",
+        "filter",
+        "aggregate"
+       ],
+       "description": "sheets=列出工作表；columns=列名和行数；rows=按行范围读（默认）；filter=按列筛选；aggregate=统计聚合"
+      },
+      "sheet": {
+       "type": "string",
+       "description": "工作表名或数字序号（0 开始），默认第一个"
+      },
+      "start": {
+       "type": "integer",
+       "description": "起始数据行号（0 开始，不含表头），默认 0"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "最多返回多少行，默认 50，上限 500"
+      },
+      "column": {
+       "type": "string",
+       "description": "filter/aggregate 作用的列名"
+      },
+      "op": {
+       "type": "string",
+       "enum": [
+        "contains",
+        "eq",
+        "gt",
+        "lt"
+       ],
+       "description": "filter 比较方式，默认 contains"
+      },
+      "value": {
+       "type": "string",
+       "description": "filter 的比较值"
+      },
+      "agg": {
+       "type": "string",
+       "enum": [
+        "sum",
+        "count",
+        "avg",
+        "min",
+        "max"
+       ],
+       "description": "aggregate 的统计方式"
+      },
+      "columns": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       },
+       "description": "只返回指定列"
+      },
+      "header_rows": {
+       "type": "integer",
+       "description": "表头占几行：1/2/3，合并多级表头。留空=自动识别"
+      }
+     },
+     "required": [
+      "file_id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_pdf_page",
+    "description": "按需读取扫描版 PDF 的某一页为图片并交给视觉识别。当用户上传的扫描 PDF（无文字层）需要看具体内容时，用这个工具按页码取图，不要一次把整份文档都塞进上下文。可指定分辨率档位和区域裁剪以节省 token。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "file_id": {
+       "type": "string",
+       "description": "扫描 PDF 附件的 file_id（上传后附件文本里给出）"
+      },
+      "page": {
+       "type": "integer",
+       "description": "页码，从 1 开始"
+      },
+      "quality": {
+       "type": "string",
+       "enum": [
+        "thumb",
+        "normal",
+        "full"
+       ],
+       "description": "分辨率：thumb≈800px 省 token、normal≈1280px 默认、full≈1800px 看细节"
+      },
+      "region": {
+       "type": "object",
+       "description": "只取页面某一块（比例坐标 0..1），进一步省 token。如 {x:0,y:0.3,w:1,h:0.4} 取下方 40%",
+       "properties": {
+        "x": {
+         "type": "number",
+         "description": "左边界比例 0..1"
+        },
+        "y": {
+         "type": "number",
+         "description": "上边界比例 0..1"
+        },
+        "w": {
+         "type": "number",
+         "description": "宽度比例 0..1"
+        },
+        "h": {
+         "type": "number",
+         "description": "高度比例 0..1"
+        }
+       },
+       "required": [
+        "x",
+        "y",
+        "w",
+        "h"
+       ]
+      }
+     },
+     "required": [
+      "file_id",
+      "page"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "save_memory",
+    "description": "把值得长期保留的信息存入记忆（跨会话生效）。分两层：用户级（user，跨所有项目，如个人偏好/身份）和项目级（project，只在这个工作区生效，如技术栈/测试命令/项目约定）。用户说「记住…」「以后…」「我喜欢…」时调用；发现项目特有约定时也主动存项目记忆。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "fact": {
+       "type": "string",
+       "description": "要记住的一句话，简洁明确，如：回答尽量简短 / 这个项目用 pnpm 不用 npm"
+      },
+      "scope": {
+       "type": "string",
+       "enum": [
+        "user",
+        "project"
+       ],
+       "description": "user=跨所有项目的用户记忆；project=只属于当前工作区的项目记忆（不传则绑定工作区时默认 project）"
+      },
+      "kind": {
+       "type": "string",
+       "enum": [
+        "fact",
+        "preference",
+        "decision",
+        "person",
+        "project",
+        "note"
+       ],
+       "description": "分类：事实/偏好/决定/人物/项目约定/其他"
+      },
+      "tags": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       },
+       "description": "可选标签，方便检索"
+      },
+      "pinned": {
+       "type": "boolean",
+       "description": "是否置顶（置顶记忆优先注入且不易被预算裁掉）"
+      }
+     },
+     "required": [
+      "fact"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "agent_search",
+    "description": "联网搜资料的统一入口。只要用户想查/搜/了解外部信息就该用它——包括「上网搜搜」「查查资料」「去 GitHub 搜一下」「搜某个开源库/Issue/代码」「查下这个论文/作者」「某某是谁/是什么」等，一次调用即可。内部自动判断该查哪些来源（网页、新闻、GitHub、维基百科、ArXiv）并把结果融合成带链接的摘要，不用你手动挑来源或分多次调。已有链接要读正文用 read_url；只想查用户私人资料用 search_knowledge；单纯问天气用 weather、问现在几点用 current_time、带单位换算用 unit_convert（这些有专门工具，更准更快）。问实时/最新信息也用它。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string",
+       "description": "要搜的内容，保留关键实体与限定词，简洁精准"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "期望的结果条数，默认 4，最多 6"
+      },
+      "sources": {
+       "type": "array",
+       "items": {
+        "type": "string",
+        "enum": [
+         "web",
+         "news",
+         "github",
+         "wiki",
+         "arxiv"
+        ]
+       },
+       "description": "可选。指定只查某些来源；不传则按问题自动判断。如明确要 GitHub 就传 [\"github\"]"
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "current_time",
+    "description": "获取当前可靠时间、时区换算、日期差。用户问「现在几点」「今天几号/星期几」「某时区现在几点」「两个日期差几天」「换算时间戳」时调用，不要靠系统消息里的时间猜。支持北京/东京/伦敦/纽约等城市名和 IANA 时区名。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "tz": {
+       "type": "string",
+       "description": "额外要查的时区，如 Asia/Tokyo、纽约、伦敦"
+      },
+      "tzs": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       },
+       "description": "多个要查的时区，最多 8 个"
+      },
+      "at": {
+       "type": "string",
+       "description": "可选。要换算的指定时间（时间戳秒/毫秒，或日期字符串）；不传则取当前"
+      },
+      "from": {
+       "type": "string",
+       "description": "日期差起点，如 2026-01-01"
+      },
+      "to": {
+       "type": "string",
+       "description": "日期差终点，如 2026-12-31"
+      }
+     },
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "calculator",
+    "description": "安全计算数学表达式（不用执行命令）。用户要算数、算账、算百分比时用。支持 + - * / % ^、括号、一元负号，以及 sqrt/abs/min/max/round/floor/ceil/pow/log/ln/log2/exp/sin/cos/tan/sign 函数和 pi/e 常量，如 (1280*720)/1024、sqrt(2)*pi、2^10。带单位的换算（公里→英里、℃→℉、GB→MB）用 unit_convert。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "expr": {
+       "type": "string",
+       "description": "要计算的数学表达式"
+      }
+     },
+     "required": [
+      "expr"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "weather",
+    "description": "查询某个城市当前的实时天气和未来几天预报。用户问「今天/明天天气怎么样」「热不热」「会不会下雨」「穿什么衣服」等天气问题时调用，返回气温/体感/湿度/风/降水概率/未来天气，比联网搜网页精准得多。不传城市默认北京。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "city": {
+       "type": "string",
+       "description": "城市名，如 北京、上海、东京、New York。不传默认北京"
+      },
+      "days": {
+       "type": "integer",
+       "description": "预报天数，默认 3，最多 7"
+      }
+     },
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "unit_convert",
+    "description": "纯本地单位换算，零延迟。用户要把一个带单位的数值换成另一种单位时用：长度、重量、面积、体积、数据存储、时间、速度、压强、能量、温度（℃/℉/K）。支持中文单位名和常见缩写，如「1公里等于多少英里」「100华氏度是多少度」「5GB等于多少MB」「1公顷几亩」。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "value": {
+       "type": "number",
+       "description": "要换算的数值"
+      },
+      "from": {
+       "type": "string",
+       "description": "原单位，如 km、公里、华氏度、GB、斤、小时"
+      },
+      "to": {
+       "type": "string",
+       "description": "目标单位，如 mile、英里、摄氏度、MB、kg、秒"
+      }
+     },
+     "required": [
+      "value",
+      "from",
+      "to"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "translate",
+    "description": "把文本翻译成另一种语言。用户说「翻译一下」「把这段翻成英文/中文」「这个词什么意思（外语）」时用。走免费翻译接口，长文本会自动分段翻译，比直接靠模型硬翻更准。不指定目标语言时：中文翻英文、其他翻中文。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "text": {
+       "type": "string",
+       "description": "要翻译的文本"
+      },
+      "from": {
+       "type": "string",
+       "description": "源语言（中文/英文/auto 等），不传自动检测"
+      },
+      "to": {
+       "type": "string",
+       "description": "目标语言（中文/英文/日文/法文 或 zh-CN/en 代码），不传时中文→英、其他→中"
+      }
+     },
+     "required": [
+      "text"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ip_lookup",
+    "description": "查询 IP 地址的归属地：国家/省/城市/运营商/ASN/经纬度/时区，中文返回。用户问「这个 IP 是哪里的」「8.8.8.8 属于谁」「我的公网 IP 是多少」时用。不传 IP 自动查本机公网 IP。内网 IP 会明确提示查不到。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "ip": {
+       "type": "string",
+       "description": "要查询的 IP 地址；不传或传 me/本机 则查本机公网 IP"
+      }
+     },
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "whois",
+    "description": "查询域名的 Whois 注册信息：注册/到期日期、注册商、域名状态、DNS 服务器。用户问「这个域名是谁注册的」「github.com 什么时候注册的」「域名到期时间」时用。走 RDAP 官方接口，注册人隐私信息通常已隐藏。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "domain": {
+       "type": "string",
+       "description": "要查询的域名，如 github.com、example.org（可带 https:// 前缀）"
+      }
+     },
+     "required": [
+      "domain"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "qrcode",
+    "description": "把文字或链接生成二维码图片展示给用户。用户说「生成二维码」「把这个链接做成二维码」「扫码打开这个地址」时用。纯本地生成，生成后直接显示可扫的码。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "text": {
+       "type": "string",
+       "description": "要编码成二维码的文字或链接"
+      },
+      "title": {
+       "type": "string",
+       "description": "二维码标题，默认「二维码」"
+      }
+     },
+     "required": [
+      "text"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "market",
+    "description": "行情查询统一入口：股票（A股/港股/美股）、指数、汇率一句话搞定。用户问「茅台股价多少」「腾讯今天涨了吗」「苹果股票」「上证指数」「美元兑人民币」「100美元等于多少人民币」时用。自动识别股票名/代码/币种，返回现价、涨跌幅、今开高低昨收或汇率。涨用「涨」跌用「跌」表述。零 Key。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string",
+       "description": "要查的行情，如 茅台股价、腾讯、苹果股票、上证指数、美元兑人民币、100美元等于多少人民币"
+      },
+      "code": {
+       "type": "string",
+       "description": "可选。明确的股票代码，如 sh600519、rt_hk00700、gb_aapl"
+      }
+     },
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "deep_research",
+    "description": "深度调研：对复杂主题做多角度检索再汇总成带引用的材料，比 agent_search 更全面。用户说「帮我调研一下 X」「深入研究 X」「详细了解 X 的现状和对比」时用。会把主题拆成原理/现状/对比等多个角度分别查，去重后给你带编号引用的资料，据此写结构化报告。一般问题用 agent_search 即可，只有明确要深入调研时才用本工具。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "topic": {
+       "type": "string",
+       "description": "要调研的主题，如 RAG 检索增强生成、新能源汽车市场现状"
+      },
+      "depth": {
+       "type": "integer",
+       "description": "检索角度数，2~4，默认 3"
+      }
+     },
+     "required": [
+      "topic"
+     ]
+    }
+   }
+  }
+ ],
+ "WS_TOOLS": [
+  {
+   "type": "function",
+   "function": {
+    "name": "cu_desktop",
+    "description": "操控真实 Windows 桌面（computer use）：focus_app 一步聚焦任意本机应用并返回控件树（自动查本机应用清单，换机器/装其他盘也能找到）、apps 查询本机应用清单、wechat_send 一步给微信联系人/群/文件传输助手发消息（match=联系人名, text=内容 或 messages=[多条消息按顺序发送]）、发本机文件到任意软件用 key(action=key, keys=ctrl+v, files=[文件完整路径...]) 或点附件按钮在系统文件对话框输路径（严禁用 drag 拖桌面图标）、截图看屏（支持 hwnd/match 窗口局部裁剪，SoM 控件编号标注）、鼠标点击/滚轮/拖拽、键盘输入/快捷键、窗口平铺分屏、启动应用（自动解析微信 Weixin/WeChat 等安装路径与开始菜单）、剪贴板、深度 UI 控件树与后台直控、视觉模型定位点击（vision_click）、图像模板匹配、免截图读控件内容、watch 准实时感知（画面稳定即返回）、操作宏录制与零 token 回放。写操作默认开启 observe（边做边看：执行后自动等画面稳定并附最新截图，且附此前变化帧帮助判断加载/动画）。新增 until 条件轮询（condition=要等的目标状态，内部由快速决策模型持续判定，等待类场景一次调用代替多轮截图往返）。检测到用户手动操作键鼠会立即中断并暂停（human_takeover），此时禁止立即重试，先询问用户是否继续。用户说「帮我操作桌面/打开某个软件点一下/把这个填进表单/在微信里发消息/看看屏幕上现在是什么」时用本工具，不要说没法操作电脑。找文字按钮优先 click(target=\"按钮文字\")（UIA 未命中自动走视觉定位）。危险操作会弹确认卡，与 ws_* 工作区工具互补。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "screenshot",
+        "preview",
+        "apps",
+        "focus_app",
+        "send_message",
+        "look",
+        "vision_click",
+        "wechat_send",
+        "click",
+        "move",
+        "glide",
+        "type",
+        "human_type",
+        "key",
+        "hold_key",
+        "scroll",
+        "drag",
+        "clipboard",
+        "clipboard_image",
+        "windows",
+        "window_health",
+        "activate",
+        "window",
+        "snap",
+        "tile",
+        "launch",
+        "tree",
+        "uia",
+        "find_image",
+        "pick_color",
+        "read_text",
+        "wait_change",
+        "watch",
+        "until",
+        "wait",
+        "wait_for",
+        "watch_control",
+        "displays",
+        "batch",
+        "macro_save",
+        "macro_run",
+        "macro_list",
+        "macro_delete",
+        "macro_record_start",
+        "macro_record_stop",
+        "ping",
+        "vfs",
+        "find_file"
+       ],
+       "description": "screenshot=截图看屏（自动附带此前变化帧，帮助判断加载/动画过程）；send_message=任意聊天软件搜索联系人并发消息(app=软件名,match=联系人或群名,text=内容，自动核对会话并验证)；click=点击坐标/控件#N/e1，也可直接传 target=\"按钮文字\" 自动定位（UIA 未命中走视觉放大精确定位；点击画面里有文字的标签/按钮优先用它）；move=移动鼠标；glide=贝塞尔拟人轨迹移动；type=剪贴板粘贴输入；human_type=逐字键盘输入(绕过禁粘贴)；key=按键；hold_key=按键长按(duration_ms)；scroll=滚轮；drag=拖拽；clipboard=文本剪贴板；clipboard_image=剪贴板图片(op=set写入/save读出)；windows=列窗口；window_health=检测未响应窗口；activate=激活窗口；window=窗口管理；snap=贴边；tile=左右分屏；launch=启动应用；tree=深度控件树；uia=后台直控(op=set_value/invoke，不抢鼠标)；vision_click=视觉模型定位点击(query=元素描述)；find_image=模板图找图标；pick_color=屏幕取色；read_text=读控件内容；wait_change=等画面变化；watch=准实时感知画面变化并等稳定；until=条件轮询：持续观察画面直到 condition 描述的目标状态出现（明确文字本地零token命中，复杂语义走快速决策模型）；wait=等待(timeout_ms，可选 text 目标文字)：无 text 时等画面稳定并附图；有 text 时本地守候目标文字出现，返回均附最新画面（不要传 2500/4000 死等，也不要等完再 screenshot）；wait_for=批量内等控件文字/窗口出现(text或match, timeout_ms)；displays=列显示器；batch=批量多步（生成时边输出边执行）；macro_*=操作宏；ping=探测；vfs=本地沙箱任务笔记(op=list/read/write/append/search/patch, path 默认 notes.md, global/memory.md 跨会话)；find_file=按文件名在桌面/下载目录秒查真实绝对路径(query=文件名或关键字，发文件前先调它拿真实路径)"
+      },
+      "observe": {
+       "type": "boolean",
+       "description": "写操作后是否自动边做边看（默认 true：等待画面稳定并附最新截图；传 false 关闭）"
+      },
+      "quiet": {
+       "type": "boolean",
+       "description": "wait_for/until 等待期间静止右侧面板预览画面（长时间等待/需人工处理时由模型自主决定；内部检测照常）"
+      },
+      "relative": {
+       "type": "boolean",
+       "description": "click/move/scroll/drag 时传 true 表示 x/y 是最近一张截图附图内的像素坐标，系统自动按附图缩放比换算并加上截图区域左上角偏移得到屏幕坐标（看图点击一律用这个，不要自己乘系数）"
+      },
+      "new_instance": {
+       "type": "boolean",
+       "description": "launch/focus_app 默认复用已运行（含托盘后台）的实例；仅当用户明确要求多开、新开窗口或切换账号登录时才传 true"
+      },
+      "query": {
+       "type": "string",
+       "description": "action=apps 时按名称模糊搜索本机应用；action=look/vision_click 时描述要定位的界面元素（如「发送按钮」「设置图标」）"
+      },
+      "x": {
+       "type": "integer",
+       "description": "click/move/scroll/drag 的屏幕物理 X 坐标（配合 relative=true 时为附图内像素 X），或 screenshot 区域左上角 X"
+      },
+      "y": {
+       "type": "integer",
+       "description": "click/move/scroll/drag 的屏幕物理 Y 坐标（配合 relative=true 时为附图内像素 Y），或 screenshot 区域左上角 Y"
+      },
+      "w": {
+       "type": "integer",
+       "description": "screenshot 裁剪宽度（与 h 一起用，省视觉 token）"
+      },
+      "h": {
+       "type": "integer",
+       "description": "screenshot 裁剪高度"
+      },
+      "to_x": {
+       "type": "integer",
+       "description": "drag 的目标 X 坐标"
+      },
+      "to_y": {
+       "type": "integer",
+       "description": "drag 的目标 Y 坐标"
+      },
+      "delta": {
+       "type": "integer",
+       "description": "scroll 滚轮格数：正数向上滚，负数向下滚（如 -3 向下滚 3 格）"
+      },
+      "monitor": {
+       "type": "integer",
+       "description": "screenshot 指定显示器序号（0=主屏，见 displays）"
+      },
+      "annotate": {
+       "type": "boolean",
+       "description": "screenshot 时是否给前台窗口可交互控件画编号框（SoM），配合 click target=e编号 使用"
+      },
+      "compare": {
+       "type": "boolean",
+       "description": "screenshot 增量截图：传 true 时若画面与上一次截图完全相同，只回「画面未变」不重传大图，省视觉 token；想强制看图就不要传"
+      },
+      "target": {
+       "type": "string",
+       "description": "focus_app=应用名；click=精确按钮/标签/会话文字（视觉放大精确定位）或控件编号 #N/e1；launch=应用名/路径/网址"
+      },
+      "image": {
+       "type": "string",
+       "description": "find_image 的模板小图路径（如按钮/图标截图）"
+      },
+      "tolerance": {
+       "type": "integer",
+       "description": "find_image 颜色容差（0-255，默认 24）"
+      },
+      "timeout_ms": {
+       "type": "integer",
+       "description": "wait=最长守候毫秒数（到点或画面提前稳定即返回并附图，默认300，上限15000）；wait_change/until 最长等待毫秒数"
+      },
+      "condition": {
+       "type": "string",
+       "description": "until 专用：要等的目标状态，自然语言描述（如「出现登录成功字样」「聊天列表里出现刚发的消息」）"
+      },
+      "duration_ms": {
+       "type": "integer",
+       "description": "hold_key 按键保持毫秒数（默认 500）；glide 鼠标移动时长（默认 400）"
+      },
+      "side": {
+       "type": "string",
+       "description": "snap 的贴边方向：left/right/top/bottom/center/max/min"
+      },
+      "left": {
+       "type": "string",
+       "description": "tile 左半屏窗口标题关键词"
+      },
+      "right": {
+       "type": "string",
+       "description": "tile 右半屏窗口标题关键词"
+      },
+      "allow_dangerous": {
+       "type": "boolean",
+       "description": "key 时放行被安全护栏拦截的高危快捷键（Alt+F4 / Win+L / Shift+Delete）"
+      },
+      "name": {
+       "type": "string",
+       "description": "macro_* 的宏名称"
+      },
+      "description": {
+       "type": "string",
+       "description": "macro_save / macro_record_start 的宏用途说明"
+      },
+      "vars": {
+       "type": "object",
+       "description": "macro_run 的变量值，替换宏步骤里的 {{key}} 占位符"
+      },
+      "method": {
+       "type": "string",
+       "description": "click/type 的执行方式：auto(默认，后台窗口自动用 UIA)、physical(真实鼠标/剪贴板)、uia(强制 UIA)"
+      },
+      "op": {
+       "type": "string",
+       "description": "window 的 focus/minimize/maximize/restore/close；uia 的 invoke/set_value/toggle/expand/collapse/select/focus"
+      },
+      "hwnd": {
+       "type": "integer",
+       "description": "windows/tree 返回的窗口句柄，指定后 tree/uia 更精准"
+      },
+      "role": {
+       "type": "string",
+       "description": "tree 按控件类型过滤，如 button、edit、text、menuitem"
+      },
+      "button": {
+       "type": "integer",
+       "description": "click 的鼠标键：0=左(默认) 1=右 2=中"
+      },
+      "clicks": {
+       "type": "integer",
+       "description": "click 次数，2=双击，默认 1"
+      },
+      "text": {
+       "type": "string",
+       "description": "type 要输入的文字；clipboard 时非空=写入、空=读取；uia set_value 时的值；wechat_send/send_message 时为单条消息内容（多条消息用 messages 数组）"
+      },
+      "enter": {
+       "type": "boolean",
+       "description": "type 专用：输入完成后在同一动作内立即按回车提交（仅限确定是回车即发送的聊天输入框，文案编辑器不要传）"
+      },
+      "clear": {
+       "type": "boolean",
+       "description": "type 专用：输入前先清空输入框现有草稿（等价先全选再输入）"
+      },
+      "keys": {
+       "type": "string",
+       "description": "key 的 SendKeys 序列，如 ^c(复制) ^v(粘贴) %F4(Alt+F4) {ENTER}；配合修饰键开关"
+      },
+      "ctrl": {
+       "type": "boolean",
+       "description": "key 时按住 Ctrl"
+      },
+      "alt": {
+       "type": "boolean",
+       "description": "key 时按住 Alt"
+      },
+      "shift": {
+       "type": "boolean",
+       "description": "key 时按住 Shift"
+      },
+      "win": {
+       "type": "boolean",
+       "description": "key 时按住 Win"
+      },
+      "match": {
+       "type": "string",
+       "description": "windows/activate/window/tree 的窗口标题筛选（包含匹配）；tree 传 match 即深入该窗口内部读控件"
+      },
+      "scope": {
+       "type": "string",
+       "description": "tree 无 match 时的范围：children(默认顶层) / descendants(全桌面递归，较慢)"
+      },
+      "path": {
+       "type": "string",
+       "description": "screenshot 自定义保存路径（默认系统临时目录）；launch 的应用路径"
+      },
+      "files": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       },
+       "description": "key / clipboard 可选：本机文件绝对路径数组。key 带 files 时先把文件写入系统剪贴板（FileDrop）再按键（如 ctrl+v 粘贴到任意软件），随后恢复原剪贴板"
+      },
+      "steps": {
+       "type": "array",
+       "description": "batch / macro_save 的步骤数组（最多 30 步），每项为 {action, ...参数}。batch 只装同一张截图里位置已确定的连续动作（打开新窗口/新界面的点击放最后一步，不要把新界面里未见的按钮坐标提前写进来）。支持检查点步骤：wait_for(text, timeout_ms)、assert_text(text)；可选 expect 字符串表示本步后前台窗口标题应包含的关键词（本地核对，不符即停段）；任一步失败、检查点未通过或前台窗口切换会自动停止后续步骤并附最新画面与过程胶片图",
+       "items": {
+        "type": "object"
+       }
+      },
+      "delay": {
+       "type": "integer",
+       "description": "操作后等待毫秒数（等界面响应）"
+      },
+      "messages": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       },
+       "description": "wechat_send/send_message 一次按顺序发送的多条消息（如 [\"你好 今天是周一\",\"😊\"]），同一次会话内连续发出，比多次调用快得多"
+      },
+      "content": {
+       "type": "string",
+       "description": "vfs write/append 写入的内容"
+      },
+      "old_text": {
+       "type": "string",
+       "description": "vfs patch 要替换的原文"
+      },
+      "new_text": {
+       "type": "string",
+       "description": "vfs patch 替换后的内容"
+      }
+     },
+     "required": [
+      "action"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_goal",
+    "description": "目标模式（Kimi /goal 同款）：设一个目标，助手跨多轮自主推进直到达成/需要你决策/被取消。action=start/status/pause/resume/cancel/next。达成前不要停。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "start",
+        "status",
+        "pause",
+        "resume",
+        "cancel",
+        "next"
+       ],
+       "description": "操作"
+      },
+      "goal": {
+       "type": "string",
+       "description": "start：目标描述"
+      },
+      "criteria": {
+       "type": "string",
+       "description": "start：达成标准（怎么算完成）"
+      },
+      "max_rounds": {
+       "type": "integer",
+       "description": "start：最多几轮，默认 25"
+      }
+     },
+     "required": [
+      "action"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_worktree",
+    "description": "git worktree 隔离（EnterWorktree/ExitWorktree）：为并行子代理创建独立工作树，各改各的副本不抢文件。action=create 建 / list 列 / remove 删 / switch 切。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "create",
+        "list",
+        "remove",
+        "switch"
+       ]
+      },
+      "name": {
+       "type": "string",
+       "description": "create：worktree 名（自动建分支）"
+      },
+      "path": {
+       "type": "string",
+       "description": "remove/switch：worktree 路径或名"
+      }
+     },
+     "required": [
+      "action"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_send",
+    "description": "给另一个子代理发消息（SendMessage）：用子代理汇报里的 ag_xxx id 或名字，续做/追问它，上下文不丢。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "to": {
+       "type": "string",
+       "description": "目标子代理 id(ag_xxx) 或名字"
+      },
+      "message": {
+       "type": "string",
+       "description": "要发的内容"
+      }
+     },
+     "required": [
+      "to",
+      "message"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_team",
+    "description": "Agent Team 多代理协作：建团队、加队友、给队友派活、看团队状态、解散。适合多个相关任务并行推进且需要互通。action=create/add/task/status/dissolve。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "create",
+        "add",
+        "task",
+        "status",
+        "dissolve"
+       ]
+      },
+      "name": {
+       "type": "string",
+       "description": "团队名"
+      },
+      "role": {
+       "type": "string",
+       "description": "add：队友角色"
+      },
+      "task": {
+       "type": "string",
+       "description": "task：派给队友的任务"
+      },
+      "to": {
+       "type": "string",
+       "description": "task：目标队友"
+      }
+     },
+     "required": [
+      "action"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_usage",
+    "description": "查看本次会话/全局的 token 用量和估算费用（对标 /usage）：按模型、按会话统计。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "scope": {
+       "type": "string",
+       "enum": [
+        "conv",
+        "all"
+       ],
+       "description": "conv=当前会话，all=全局"
+      }
+     },
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_fork",
+    "description": "从当前会话分叉出一个新会话（Fork），保留完整历史；可选只要最近 N 条。用于尝试不同方案不污染主对话。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "title": {
+       "type": "string",
+       "description": "新会话标题"
+      },
+      "keep": {
+       "type": "integer",
+       "description": "保留最近多少条消息（0=全部）"
+      }
+     },
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_compact",
+    "description": "压缩当前会话上下文（Compact）：把早期对话摘要成一段前情提要，释放上下文窗口，保留关键决策。长对话快满时用。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "keep": {
+       "type": "integer",
+       "description": "保留最近多少条原文不压缩"
+      },
+      "hint": {
+       "type": "string",
+       "description": "摘要时特别要保留什么"
+      }
+     },
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_recall",
+    "description": "按编号取回被压缩归档的早期对话原文（压缩摘要的恢复指针）：当摘要里缺精确路径、命令返回值或错误原文时使用。优先用它核实，不要重跑昂贵命令。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "index": {
+       "type": "integer",
+       "description": "起始条目编号（从 1 开始，摘要脚注里有总数）"
+      },
+      "count": {
+       "type": "integer",
+       "description": "取几条，默认 3，最多 8"
+      }
+     },
+     "required": [
+      "index"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_tool_search",
+    "description": "按名字/用途查找工具并加载完整 schema（ToolSearch）：工具太多时使用，返回匹配的工具名与说明。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string",
+       "description": "要找的工具关键词，如 'git' '图片' '定时'"
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_artifact",
+    "description": "把 HTML/Markdown 发布成本地 artifact 文件（对标 Artifact）：在工作区生成可打开的独立页面，返回路径。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "title": {
+       "type": "string",
+       "description": "artifact 标题"
+      },
+      "content": {
+       "type": "string",
+       "description": "HTML 或 Markdown 内容"
+      },
+      "format": {
+       "type": "string",
+       "enum": [
+        "html",
+        "md"
+       ],
+       "description": "格式"
+      }
+     },
+     "required": [
+      "title",
+      "content"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_notify",
+    "description": "给用户发一条通知（PushNotification）：任务完成/后台有事时推送到界面。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "message": {
+       "type": "string",
+       "description": "通知内容"
+      },
+      "level": {
+       "type": "string",
+       "enum": [
+        "info",
+        "success",
+        "warn"
+       ],
+       "description": "级别"
+      }
+     },
+     "required": [
+      "message"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_remote",
+    "description": "生成一次性远程触发 token（RemoteTrigger）：把 token 给用户，手机/外部可通过 /api/remote?token=xxx 触发一条预设提示。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "prompt": {
+       "type": "string",
+       "description": "触发时要执行的提示"
+      },
+      "ttl_sec": {
+       "type": "integer",
+       "description": "有效期秒数，默认 3600"
+      }
+     },
+     "required": [
+      "prompt"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_wakeup",
+    "description": "安排一次唤醒（ScheduleWakeup）：到点把指定提示作为新消息注入会话。与 ws_cron 的区别是只唤醒一次且绑定当前会话。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "prompt": {
+       "type": "string",
+       "description": "唤醒时执行的提示"
+      },
+      "after_sec": {
+       "type": "integer",
+       "description": "多少秒后唤醒"
+      }
+     },
+     "required": [
+      "prompt",
+      "after_sec"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_channel",
+    "description": "外部通道消息（Channels）：把消息发到已绑定的通道（本地=WebSocket 广播到所有端）。action=list/send。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "list",
+        "send"
+       ]
+      },
+      "channel": {
+       "type": "string",
+       "description": "send：通道名（local）"
+      },
+      "message": {
+       "type": "string",
+       "description": "send：消息内容"
+      }
+     },
+     "required": [
+      "action"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_monitor",
+    "description": "后台盯一个日志文件或命令输出，把新增内容逐行回报给模型（Claude Code Monitor 同款）。适合边改边看编译日志、盯服务输出、等某个关键字出现。action=start 启动 / stop 停止 / list 查看。启动后可用 ws_task_output 取累积输出。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "start",
+        "stop",
+        "list"
+       ],
+       "description": "操作"
+      },
+      "path": {
+       "type": "string",
+       "description": "start：要盯的工作区内日志文件路径"
+      },
+      "pattern": {
+       "type": "string",
+       "description": "可选：只回报匹配这个正则的行"
+      },
+      "id": {
+       "type": "string",
+       "description": "stop：监控 id"
+      }
+     },
+     "required": [
+      "action"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_cron",
+    "description": "会话内定时任务（Claude Code / Kimi Code Cron 同款）：action=create 创建（prompt 到点自动执行）/ list 列出 / delete 删除。间隔用秒或 cron 表达式。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "create",
+        "list",
+        "delete"
+       ],
+       "description": "操作"
+      },
+      "prompt": {
+       "type": "string",
+       "description": "create：到点要执行的任务描述"
+      },
+      "every_sec": {
+       "type": "integer",
+       "description": "create：每隔多少秒执行一次"
+      },
+      "at": {
+       "type": "string",
+       "description": "create：一次性执行的 ISO 时间，如 2026-12-04T15:30"
+      },
+      "id": {
+       "type": "string",
+       "description": "delete：任务 id"
+      }
+     },
+     "required": [
+      "action"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_task_list",
+    "description": "列出/查看后台任务与子代理（TaskList/TaskGet）：看有哪些后台命令、工作流、子代理在跑或已完成，拿到 id 后用 ws_task_output 取结果。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "可选：只看某个任务 id 的详情"
+      }
+     },
+     "required": []
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_notebook_edit",
+    "description": "编辑 Jupyter notebook 的单个单元格（NotebookEdit 同款）。先 ws_read_file 读 .ipynb，再用这个工具按 cell 序号替换源码。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": ".ipynb 路径"
+      },
+      "cell": {
+       "type": "integer",
+       "description": "单元格序号（从 0 开始）"
+      },
+      "source": {
+       "type": "string",
+       "description": "新的单元格源码"
+      }
+     },
+     "required": [
+      "path",
+      "cell",
+      "source"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_read_media",
+    "description": "读取工作区图片（PNG/JPEG/GIF/WebP），返回格式、尺寸、大小，并把图片作为视觉输入直接提供给模型分析；需要查看截图、设计图或生成图片内容时使用。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "工作区内的图片/视频路径"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_batch",
+    "description": "只读工具批量编排（Codex code mode 的安全子集）：一次并行执行最多 8 个只读调用，适合同时读多个文件、搜索多个关键词或组合探查，减少工具轮次。只允许只读工具，不能写文件、跑命令或嵌套 ws_batch。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "calls": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "tool": {
+          "type": "string",
+          "description": "只读工具名，如 ws_read_file / ws_grep / ws_glob / ws_list_dir / read_url"
+         },
+         "args": {
+          "type": "object",
+          "description": "该工具的参数对象"
+         }
+        },
+        "required": [
+         "tool",
+         "args"
+        ]
+       },
+       "description": "最多 8 个调用，结果按输入顺序返回"
+      }
+     },
+     "required": [
+      "calls"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_list_dir",
+    "description": "列出工作区某目录的文件和子目录。path 留空 = 根目录。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "相对工作区根目录的路径，留空 = 根目录，如 vendor/app"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_read_file",
+    "description": "读取工作区文本/代码文件（修改任何文件前必须先读）。大文件用 offset（起始行，1 起）+ limit（行数）分段读，返回带行号内容。二进制文件（BIN/EXE/ELF 等）加 hex=true 按十六进制查看。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "相对工作区根目录的文件路径，如 src/main.c"
+      },
+      "offset": {
+       "type": "integer",
+       "description": "从第几行开始读（1 起，可选）"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "读多少行（可选，配合 offset）"
+      },
+      "hex": {
+       "type": "boolean",
+       "description": "true=按十六进制+ASCII 查看（二进制用；offset 为起始字节 0 起，limit 为字节数，默认 256、最大 1024）"
+      }
+     },
+     "required": [
+      "path"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_write_file",
+    "description": "把完整新内容写入文件（不存在则创建，存在则整文件覆盖）。适合新建/整写；只改局部优先 ws_edit_file（省输出、不截断）。写大文件（>200 行）要分段：第一次正常写骨架，后续 append=true 逐段追加，每段落盘用户立刻看到进度，单段被截断也只重写那一段。写操作：默认弹确认卡，用户批准后落盘。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "相对工作区根目录的文件路径，如 src/main.c"
+      },
+      "content": {
+       "type": "string",
+       "description": "完整的新文件内容（不是增量补丁）；append=true 时是本次要追加的片段"
+      },
+      "append": {
+       "type": "boolean",
+       "description": "true = 追加到文件末尾（大文件分段写用），缺省 false = 整文件覆盖"
+      }
+     },
+     "required": [
+      "path",
+      "content"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_edit_file",
+    "description": "局部修改已有文件（首选）：edits=[{old,new}] 精确替换。old 必须与原文逐字符一致（含缩进换行）且在文件中唯一，不唯一就多带几行上下文；一次可传多段。比整文件重写省输出、不被截断。写操作：默认弹确认卡，批准后落盘。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "相对工作区根目录的文件路径，如 src/main.c"
+      },
+      "edits": {
+       "type": "array",
+       "description": "要执行的替换列表，按顺序应用",
+       "items": {
+        "type": "object",
+        "properties": {
+         "old": {
+          "type": "string",
+          "description": "原文件中要替换的片段（逐字符一致、唯一）"
+         },
+         "new": {
+          "type": "string",
+          "description": "替换后的内容"
+         }
+        },
+        "required": [
+         "old",
+         "new"
+        ]
+       }
+      }
+     },
+     "required": [
+      "path",
+      "edits"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_replace_in_files",
+    "description": "跨文件批量查找替换：一次改掉工作区所有匹配（改名/换 API/统一文案），比逐文件编辑快得多。默认按字面量；regex=true 按正则（replacement 可用 \\1 分组引用）。include 过滤文件（如 *.py，逗号分隔），path 限定子目录。写操作：弹一张汇总确认卡（逐文件命中数），批准后批量落盘并逐文件自动备份。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string",
+       "description": "要查找的内容（默认字面量；regex=true 时是正则表达式）"
+      },
+      "replacement": {
+       "type": "string",
+       "description": "替换成什么（可以是空字符串 = 删除匹配内容）"
+      },
+      "regex": {
+       "type": "boolean",
+       "description": "true = pattern 按正则表达式解析；缺省 false = 字面量"
+      },
+      "ignore_case": {
+       "type": "boolean",
+       "description": "true = 忽略大小写；缺省 false"
+      },
+      "include": {
+       "type": "string",
+       "description": "只处理这些文件（可选），如 *.py 或 *.c,*.h"
+      },
+      "path": {
+       "type": "string",
+       "description": "只处理这个子目录（可选，留空 = 整个工作区）"
+      }
+     },
+     "required": [
+      "pattern",
+      "replacement"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_run_command",
+    "description": "在工作区目录执行命令（cmd/powershell），返回输出。用于构建/测试/装依赖/查信息；写文件优先 ws_write_file。破坏性命令与工作区外写入会被沙箱拦截。同步默认等 60 秒，构建/测试可传 timeout_ms 延长到 180 秒一次跑完；超时不杀进程，自动转后台，结果自动送回、不必轮询。长任务传 background=true 转后台；需要交互输入传 interactive=true 拿 session_id，再用 ws_write_stdin 喂输入。输出很大（反汇编/日志等）时用 > 工作区文件 重定向，再用 ws_grep / ws_read_file 分段读，不要直接看 stdout。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "kind": {
+       "type": "string",
+       "enum": [
+        "cmd",
+        "powershell"
+       ],
+       "description": "cmd=批处理命令，powershell=PowerShell 命令"
+      },
+      "command": {
+       "type": "string",
+       "description": "要执行的命令，如 python --version 或 Get-ChildItem src"
+      },
+      "background": {
+       "type": "boolean",
+       "description": "true = 后台运行（立即返回任务 ID，不等待）；缺省 false = 同步等待（默认 60s，可用 timeout_ms 延长）"
+      },
+      "timeout_ms": {
+       "type": "integer",
+       "description": "同步等待超时毫秒数（默认 60000，构建/测试建议 120000~180000，避免转后台多轮轮询）"
+      },
+      "interactive": {
+       "type": "boolean",
+       "description": "true = 交互式终端会话：短暂等待首输出后返回 session_id，进程保持运行，用 ws_write_stdin 继续输入"
+      },
+      "yield_ms": {
+       "type": "integer",
+       "description": "interactive=true 时首输出等待毫秒数（默认 2500，最大 10000）"
+      },
+      "sandbox": {
+       "type": "string",
+       "enum": [
+        "workspace",
+        "full"
+       ],
+       "description": "默认 workspace：擦除环境密钥并拦截工作区外写入；full（仅完全访问权限可用）：不擦除环境、不做路径沙箱"
+      }
+     },
+     "required": [
+      "kind",
+      "command"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_write_stdin",
+    "description": "向 interactive=true 启动的终端会话写入一行输入（Codex write_stdin 同款），返回新增输出与运行状态。input 默认自动补换行；传 close=true 关闭 stdin（发送 EOF）。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "交互式会话的 session_id"
+      },
+      "input": {
+       "type": "string",
+       "description": "要发送给进程 stdin 的内容"
+      },
+      "raw": {
+       "type": "boolean",
+       "description": "true = 不自动补换行符，原样写入"
+      },
+      "close": {
+       "type": "boolean",
+       "description": "true = 关闭 stdin 发送 EOF"
+      },
+      "wait_ms": {
+       "type": "integer",
+       "description": "写入后等待新输出/退出的毫秒数（默认 1000，最大 5000）"
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_task_kill",
+    "description": "强制终止一个后台任务或交互式终端会话（含子进程树）。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "要终止的后台任务 ID 或 session_id"
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_toolchain",
+    "description": "工具链自动发现与路径迁移。构建报「找不到命令」时先 detect：读 Makefile/CMakeLists/*.bat 找编译器名，从 PATH/环境变量/版本管理器/注册表/磁盘定位并验证，把目录挂进后续命令的 PATH。构建配置写死别的机器路径（如 D:/project/xxx 换到 D:/firstone）时用 action=relocate 自动批量迁移+备份，不要手工逐个替换。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "detect",
+        "find",
+        "status",
+        "relocate"
+       ],
+       "description": "detect=扫工程全自动找齐工具链（默认）；find=按名字搜指定工具；status=看已挂载的 PATH；relocate=自动把构建配置里写死的旧机器路径迁移到当前工程（先 dry_run=true 预览，再 false 落盘，自动备份）"
+      },
+      "names": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       },
+       "description": "action=find 时要找的工具名，如 [\"make\",\"tc32-elf-gcc\"]"
+      },
+      "build_dir": {
+       "type": "string",
+       "description": "action=relocate 时构建配置的目录路径（含 makefile/.mk 的那个目录）"
+      },
+      "dry_run": {
+       "type": "boolean",
+       "description": "action=relocate 时：true=只预览不写文件（默认），false=正式迁移"
+      },
+      "old_prefix": {
+       "type": "string",
+       "description": "action=relocate 时旧路径前缀，留空=自动检测出现最多的那个"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_task_output",
+    "description": "查看 ws_run_command 后台任务的输出和进度（TaskOutput 同款），默认非阻塞。后台任务结束后系统会自动送回结果并触发续跑，通常无需轮询；需要中途日志或传 wait 阻塞最多 120 秒时才用。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "后台任务 ID（ws_run_command background=true 返回的那个）"
+      },
+      "wait": {
+       "type": "integer",
+       "description": "最多等待多少秒让它跑完（可选，0 = 立即返回当前输出）"
+      },
+      "full": {
+       "type": "boolean",
+       "description": "true = 返回全部累积输出（默认只返回自上次读取后的增量输出）"
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_grep",
+    "description": "按正则搜索工作区文件内容，返回 文件:行号:内容。找函数、引用、配置首选，比逐个读文件快。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string",
+       "description": "正则表达式，如 def main\\(|class .*Service"
+      },
+      "path": {
+       "type": "string",
+       "description": "只搜这个子目录（可选，留空 = 整个工作区）"
+      },
+      "include": {
+       "type": "string",
+       "description": "文件名过滤（可选），如 *.py、*.vue"
+      }
+     },
+     "required": [
+      "pattern"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_glob",
+    "description": "按通配符找工作区文件（如 **/*.vue、src/**/*.ts），返回路径列表。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "pattern": {
+       "type": "string",
+       "description": "通配符，如 **/*.py、src/**/*.vue"
+      }
+     },
+     "required": [
+      "pattern"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_symbols",
+    "description": "列出工作区的函数/类/组件等符号（文件:行号:定义），相当于工程目录的「函数索引」。开工前想快速知道某个模块里有什么、某个函数在哪个文件定义，用它一次看全，比反复 grep 快得多。query 传名字片段可只列出相关符号。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "只看这个子目录（可选，留空 = 整个工作区）"
+      },
+      "include": {
+       "type": "string",
+       "description": "只看这些文件（可选），如 *.py 或 *.ts,*.vue"
+      },
+      "query": {
+       "type": "string",
+       "description": "只列出名字包含该片段的符号（可选，不区分大小写）"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "最多返回多少条（默认 300，最大 800）"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_find",
+    "description": "按需查找代码位置：给一句自然语言或关键词（函数名/报错文本/业务词），返回最相关的文件、行号与原文片段。按 文件名+路径+内容命中 加权排序，适合「这段逻辑在哪」「哪些文件提到了 X」。比全库 ws_grep 少得多输出；找到后仍要 ws_read_file 精读再改。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "query": {
+       "type": "string",
+       "description": "要找的关键词或短句"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "最多返回几个文件（默认 12）"
+      }
+     },
+     "required": [
+      "query"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_definition",
+    "description": "语义级「跳到定义」：给一个文件和行列号，返回该符号的定义位置（跨文件精确）。比 grep 准——能处理别名导入、继承、接口实现。改函数/类之前先跳到定义看清楚，避免改错。需要该语言有 language server（Python/TS/JS/Go/Rust），不支持的语言返回失败，此时改用 ws_grep。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "文件路径（相对工作区）"
+      },
+      "line": {
+       "type": "integer",
+       "description": "行号，从 1 开始"
+      },
+      "character": {
+       "type": "integer",
+       "description": "列号，从 1 开始（符号所在位置）"
+      }
+     },
+     "required": [
+      "path",
+      "line",
+      "character"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_references",
+    "description": "语义级「查找所有引用」：给一个符号的文件和行列号，返回全工程所有引用位置（跨文件）。改函数签名、重命名、删接口前必用——比 ws_grep 字符串搜索可靠得多，不会漏掉别名导入、接口实现、子类重写。include_declaration=true 时把定义本身也列上。需要 language server，不支持的语言返回失败。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "文件路径（相对工作区）"
+      },
+      "line": {
+       "type": "integer",
+       "description": "行号，从 1 开始"
+      },
+      "character": {
+       "type": "integer",
+       "description": "列号，从 1 开始"
+      },
+      "include_declaration": {
+       "type": "boolean",
+       "description": "是否包含定义本身，默认 false"
+      }
+     },
+     "required": [
+      "path",
+      "line",
+      "character"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_diagnostics",
+    "description": "拿编译器/类型检查的真实诊断（错误、警告、行号），改完代码后必跑——比肉眼检查可靠。Python 用 pyright（能查出类型错误、未定义变量、参数不匹配），其它支持的语言用对应 language server。path 留空 = 整个工作区；返回按严重级别排序。诊断有错就先改错再汇报，不要假装成功。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "path": {
+       "type": "string",
+       "description": "要检查的文件（相对工作区）；留空 = 整个工作区"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_git",
+    "description": "Git 版本管理（工作区是 git 仓库时可用）：status 看未提交改动，diff 看统计，log 看最近提交，commit 提交本地快照（不推送远程），branches 看分支，checkout 切/建分支。每完成一组验证通过的改动就 commit 一次，给用户回退的底气。注意：丢弃改动(discard)这种破坏性操作不要替用户做，让用户自己在「源代码管理」面板点。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "status",
+        "diff",
+        "log",
+        "commit",
+        "branches",
+        "checkout"
+       ],
+       "description": "要做的 Git 操作"
+      },
+      "message": {
+       "type": "string",
+       "description": "action=commit 时的提交说明，一句话，如：修复登录超时"
+      },
+      "name": {
+       "type": "string",
+       "description": "action=checkout 时的分支名"
+      },
+      "create": {
+       "type": "boolean",
+       "description": "action=checkout 时是否新建分支"
+      }
+     },
+     "required": [
+      "action"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_review",
+    "description": "派只读审阅者复查本轮改动（独立上下文）：自动拿到 git diff，专找 bug / 边界条件 / 回归风险 / 漏改的引用，不改任何文件，只回传问题清单。收尾前对较大改动调用一次，把明显错误挡在交付前。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "focus": {
+       "type": "string",
+       "description": "可选：重点审阅方向，如「并发与空指针」「协议兼容性」"
+      },
+      "paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       },
+       "description": "可选：只看这些文件/目录前缀（相对工作区），缩小范围"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_verify",
+    "description": "对抗式完成判定：先做零成本确定性预检（改完有没有重跑绿验证），再派 3 个 skeptic 子代理并行试图驳斥「目标已达成」，多数票裁决。用于不确定是否真做完时——模型说'改好了'不算证据。返回 achieved / not_achieved / blocked 与具体缺口。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "goal": {
+       "type": "string",
+       "description": "要判定是否达成的目标（一段话；不填则用本轮用户最后一条消息）"
+      },
+      "focus": {
+       "type": "string",
+       "description": "可选：重点核查方向，如「并发安全」「协议兼容」"
+      }
+     }
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_workflow",
+    "description": "大规模编排（Claude Code Dynamic Workflows 同款）：把计划外化到服务端脚本，多代理 fan-out → 对抗交叉验证 → 综合，中间结果不进对话上下文，只回最终报告。适合代码库审计、批量迁移、多方案对比、需要交叉验证的调研。后台执行，会话保持可用，用 ws_task_output 取结果。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "goal": {
+       "type": "string",
+       "description": "总目标"
+      },
+      "angles": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "task": {
+          "type": "string",
+          "description": "这一路要查/要做的事"
+         },
+         "label": {
+          "type": "string",
+          "description": "短标题"
+         }
+        },
+        "required": [
+         "task"
+        ]
+       },
+       "description": "2~8 路并行子任务（各自独立上下文）。"
+      },
+      "cross_check": {
+       "type": "boolean",
+       "description": "默认 true：每一路的结论再派一个 skeptic 独立复核，驳不倒的才进最终报告。false 则只 fan-out + 综合。"
+      },
+      "background": {
+       "type": "boolean",
+       "description": "默认 true：后台跑，立即返回 workflow_id；用 ws_task_output(id) 取结果。"
+      }
+     },
+     "required": [
+      "goal",
+      "angles"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_agent",
+    "description": "派子代理独立完成子任务：有自己的上下文，在工作区读/搜/按需写，最后汇报结论。适合大范围调研（「找出所有用到 X 的地方并总结」）或独立批量改写。单个任务用它；一次要干好几件互不重叠的活，用 ws_agents 并行。写入跟随工作区权限（默认权限=只读，改动汇报给主代理执行）。它返回的汇报只供你推理，用户端胶囊已展示过程；正文只给综合结论，不要原文转述。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "task": {
+       "type": "string",
+       "description": "子任务描述：要调研的问题 + 期望的汇报内容"
+      },
+      "paths": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       },
+       "description": "可选：这个子代理负责的文件/目录前缀（如 src/auth、src/api）。给了就只允许写这些路径下的文件，防止和别的子代理抢同一个文件。"
+      },
+      "kind": {
+       "type": "string",
+       "enum": [
+        "explore",
+        "coder",
+        "plan",
+        "review"
+       ],
+       "description": "子代理类型：explore=只读快速调研；coder=默认可写；plan=只读出方案；review=只读审查。查问题用 explore，大范围改写用 coder，复杂改造先 plan。"
+      },
+      "model": {
+       "type": "string",
+       "description": "可选：这个子代理用哪个模型（填配置里已有的模型 ID）。不填用主对话模型；用户在界面给这个槽位预设了模型时，以用户预设为准。"
+      },
+      "resume": {
+       "type": "string",
+       "description": "可选：子代理会话 ID（汇报末尾的 ag_xxx）。续做上次任务时带上，它会记得之前的上下文，不用重新交代背景。"
+      }
+     },
+     "required": [
+      "task"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_agents",
+    "description": "并行/swarm 派多个子代理同时干活（Claude Code 并行 subagent / Kimi Code AgentSwarm）：把一个大任务拆成几块互不重叠的子任务，一次全部发出，服务端并行执行，各自汇报，最后你汇总。比一个一个串行快得多。硬要求：各子任务的 paths 不能重叠（重叠会互相覆盖）。适合「同时改 4 个模块」「并行调研 3 个方向」「批量补齐 10 个文件」。每份汇报只供你推理：用户端胶囊已显示谁在做什么，正文只写一句综合结论，严禁把各份汇报原文（含「### 1.」编号）贴进正文。 也支持 swarm 模式：传 prompt_template（含 {{item}}）+ items 批量派生（最多 128 个），可选 max_concurrency 控制并发。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "tasks": {
+       "type": "array",
+       "description": "2~6 个子任务，每个都写清目标、期望产出、负责的路径",
+       "items": {
+        "type": "object",
+        "properties": {
+         "task": {
+          "type": "string",
+          "description": "子任务描述（做什么 + 期望汇报什么）"
+         },
+         "paths": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          },
+          "description": "这个子任务负责的文件/目录前缀；写入会被限制在这些路径内"
+         },
+         "label": {
+          "type": "string",
+          "description": "给界面看的短标题，如「重构 auth 模块」"
+         },
+         "kind": {
+          "type": "string",
+          "enum": [
+           "explore",
+           "coder",
+           "plan",
+           "review"
+          ],
+          "description": "子代理角色：explore=只读调研（温度 0.1），plan=只读出方案（0.2），review=只读审查（0.1），coder=可写实现（0.3）。默认 coder。"
+         },
+         "model": {
+          "type": "string",
+          "description": "可选：这个子任务的模型 ID。不填用主对话模型；用户在界面给这个槽位预设了模型时，以用户预设为准。"
+         }
+        },
+        "required": [
+         "task"
+        ]
+       }
+      },
+      "prompt_template": {
+       "type": "string",
+       "description": "swarm 模板，必须含 {{item}} 占位符；与 items 配合使用"
+      },
+      "items": {
+       "type": "array",
+       "description": "swarm 待处理项列表，每项替换模板的 {{item}}",
+       "items": {}
+      },
+      "role": {
+       "type": "string",
+       "description": "swarm 新建子代理的角色，默认 explore"
+      },
+      "swarm": {
+       "type": "boolean",
+       "description": "true = 明确进入 swarm 模式"
+      },
+      "max_concurrency": {
+       "type": "integer",
+       "description": "同时运行的子代理数上限，默认 8"
+      }
+     },
+     "required": []
+    }
+   }
+  }
+ ],
+ "UI_TOOLS": [
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_preview",
+    "description": "在用户软件的右视图「预览」面板里打开一个网页让他直接看效果。用户说「在右侧预览/在右视图打开/给我看页面效果/测试网页」时必须用本工具，不要用 ws_run_command 调用 start/explorer/chrome 打开系统浏览器。传 http(s) 地址（如 http://localhost:5173，先确认服务已起）或工作区内 HTML 文件的相对路径（如 index.html）。打开后等用户反馈，不要自己假设效果。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "url": {
+       "type": "string",
+       "description": "http(s) 地址，或工作区内 HTML 文件的相对路径（如 dist/index.html）"
+      }
+     },
+     "required": [
+      "url"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_browser",
+    "description": "驱动右侧预览面板里的网页（工作区静态资源做的预览，同源可注入）。用户说「你帮我玩/自动测试通关/在右视图里点/按 F 开始」时用本工具，不要只给攻略，也不要说没法驱动。**例外：用户引用了「自进化引擎」技能、或要求用本地训练/后台进程通关时，严禁用本工具逐帧手操，必须用 ws_run_command(background=true) 启动 evolver/train.mjs。** action=play 时把自动驾驶逻辑写在 js 参数里（一段立即执行函数，可用 requestAnimationFrame 循环、window.__aivoiceLog() 记日志、window.__aivoiceStop() 停止；把关键数值写到 window.__aivoiceScore 方便 status 读回），脚本在页面里按帧率跑；action=status 读回分数/日志/DOM 摘要；key 派发按键；click 点击元素或坐标；eval 执行一小段 JS。**Canvas 游戏或状态读不到时：action=screenshot 截图 + action=view 把画面读进上下文，直接看图判断局面**——完整的视觉闭环。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "key",
+        "click",
+        "eval",
+        "play",
+        "stop",
+        "status",
+        "screenshot",
+        "view"
+       ],
+       "description": "要做的浏览器操作；screenshot 截图 + view 读回图片"
+      },
+      "key": {
+       "type": "string",
+       "description": "action=key：按键，如 F、ArrowLeft、Space、Enter"
+      },
+      "type": {
+       "type": "string",
+       "enum": [
+        "press",
+        "down",
+        "up"
+       ],
+       "description": "action=key：按下/抬起/完整一击，默认 press"
+      },
+      "selector": {
+       "type": "string",
+       "description": "action=click：CSS 选择器，优先用这个"
+      },
+      "x": {
+       "type": "number",
+       "description": "action=click：横坐标（没有 selector 时用）"
+      },
+      "y": {
+       "type": "number",
+       "description": "action=click：纵坐标（没有 selector 时用）"
+      },
+      "js": {
+       "type": "string",
+       "description": "action=eval/play：要在预览页面里执行的 JavaScript；play 会注入自动驾驶循环"
+      }
+     },
+     "required": [
+      "action"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_plan",
+    "description": "提交实施计划供用户批准。计划模式下想写文件时，不要试探写工具，直接调本工具。先用只读工具摸清工程，再给出 goal（一句话目标）和 steps（按执行顺序的完整动作句）：每一步写成「在 <具体文件> 的 <具体位置> 做 <具体改动>」或「执行 <完整命令>，期望 <结果>」，每步 20~120 字，最后一步写验证命令与预期结果。不要只写文件名或半句话。用户批准后会自动解除只读约束，那时按计划写文件和编译，不用再问。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "action": {
+       "type": "string",
+       "enum": [
+        "enter",
+        "approve",
+        "exit"
+       ],
+       "description": "默认 enter：提交计划等待批准"
+      },
+      "goal": {
+       "type": "string",
+       "description": "一句话目标，如「修复 makefile 旧路径并编译到通过」。必填；旧参数 title 也可，服务端自动兼容"
+      },
+      "title": {
+       "type": "string",
+       "description": "旧版参数，等价于 goal。优先用 goal"
+      },
+      "steps": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       },
+       "description": "按顺序的执行步骤：每步一个完整动作句（具体文件 + 具体位置 + 具体改动），20~120 字，最后一步写验证命令与预期结果"
+      },
+      "risk": {
+       "type": "string",
+       "description": "可选：风险与注意点"
+      }
+     },
+     "required": [
+      "steps"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "use_skill",
+    "description": "加载一个技能的完整指令再执行。system prompt 的「可用技能」里只给了名字和简介，判断某个技能适用于当前任务时，先调用这个工具把技能正文读进来，然后严格按技能要求做。别凭名字猜内容。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "name": {
+       "type": "string",
+       "description": "技能名（来自「可用技能」清单，支持大小写不敏感）"
+      }
+     },
+     "required": [
+      "name"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "show_widget",
+    "description": "把一个 SVG 或 HTML 片段渲染成对话里的可视化卡片，用户可直接在对话中查看与操作。【何时用本工具而非 markdown 代码块】只要用户要「可交互/可点击/可操作的演示卡片、动画效果、状态切换、UI 组件、图标动效、悬浮层」或「画个图/流程图/可视化」，一律调用本工具直接渲染卡片，绝对不要把 HTML 写进 ```html 代码块让用户自己点预览。【交互卡片】widget_code 可包含内联 <style> 和 <script>，会在沙箱 iframe 里运行，按钮点击、CSS 动画、状态切换都能正常工作；必须自包含、无外链（禁止 src/href 外链、fetch、parent/top 逃逸）；配色跟随宿主深浅主题（可用 CSS 变量或 prefers-color-scheme），保持简洁克制。【静态说明图】① 列清单/调用点/代码位置/逐条说明/分类归纳 → 用 HTML 分区卡（div+等宽文字），不要用 SVG 流程图：文字能换行、能被选中复制、长代码行不挤爆框。② 流程/架构/时序/因果 → 优先用下面的「HTML 流程链模板」；复杂分支图才用 SVG（viewBox 以 '0 0 680 ' 开头）。【静态图配色参考】底 #1F2023、卡片 #26272B、边框 rgba(255,255,255,0.08)、主文字 #E8E8E8、次要 #9A9A9A；语义色紫 #3C3489/#CECBF6 总览、绿 #0F6E56/#9FE1CB 步骤/正常、橙 #854F0B/#FAC775 关键动作、红 #791F1F/#F7C1C1 注意/失败。禁高饱和亮色、禁深字压彩底、禁渐变阴影 emoji；圆角≤12px，字号只 15/14/13px（≥11px），行高 1.6，代码等宽。【HTML 流程链模板——直接抄结构只改文字】<div style=\"background:#1F2023;border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:14px;font:14px/1.6 system-ui;color:#E8E8E8\"><div style=\"font-size:15px;margin-bottom:10px\">标题</div><div style=\"background:#0F6E56;color:#9FE1CB;border-radius:10px;padding:9px 12px\">① 步骤名<br><span style=\"font:12px monospace;color:#CFF5E8\">细节/参数</span></div><div style=\"text-align:center;color:#9A9A9A;padding:2px 0\">↓</div><div style=\"background:#854F0B;color:#FAC775;border-radius:10px;padding:9px 12px\">② 关键动作</div></div>【仅 SVG 时】安全区 x=40..640，连接 path fill=none，框内文字 dominant-baseline=central，长函数名截断或换行不溢出。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "title": {
+       "type": "string",
+       "description": "卡片标题，短、能区分本卡片"
+      },
+      "widget_code": {
+       "type": "string",
+       "description": "raw SVG/HTML 片段。SVG 以 <svg 开头且 viewBox='0 0 680 H'；HTML 为不含 DOCTYPE/html/head/body 的 fragment。"
+      },
+      "loading_messages": {
+       "type": "array",
+       "items": {
+        "type": "string"
+       },
+       "description": "可选：1~4 条加载提示，渲染时轮播"
+      }
+     },
+     "required": [
+      "title",
+      "widget_code"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "todo_write",
+    "description": "维护当前任务的步骤清单，界面实时显示。3 步以上的任务动手前先列完整计划；每完成一步把对应项 done 改 true；全部完成再确认一次。简单问答不要用。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "items": {
+       "type": "array",
+       "description": "完整的清单内容（每次全量提交）。已完成步骤保留原位置并把 done 设为 true。",
+       "items": {
+        "type": "object",
+        "properties": {
+         "text": {
+          "type": "string",
+          "description": "步骤描述，一句话，如：下载 v1.2.2 安装包并校验"
+         },
+         "done": {
+          "type": "boolean",
+          "description": "该步骤是否已完成"
+         }
+        },
+        "required": [
+         "text",
+         "done"
+        ]
+       }
+      }
+     },
+     "required": [
+      "items"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_wait_for",
+    "description": "在当前轮次内等待后台任务结束（超时上限 90 秒）。不传 id 时，任意一个运行中的后台任务结束即返回；传 id 则等指定任务。超时不是错误，会列出仍在运行的任务；期间用户发来的新消息会提前结束等待。后台任务默认会自动通知结果，通常无需调用本工具；只有你明确需要立刻等到结果再决定下一步时才用。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "timeout": {
+       "type": "integer",
+       "description": "等待秒数，必填，上限 90"
+      },
+      "id": {
+       "type": "string",
+       "description": "要等待的后台任务 ID，不传则等任意一个运行中任务结束"
+      }
+     },
+     "required": [
+      "timeout"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ws_progress",
+    "description": "长任务进行中向用户播报一条进展（不结束本轮、不打断后台任务）。适合阶段完成时告知用户当前结论，如「已定位根因：xxx，正在改第 3 个文件」。只在确实有阶段性结论时用，不要每做一步都播报。用户端显示为对话里的进展行，可展开看详情。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "title": {
+       "type": "string",
+       "description": "一行简短标题，如「已定位根因」「测试已通过」"
+      },
+      "message": {
+       "type": "string",
+       "description": "进展详情，用简短文字或轻量 Markdown，写清已完成什么、下一步做什么"
+      }
+     },
+     "required": [
+      "message"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "ask_choice",
+    "description": "需要用户在明确选项里拍板时调用：多方案取舍、问答式选择题。界面弹方案卡，推荐项放第一位并标 recommended；用户选完或自定义回答后按结果继续。不要替他决定，也不要在正文里列一堆方案让他自己挑。最多 6 项。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "question": {
+       "type": "string",
+       "description": "要用户选择的问题，一句话，如：这个页面用哪种方案实现？"
+      },
+      "options": {
+       "type": "array",
+       "description": "2~6 个候选方案，按推荐程度从高到低排列。",
+       "items": {
+        "type": "object",
+        "properties": {
+         "id": {
+          "type": "string",
+          "description": "稳定短标识，如 a / b / c"
+         },
+         "title": {
+          "type": "string",
+          "description": "方案名，6~14 字"
+         },
+         "detail": {
+          "type": "string",
+          "description": "一句话说明做法、代价或效果"
+         },
+         "recommended": {
+          "type": "boolean",
+          "description": "是否推荐；不填则默认第一项为推荐"
+         }
+        },
+        "required": [
+         "id",
+         "title"
+        ]
+       }
+      },
+      "context": {
+       "type": "string",
+       "description": "可选：为什么需要用户选（取舍点、风险、已查到的事实）"
+      },
+      "allow_custom": {
+       "type": "boolean",
+       "description": "是否允许用户输入自定义答案，默认 true"
+      },
+      "background": {
+       "type": "boolean",
+       "description": "true = 后台提问：立即返回，卡片留在界面，用户作答后答案自动送回并触发你继续回答；适合你还要先做别的事。缺省 false = 同步等待用户选择。"
+      }
+     },
+     "required": [
+      "question",
+      "options"
+     ]
+    }
+   }
+  }
+ ]
+}

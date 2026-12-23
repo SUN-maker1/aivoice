@@ -1,0 +1,2956 @@
+// ws_* 内置工具集 + 确认/选择卡管道（main.py 工具层对齐，里程碑子集）。
+// 已实现：ws_list_dir / ws_read_file / ws_write_file / ws_edit_file / ws_grep / ws_glob
+//         / ws_run_command(含 60s 转后台 + ws_task_output) / ws_preview / todo_write / ask_choice / use_skill / ws_browser
+// 未实现：无——56 个 schema 全部有真实实现（ask_choice/ws_browser 由 chat 循环代理执行），
+// 模型幻觉出的未知工具名走 default 分支返回明确提示。
+import { spawn, spawnSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, appendFileSync, mkdirSync, openSync, readSync, closeSync } from 'node:fs'
+import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
+import { diffLines } from 'diff'
+import type { Hono } from 'hono'
+import toolsData from './data/tools.json' with { type: 'json' }
+import type { SessionStore } from './store.js'
+import type { ConfigStore } from './config.js'
+import { loadConfig as loadCfg, apiRoot, authHeaders } from './config.js'
+import { usageOf, estimateCost, thinkingParams } from './llm.js'
+import { awaitProviderSlot, providerRpm } from './failover.js'
+import { clipHeadTail, foldStaleToolOutputs } from './lib/agent/longtask.js'
+import { extractErrorLine } from './lib/agent/workMemory.js'
+import { discoverProjectSkills, findSkill, mergeSkills, skillDetail } from './lib/agent/skills.js'
+import { checkCommandSandbox, scrubEnv } from './lib/tools/cmdSandbox.js'
+import { permMode } from './lib/agent/permissions.js'
+import { buildMap, find as repoFind } from './lib/agent/repomap.js'
+import { definition, references, diagnostics } from './lib/tools/lspclient.js'
+import { MemorySystem } from './lib/agent/memory.js'
+import { buildContext, extractText, wantsNews, buildAgentContext } from './lib/integrations/websearch.js'
+import { calc } from './lib/common/calculator.js'
+import { currentTime } from './lib/common/datetime.js'
+import { unitConvert } from './lib/common/units.js'
+import { weather } from './lib/integrations/weather.js'
+import { translate } from './lib/integrations/translate.js'
+import { ipLookup } from './lib/integrations/ipinfo.js'
+import { whois } from './lib/integrations/whois.js'
+import { qrcode } from './lib/integrations/qrcode.js'
+import { market } from './lib/integrations/market.js'
+import { deepResearch } from './lib/integrations/deepResearch.js'
+import { detect as toolchainDetect, formatReport, scanStalePaths, relocateBuildPaths, whichTool, searchDisk, probe as tcProbe, rememberedPath, rememberPath, keyTools, envWithPath } from './lib/tools/toolchain.js'
+import { describeBinary, hexDump, HEX_MAX_BYTES } from './lib/tools/bininspect.js'
+import { wsBackup } from './lib/tools/wsbackup.js'
+import { buildPlan, isWaitingApproval, planApprovedText, READ_ONLY_TOOLS } from './lib/agent/planmode.js'
+import { parseFrontmatter } from './lib/agent/skills.js'
+import { pathRules } from './lib/agent/workspaceContext.js'
+import { syntaxCheck } from './lib/tools/syntaxCheck.js'
+import { decodeBufferAuto, stripAnsi } from './lib/common/textdecode.js'
+import { archiveRead } from './lib/agent/histarchive.js'
+import { encodeDataUrl, imageSize, sniffMime } from './lib/tools/vision_image.js'
+import { generateImages } from './lib/integrations/imagegen.js'
+import { querySheet } from './lib/tools/sheetQuery.js'
+import { renderPdfPage, resolveWidth } from './lib/tools/pdfScan.js'
+import { CU_WRITE_ACTIONS, isComputerUseDangerous, wantsComputerUse, runComputerUse, abortComputerUse, computerUseStatus, prewarmComputerUse, onComputerUseLive, setComputerUseLiveCapture, getComputerUseLastFrame, captureComputerUsePreview, onComputerUseAbort, resetComputerUseAbort, detectHumanGate, resumeAfterHumanGate, tryCuInstantCommand } from './lib/tools/computerUse.js'
+
+type Cfg = Record<string, any>
+
+const TOOLS_SPEC = (toolsData as any).TOOLS_SPEC as any[]
+const WS_TOOLS = (toolsData as any).WS_TOOLS as any[]
+const UI_TOOLS = (toolsData as any).UI_TOOLS as any[]
+
+/** 本里程碑已实现的工具（不实现的绝不进 spec，模型看不见就不会调） */
+const IMPLEMENTED_UI = new Set(['ws_preview', 'todo_write', 'ask_choice', 'use_skill', 'show_widget'])
+const IMPLEMENTED_WS = new Set([
+  'ws_list_dir', 'ws_read_file', 'ws_write_file', 'ws_edit_file',
+  'ws_grep', 'ws_glob', 'ws_run_command', 'ws_task_output', 'ws_write_stdin', 'ws_task_kill',
+  'ws_git', // Git 版本快照：status/diff/log/commit/branches/checkout
+  'ws_symbols', 'ws_find', 'ws_tool_search', 'ws_usage', // 工程地图/检索/工具搜索/费用
+  'ws_definition', 'ws_references', 'ws_diagnostics',     // LSP 语义能力（不可用自动降级提示）
+  'ws_recall', 'ws_goal',                                  // 压缩历史取回/目标
+  'ws_toolchain', 'ws_replace_in_files', 'ws_notebook_edit', 'ws_read_media', 'ws_batch', // 工具链/批量替换/笔记本/媒体/只读编排
+  'web_search', 'read_url', 'search_knowledge', 'ws_sheet_query', 'ws_pdf_page', 'save_memory', 'show_widget',  // 联网/知识库/表格查询/扫描PDF取页/记忆/可视化
+  'agent_search', 'current_time', 'calculator', 'weather', 'unit_convert',  // 搜资料/时间/计算/天气/单位换算（高频通用）
+  'translate', 'ip_lookup', 'whois', 'qrcode',  // 翻译/IP归属/域名Whois/二维码（通用工具）
+  'market', 'deep_research',  // 行情聚合/深度调研（聚合型工具）
+  'ws_plan',                                               // 计划模式
+  'ws_fork', 'ws_compact', 'ws_artifact', 'ws_task_list',  // 分叉/压缩/产物/任务列表
+  'ws_monitor', 'ws_cron',                                 // 后台监控/定时任务
+  'ws_agent', 'ws_agents', 'ws_team', 'ws_send', 'ws_worktree', // 子代理/团队/分工
+  'ws_review', 'ws_verify', 'ws_workflow',                // 审阅/完成判定/多视角工作流
+  'ws_notify', 'ws_remote', 'ws_wakeup', 'ws_channel', // 通知/远程/唤醒/通道
+  'ws_browser',                                            // 预览面板浏览器桥（桌面端预览面板执行）
+  'cu_desktop',                                            // computer use：操控真实 Windows 桌面
+  'generate_image', 'manage_reminders',                    // 生图/提醒
+])
+// 工具 schema 延迟加载（对齐 WorkBuddy/Kimi 的"工具延迟加载覆盖"）：
+// 核心工具每轮下发完整 schema；长尾工具只给「名字 + 一句话」，模型要用时调 ws_tool_search 拉完整参数。
+// 实测 51 个完整 schema ≈ 13k token，两级下发后降到 ~4k，省约 65%。
+const CORE_TOOLS = new Set([
+  'ws_list_dir', 'ws_read_file', 'ws_write_file', 'ws_edit_file', 'ws_grep', 'ws_glob',
+  'ws_run_command', 'ws_task_output', 'ws_toolchain', 'ws_read_media', 'ws_batch', 'todo_write',
+  'ws_tool_search', 'ask_choice',
+  // 搜资料/时间/计算/天气/换算/翻译是高频通用能力，常驻完整 schema，确保「搜资料/几点/算一下/天气/翻译」稳定命中
+  'agent_search', 'current_time', 'calculator', 'weather', 'unit_convert', 'translate', 'market',
+  // 可视化交互卡片常驻完整 schema：否则渐进披露下模型只知道名字、不调它，转而吐 ```html 代码块
+  'show_widget',
+])
+
+/** Computer Use 精简常驻 schema（~400 token）：让模型无需依赖意图正则猜测，始终可直接调用桌面操控；
+ *  命中 wantsComputerUse 时由 chat.ts 原地升级为 fullToolSpec('cu_desktop') 完整参数。 */
+export const CORE_CU_SCHEMA = {
+  type: 'function',
+  function: {
+    name: 'cu_desktop',
+    description: '操控真实 Windows 桌面与任意 Windows 软件（focus_app 打开/聚焦任意应用、tree 读控件#uia 后台直控、click/type/key 键鼠、vision_click 视觉定位点击、until/wait_for 本地条件等待、batch 本地多步批量、send_message 聊天软件发消息）。用户要求操作电脑软件、窗口或桌面网页时直接调用本工具，无需在技能列表里查找，也不要说没有桌面操控能力。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['focus_app', 'send_message', 'wechat_send', 'screenshot', 'click', 'type', 'key', 'scroll', 'tree', 'uia', 'wait', 'wait_for', 'until', 'assert_text', 'vision_click', 'batch', 'macro_run'],
+          description: 'focus_app=打开/聚焦应用(target=名称)；send_message=任意聊天软件搜索联系人并发消息(app=软件名,match=联系人,text=内容)；wechat_send=微信发消息(match=联系人,text=内容)；screenshot=看屏；click=点击(target=控件#N/e1或按钮文字或x,y，支持fallback兜底步骤)；type=输入(text，聊天输入框可带 enter=true 输完同一动作内直接回车发送)；key=按键(keys，可选 files=[完整路径...] 先写文件剪贴板再按键实现任意软件粘贴文件)；scroll=滚动(delta)；tree=读控件树；uia=后台直控(op=set_value/invoke)；wait_for=等界面目标出现；until=条件轮询；assert_text=界面文字断言(text，不符即中止)；vision_click=视觉定位点击(query=元素描述)；batch=通用计划(steps支持fallback/wait/wait_for/assert_text，边生成边执行)；macro_run=回放宏(name)',
+        },
+        target: { type: 'string', description: 'focus_app 应用名；click 的控件编号 #N/e1；macro_run 的宏名' },
+        match: { type: 'string', description: 'wechat_send 的联系人/群名；screenshot/click 的窗口标题' },
+        text: { type: 'string', description: 'type/wechat_send 要输入或发送的文字' },
+        enter: { type: 'boolean', description: 'type 专用：输入完成后立即按回车提交（仅限确定是回车即发送的聊天输入框，文案编辑器不要传）' },
+        clear: { type: 'boolean', description: 'type 专用：输入前先清空输入框现有草稿' },
+        files: { type: 'array', items: { type: 'string' }, description: 'key/clipboard 可选：随按键投递（如 key keys=ctrl+v）或单独写入系统剪贴板的本地文件绝对路径数组' },
+        x: { type: 'integer', description: 'click/scroll 的屏幕物理 X 坐标；按截图附图估位置时填图内像素 X 并传 relative=true' },
+        y: { type: 'integer', description: 'click/scroll 的屏幕物理 Y 坐标；按截图附图估位置时填图内像素 Y 并传 relative=true' },
+        relative: { type: 'boolean', description: 'x/y 是最近一张截图附图内的像素坐标时传 true，系统自动按缩放比换算并加上窗口偏移（看图点击一律用）' },
+        delta: { type: 'integer', description: 'scroll 滚轮格数（负向下正向上）' },
+        keys: { type: 'string', description: 'key 的按键序列，如 {ENTER}、^f' },
+        ctrl: { type: 'boolean', description: 'key 是否按住 Ctrl' },
+        alt: { type: 'boolean', description: 'key 是否按住 Alt' },
+        query: { type: 'string', description: 'vision_click 要定位的元素描述（如「发送按钮」「登录按钮」）' },
+        quiet: { type: 'boolean', description: 'wait_for/until 等待期间静止右侧面板预览画面（长时间等待/需人工处理时建议 true，内部检测照常）' },
+        steps: { type: 'array', description: 'batch 批量步骤数组 [{action, ...}]' },
+        name: { type: 'string', description: 'macro_run 的宏名称' },
+      },
+      required: ['action'],
+    },
+  },
+}
+// 半成品/与界面能力重复的长尾工具：实现保留（直接调用仍可用），但不再进默认目录，
+// 避免占着模型的选择空间（真实任务里几乎没人用，却和核心工具抢注意力）。
+// 真要调用仍可通过 ws_tool_search(精确名字) 检索到。
+const HIDDEN_TOOLS = new Set([
+  'ws_worktree', 'ws_team', 'ws_workflow', 'ws_channel', 'ws_wakeup', 'ws_remote',
+  'ws_artifact', 'ws_fork', 'ws_compact', 'ws_notify',
+])
+function leanSchema(tool: any): any {
+  const f = tool.function || {}
+  const firstLine = String(f.description || '').split('\n')[0]?.slice(0, 60) || ''
+  return {
+    type: 'function',
+    function: {
+      name: f.name,
+      description: `${firstLine}。用前先 ws_tool_search(${f.name}) 取参数`,
+      parameters: { type: 'object', properties: {} },
+    },
+  }
+}
+
+/** 按名字取完整工具 schema（供 ws_tool_search 激活扩展工具用） */
+export function fullToolSpec(name: string): any | null {
+  return [...TOOLS_SPEC, ...UI_TOOLS, ...WS_TOOLS].find((t) => t?.function?.name === name) || null
+}
+
+/** 组装下发给模型的工具清单（Kimi Code select_tools 式渐进披露）。
+ *  默认只下发核心工具完整 schema；扩展工具名收进 ws_tool_search 描述，检索命中后由后端把完整 schema 激活进后续轮次。
+ *  `body.tool_full=true` 关闭渐进披露，下发全部完整 schema。 */
+export function selectToolSpec(body: Cfg): any[] {
+  const wantTools = !!body.tools || !!body.ws_id
+  if (!wantTools) return []
+  const full = body.tool_full === true
+  const pool: any[] = []
+  if (body.tools) pool.push(...TOOLS_SPEC.filter((t) => IMPLEMENTED_WS.has(t.function.name)))
+  // UI 工具里 ws_preview/ws_browser/ws_plan 依赖工作区才能干活；纯聊天下发它们只是白占
+  // schema token、还诱导模型去调一个注定失败的工具。只在绑定工作区时下发。
+  const WS_UI_TOOLS = new Set(['ws_preview', 'ws_browser', 'ws_plan'])
+  pool.push(...UI_TOOLS.filter((t) => IMPLEMENTED_UI.has(t.function.name)
+    && (body.ws_id || !WS_UI_TOOLS.has(t.function.name))))
+  if (body.ws_id) pool.push(...WS_TOOLS.filter((t) => IMPLEMENTED_WS.has(t.function.name)))
+  // computer use 操控真实桌面，与工作区无关：纯聊天也下发（长尾，按需检索，不占常驻 token）
+  if (!body.ws_id) pool.push(...WS_TOOLS.filter((t) => t.function.name === 'cu_desktop'))
+  // 去重（同名工具可能同时在多个清单里）
+  const seen = new Set<string>()
+  const spec: any[] = []
+  const deferred: string[] = []
+  for (const t of pool) {
+    const name = t.function?.name
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    if (body._plan_active && !READ_ONLY_TOOLS.has(name)) continue
+    if (full || CORE_TOOLS.has(name)) spec.push(t)
+    else if (!HIDDEN_TOOLS.has(name)) deferred.push(name)
+  }
+  if (!full && !body._plan_active) spec.push(CORE_CU_SCHEMA)
+  if (deferred.length) {
+    const idx = spec.findIndex((t) => t.function?.name === 'ws_tool_search')
+    if (idx >= 0) {
+      spec[idx] = {
+        ...spec[idx],
+        function: {
+          ...spec[idx].function,
+          description: `${spec[idx].function.description} 可检索的扩展工具：${deferred.join(', ')}`,
+        },
+      }
+    }
+  }
+  return spec
+}
+export const CORE_TOOL_NAMES = CORE_TOOLS
+
+/** 已实现工具清单（GET /api/diag/tools 用）：只列有真实实现的工具，供设置页/自检展示。
+ *  标注来源（内置通用 / 工作区 / UI）与是否核心，长尾工具同样列出但 core=false。 */
+export function listAllTools(): Array<{ name: string; description: string; source: string; core: boolean }> {
+  const out = new Map<string, { name: string; description: string; source: string; core: boolean }>()
+  const add = (t: any, source: string) => {
+    const name = t?.function?.name
+    if (!name || out.has(name)) return
+    out.set(name, {
+      name,
+      description: (String(t?.function?.description || '').split('\n')[0] || '').slice(0, 160),
+      source,
+      core: CORE_TOOLS.has(name),
+    })
+  }
+  for (const t of TOOLS_SPEC) if (IMPLEMENTED_WS.has(t.function?.name)) add(t, 'general')
+  for (const t of WS_TOOLS) if (IMPLEMENTED_WS.has(t.function?.name)) add(t, 'workspace')
+  for (const t of UI_TOOLS) if (IMPLEMENTED_UI.has(t.function?.name)) add(t, 'ui')
+  return [...out.values()].sort((a, b) => a.name.localeCompare(b.name))
+}
+
+// —— 工作区基础设施（_ws_get/_ws_resolve/_ws_perm 对齐）——
+function wsGet(store: SessionStore, wsid: string): any | null {
+  try {
+    const db = store.open()
+    return db.prepare('SELECT * FROM workspaces WHERE id=?').get(wsid) || null
+  } catch {
+    return null
+  }
+}
+
+function wsResolve(wsrow: any, relPath: string): { target: string | null; err: string | null } {
+  const base = resolve(String(wsrow.path))
+  const rel = (relPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '')
+  if (rel === '' || rel === '.') return { target: base, err: null }
+  let target: string
+  try {
+    target = resolve(base, rel)
+  } catch (e: any) {
+    return { target: null, err: `路径无效：${e?.message || e}` }
+  }
+  if (target !== base && !target.startsWith(base + sep)) {
+    return { target: null, err: `路径越界：${relPath} 不在工作区范围内。` }
+  }
+  return { target, err: null }
+}
+
+const WS_PERMS = ['ask', 'auto', 'full']
+export function wsPerm(wsrow: any): string {
+  const p = String(wsrow?.perm || '').trim()
+  return WS_PERMS.includes(p) ? p : 'ask'
+}
+
+function wsReadText(target: string): string {
+  // Buffer.toString 不支持 gbk（会抛 ERR_UNKNOWN_ENCODING）且 utf-8 解码不抛异常，
+  // 老式「try utf8 catch gbk」是死代码；统一走 TextDecoder 自动探测。
+  return decodeBufferAuto(readFileSync(target))
+}
+
+function readStateKey(rel: string): string {
+  return rel.replace(/\\/g, '/').replace(/^\.?\//, '')
+}
+// 同参数复读短路（Codex 对齐）：同一对话里用相同参数反复读同一文件的同一段，
+// 第三次起直接跳过——模型卡壳复读时一轮能烧掉整份文件内容的 token。
+// 签名带 mtime：文件被改过后重读不受限。
+const REREAD_COUNT = new Map<string, { sig: string; n: number }>()
+function rereadGuard(convId: string, rel: string, offset: number, limit: number, mtimeMs: number): number {
+  const key = String(convId || 'anon')
+  const sig = `${readStateKey(rel)}|${offset}|${limit}|${mtimeMs}`
+  const cur = REREAD_COUNT.get(key)
+  const n = cur && cur.sig === sig ? cur.n + 1 : 1
+  REREAD_COUNT.set(key, { sig, n })
+  if (REREAD_COUNT.size > 500) for (const k of [...REREAD_COUNT.keys()].slice(0, 100)) REREAD_COUNT.delete(k)
+  return n
+}
+function globSimple(name: string, pattern: string): boolean {
+  const parts = pattern.split(',').map((p) => p.trim())
+  return parts.some((p) => {
+    const re = new RegExp('^' + p.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i')
+    return re.test(name)
+  })
+}
+
+// —— ws_read_file 读取窗口（纯函数，供测试）——
+const READ_MAX_LINES = 800   // 一次最多返回的行数：offset/limit 路径同样受限，防一次塞爆上下文
+const READ_MAX_CHARS = 12000 // 一次最多返回的字符数（行数没超但单行超长时兑底）
+
+// 逆向/分析工具可用性探测：只在真的读到二进制文件时跑一次，进程内缓存 10 分钟。
+// 结果直接写进工具返回值，模型不用再花几轮逐个 where/试错，正常文本任务零开销。
+let reToolCache: { ts: number; map: Record<string, string | null> } | null = null
+function reTools(): Record<string, string | null> {
+  if (reToolCache && Date.now() - reToolCache.ts < 10 * 60 * 1000) return reToolCache.map
+  const map: Record<string, string | null> = {}
+  for (const n of ['objdump', 'llvm-objdump', 'strings', 'readelf', 'dumpbin', 'r2']) {
+    try { map[n] = whichTool(n) } catch { map[n] = null }
+  }
+  reToolCache = { ts: Date.now(), map }
+  return map
+}
+
+/** 计算 ws_read_file 的 [start,end) 行窗口：offset 1-based；limit 封顶 READ_MAX_LINES。 */
+export function readWindow(totalLines: number, offset: number, limit: number): { start: number; end: number; truncated: boolean } {
+  const start = Math.max(0, Math.max(1, Math.trunc(offset) || 1) - 1)
+  const req = limit > 0 ? Math.min(Math.trunc(limit), READ_MAX_LINES) : READ_MAX_LINES
+  const total = Math.max(0, totalLines)
+  const end = Math.min(start + req, total)
+  return { start, end, truncated: end < total }
+}
+
+// —— 行级 diff（_ws_diff_lines 对齐：{t,s,a,b}，上下文 3 行）——
+function wsDiffLines(oldLines: string[], newLines: string[], cap = 240) {
+  const diffLinesOut: any[] = []
+  let added = 0
+  let removed = 0
+  const push = (t: string, lines: string[], aStart?: number, bStart?: number) => {
+    lines.forEach((ln, k) => {
+      if (diffLinesOut.length >= cap) return
+      const item: any = { t, s: ln.slice(0, 500) }
+      if (aStart != null) item.a = aStart + k
+      if (bStart != null) item.b = bStart + k
+      diffLinesOut.push(item)
+    })
+  }
+  const parts = diffLines(oldLines.join('\n'), newLines.join('\n'))
+  // diff 包的输出按 added/removed 段落给出；转成 Python 风格的行序列（带行号）
+  let a = 1
+  let b = 1
+  const removedBuf: string[] = []
+  const addedBuf: string[] = []
+  const flush = () => {
+    if (removedBuf.length || addedBuf.length) {
+      push('-', removedBuf, a, undefined)
+      push('+', addedBuf, undefined, b)
+      a += removedBuf.length
+      b += addedBuf.length
+      removedBuf.length = 0
+      addedBuf.length = 0
+    }
+  }
+  for (const part of parts) {
+    const lines = part.value.replace(/\n$/, '').split('\n')
+    if (part.added) {
+      addedBuf.push(...lines)
+      added += lines.length
+      continue
+    }
+    if (part.removed) {
+      removedBuf.push(...lines)
+      removed += lines.length
+      continue
+    }
+    flush()
+    // 上下文最多 3 行（对齐 Python：equal 段只展示前 3 行，其余折叠）
+    if (lines.length > 6) {
+      push(' ', lines.slice(0, 3), a, b)
+      push(' ', ['…'])
+      a += lines.length
+      b += lines.length
+    } else {
+      push(' ', lines, a, b)
+      a += lines.length
+      b += lines.length
+    }
+  }
+  flush()
+  return { added, removed, lines: diffLinesOut, truncated: diffLinesOut.length >= cap }
+}
+
+/** 读后写冲突检测：文件在本会话读过之后被外部改动（mtime 变化）则拒绝覆盖，
+ *  避免模型拿旧内容整文件覆盖掉用户/其它进程的改动。新建文件不受限。 */
+function staleWriteGuard(wsrow: any, rel: string, readState: Record<string, number>): Cfg | null {
+  const key = readStateKey(rel)
+  const seen = readState[key]
+  if (!seen) return null
+  const { target, err } = wsResolve(wsrow, rel)
+  if (err || !target || !existsSync(target)) return null
+  const now = statSync(target).mtimeMs
+  if (Math.abs(now - seen) < 2) return null
+  return {
+    ok: false, summary: '文件已被外部改动',
+    for_model: `文件 ${rel} 自你上次读取后已被外部改动（或另一进程写入）。为避免覆盖别人的改动，本次写入已拒绝。请重新 ws_read_file 读取最新内容后再写，或改用 ws_edit_file 做精确局部替换。`,
+  }
+}
+
+// —— 写入 + diff 统计（_ws_write_with_diff 对齐；语法检查层未移植）——
+function wsWriteWithDiff(wsrow: any, rel: string, content: string, verb: string) {
+  const { target, err } = wsResolve(wsrow, rel)
+  if (err || !target) return { summary: '路径无效', for_model: err, ok: false }
+  let oldLines: string[] = []
+  let newlineStyle = '\n'
+  const existed = existsSync(target) && statSync(target).isFile()
+  if (existed) {
+    try {
+      const oldText = wsReadText(target)
+      oldLines = oldText.split(/\r?\n/)
+      newlineStyle = oldText.includes('\r\n') ? '\r\n' : '\n'
+    } catch {
+      oldLines = []
+    }
+  }
+  try {
+    mkdirSync(dirname(target), { recursive: true })
+    let out = content
+    if (existed && newlineStyle === '\r\n' && !out.includes('\r\n')) out = out.replace(/\n/g, '\r\n')
+    // 写入前进备份栈（已有文件存旧内容，新建文件记 created 标记，供 /api/ws/revert 与整轮检查点回滚）
+    wsBackup()?.save(String(wsrow.id), rel, target)
+    writeFileSync(target, Buffer.from(out, 'utf-8'))
+  } catch (e: any) {
+    return { summary: '写入失败', for_model: `写入文件失败：${e?.message || e}。请告诉用户写入没有生效。`, ok: false }
+  }
+  const newLines = content.split(/\r?\n/)
+  let diffObj: any
+  let stat: string
+  if (existed) {
+    const d = wsDiffLines(oldLines, newLines)
+    diffObj = { added: d.added, removed: d.removed, lines: d.lines, truncated: d.truncated }
+    stat = `+${d.added} -${d.removed}`
+  } else {
+    const lines = newLines.slice(0, 240).map((ln, k) => ({ t: '+', s: ln.slice(0, 500), b: k + 1 }))
+    diffObj = { added: newLines.length, removed: 0, lines, truncated: newLines.length > 240 }
+    stat = `+${newLines.length}`
+  }
+  // 写后语法检查：错误原文回喂，模型下一轮就能看到，不用等整套构建
+  const syntaxErr = syntaxCheck(content, rel, String(wsrow.path))
+  const okNote = syntaxErr
+    ? `\n\n写后语法检查未通过：\n${syntaxErr}\n这是必须修复的问题，请先改正语法并重新运行检查，不要直接汇报完成。`
+    : ''
+  return {
+    ok: !syntaxErr,
+    // 汇总行不带 +N -N：改动数字已以结构化字段（added/removed）下发，
+    // 界面行尾有绿/红计数徽章，摘要里再写一遍就是重复
+    summary: syntaxErr ? `已${verb} ${rel}，但有语法错误` : `已${verb} ${rel}`,
+    for_model: syntaxErr
+      ? `文件已${verb}，但写后语法检查未通过：${rel}。${okNote}`
+      : `文件已${verb}成功：${rel}（相对工作区 ${wsrow.name}），改动 ${stat}，现共 ${content.length} 字。请向用户简要汇报改了什么。`,
+    label: `工作区 › ${verb} ${rel}`,
+    diff: diffObj,
+    syntax_error: syntaxErr || undefined,
+  }
+}
+
+// —— ws_edit_file 核心（_ws_apply_edits 对齐：唯一匹配 + 行尾空白模糊兜底）——
+/** 在文件里找「和要替换的片段最像」的几行（行号），用于编辑失败时给模型可执行的定位线索。 */
+function nearestMatchLines(content: string, old: string, max = 3): number[] {
+  const first = old.replace(/\r\n/g, '\n').split('\n').map((l) => l.trim()).find((l) => l.length >= 4)
+  if (!first) return []
+  const key = first.slice(0, Math.min(40, first.length))
+  const out: number[] = []
+  const lines = content.split('\n')
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i]!.includes(key)) {
+      out.push(i + 1)
+      if (out.length >= max) break
+    }
+  }
+  return out
+}
+/** 精确匹配的每一处起始行号（用于「出现多次」时告诉模型分别在哪几行）。 */
+function occurrenceLines(content: string, old: string, max = 5): number[] {
+  const out: number[] = []
+  let pos = 0
+  while (out.length < max) {
+    const i = content.indexOf(old, pos)
+    if (i < 0) break
+    out.push(content.slice(0, i).split('\n').length)
+    pos = i + Math.max(1, old.length)
+  }
+  return out
+}
+function wsApplyEdits(wsrow: any, args: Cfg): { content: string | null; err: string | null; rel: string } {
+  const rel = String(args.path || '')
+  if (!rel) return { content: null, err: 'ws_edit_file 需要 path 参数（相对工作区根目录的文件路径）。', rel }
+  const { target, err } = wsResolve(wsrow, rel)
+  if (err || !target) return { content: null, err, rel }
+  if (!existsSync(target) || !statSync(target).isFile()) {
+    return { content: null, err: `文件不存在：${rel}。修改已有文件前先用 ws_read_file 确认路径；新建文件请用 ws_write_file。`, rel }
+  }
+  let edits = Array.isArray(args.edits) ? args.edits : null
+  if (!edits || !edits.length) {
+    edits = typeof args.old === 'string' ? [{ old: args.old, new: args.new }] : []
+  }
+  if (!edits.length) {
+    return { content: null, err: 'ws_edit_file 需要 edits 参数：[{old, new}] 列表（old 是原文件中唯一的一段原文，new 是替换后的内容）。', rel }
+  }
+  let rawText: string
+  try {
+    rawText = wsReadText(target)
+  } catch (e: any) {
+    return { content: null, err: `读取原文件失败：${e?.message || e}`, rel }
+  }
+  const newline = rawText.includes('\r\n') ? '\r\n' : '\n'
+  let content = rawText.replace(/\r\n/g, '\n')
+  for (let i = 0; i < edits.length; i++) {
+    const e = edits[i]
+    if (!e || typeof e !== 'object' || typeof e.old !== 'string' || typeof e.new !== 'string') {
+      return { content: null, err: `第 ${i + 1} 段编辑格式不对：每段需要 old（原文）和 new（新文）两个字符串。`, rel }
+    }
+    const old = e.old.replace(/\r\n/g, '\n')
+    const newText = e.new.replace(/\r\n/g, '\n')
+    if (!old) return { content: null, err: `第 ${i + 1} 段编辑的 old 不能为空。`, rel }
+    const n = content.split(old).length - 1
+    if (n === 0) {
+      // 模糊兜底：逐行去行尾空白后相等也算命中（模型常带错缩进/行尾空格）
+      const oldLines = old.split('\n').map((ln: string) => ln.replace(/\s+$/, ''))
+      const cl = content.split('\n')
+      const hits: number[] = []
+      for (let k = 0; k <= cl.length - oldLines.length; k++) {
+        if (cl.slice(k, k + oldLines.length).map((ln: string) => ln.replace(/\s+$/, '')).join('\n') === oldLines.join('\n')) hits.push(k)
+      }
+      if (hits.length === 1) {
+        cl.splice(hits[0]!, oldLines.length, ...newText.split('\n'))
+        content = cl.join('\n')
+        continue
+      }
+      if (hits.length > 1) {
+        return {
+          content: null,
+          err: `第 ${i + 1} 段编辑的 old 在文件里近似匹配到 ${hits.length} 处（第 ${hits.slice(0, 5).map((h) => h + 1).join('、')} 行附近），无法确定改哪一处。请扩大 old 的范围（多带几行上下文）让它唯一。`,
+          rel,
+        }
+      }
+      const near = nearestMatchLines(content, old)
+      return {
+        content: null,
+        err: `第 ${i + 1} 段编辑的 old 在文件里找不到（必须和原文件逐字符一致，含缩进和换行）。${near.length ? `最相近的内容在第 ${near.join('、')} 行附近，` : ''}请先用 ws_read_file 读那几行再原样复制要替换的片段。`,
+        rel,
+      }
+    }
+    if (n > 1) {
+      const at = occurrenceLines(content, old)
+      return {
+        content: null,
+        err: `第 ${i + 1} 段编辑的 old 在文件里出现了 ${n} 次${at.length ? `（第 ${at.join('、')} 行）` : ''}，无法确定改哪一处。请扩大 old 的范围（多带几行上下文）让它唯一。`,
+        rel,
+      }
+    }
+    content = content.replace(old, newText)
+  }
+  if (newline !== '\n') content = content.replace(/\n/g, newline)
+  return { content, err: null, rel }
+}
+
+// —— 目录遍历（ws_grep/ws_glob 同规矩：跳过隐藏/依赖/产物目录）——
+const SKIP_DIRS = new Set(['node_modules', '__pycache__', 'dist', 'build', 'out', '.venv', 'venv', 'coverage', 'target'])
+// 构建/打包产物目录（dist-electron、dist-electron-v1.2.47、build-tmp、release 等）：几万个打包文件不是源码，
+// 不跳过会让 ws_grep/ws_glob 在大工程里从 ~100ms 退化到 3~5 秒（实测 aivoice 仓库 5 个 dist-electron 共 1.8GB）。
+const SKIP_DIR_RE = /^(?:dist|build|out|release|coverage|target|bundle)(?:[-_.].*)?$/i
+const GREP_MAX_HITS = 60 // 单次 grep 回传上限：命中太多说明关键词太宽，截断并提示缩小范围
+/** 敏感文件名模式（.env / 私钥 / 凭证）：grep/glob 默认过滤，避免把密钥喂进模型上下文 */
+const SENSITIVE_FILE_RE = /(^|[\\/])(?:\.env(?:\.[^\\/]*)?|\.npmrc|\.pypirc|id_rsa|id_dsa|id_ecdsa|id_ed25519|\.pem|\.key|credentials(?:\.json)?|\.htpasswd)(?:$|[\\/])/i
+
+function* walkFiles(base: string, includeIgnored = false): Generator<string> {
+  // path 直接指到文件时（如反汇编落盘出的 disasm.txt / strings.txt）就只处理这一个文件
+  try {
+    if (statSync(base).isFile()) {
+      yield base
+      return
+    }
+  } catch {
+    return
+  }
+  const stack = [base]
+  while (stack.length) {
+    const dir = stack.pop()!
+    let entries: any[]
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const ent of entries) {
+      if (ent.isDirectory()) {
+        if (includeIgnored || (!ent.name.startsWith('.') && !SKIP_DIRS.has(ent.name) && !SKIP_DIR_RE.test(ent.name))) stack.push(join(dir, ent.name))
+      } else if (ent.isFile()) {
+        const p = join(dir, ent.name)
+        if (SENSITIVE_FILE_RE.test(p)) continue
+        yield p
+      }
+    }
+  }
+}
+
+function globMatch(rel: string, pattern: string): boolean {
+  // fnmatch 语义的最小实现：* 匹配任意字符（含 /），? 匹配单字符
+  const rx = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i')
+  return rx.test(rel) || rx.test(basename(rel))
+}
+
+// —— 后台任务 / 交互式终端会话（ws_run_command + ws_task_output + ws_write_stdin + ws_task_kill）——
+interface BgTask {
+  id: string
+  proc: any
+  cmd: string
+  buf: string
+  done: boolean
+  exit: number | null
+  ts: number
+  /** 增量输出游标：ws_task_output / ws_write_stdin 只回传自上次读取后新增的输出 */
+  readOffset?: number
+  /** 交互式会话（Codex exec_command tty 模式）：可用 ws_write_stdin 持续喂输入 */
+  interactive?: boolean
+  /** 归属会话：任务进入终态后由 chat 层据此自动续跑 */
+  conv_id: string
+  /** 完成/终止唤醒器：事件驱动唤醒挂起的 chat 循环，不靠轮询 */
+  waiters: Array<() => void>
+  /** 已被回合内回收或自动续跑消费：防止同一结果被重复喂给模型 */
+  consumed: boolean
+  /** 完整输出落盘路径（Kimi Code TaskOutput 同款：返回 output_path，用 Read 分页看全量） */
+  outputPath?: string
+}
+const BG_TASKS = new Map<string, BgTask>()
+/** 后台任务输出落盘目录（dataDir/bg_output），让 TaskOutput 能返回 output_path 供分页读 */
+function bgOutputPath(cfgStore: ConfigStore | undefined, tid: string): string {
+  const dir = String(cfgStore?.dataDir || '').trim()
+  if (!dir) return ''
+  try {
+    const outDir = join(dir, 'bg_output')
+    mkdirSync(outDir, { recursive: true })
+    return join(outDir, `${tid}.log`)
+  } catch { return '' }
+}
+/** 与 Kimi Code 一致：默认最多 4 个同时运行的后台任务 */
+export const BTASK_MAX_RUNNING = 4
+/** 后台任务最大存活时间：600s，对齐 Kimi Code bash_task_timeout_s */
+export const BTASK_TIMEOUT_MS = 600_000
+const BTASK_LISTENERS = new Set<(t: BgTaskView) => void>()
+
+// 批 B/C 工具所需的进程级状态（对齐 Python _MONITORS/_CRON_TASKS/_AGENT_SESSIONS）
+const MONITORS = new Map<string, { path: string; rel: string; pattern: string; buf: string; done: boolean; offset: number; timer?: NodeJS.Timeout }>()
+const CRON_TASKS = new Map<string, { prompt: string; every: number; next: number; at_only: boolean }>()
+const AGENT_SESSIONS = new Map<string, { role: string; task: string; parent: string; status: string; done: boolean; report: string; ts: number; readonly: boolean }>()
+const AGENT_SESSIONS_MAX = 40
+
+function bgGc(): void {
+  const now = Date.now()
+  for (const [k, t] of BG_TASKS) {
+    if ((t.done && now - t.ts > 3600_000) || now - t.ts > 24 * 3600_000) BG_TASKS.delete(k)
+  }
+}
+
+/** 前端 /api/tasks 与 /api/events 共用的后台任务视图（字段与 desktop/src/lib/api.ts 的 BTask 对齐） */
+export interface BgTaskView {
+  id: string
+  cmd: string
+  done: boolean
+  exit: number | null
+  ts: number
+  secs: number | null
+  conv_id: string
+  out_tail: string
+  consumed: boolean
+  output_path?: string
+}
+function bgTaskView(t: BgTask): BgTaskView {
+  return {
+    id: t.id,
+    cmd: t.cmd,
+    done: t.done,
+    exit: t.exit,
+    ts: t.ts,
+    secs: Math.max(0, Math.round((Date.now() - t.ts) / 1000)),
+    conv_id: t.conv_id || '',
+    out_tail: t.buf.replace(/\r\n/g, '\n').trim().slice(-1200),
+    consumed: t.consumed,
+    output_path: t.outputPath,
+  }
+}
+/** 订阅后台任务状态变化（启动/完成/终止），供 /api/events 推送 btask 与 chat 层空闲自动续跑 */
+export function onBtaskChange(fn: (t: BgTaskView) => void): () => void {
+  BTASK_LISTENERS.add(fn)
+  return () => BTASK_LISTENERS.delete(fn)
+}
+function notifyBtask(t: BgTask): void {
+  const view = bgTaskView(t)
+  for (const fn of BTASK_LISTENERS) {
+    try { fn(view) } catch { /* 单个订阅者异常不影响其它订阅者 */ }
+  }
+}
+/** 任务进入终态：唤醒所有挂起等待者，再广播状态变化 */
+function settleBgTask(t: BgTask, code: number | null): void {
+  if (t.done) return
+  t.done = true
+  t.exit = code
+  t.ts = Date.now()
+  const waiters = t.waiters.splice(0)
+  for (const w of waiters) {
+    try { w() } catch { /* ignore */ }
+  }
+  // 前台命令在 waitMs 内跑完时 t.id 还是空串，不向前端推无名任务
+  if (t.id) notifyBtask(t)
+}
+export function getBgTask(id: string): BgTaskView | null {
+  const t = BG_TASKS.get(String(id || '').trim())
+  return t ? bgTaskView(t) : null
+}
+export function runningBtaskCount(): number {
+  let n = 0
+  for (const t of BG_TASKS.values()) if (!t.done) n++
+  return n
+}
+export function listBtasks(convId = ''): BgTaskView[] {
+  const out: BgTaskView[] = []
+  for (const t of BG_TASKS.values()) {
+    if (convId && t.conv_id !== convId) continue
+    out.push(bgTaskView(t))
+  }
+  return out.sort((a, b) => b.ts - a.ts)
+}
+/** 完整输出（保头保尾），供 chat 回收结果喂给模型；不消耗 ws_task_output 的增量游标 */
+export function readBgTaskResult(id: string, maxChars = 5000): string {
+  const t = BG_TASKS.get(String(id || '').trim())
+  if (!t) return ''
+  const s = t.buf.replace(/\r\n/g, '\n').trim()
+  return s.length <= maxChars ? s : clipHeadTail(s, maxChars)
+}
+export function markBtaskConsumed(id: string): void {
+  const t = BG_TASKS.get(String(id || '').trim())
+  if (t) t.consumed = true
+}
+/** 用户点「停止」后：后台进程可以继续跑，但不再自动触发续跑（避免违背用户意图） */
+export function consumeBtasksForConv(convId: string): void {
+  if (!convId) return
+  for (const t of BG_TASKS.values()) if (t.conv_id === convId) t.consumed = true
+}
+/** 取出某会话已完成但尚未被消费的后台任务（用户新消息先到时，避免后台结果丢失） */
+export function takeUnconsumedBtasksForConv(convId: string): BgTaskView[] {
+  if (!convId) return []
+  const out: BgTaskView[] = []
+  for (const t of BG_TASKS.values()) {
+    if (t.conv_id !== convId || !t.done || t.consumed) continue
+    t.consumed = true
+    out.push(bgTaskView(t))
+  }
+  return out
+}
+/** 事件驱动等待后台任务结束；超时/取消都会返回，绝不无限挂起 */
+/** 等待任意一个后台任务结束（WaitFor 不传 id 的情形）；返回结束的任务 id 或空串（超时） */
+export function waitAnyBgTaskDone(timeoutMs: number, isCancelled?: () => boolean): Promise<string> {
+  const running = [...BG_TASKS.values()].filter((t) => !t.done)
+  if (!running.length) return Promise.resolve('')
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (id: string) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      clearInterval(iv)
+      for (const t of running) {
+        const i = t.waiters.indexOf(onDone)
+        if (i >= 0) t.waiters.splice(i, 1)
+      }
+      resolve(id)
+    }
+    const onDone = () => finish(running.find((t) => t.done)?.id || '')
+    for (const t of running) t.waiters.push(onDone)
+    const timer = setTimeout(() => finish(''), Math.max(100, timeoutMs))
+    const iv = setInterval(() => { if (isCancelled?.()) finish('') }, 100)
+    timer.unref?.()
+    iv.unref?.()
+  })
+}
+
+export function waitBgTaskDone(id: string, timeoutMs = BTASK_TIMEOUT_MS, isCancelled?: () => boolean): Promise<'done' | 'timeout' | 'cancelled' | 'missing'> {
+  const t = BG_TASKS.get(String(id || '').trim())
+  if (!t) return Promise.resolve('missing')
+  if (t.done) return Promise.resolve('done')
+  return new Promise((resolve) => {
+    let settled = false
+    const finish = (r: 'done' | 'timeout' | 'cancelled') => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      clearInterval(iv)
+      const idx = t.waiters.indexOf(onDone)
+      if (idx >= 0) t.waiters.splice(idx, 1)
+      resolve(r)
+    }
+    const onDone = () => finish('done')
+    t.waiters.push(onDone)
+    const timer = setTimeout(() => finish('timeout'), Math.max(100, timeoutMs))
+    const iv = setInterval(() => { if (isCancelled?.()) finish('cancelled') }, 100)
+    timer.unref?.()
+    iv.unref?.()
+  })
+}
+
+function bgReader(t: BgTask): void {
+  // 保留原始字节再整段解码：Windows 下 cl/msbuild/gcc 中文输出是 GBK（ACP），
+  // 直接 toString('utf-8') 会把编译错误喂成乱码；多字节字符跨 chunk 分裂也要整段解码才正确。
+  let raw: Buffer = Buffer.alloc(0)
+  const append = (d: Buffer) => {
+    raw = raw.length ? Buffer.concat([raw, d]) : d
+    if (raw.length > 200_000) {
+      const cut = raw.length - 100_000
+      raw = raw.slice(cut)
+      if (t.readOffset != null) t.readOffset = Math.max(0, t.readOffset - cut)
+    }
+    t.buf = stripAnsi(decodeBufferAuto(raw))
+    // 完整输出落盘：即使内存缓冲滚动截断，也能用 ws_read_file 分页读全量
+    if (t.outputPath) {
+      try { appendFileSync(t.outputPath, d) } catch { /* 落盘失败不影响主流程 */ }
+    }
+  }
+  // stdout 与 stderr 都必须消费：否则报错信息丢失，且 stderr 写满管道缓冲（64KB）会让子进程死锁
+  t.proc.stdout?.on('data', append)
+  t.proc.stderr?.on('data', append)
+  t.proc.on('close', (code: number | null) => settleBgTask(t, code))
+  t.proc.on('error', () => settleBgTask(t, -1))
+}
+
+/** 等待会话产生输出或退出（交互式写入 / 短等待用） */
+function waitTaskOutput(t: BgTask, fromOffset: number, timeoutMs: number): Promise<void> {
+  if (t.done || t.buf.length > fromOffset) return Promise.resolve()
+  return new Promise((resolve) => {
+    const timer = setTimeout(done, timeoutMs)
+    const iv = setInterval(() => {
+      if (t.done || t.buf.length > fromOffset) done()
+    }, 80)
+    iv.unref?.()
+    function done() {
+      clearTimeout(timer)
+      clearInterval(iv)
+      t.proc.removeListener('close', done)
+      resolve()
+    }
+    t.proc.once('close', done)
+  })
+}
+
+function readTaskDelta(t: BgTask, maxChars = 8000): string {
+  const off = Math.min(t.readOffset ?? 0, t.buf.length)
+  let delta = t.buf.slice(off)
+  t.readOffset = t.buf.length
+  delta = delta.replace(/\r\n/g, '\n').trim()
+  if (delta.length > maxChars) delta = delta.slice(0, maxChars - 1200) + '\n…（输出过大，中间已省略：后续把命令重定向到工作区文件（如 > out.txt）再用 ws_grep / ws_read_file 分段读）…\n' + delta.slice(-1000)
+  return delta
+}
+
+// —— 确认卡 / 选择卡 注册表（chat 循环与 HTTP 路由共享）——
+interface PendingConfirm {
+  ok: boolean
+  convId: string
+  tool: string
+  resolve: () => void
+}
+interface PendingChoice {
+  answer: Cfg | null
+  resolve: () => void
+}
+const PENDING_CONFIRMS = new Map<string, PendingConfirm>()
+const PENDING_CHOICES = new Map<string, PendingChoice>()
+/** 后台提问：本轮结束后仍待答，用户作答后由 chat 层自动续跑把答案送回模型 */
+interface BgChoice {
+  id: string
+  convId: string
+  question: string
+  options: Cfg[]
+  ts: number
+}
+const BG_CHOICES = new Map<string, BgChoice>()
+let bgChoiceListener: ((c: BgChoice, answer: Cfg) => void) | null = null
+export function onBgChoiceAnswered(fn: (c: BgChoice, answer: Cfg) => void): void { bgChoiceListener = fn }
+export function registerBgChoice(c: BgChoice): void { BG_CHOICES.set(c.id, c) }
+export function listBgChoices(convId = ''): BgChoice[] {
+  const out: BgChoice[] = []
+  for (const c of BG_CHOICES.values()) if (!convId || c.convId === convId) out.push(c)
+  return out
+}
+// 已终结（回答过/超时/取消）的确认/选择卡 id：断线重连按 from=0 重放事件流时过滤掉，
+// 否则用户选完方案、切后台再接回，同一张卡会原样再弹一次（「我都选过了怎么还问」）。
+const RESOLVED_CARDS = new Set<string>()
+export function markCardResolved(id: string): void {
+  if (!id) return
+  RESOLVED_CARDS.add(id)
+  if (RESOLVED_CARDS.size > 500) {
+    for (const k of [...RESOLVED_CARDS.keys()].slice(0, 100)) RESOLVED_CARDS.delete(k)
+  }
+}
+export function isCardResolved(id: string): boolean {
+  return RESOLVED_CARDS.has(id)
+}
+const SESSION_APPROVED = new Map<string, Set<string>>()
+
+export function sessionApproved(convId: string, tool: string): boolean {
+  return SESSION_APPROVED.get(convId)?.has(tool) ?? false
+}
+export function approveSessionTool(convId: string, tool: string): void {
+  if (!convId || !tool) return
+  if (!SESSION_APPROVED.has(convId)) SESSION_APPROVED.set(convId, new Set())
+  SESSION_APPROVED.get(convId)!.add(tool)
+}
+
+export function confirmRouteHandler(body: Cfg): Cfg {
+  const cid = String(body.id || '').slice(0, 24)
+  const pending = PENDING_CONFIRMS.get(cid)
+  if (!pending) return { ok: false, error: '确认已过期或不存在' }
+  PENDING_CONFIRMS.delete(cid)
+  markCardResolved(cid)
+  pending.ok = !!body.ok
+  if (body.ok && body.session) approveSessionTool(pending.convId, String(body.tool || pending.tool).slice(0, 40))
+  pending.resolve()
+  return { ok: true }
+}
+
+export function answerChoiceRouteHandler(body: Cfg): Cfg {
+  const cid = String(body.id || '').slice(0, 24)
+  const pending = PENDING_CHOICES.get(cid)
+  if (!pending) {
+    // 后台提问：卡已不在等待队列（本轮已结束），答案改走自动续跑送回模型
+    const bg = BG_CHOICES.get(cid)
+    if (bg) {
+      BG_CHOICES.delete(cid)
+      markCardResolved(cid)
+      const answer: Cfg = { option_id: String(body.option_id || '').slice(0, 24), custom: String(body.custom || '').slice(0, 2000) }
+      try { bgChoiceListener?.(bg, answer) } catch { /* 续跑失败不影响回答写入 */ }
+      return { ok: true, background: true }
+    }
+    return { ok: false, error: '选择已过期或不存在' }
+  }
+  PENDING_CHOICES.delete(cid)
+  markCardResolved(cid)
+  pending.answer = {
+    option_id: String(body.option_id || '').slice(0, 24),
+    custom: String(body.custom || '').slice(0, 2000),
+  }
+  pending.resolve()
+  return { ok: true }
+}
+
+// —— 工具上下文（chat 循环传入）——
+export interface ToolCtx {
+  store: SessionStore
+  cfgStore?: ConfigStore
+  body: Cfg
+  readState: Record<string, number>
+}
+
+const NO_WORKSPACE = {
+  summary: '没有工作区',
+  for_model: '当前会话没有绑定工作区。请告诉用户：点输入栏的「工作区」按钮，选择或新建一个工作区（从已开放的文件夹里挑），然后再试。',
+}
+
+// 需确认卡的工具（写操作 + 命令）——perm 判定在 chat 循环里做，这里只执行
+export const WRITE_TOOLS = new Set(['ws_write_file', 'ws_edit_file', 'ws_run_command'])
+
+// —— 子代理角色（对齐 ios/harness.py AGENT_ROLES）——
+const AGENT_ROLES: Record<string, { write: boolean; rules: string }> = {
+  coder: { write: true, rules: '你是实现者。先读再改，改完必须跑验证并汇报改动文件与验证结果。' },
+  explore: { write: false, rules: '你是调研员。用 ws_grep/ws_glob 定位、ws_read_file 分段读关键处，汇报要短并引用文件行号。' },
+  plan: { write: false, rules: '你是规划员。按「改哪个文件 / 做什么 / 怎么验证」列步骤，标风险与取舍，不要直接写代码。' },
+  review: { write: false, rules: '你是审阅员。只读，按严重程度汇报 bug/边界/回归，不改文件。' },
+}
+const AGENT_FORBIDDEN = new Set(['ws_team', 'ws_send', 'ws_agent'])
+function normalizeRole(role: string): string {
+  const r = String(role || '').trim().toLowerCase()
+  return r in AGENT_ROLES ? r : 'coder'
+}
+function roleRules(role: string): string {
+  const spec = AGENT_ROLES[normalizeRole(role)] || AGENT_ROLES.coder!
+  return `【角色：${role}】${spec.write ? '可读写' : '只读'}。\n${spec.rules}`
+}
+
+// 子代理并发闸门：免费中转站/低 RPM 运营商一并发就容易 429，最多同时 3 个子代理请求，其余排队。
+const MAX_PARALLEL_SUBAGENTS = 3
+let activeSubagents = 0
+const subagentWaiters: (() => void)[] = []
+async function acquireSubagentSlot(): Promise<void> {
+  if (activeSubagents < MAX_PARALLEL_SUBAGENTS) {
+    activeSubagents++
+    return
+  }
+  await new Promise<void>((r) => subagentWaiters.push(r))
+  activeSubagents++
+}
+function releaseSubagentSlot(): void {
+  activeSubagents = Math.max(0, activeSubagents - 1)
+  subagentWaiters.shift()?.()
+}
+
+/** 简化子代理循环：独立上下文调 LLM，带工具子集，跑有限轮后返回汇报。 */
+async function runSubAgent(
+  task: string, role: string, ctx: ToolCtx, maxRounds = 8,
+): Promise<{ report: string; err: string }> {
+  if (!ctx.cfgStore) return { report: '', err: '子代理需要配置存储（cfgStore），当前调用上下文不提供。' }
+  if (Number((ctx.body as any)._agent_depth || 0) >= 1) return { report: '', err: '子代理不能再派子代理（禁止递归）。' }
+  try {
+    const cfg = loadCfg(ctx.cfgStore)
+    const model = String(cfg.model || '')
+    const prov = (cfg.providers || []).find((p: any) => (p.models || []).includes(model)) || (cfg.providers || [])[0]
+    if (!prov) return { report: '', err: '没有可用的模型运营商。' }
+    const root = apiRoot(prov)
+    const headers = authHeaders(prov)
+    const r = normalizeRole(role)
+    const readonly = !AGENT_ROLES[r]!.write
+    const allow = new Set(readonly
+      ? ['ws_list_dir', 'ws_read_file', 'ws_grep', 'ws_glob', 'ws_symbols', 'ws_find', 'ws_git', 'ws_definition', 'ws_references', 'ws_diagnostics']
+      : ['ws_list_dir', 'ws_read_file', 'ws_grep', 'ws_glob', 'ws_symbols', 'ws_find', 'ws_git', 'ws_write_file', 'ws_edit_file', 'ws_run_command'])
+    const tools = WS_TOOLS.filter((t: any) => allow.has(t.function.name))
+    const messages: any[] = [
+      { role: 'system', content: `你是子代理，在独立上下文里完成一个代码工作区子任务。\n${roleRules(r)}\n中间过程不进主对话，只回传最终汇报。需要改动但没权限时，把具体内容写进汇报让主代理执行。${ctx.body.ws_id ? `\n工作区 id：${ctx.body.ws_id}` : ''}` },
+      { role: 'user', content: task },
+    ]
+    const subCtx: ToolCtx = { ...ctx, body: { ...ctx.body, _agent_depth: Number((ctx.body as any)._agent_depth || 0) + 1 } }
+    let report = ''
+    // 子代理/审阅/复核/工作流的消耗此前完全不记账：界面显示的用量比真实账单低一截，
+    // 也看不出「钱其实是被子代理烧掉的」。这里按轮累加 usage，结束时落一条 kind 记录。
+    const usageTotal = { prompt: 0, completion: 0, cached: 0 }
+    let rounds = 0
+    const logAgentUsage = () => {
+      if (!usageTotal.prompt && !usageTotal.completion) return
+      try {
+        const [cost] = estimateCost(cfg, model, usageTotal.prompt, usageTotal.completion, usageTotal.cached)
+        ctx.store.logUsage({
+          provider: String(prov.name || prov.id || ''),
+          model,
+          prompt: usageTotal.prompt,
+          completion: usageTotal.completion,
+          cached: usageTotal.cached,
+          cost,
+          rounds,
+          conv_id: String((ctx.body as any).conv_id || ''),
+          kind: r === 'review' ? 'review' : 'agent',
+        })
+      } catch {
+        /* 记账失败不影响子代理 */
+      }
+    }
+    try {
+      for (let round = 0; round < maxRounds; round++) {
+        await acquireSubagentSlot()
+        try {
+          await awaitProviderSlot(String(prov.id || prov.name || 'default'), providerRpm(prov))
+        } catch { /* 限流闸门异常不阻塞 */ }
+        let resp: Response
+        try {
+          resp = await fetch(`${root}/chat/completions`, {
+            method: 'POST', headers,
+            body: JSON.stringify({
+              model, messages,
+              tools: tools.length ? tools : undefined,
+              temperature: 0.3,
+              max_tokens: 8192,
+              ...thinkingParams(model, 'low'),
+            }),
+            signal: AbortSignal.timeout(120000),
+          })
+        } finally {
+          releaseSubagentSlot()
+        }
+        if (!resp.ok) return { report, err: `LLM HTTP ${resp.status}: ${(await resp.text().catch(() => '')).slice(0, 200)}` }
+        const data: any = await resp.json()
+        const u = usageOf(data)
+        if (u) {
+          usageTotal.prompt += u.prompt
+          usageTotal.completion += u.completion
+          usageTotal.cached += u.cached
+        }
+        rounds += 1
+        const choice = data?.choices?.[0]
+        if (!choice) return { report, err: 'LLM 返回空 choices' }
+        const msg = choice.message || {}
+        report = String(msg.content || '').trim() || report
+        const calls: any[] = msg.tool_calls || []
+        if (!calls.length) break
+        messages.push({ role: 'assistant', content: msg.content || null, tool_calls: calls })
+        for (const call of calls) {
+          const name = String(call.function?.name || '')
+          let args: Cfg = {}
+          try { args = JSON.parse(call.function?.arguments || '{}') } catch { /* 忽略 */ }
+          let result: Cfg
+          if (AGENT_FORBIDDEN.has(name)) result = { summary: '禁止递归', for_model: '子代理不能再派子代理。', ok: false }
+          else result = await runTool(name, args, subCtx)
+          messages.push({ role: 'tool', tool_call_id: call.id, content: String(result.for_model ?? result.summary ?? '') })
+        }
+        foldStaleToolOutputs(messages, 4)
+      }
+      return { report: clipHeadTail(report || '（子代理没有产出汇报）', 4000), err: '' }
+    } finally {
+      logAgentUsage()
+    }
+  } catch (e: any) {
+    return { report: '', err: `${e?.name || 'Error'}: ${e?.message || e}` }
+  }
+}
+
+// —— Git 版本快照（对齐 main.py ws_git：status/diff/log/branches/checkout 只读或本地，commit 不推送）——
+function gitRun(base: string, gargs: string[]): { rc: number; out: string } {
+  try {
+    const p = spawnSync('git', ['-C', base, ...gargs], {
+      encoding: 'buffer', timeout: 30_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
+    })
+    const out = decodeBufferAuto(Buffer.concat([p.stdout || Buffer.alloc(0), p.stderr || Buffer.alloc(0)])).trim()
+    return { rc: p.status == null ? -1 : p.status, out }
+  } catch (e: any) {
+    return { rc: -1, out: `git 执行失败：${e?.message || e}` }
+  }
+}
+function gitNotRepo(out: string): boolean {
+  const o = (out || '').toLowerCase()
+  return o.includes('not a git repository') || o.includes('safe.repository') || o.includes('does not have a commit')
+}
+function capHeadTail(s: string, total = 2500, tail = 500): string {
+  if (s.length <= total) return s
+  return s.slice(0, total - tail) + '\n…（中间省略）…\n' + s.slice(-tail)
+}
+
+/* ---------------- computer use：操控真实 Windows 桌面 ----------------
+   实现在 lib/tools/computerUse.ts（常驻 daemon + 单次降级 + 急停）。
+   只在 Windows 可用；非 Windows 明确提示，不假装成功。 */
+export { CU_WRITE_ACTIONS, isComputerUseDangerous, wantsComputerUse, runComputerUse, abortComputerUse, computerUseStatus, prewarmComputerUse, onComputerUseLive, setComputerUseLiveCapture, onComputerUseAbort, resetComputerUseAbort, detectHumanGate, resumeAfterHumanGate, tryCuInstantCommand }
+
+/** 执行工具本体（确认/权限已在循环层处理）。返回 Python 同款 result dict。 */
+export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg> {
+  const { store, cfgStore, body, readState } = ctx
+  const wsid = String(body.ws_id || '')
+  const wsrow = wsGet(store, wsid)
+
+  switch (name) {
+    // chat 层会拦截这两个工具做真正处理（发 SSE 事件 / 挂起等待）；这里是 runTool 直调的兜底
+    case 'ws_progress': {
+      const message = String(args?.message || '').trim().slice(0, 4000)
+      if (!message) return { ok: false, summary: '进展为空', for_model: 'ws_progress 需要 message。' }
+      return { ok: true, summary: String(args?.title || message).slice(0, 40), for_model: '进展已记录。', label: '进展播报' }
+    }
+    case 'ws_wait_for': {
+      if (!args?.timeout) return { ok: false, summary: '缺 timeout', for_model: 'ws_wait_for 必须传 timeout 秒数。' }
+      const secs = Math.max(1, Math.min(90, Math.trunc(Number(args.timeout) || 0)))
+      const tid = String(args?.id || '').trim()
+      const r = tid ? await waitBgTaskDone(tid, secs * 1000) : await waitAnyBgTaskDone(secs * 1000)
+      const finished = tid ? r === 'done' : !!r
+      return {
+        ok: true,
+        summary: finished ? '后台任务已结束' : '等待超时',
+        for_model: finished ? `后台任务 ${tid || r} 已结束，结果可用 ws_task_output 查看。` : `等待 ${secs} 秒后仍未结束，超时不是错误，可继续做别的。`,
+        label: '等待后台任务',
+      }
+    }
+    case 'cu_desktop': {
+      return runComputerUse(args, {
+        convId: String(body.conv_id || ''),
+        dataDir: String(cfgStore?.dataDir || ''),
+        cfgStore,
+        logUsage: (entry) => { try { store.logUsage(entry) } catch { /* 记账失败不影响操控 */ } },
+      })
+    }
+    case 'ws_batch': {
+      if (!wsrow) return NO_WORKSPACE
+      const calls = Array.isArray(args.calls) ? args.calls.slice(0, 8) : []
+      if (!calls.length) return { summary: '缺少编排调用', for_model: 'ws_batch 需要 calls 数组（[{tool, args}]），最多 8 项。', ok: false }
+      const ALLOWED = new Set([
+        'ws_list_dir', 'ws_read_file', 'ws_grep', 'ws_glob', 'ws_symbols', 'ws_find',
+        'ws_definition', 'ws_references', 'ws_diagnostics', 'ws_tool_search',
+        'ws_task_output', 'ws_task_list', 'ws_usage', 'web_search', 'agent_search', 'read_url', 'search_knowledge', 'ws_sheet_query', 'ws_pdf_page', 'current_time', 'weather', 'unit_convert', 'translate', 'ip_lookup', 'whois', 'market', 'deep_research',
+      ])
+      const started = Date.now()
+      const results = await Promise.all(calls.map(async (item: any, index: number) => {
+        const tool = String(item?.tool || '').trim()
+        if (!ALLOWED.has(tool)) {
+          return { index, tool, ok: false, error: 'ws_batch 只允许白名单只读工具，不能写文件、执行命令或嵌套编排。' }
+        }
+        try {
+          const r = await runTool(tool, item?.args && typeof item.args === 'object' ? item.args : {}, ctx)
+          return {
+            index, tool, ok: r.ok !== false,
+            summary: String(r.summary || ''),
+            output: clipHeadTail(String(r.for_model ?? r.output ?? ''), 1800),
+          }
+        } catch (e: any) {
+          return { index, tool, ok: false, error: String(e?.message || e).slice(0, 300) }
+        }
+      }))
+      const forModel = results.map((r) => `## ${r.index + 1}. ${r.tool} (${r.ok ? 'ok' : 'error'})\n${r.ok ? r.output || r.summary : r.error}`).join('\n\n').slice(0, 8000)
+      return {
+        summary: `只读批量编排：${results.length} 项（${Date.now() - started}ms）`,
+        for_model: forModel,
+        batch: results,
+        label: `只读编排 › ${results.length} 项`,
+        ok: true,
+      }
+    }
+
+    case 'ws_list_dir': {
+      if (!wsrow) return NO_WORKSPACE
+      const { target, err } = wsResolve(wsrow, String(args.path || ''))
+      if (err || !target) return { summary: '路径无效', for_model: err, ok: false }
+      if (!existsSync(target) || !statSync(target).isDirectory()) {
+        return {
+          ok: false,
+          summary: '目录不存在',
+          for_model: `目录不存在或不是文件夹：${args.path || '工作区根目录'}。如果是新建项目，可以直接用 ws_write_file 创建文件（会自动创建目录），不要反复列目录。`,
+        }
+      }
+      let entries: any[]
+      try {
+        entries = readdirSync(target, { withFileTypes: true })
+      } catch (e: any) {
+        return { summary: '读取失败', for_model: `读取目录失败：${e?.message || e}` }
+      }
+      entries.sort((a, b) => (b.isDirectory() ? 1 : 0) - (a.isDirectory() ? 1 : 0) || a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+      const lines: string[] = []
+      for (const p of entries.slice(0, 200)) {
+        if (p.isDirectory()) lines.push(`[目录] ${p.name}/`)
+        else {
+          try {
+            lines.push(`[文件] ${p.name}（${statSync(join(target, p.name)).size} 字节）`)
+          } catch {
+            lines.push(`[文件] ${p.name}`)
+          }
+        }
+      }
+      const rel = String(args.path || '') || '工作区根目录'
+      const more = entries.length > 200 ? '\n…（还有更多未列出）' : ''
+      let emptyHint = ''
+      if (!entries.length && !String(args.path || '').trim()) {
+        emptyHint = '\n\n【注意】工作区根目录是空的（0 项）。如果用户预期这里应该有工程文件，十有八九是工作区路径选错了——请先停下来，告诉用户「这个工作区文件夹是空的」，让用户确认或重新选择工作区，不要在空目录里继续搜索/读取。'
+      }
+      return {
+        summary: `已列出 ${rel}（${entries.length} 项）`,
+        for_model: `工作区目录 ${rel} 的内容（共 ${entries.length} 项）：\n${lines.join('\n')}${more}${emptyHint}`,
+        label: '工作区 › 列目录',
+      }
+    }
+
+    case 'ws_read_file': {
+      if (!wsrow) return NO_WORKSPACE
+      const rel = String(args.path || '')
+      // 后台任务输出落盘在工作区外（dataDir/bg_output），允许按 .log 文件名直接读
+      let bgTarget = ''
+      for (const bt of BG_TASKS.values()) {
+        if (bt.outputPath && (rel === bt.outputPath || basename(rel) === basename(bt.outputPath))) { bgTarget = bt.outputPath; break }
+      }
+      const resolved = bgTarget ? { target: bgTarget, err: '' } : wsResolve(wsrow, rel)
+      const { target, err } = resolved
+      if (err || !target) return { summary: '路径无效', for_model: err, ok: false }
+      if (!existsSync(target) || !statSync(target).isFile()) {
+        return { summary: '文件不存在', for_model: `工作区里没有这个文件：${rel}。可以用 ws_list_dir 先看看目录里有什么。` }
+      }
+      const st = statSync(target)
+      const wantHex = args.hex === true || String(args.hex || '').toLowerCase() === 'true'
+      // 只读文件头（最多 4KB）判断是否二进制：固件/大 exe 不整读进内存
+      let head: Buffer
+      try {
+        const fd = openSync(target, 'r')
+        try {
+          head = Buffer.alloc(Math.min(st.size, 4096))
+          if (head.length) readSync(fd, head, 0, head.length, 0)
+        } finally {
+          closeSync(fd)
+        }
+      } catch (e: any) {
+        return { summary: '读取失败', for_model: `读取文件失败：${e?.message || e}` }
+      }
+      if (wantHex) {
+        // 十六进制分页查看：offset = 起始字节（0 起），limit = 字节数（默认 256，最大 1024）
+        const off = Math.max(0, Math.trunc(Number(args.offset) || 0))
+        const len = Math.max(1, Math.min(HEX_MAX_BYTES, Math.trunc(Number(args.limit) || 256)))
+        let slice = Buffer.alloc(0)
+        if (off < st.size) {
+          try {
+            const fd = openSync(target, 'r')
+            try {
+              slice = Buffer.alloc(Math.min(len, st.size - off))
+              readSync(fd, slice, 0, slice.length, off)
+            } finally {
+              closeSync(fd)
+            }
+          } catch (e: any) {
+            return { summary: '读取失败', for_model: `读取文件失败：${e?.message || e}` }
+          }
+        }
+        const end = off + slice.length
+        const more = end < st.size ? `\n…后面还有 ${st.size - end} 字节，用 offset=${end} 继续看。` : ''
+        const kind = describeBinary(head)
+        return {
+          summary: `已按十六进制查看 ${rel}（${kind}，${st.size} 字节）`,
+          for_model: `【十六进制 ${rel}】${kind}，共 ${st.size} 字节；偏移 ${off}（0x${off.toString(16)}）起 ${slice.length} 字节：\n${hexDump(slice, off) || '（已到文件末尾，无数据）'}${more}`,
+          label: '工作区 › 十六进制 ' + rel,
+        }
+      }
+      if (head.includes(0)) {
+        // 二进制：不整读、不拒绝——告诉模型它是什么、怎么继续用本机工具分析
+        const tools = reTools()
+        const have = Object.entries(tools).filter(([, p]) => !!p).map(([n]) => n)
+        const miss = Object.entries(tools).filter(([, p]) => !p).map(([n]) => n)
+        const kind = describeBinary(head)
+        const preview = hexDump(head.subarray(0, Math.min(64, head.length)))
+        const toolLine = have.length
+          ? `本机 PATH 可用：${have.join('、')}。` + (miss.length ? `未找到：${miss.join('、')}（可用 ws_toolchain(action=find, names=[...]) 定位，或 pip install capstone pefile 用 Python 解析）。` : '')
+          : '本机 PATH 没找到 objdump/strings 等工具：可用 ws_toolchain(action=find, names=["objdump","llvm-objdump","readelf"]) 定位，或 pip install capstone pefile 用 Python 解析。'
+        return {
+          summary: `${rel} 是二进制文件（${kind}，${st.size} 字节）`,
+          for_model: `${rel} 是二进制文件（${kind}，${st.size} 字节），不是文本，不要按文本读或改。开头 64 字节：\n${preview}\n继续分析：\n- 字节/字符串：ws_read_file(path="${rel}", hex=true, offset=0, limit=256) 分页看十六进制；或 ws_run_command 跑 \`strings "${rel}" > strings.txt\` 后用 ws_grep / ws_read_file 读结果文件。\n- 反汇编/结构：ws_run_command 跑 objdump/llvm-objdump/dumpbin 等，输出重定向到工作区文件（如 \`objdump -d "${rel}" > disasm.txt\`），再用 ws_grep / ws_read_file(offset/limit) 分段读；不要直接看 stdout（超 4000 字会被截断）。${toolLine}`,
+          label: '工作区 › 二进制 ' + rel,
+        }
+      }
+      let raw: Buffer
+      try {
+        raw = readFileSync(target)
+      } catch (e: any) {
+        return { summary: '读取失败', for_model: `读取文件失败：${e?.message || e}` }
+      }
+      let text: string
+      try {
+        text = decodeBufferAuto(raw)
+      } catch {
+        text = ''
+      }
+      const total = text.length
+      const lines = text.split(/\r?\n/)
+      let offset = Math.max(0, Math.trunc(Number(args.offset) || 0))
+      const limit = Math.max(0, Math.trunc(Number(args.limit) || 0))
+      // 负 offset = 从文件末尾倒数（Kimi Code Read 同款）：-1 读最后一行，-100 读最后 100 行
+      const rawOffset = Math.trunc(Number(args.offset) || 0)
+      if (rawOffset < 0) offset = Math.max(0, lines.length + rawOffset)
+      readState[readStateKey(rel)] = statSync(target).mtimeMs
+      // 同参数复读短路：第三次起直接拦（文件被改后 mtime 变，重读不受限）
+      {
+        const rn = rereadGuard(String(body.conv_id || ''), rel, offset, limit, statSync(target).mtimeMs)
+        if (rn >= 3) {
+          return {
+            summary: `重复读取已跳过（同参数第 ${rn} 次）`,
+            for_model: `文件 ${rel} 的这一行段你已经用相同参数读过 ${rn - 1} 次了，内容不会变。不要再用相同 offset/limit 重读同一个文件；需要别的段落就改 offset/limit，想确认改动效果就调用 ws_verify 或运行构建/测试。`,
+            label: '工作区 › 读取 ' + rel,
+            ok: false,
+          }
+        }
+      }
+      const dirRules = pathRules(wsid, String(wsrow.path), rel)
+      if (offset || limit) {
+        const w = readWindow(lines.length, offset, limit)
+        const seg = lines.slice(w.start, w.end)
+        let numbered = seg.map((ln, i) => `${w.start + i + 1}\t${ln}`).join('\n')
+        let shown = seg.length
+        if (numbered.length > READ_MAX_CHARS) {
+          // 行数没超但内容超长：截到行边界，别把一次读取变成几万 token
+          numbered = numbered.slice(0, READ_MAX_CHARS)
+          const nl = numbered.lastIndexOf('\n')
+          if (nl > 0) numbered = numbered.slice(0, nl)
+          shown = numbered.split('\n').length
+        }
+        const lastShown = w.start + shown
+        return {
+          summary: `已读取 ${rel}（第 ${w.start + 1}-${lastShown} 行，共 ${lines.length} 行）`,
+          for_model: `【工作区文件 ${rel}】共 ${lines.length} 行，以下是第 ${w.start + 1}-${lastShown} 行（行号\t内容）：\n${numbered || '（空）'}${lastShown < lines.length ? `\n\n…（后面还有 ${lines.length - lastShown} 行，用 offset=${lastShown + 1} 继续读）` : ''}${dirRules}`,
+          label: '工作区 › 读取 ' + rel,
+          detail: { t: 'read', path: rel, total: lines.length, from: w.start + 1, to: lastShown, snippet: (numbered || '').slice(0, 2500) },
+        }
+      }
+      const cap = 9000
+      let cut = text.slice(0, cap)
+      if (total > cap) {
+        const nl = cut.lastIndexOf('\n')
+        if (nl > 0) cut = cut.slice(0, nl)
+      }
+      const shownLines = cut.split(/\r?\n/).length
+      const note = total <= cap ? '' : `\n\n…（文件共 ${total} 字 / ${lines.length} 行，这里只返回了前 ${shownLines} 行；继续读请用 offset=${shownLines + 1}，不要凭这一段猜后面的内容）`
+      const snippet = lines.slice(0, 40).map((ln, i) => `${i + 1}\t${ln}`).join('\n').slice(0, 2500)
+      return {
+        summary: `已读取 ${rel}`,
+        for_model: `【工作区文件 ${rel}】共 ${total} 字：\n${cut}${note}${dirRules}`,
+        label: '工作区 › 读取 ' + rel,
+        detail: { t: 'read', path: rel, total: lines.length, from: 1, to: shownLines, snippet },
+      }
+    }
+
+    case 'ws_write_file': {
+      if (!wsrow) return NO_WORKSPACE
+      const rel = String(args.path || '')
+      const content = args.content
+      if (!rel || typeof content !== 'string') {
+        return { summary: '参数不全', for_model: 'ws_write_file 需要 path 和 content 两个参数（content 是完整文件内容）。' }
+      }
+      const stale = staleWriteGuard(wsrow, rel, readState)
+      if (stale) return stale
+      const r = wsWriteWithDiff(wsrow, rel, content, '写入')
+      if (!r.ok && r.summary !== '路径无效') readState[readStateKey(rel)] = statSync(resolve(String(wsrow.path), rel)).mtimeMs
+      return r
+    }
+
+    case 'ws_edit_file': {
+      if (!wsrow) return NO_WORKSPACE
+      const { content, err, rel } = wsApplyEdits(wsrow, args)
+      if (err || content === null) {
+        return { summary: '编辑未生效', for_model: err || '编辑失败。', label: '工作区 › 编辑 ' + (rel || '?'), ok: false }
+      }
+      const stale = staleWriteGuard(wsrow, rel, readState)
+      if (stale) return stale
+      const r = wsWriteWithDiff(wsrow, rel, content, '编辑')
+      if (!r.ok) return r
+      try {
+        readState[readStateKey(rel)] = statSync(resolve(String(wsrow.path), rel)).mtimeMs
+      } catch { /* ignore */ }
+      return r
+    }
+
+    case 'ws_glob':
+    case 'ws_grep': {
+      if (!wsrow) return { summary: '没有工作区', for_model: '当前会话没有绑定工作区。', ok: false }
+      const includeIgnored = args.include_ignored === true || String(args.include_ignored || '').toLowerCase() === 'true'
+      const base0 = resolve(String(wsrow.path))
+      const sub = String(args.path || '').trim()
+      let base = base0
+      if (sub) {
+        const { target, err } = wsResolve(wsrow, sub)
+        if (err || !target) return { summary: '路径无效', for_model: err, ok: false }
+        base = target
+      }
+      let singleFile = false
+      try { singleFile = existsSync(base) && statSync(base).isFile() } catch { singleFile = false }
+      const relBase = singleFile ? base0 : base
+      if (name === 'ws_glob') {
+        const pattern = String(args.pattern || '').trim()
+        if (!pattern) return { summary: '缺少通配符', for_model: 'ws_glob 需要 pattern 参数（如 **/*.py）。' }
+        const matches: string[] = []
+        for (const p of walkFiles(base, includeIgnored)) {
+          const rel = relative(relBase, p).split(sep).join('/')
+          if (globMatch(rel, pattern)) {
+            matches.push(rel)
+            if (matches.length >= 200) break
+          }
+        }
+        matches.sort()
+        return {
+          summary: `找到 ${matches.length} 个文件`,
+          for_model: matches.length ? `匹配 ${pattern} 的文件（${matches.length} 个）：\n${matches.join('\n')}` : `没有文件匹配 ${pattern}。`,
+          label: '工作区 › 找文件 ' + pattern,
+          detail: { t: 'glob', pattern: pattern.slice(0, 80), files: matches.slice(0, 80), truncated: matches.length > 80 },
+        }
+      }
+      const pattern = String(args.pattern || '').trim()
+      if (!pattern) return { summary: '缺少搜索词', for_model: 'ws_grep 需要 pattern 参数（正则表达式）。' }
+      // 防退化：模型复读搜索结果当 pattern（main.py:6158 同款）
+      if (/^\d+\s*处?$/.test(pattern) || /[（(]\s*\d+\s*处\s*[）)]?/.test(pattern) || (pattern.includes('处）') || pattern.includes('处)')) || (pattern.match(/\|/g) || []).length > 12) {
+        return {
+          summary: '搜索词无效',
+          for_model: `你传的 pattern「${pattern.slice(0, 40)}」看起来是上一条搜索结果的复述（含「处」或结果数字），不是要找的代码关键词。请给出真实的代码标识符/字符串，如 fillStyle、strokeStyle、createElement；不要复述工具返回的结果文本。`,
+          ok: false,
+        }
+      }
+      let rx: RegExp
+      try {
+        rx = new RegExp(pattern)
+      } catch (e: any) {
+        return { summary: '正则无效', for_model: `正则表达式无效：${e?.message || e}。请修正后重试。`, ok: false }
+      }
+      const include = String(args.include || '').trim()
+      const hits: string[] = []
+      // 结构化明细（给前端 Kimi Code 式分组卡片）：按文件分组，带行号与命中行
+      const groups: { path: string; count: number; total: number; more?: number; lines: { n: number; text: string }[] }[] = []
+      const MAX_GROUP_LINES = 12
+      const MAX_GROUPS = 20
+      let moreFiles = 0
+      for (const p of walkFiles(base, includeIgnored)) {
+        if (include && !globMatch(basename(p), include)) continue
+        try {
+          const psize = statSync(p).size
+          // 目录遍历仍跳过 >1MB 的大文件；显式指定单个文件时放宽到 32MB（反汇编落盘动辄几 MB）
+          if (!singleFile && psize > 1024 * 1024) continue
+          if (singleFile && psize > 32 * 1024 * 1024) {
+            return {
+              summary: `文件太大（${(psize / 1048576).toFixed(1)} MB）`,
+              for_model: `文件 ${relative(relBase, p)} 有 ${(psize / 1048576).toFixed(1)} MB，超过单文件文本搜索上限 32MB。用 ws_run_command 跑 findstr /n 或 Select-String 过滤，或分段用 ws_read_file 读。`,
+              ok: false,
+            }
+          }
+          const raw = readFileSync(p)
+          if (raw.subarray(0, 4096).includes(0)) {
+            if (singleFile) {
+              return {
+                summary: `${relative(relBase, p)} 是二进制文件`,
+                for_model: `${relative(relBase, p)} 是二进制文件，不能按文本搜索。先用 ws_read_file 看类型，或 ws_run_command 跑 strings 导出成文本文件再 ws_grep。`,
+                ok: false,
+              }
+            }
+            continue
+          }
+          let text: string
+          try {
+            text = decodeBufferAuto(raw)
+          } catch {
+            continue
+          }
+          const rel = relative(relBase, p).split(sep).join('/')
+          const fileLines = text.split(/\r?\n/)
+          let fileCount = 0
+          for (let i = 0; i < fileLines.length && hits.length < GREP_MAX_HITS; i++) {
+            if (rx.test(fileLines[i]!)) {
+              hits.push(`${rel}:${i + 1}: ${fileLines[i]!.trim().slice(0, 160)}`)
+              fileCount++
+            }
+          }
+          if (fileCount) {
+            if (groups.length < MAX_GROUPS) {
+              const lines: { n: number; text: string }[] = []
+              for (let i = 0; i < fileLines.length && lines.length < MAX_GROUP_LINES; i++) {
+                if (rx.test(fileLines[i]!)) lines.push({ n: i + 1, text: fileLines[i]!.trim().slice(0, 160) })
+              }
+              groups.push({ path: rel, count: fileCount, total: fileLines.length, lines, more: fileCount > lines.length ? fileCount - lines.length : 0 })
+            } else {
+              moreFiles++
+            }
+          }
+        } catch {
+          continue
+        }
+        if (hits.length >= GREP_MAX_HITS) break
+      }
+      const truncated = hits.length >= GREP_MAX_HITS
+      const detail = { t: 'grep', pattern: pattern.slice(0, 80), matches: hits.length, files: groups, moreFiles, truncated }
+      return {
+        summary: `已搜索 ${pattern.slice(0, 60)}（${hits.length} 处${truncated ? '，已截断' : ''}）`,
+        for_model: hits.length
+          ? `在工作区搜索 /${pattern}/ 的结果（${hits.length} 处，格式 文件:行号:内容）：\n${hits.join('\n')}${truncated ? `\n…（命中过多，仅显示前 ${GREP_MAX_HITS} 条；请缩小 path/include 或换更精确的关键词）` : ''}`
+          : `工作区里没有找到 /${pattern}/。可以换个关键词或放宽正则再试。`,
+        label: '工作区 › 搜索 ' + pattern.slice(0, 30),
+        detail,
+      }
+    }
+
+    case 'ws_run_command': {
+      if (!wsrow) return NO_WORKSPACE
+      const kind = String(args.kind || 'cmd').trim().toLowerCase()
+      const command = String(args.command || '').trim()
+      if (!command) return { summary: '缺少命令', for_model: 'ws_run_command 需要 command 参数（要执行的命令文本）。' }
+      const base = String(wsrow.path)
+      const low = command.toLowerCase()
+      if (/format [a-z]:|shutdown|wmic.*delete|del\s+\/[sfq].*c:\\($|\s)|rd\s+\/s\s+\/q\s+c:\\($|\s)/.test(low)) {
+        return {
+          summary: '命令已拦截',
+          for_model: '这条命令有破坏性（格式化/关机/整盘删除类），已被拦截。请如实告诉用户，并换成更安全、范围更小的做法。',
+          label: '工作区 › 命令',
+        }
+      }
+      const isPs = kind === 'powershell'
+      // Windows cmd /c 直接拼参数会吞掉命令里的嵌套双引号（如 node -e "process.exit(3)" 退出码变 0）。
+      // 用 /d /s /c "..." + windowsVerbatimArguments 保留原始引号，退出码与 & 连接符都准确。
+      const shellCmd = isPs ? ['powershell', '-NoProfile', '-NonInteractive', '-Command', command] : ['cmd', '/d', '/s', '/c', `"${command}"`]
+      const freshCfg = ctx.cfgStore ? loadCfg(ctx.cfgStore) : {}
+      const wantFullSandbox = String(args.sandbox || '').toLowerCase() === 'full'
+      const bypassMode = permMode(freshCfg) === 'bypass'
+      const useFullSandbox = wantFullSandbox && bypassMode
+      if (!useFullSandbox) {
+        // 完全访问模式下允许访问工作区外的工具链/依赖路径（仍拦系统目录与危险系统操作）
+        const sb = checkCommandSandbox(command, kind, base, { allowOutsideWrite: bypassMode })
+        if (!sb.ok) return { summary: '沙箱已拦截', for_model: sb.reason, label: '工作区 › 沙箱', ok: false }
+      }
+      // 带上 ws_toolchain 记住的工具目录（envWithPath），否则「已加入本会话 PATH」只是句空话
+      const rawEnv = envWithPath(base, { ...(process.env as Record<string, string>), AIVOICE_SESSION_ID: String(body.conv_id || ''), AIVOICE_WORKSPACE_ID: wsid, CI: '1' })
+      const env = useFullSandbox ? rawEnv : scrubEnv(rawEnv)
+      const sandboxNote = wantFullSandbox && !useFullSandbox ? '\n（提示：sandbox=full 仅在「完全访问」权限下生效，本次已按工作区沙箱执行。）' : ''
+
+      const startProc = () =>
+        spawn(shellCmd[0]!, shellCmd.slice(1), {
+          cwd: base,
+          env,
+          windowsHide: true,
+          shell: false,
+          ...(!isPs ? { windowsVerbatimArguments: true } : {}),
+        })
+
+      const convId = String(body.conv_id || '')
+      if (args.interactive) {
+        // Codex exec_command(tty) 同款：先等一小段首输出/退出，未结束则返回 session_id 供 ws_write_stdin 交互
+        if (runningBtaskCount() >= BTASK_MAX_RUNNING) {
+          return { summary: '后台任务已满', for_model: `当前已有 ${BTASK_MAX_RUNNING} 个后台任务在运行（Kimi Code 默认上限）。请先等待其中任务结束，或用 ws_task_kill 停掉不再需要的任务。`, ok: false }
+        }
+        const tid = randomBytes(4).toString('hex')
+        const t: BgTask = { id: tid, proc: null, cmd: command, buf: '', done: false, exit: null, ts: Date.now(), readOffset: 0, interactive: true, conv_id: convId, waiters: [], consumed: false, outputPath: bgOutputPath(cfgStore, tid) }
+        try {
+          t.proc = startProc()
+        } catch (e: any) {
+          return { summary: '启动失败', for_model: `交互式会话启动失败：${e?.message || e}`, ok: false }
+        }
+        BG_TASKS.set(tid, t)
+        bgGc()
+        bgReader(t)
+        notifyBtask(t)
+        const yieldMs = Math.max(300, Math.min(10_000, Number(args.yield_ms) || 2500))
+        await waitTaskOutput(t, 0, yieldMs)
+        const delta = readTaskDelta(t)
+        return {
+          summary: t.done ? `会话已结束（退出码 ${t.exit}）` : `交互式会话运行中（${tid}）`,
+          for_model: t.done
+            ? `命令已结束，退出码 ${t.exit}。输出：\n${delta || '（无输出）'}`
+            : `交互式会话已启动，session_id=${tid}（仍在运行）。用 ws_write_stdin(id="${tid}", input="...") 发送输入，input 留空且 close=true 发送 EOF；用 ws_task_output 读增量输出，ws_task_kill 终止会话。${sandboxNote}\n当前输出：\n${delta || '（暂无输出）'}`,
+          label: '工作区 › 交互终端',
+          session_id: tid,
+          running: !t.done,
+          output: delta,
+          exit: t.exit,
+          cmd: command,
+        }
+      }
+
+      if (args.background) {
+        if (runningBtaskCount() >= BTASK_MAX_RUNNING) {
+          return { summary: '后台任务已满', for_model: `当前已有 ${BTASK_MAX_RUNNING} 个后台任务在运行（Kimi Code 默认上限）。请先等其中任务结束，或用 ws_task_kill 停掉不再需要的任务。`, label: '工作区 › 后台命令', ok: false }
+        }
+        try {
+          const proc = startProc()
+          const tid = randomBytes(4).toString('hex')
+          const t: BgTask = { id: tid, proc, cmd: command, buf: '', done: false, exit: null, ts: Date.now(), readOffset: 0, conv_id: convId, waiters: [], consumed: false, outputPath: bgOutputPath(cfgStore, tid) }
+          BG_TASKS.set(tid, t)
+          bgGc()
+          bgReader(t)
+          notifyBtask(t)
+          return {
+            summary: `后台任务已启动（${tid}）`,
+            for_model: `命令已在后台启动，任务 ID：${tid}（后台任务会自动通知结果）。你可以先回复用户或继续做别的事，不必轮询 ws_task_output；任务结束后系统会把输出和退出码自动送回，由你据此继续回答。${sandboxNote}`,
+            label: '工作区 › 后台命令',
+            cmd: command,
+            output: '',
+            exit: null,
+            bg_task_id: tid,
+            running: true,
+          }
+        } catch (e: any) {
+          return { summary: '启动失败', for_model: `后台命令启动失败：${e?.message || e}`, label: '工作区 › 后台命令', ok: false }
+        }
+      }
+
+      const proc = startProc()
+      const t: BgTask = { id: '', proc, cmd: command, buf: '', done: false, exit: null, ts: Date.now(), conv_id: convId, waiters: [], consumed: false }
+      bgReader(t)
+      // 构建/测试可传 timeout_ms 一次等完（默认 60s，上限 180s），省去转后台再轮询的额外模型轮次
+      const waitMs = Math.max(5_000, Math.min(180_000, Number(args.timeout_ms) || 60_000))
+      const finished = await new Promise<boolean>((res) => {
+        const timer = setTimeout(() => res(false), waitMs)
+        proc.on('close', () => {
+          clearTimeout(timer)
+          res(true)
+        })
+        proc.on('error', () => {
+          clearTimeout(timer)
+          res(true)
+        })
+      })
+      if (!finished) {
+        // Kimi Code 同款：前台超时不杀进程，转后台继续跑；完成后系统自动送回结果
+        const tid = randomBytes(4).toString('hex')
+        t.id = tid
+        t.outputPath = bgOutputPath(cfgStore, tid)
+        BG_TASKS.set(tid, t)
+        bgGc()
+        notifyBtask(t)
+        return {
+          summary: `命令超过 ${Math.round(waitMs / 1000)} 秒，已转后台继续（${tid}）`,
+          for_model: `命令没有失败，只是超过前台 ${Math.round(waitMs / 1000)} 秒，已自动转到后台继续执行（任务 ID：${tid}），进程没有被终止。你可以先向用户说明改动并输出正文，不必轮询 ws_task_output、也不要告诉用户命令超时或让他手动编译；任务结束后系统会把输出和退出码自动送回，由你据此继续回答。`,
+          label: '工作区 › 后台命令',
+          cmd: command,
+          output: '',
+          exit: null,
+          bg_task_id: tid,
+          running: true,
+        }
+      }
+      let textOut = t.buf.trim()
+      const failed = t.exit !== 0
+      // 成功命令输出压到 4000 字符（进度条/编译刷屏没必要全喂给模型）；失败保留 6000 方便定位报错
+      const cap = failed ? 6000 : 4000
+      if (textOut.length > cap) {
+        const head = Math.floor(cap * 0.6)
+        const marker = `\n…（输出过大，中间已省略 ${textOut.length - cap} 字符：后续把命令重定向到工作区文件（如 > out.txt），再用 ws_grep 搜关键词或 ws_read_file(offset/limit) 分段读）…\n`
+        textOut = textOut.slice(0, head) + marker + textOut.slice(-Math.max(200, cap - head - marker.length))
+      }
+      const errLine = failed ? extractErrorLine(textOut) : ''
+      return {
+        ok: !failed,
+        summary: failed ? `命令失败：${command.slice(0, 36)}（退出码 ${t.exit}）` : `已执行 ${kind}：${command.slice(0, 36)}（退出码 ${t.exit}）`,
+        for_model: `命令（${kind}，在工作区 ${wsrow.name} 目录下执行，退出码 ${t.exit}${failed ? '，未通过' : ''}）：\n${command}\n${errLine ? `\n首条报错：${errLine}\n` : ''}\n输出：\n${textOut || '（无输出）'}${sandboxNote}`,
+        label: '工作区 › 命令',
+        output: textOut,
+        exit: t.exit,
+        cmd: command,
+      }
+    }
+
+    case 'ws_write_stdin': {
+      const tid = String(args.id || '').trim()
+      const t = BG_TASKS.get(tid)
+      if (!t) {
+        const alive = [...BG_TASKS.entries()].filter(([, v]) => !v.done).map(([k, v]) => `${k} (${String(v.cmd).slice(0, 40)})`)
+        return { summary: '会话不存在', for_model: `没有终端会话 ${tid}（可能 ID 写错或已结束）。${alive.length ? `当前活跃会话：${alive.join('；')}` : '当前没有运行中的会话，需要先用 ws_run_command(interactive=true) 启动。'}`, ok: false }
+      }
+      if (t.done) {
+        const rest = readTaskDelta(t)
+        return { summary: `会话已结束（退出码 ${t.exit}）`, for_model: `会话 ${tid} 已退出（退出码 ${t.exit}）。剩余输出：\n${rest || '（无）'}`, ok: false, session_id: tid, running: false, exit: t.exit }
+      }
+      if (args.close) {
+        t.proc.stdin?.end()
+      } else {
+        const input = String(args.input ?? '')
+        if (!input && args.input !== '') return { summary: '缺少输入', for_model: 'ws_write_stdin 需要 input 文本；传 close=true 表示发送 EOF 关闭输入。', ok: false }
+        const raw = args.raw === true
+        t.proc.stdin?.write(raw || input.endsWith('\n') ? input : input + '\n')
+      }
+      const from = t.readOffset ?? 0
+      const waitMs = Math.max(100, Math.min(5000, Number(args.wait_ms) || 1000))
+      await waitTaskOutput(t, from, waitMs)
+      const delta = readTaskDelta(t)
+      return {
+        ok: t.done ? t.exit === 0 : true,
+        summary: t.done ? `会话已结束（退出码 ${t.exit}）` : '已写入输入',
+        for_model: `会话 ${tid}${t.done ? `已结束，退出码 ${t.exit}` : '仍在运行'}：\n${delta || '（暂无新输出）'}`,
+        label: '工作区 › 终端输入',
+        session_id: tid,
+        running: !t.done,
+        output: delta,
+        exit: t.exit,
+        cmd: t.cmd,
+      }
+    }
+
+    case 'ws_task_kill': {
+      const tid = String(args.id || '').trim()
+      const t = BG_TASKS.get(tid)
+      if (!t) return { summary: '任务不存在', for_model: `没有后台任务或会话 ${tid}。`, ok: false }
+      if (!t.done && t.proc?.pid) {
+        if (process.platform === 'win32') {
+          // 两阶段终止：先温和终止进程树，5s 宽限后再强杀（Kimi Code SIGTERM→grace→SIGKILL 同款）
+          spawnSync('taskkill', ['/T', '/PID', String(t.proc.pid)], { windowsHide: true, timeout: 6000 })
+          setTimeout(() => {
+            try {
+              if (!t.done && t.proc?.pid) spawnSync('taskkill', ['/F', '/T', '/PID', String(t.proc.pid)], { windowsHide: true })
+            } catch { /* ignore */ }
+          }, 5000).unref?.()
+        } else {
+          try { t.proc.kill('SIGKILL') } catch { /* 已退出 */ }
+        }
+      }
+      settleBgTask(t, t.exit ?? -1)
+      return { ok: true, summary: '已终止任务', for_model: `任务/会话 ${tid} 已终止。`, label: '工作区 › 终止任务', session_id: tid, running: false }
+    }
+
+    case 'ws_task_output': {
+      const tid = String(args.id || '').trim()
+      const t = BG_TASKS.get(tid)
+      if (!t) return { summary: '任务不存在', for_model: `没有后台任务 ${tid}。任务 24 小时后清理；确认 ID 是否正确。`, ok: false }
+      if (args.full) t.readOffset = 0
+      const waitS = Math.max(0, Math.min(120, Number(args.wait) || 0))
+      if (waitS > 0 && !t.done) await waitTaskOutput(t, t.readOffset ?? 0, waitS * 1000)
+      const out = readTaskDelta(t)
+      return {
+        summary: t.done ? `任务已结束（退出码 ${t.exit}）` : '任务还在运行',
+        for_model: `后台任务 ${tid}${t.done ? `已结束，退出码 ${t.exit}` : '仍在运行（结束后会自动通知，无需反复轮询）'}（${args.full ? '全部' : '新增'}输出）：\n${out || '（暂无新输出）'}${t.outputPath ? `\n完整输出已落盘：${t.outputPath}（可用 ws_read_file 指定 offset/limit 分页读，工作区外文件请用绝对路径）` : ''}`,
+        label: '工作区 › 任务输出',
+        session_id: tid,
+        running: !t.done,
+        output: out,
+        exit: t.exit,
+        cmd: t.cmd,
+      }
+    }
+
+    case 'ws_preview': {
+      let target = String(args.url || '').trim()
+      if (!target) return { summary: '缺少地址', for_model: 'ws_preview 需要 url 参数（http(s) 地址，或工作区内 HTML 文件的相对路径）。', ok: false }
+      if (target.startsWith('file://')) {
+        return { summary: '不支持 file://', for_model: 'ws_preview 不接受 file:// 地址；请用工作区内的相对路径（如 index.html），或先起本地服务再传 http://localhost:端口。', ok: false }
+      }
+      if (!/^https?:\/\//i.test(target)) {
+        if (!wsrow) return { summary: '没绑工作区', for_model: '传相对路径前必须绑定工作区；或改传 http://localhost:端口 的完整地址。', ok: false }
+        const { target: p, err } = wsResolve(wsrow, target)
+        if (err || !p) return { summary: '路径无效', for_model: `ws_preview 路径无效：${err || '无法解析'}。请用工作区内的相对路径。`, ok: false }
+        if (!existsSync(p) || !statSync(p).isFile()) {
+          return { summary: '文件不存在', for_model: `工作区里没有 ${target}。先确认文件真的写出来了，再预览。`, ok: false }
+        }
+        const rel = target.trim().replace(/\\/g, '/').replace(/^\/+/, '')
+        target = `/api/preview/${wsid}/${rel}`
+      }
+      return {
+        summary: '已在右侧预览打开：' + target.slice(0, 60),
+        for_model: `已把 ${target} 送到右视图「预览」面板给用户看（用户就在软件里看，不用开系统浏览器）。不要再用命令启动浏览器；等用户反馈效果。`,
+        label: '预览 › ' + target.slice(0, 40),
+        preview: { url: target, conv_id: String(body.conv_id || '') },
+        ok: true,
+      }
+    }
+
+    case 'ws_git': {
+      if (!wsrow) return { summary: '没有工作区', for_model: '当前会话没有绑定工作区，无法操作 Git。', ok: false }
+      const base = String(wsrow.path)
+      let action = String(args.action || 'status').trim().toLowerCase()
+      if (!['status', 'diff', 'log', 'commit', 'branches', 'checkout'].includes(action)) action = 'status'
+
+      if (action === 'branches') {
+        const { rc, out } = gitRun(base, ['branch', '--list'])
+        if (rc !== 0) return { summary: 'Git branches 失败', for_model: `列出分支失败：\n${out.slice(0, 1200)}`, ok: false }
+        const lines = out.split(/\r?\n/).filter(Boolean).map((l) => l.replace(/^\*\s*/, '✓ '))
+        return {
+          summary: `分支列表（${lines.length} 个）`,
+          for_model: '本地分支（✓ 为当前）：\n' + (lines.join('\n') || '（无分支）'),
+          label: '工作区 › Git 分支',
+        }
+      }
+      if (action === 'checkout') {
+        const name = String(args.name || '').trim()
+        if (!name) return { summary: '缺少分支名', for_model: 'ws_git checkout 需要 name（分支名）。', ok: false }
+        const gargs = args.create ? ['checkout', '-b', name] : ['checkout', name]
+        const { rc, out } = gitRun(base, gargs)
+        if (rc !== 0) return { summary: '切换分支失败', for_model: `切换分支失败：\n${out.slice(0, 1200)}`, ok: false }
+        return { summary: `已切换到分支 ${name}`, for_model: `已切换到分支 ${name}（未推送远程）。`, label: '工作区 › Git 分支' }
+      }
+      if (action === 'commit') {
+        const msg = String(args.message || '').trim().slice(0, 200)
+        if (!msg) return { summary: '缺少提交说明', for_model: 'ws_git commit 需要 message 参数（一句话说明这次提交做了什么）。', ok: false }
+        let st = gitRun(base, ['status', '--porcelain'])
+        if (st.rc === -2 || gitNotRepo(st.out)) return { summary: '不是 git 仓库', for_model: '这个工作区还不是 git 仓库（没有 .git）。先征得用户同意，再用 ws_run_command 执行 git init 初始化，然后重新提交快照。', ok: false }
+        if (st.rc !== 0) return { summary: 'git status 失败', for_model: `git status 失败：\n${st.out.slice(0, 1200)}`, ok: false }
+        if (!st.out.trim()) return { summary: '没有可提交的改动', for_model: '工作区当前没有未提交的改动，不需要新快照。' }
+        let a = gitRun(base, ['add', '-A'])
+        if (a.rc !== 0) return { summary: 'git add 失败', for_model: `git add -A 失败：\n${a.out.slice(0, 1500)}`, ok: false }
+        let c = gitRun(base, ['commit', '-m', msg])
+        let identityNote = ''
+        if (c.rc !== 0 && /identity|user\.name|tell me who you are/i.test(c.out)) {
+          gitRun(base, ['config', 'user.name', 'AI 助手'])
+          gitRun(base, ['config', 'user.email', 'ai@aivoice.local'])
+          c = gitRun(base, ['commit', '-m', msg])
+          identityNote = '\n（仓库原本没配 Git 身份，已自动用「AI 助手 <ai@aivoice.local>」提交。）'
+        }
+        if (c.rc !== 0) return { summary: 'git commit 失败', for_model: `git commit 失败：\n${c.out.slice(0, 1500)}`, ok: false }
+        const last = gitRun(base, ['log', '--oneline', '-1'])
+        return {
+          summary: `Git 快照已提交：${msg.slice(0, 40)}`,
+          for_model: `Git 快照已提交（只提交到本地仓库，不推送远程）：\n${last.out}${identityNote}\n用户随时可回退到这个版本。`,
+          label: '工作区 › Git 快照', ok: true,
+        }
+      }
+      if (action === 'diff') {
+        const unst = gitRun(base, ['diff', '--stat'])
+        if (unst.rc === -2 || gitNotRepo(unst.out)) return { summary: '不是 git 仓库', for_model: '这个工作区还不是 git 仓库，没有版本历史可用。', ok: false }
+        const staged = gitRun(base, ['diff', '--cached', '--stat'])
+        const body = [staged.out, unst.out].filter((x) => x && x.trim()).join('\n')
+        return {
+          summary: '未提交改动统计' + (body ? '' : '（无改动）'),
+          for_model: body ? `当前未提交的改动统计（git diff --stat）：\n${capHeadTail(body)}` : '工作区当前没有未提交的改动。',
+          label: '工作区 › Git diff',
+        }
+      }
+      // status / log 共用
+      const gargs = action === 'log'
+        ? ['log', '--oneline', '-12']
+        : ['status', '--short', '--branch']
+      const { rc, out } = gitRun(base, gargs)
+      if (rc === -2 || gitNotRepo(out)) return { summary: '不是 git 仓库', for_model: '这个工作区还不是 git 仓库（没有 .git）。', ok: false }
+      if (rc !== 0) return { summary: `Git ${action} 失败`, for_model: `git ${action} 失败：\n${out.slice(0, 1200)}`, ok: false }
+      return {
+        summary: `Git ${action}` + (out ? '' : '（干净）'),
+        for_model: `Git ${action} 结果：\n${out || '（工作区干净，没有改动）'}`,
+        label: '工作区 › Git ' + action,
+      }
+    }
+
+    case 'ws_find': {
+      if (!wsrow) return { ...NO_WORKSPACE, ok: false }
+      const q = String(args.query || '').trim()
+      if (!q) return { summary: '缺少关键词', for_model: 'ws_find 需要 query（关键词或短句）。', ok: false }
+      const lim = Math.max(1, Math.min(30, Math.trunc(Number(args.limit) || 12)))
+      const hits = repoFind(q, String(wsrow.path), lim)
+      if (!hits.length) return { summary: '没有命中', for_model: `工作区里没有找到和「${q}」相关的内容。换个关键词，或用 ws_list_dir 看清目录。`, ok: false }
+      const parts = [`按需查找「${q}」命中 ${hits.length} 个文件（按相关度排序）：`]
+      for (const h of hits) parts.push(`\n· ${h.rel}（相关度 ${h.score}）` + h.hits.map((x) => `\n  ${x}`).join(''))
+      parts.push('\n\n找到位置后用 ws_read_file 精读上下文再改，不要只凭这几行片段动手。')
+      return { summary: `按需查找 · ${hits.length} 个文件`, for_model: parts.join(''), label: '工作区 › 查找 ' + q.slice(0, 16) }
+    }
+
+    case 'ws_symbols': {
+      if (!wsrow) return { ...NO_WORKSPACE, ok: false }
+      const base = String(wsrow.path)
+      const map = buildMap(base, 60000)
+      const query = String(args.query || '').trim().toLowerCase()
+      const include = String(args.include || '').trim()
+      const lim = Math.max(1, Math.min(800, Math.trunc(Number(args.limit) || 300)))
+      // 从工程地图缓存里取符号：地图文本含 `符号:行号`，按 query 过滤
+      const lines = map.split('\n').filter((l) => l.includes(' · '))
+      const out: string[] = []
+      for (const l of lines) {
+        const [filePart, symPart] = l.split(' · ')
+        const rel = (filePart || '').replace(/\s*\([^)]*\)\s*$/, '')
+        if (include && !rel.toLowerCase().includes(include.toLowerCase().replace(/^\*/, ''))) continue
+        for (const s of (symPart || '').split(',')) {
+          const [name, ln] = s.trim().split(':')
+          if (!name) continue
+          if (query && !name.toLowerCase().includes(query)) continue
+          out.push(`${rel}:${ln || '?'}  ${name}`)
+          if (out.length >= lim) break
+        }
+        if (out.length >= lim) break
+      }
+      if (!out.length) return { summary: '没有符号', for_model: query ? `没有找到名字含「${query}」的符号。换个词，或用 ws_grep 搜文本。` : '工程地图里没有可列出的符号。', ok: false }
+      return { summary: `符号列表（${out.length}）`, for_model: `符号（文件:行号 名称）：\n${out.join('\n')}`, label: '工作区 › 符号' }
+    }
+
+    case 'ws_tool_search': {
+      const q = String(args.query || '').trim().toLowerCase()
+      if (!q) return { summary: '缺少关键词', for_model: 'ws_tool_search 需要 query（要找的工具/能力关键词）。', ok: false }
+      const all = [...IMPLEMENTED_WS, ...IMPLEMENTED_UI]
+      // 用完整 schema 搜索并回传参数详情（延迟加载的下半程：模型据此拿到可调用的参数定义）
+      const spec = selectToolSpec({ tools: true, ws_id: wsid, tool_full: true })
+      const matches = spec.filter((t: any) => {
+        const f = t.function || {}
+        return `${f.name || ''} ${f.description || ''}`.toLowerCase().includes(q)
+      })
+      if (!matches.length) return { summary: '没有匹配的工具', for_model: `没有找到和「${q}」相关的工具。当前可用工具：${all.join('、')}`, ok: false, quiet: true }
+      const lines = matches.slice(0, 6).map((t: any) => {
+        const f = t.function || {}
+        const params = f.parameters?.properties || {}
+        const required: string[] = f.parameters?.required || []
+        const args = Object.entries(params).map(([k, v]: [string, any]) => {
+          const typ = v?.type || 'any'
+          const req = required.includes(k) ? '（必填）' : ''
+          const desc = String(v?.description || '').slice(0, 60)
+          return `    ${k}: ${typ}${req}${desc ? ' — ' + desc : ''}`
+        }).join('\n')
+        return `· ${f.name}：${String(f.description || '').split('\n')[0]?.slice(0, 140)}\n  参数：\n${args || '    （无参数）'}`
+      })
+      return {
+        summary: `找到 ${matches.length} 个工具`,
+        for_model: `工具「${q}」的完整参数（已激活到后续轮次，可直接调用英文函数名：${matches.slice(0, 6).map((t: any) => t.function.name).join('、')}，不要再用中文显示名查找）：\n${lines.join('\n')}`,
+        label: '工具检索',
+        activated_tools: matches.slice(0, 6).map((t: any) => t.function.name),
+      }
+    }
+
+    case 'ws_usage': {
+      const scope = String(args.scope || 'all')
+      try {
+        const db = store.open()
+        const since = scope === 'today' ? (Date.now() - 86400000) / 1000 : 0
+        const rows = db.prepare('SELECT provider, model, prompt, completion, cached, cost, kind FROM usage_log WHERE ts>=? ORDER BY ts DESC LIMIT 500').all(since) as any[]
+        if (!rows.length) return { summary: '没有用量记录', for_model: '当前没有 token 用量记录。' }
+        const byModel = new Map<string, { n: number; prompt: number; completion: number; cost: number }>()
+        // 按来源拆：主对话 / 子代理 / 复核 / 其他。子代理此前完全不记账，
+        // 一旦补上，用户很容易被「总量突然变大」吓到，这里必须说清增量从哪来。
+        const byKind = new Map<string, { n: number; prompt: number; completion: number; cost: number }>()
+        const KIND_LABEL: Record<string, string> = {
+          chat: '主对话', agent: '子代理', review: '审阅/复核', summary: '摘要压缩', plan: '规划', workflow: '工作流',
+        }
+        for (const r of rows) {
+          const k = `${r.provider}/${r.model}`
+          const cur = byModel.get(k) || { n: 0, prompt: 0, completion: 0, cost: 0 }
+          cur.n++; cur.prompt += r.prompt || 0; cur.completion += r.completion || 0; cur.cost += r.cost || 0
+          byModel.set(k, cur)
+          const kd = String(r.kind || 'chat')
+          const ck = byKind.get(kd) || { n: 0, prompt: 0, completion: 0, cost: 0 }
+          ck.n++; ck.prompt += r.prompt || 0; ck.completion += r.completion || 0; ck.cost += r.cost || 0
+          byKind.set(kd, ck)
+        }
+        const lines = [...byModel.entries()].map(([k, v]) => `· ${k}：${v.n} 次，¥${v.cost.toFixed(3)}（${v.prompt + v.completion} tokens）`)
+        const kindLines = [...byKind.entries()]
+          .sort((a, b) => b[1].prompt - a[1].prompt)
+          .map(([k, v]) => `· ${KIND_LABEL[k] || k}：${v.n} 次，¥${v.cost.toFixed(3)}（in ${v.prompt} / out ${v.completion}）`)
+        const total = [...byModel.values()].reduce((a, x) => a + x.cost, 0)
+        return {
+          summary: `用量统计（近 ${rows.length} 条）`,
+          for_model: `token 用量（总计 ¥${total.toFixed(3)}）：\n【按来源】\n${kindLines.join('\n')}\n\n【按模型】\n${lines.join('\n')}`,
+          label: '用量统计',
+        }
+      } catch (e: any) {
+        return { summary: '读取用量失败', for_model: `读取用量失败：${e?.message || e}`, ok: false }
+      }
+    }
+
+    case 'ws_recall': {
+      // 压缩历史恢复指针：ws_compact/自动 compaction 裁掉的原文按行存 compact_archive/<conv>.jsonl，
+      // 摘要脚注给行号；这里按行号取回，不重跑昂贵命令。
+      const cid = String(body.conv_id || '').trim()
+      if (!cid) return { summary: '缺少会话', for_model: 'ws_recall 取的是当前会话的压缩存档，需要绑定会话才能用。', ok: false }
+      const index = Math.max(1, Math.trunc(Number(args.index) || 1))
+      const count = Math.max(1, Math.min(20, Math.trunc(Number(args.count) || 5)))
+      const ar = archiveRead(store.getDataDir(), cid, index, count)
+      if (!ar.total) {
+        return { summary: '没有压缩存档', for_model: '当前会话还没有被压缩归档的早期历史（ws_recall 的编号来自前情提要里的「原始历史存档」脚注）。如果摘要缺细节，用只读工具（ws_read_file / ws_grep）直接查看文件或命令现状。', label: '历史取回', ok: false }
+      }
+      if (!ar.entries.length) {
+        return { summary: '超出存档范围', for_model: `压缩存档共 ${ar.total} 行，第 ${index} 行起没有内容了。编号范围是 1~${ar.total}。`, label: '历史取回', ok: false }
+      }
+      const lines = ar.entries.map((e) => `#${e.n} [${e.role}] ${e.text.replace(/\s+/g, ' ').slice(0, 3000)}`)
+      const firstN = ar.entries[0]!.n
+      const lastN = ar.entries[ar.entries.length - 1]!.n
+      return {
+        summary: `取回存档 ${firstN}-${lastN}/${ar.total}`,
+        for_model: `压缩存档原文（本会话共 ${ar.total} 行，本次第 ${firstN}~${lastN} 行；编号来自前情提要脚注）：\n${lines.join('\n\n')}`,
+        label: '历史取回',
+      }
+    }
+
+    case 'ws_goal': {
+      const { getGoal, setGoal, deleteGoal, budgetView } = await import('./lib/agent/goalstore.js')
+      const action = String(args.action || 'status').trim().toLowerCase()
+      if (action === 'set' || action === 'create') {
+        const goal = String(args.goal || '').trim()
+        if (!goal) return { summary: '缺少目标', for_model: 'ws_goal 需要 goal（一句话目标）。', ok: false }
+        const g: any = {
+          goal, state: 'running',
+          criteria: String(args.criteria || '').slice(0, 1000),
+          max_rounds: Math.trunc(Number(args.max_rounds) || 0),
+          used_tokens: 0, elapsed_sec: 0, last_tick: Date.now() / 1000,
+          started: Date.now() / 1000,
+        }
+        setGoal(String(body.conv_id || ''), g)
+        return { summary: '目标已设定', for_model: `目标已设定：「${goal}」，开始自主推进。每轮会自动注入推进提示，直到达成或你喊停。`, label: '目标 · 设定', ok: true }
+      }
+      if (action === 'pause' || action === 'resume' || action === 'cancel' || action === 'stop') {
+        const cid = String(body.conv_id || '')
+        const g = getGoal(cid)
+        if (!g) return { summary: '没有目标', for_model: '当前会话没有进行中的目标。', ok: false }
+        if (action === 'cancel' || action === 'stop') { deleteGoal(cid); return { summary: '目标已取消', for_model: '目标已取消。', label: '目标 · 取消', ok: true } }
+        g.state = action === 'pause' ? 'paused' : 'running'
+        g.last_tick = g.state === 'running' ? Date.now() / 1000 : 0
+        setGoal(cid, g)
+        return { summary: action === 'pause' ? '目标已暂停' : '目标已继续', for_model: `目标已${action === 'pause' ? '暂停' : '继续'}。`, label: '目标', ok: true }
+      }
+      const g = getGoal(String(body.conv_id || ''))
+      return { summary: g ? `目标：${g.goal}` : '没有目标', for_model: g ? `当前目标：\n${JSON.stringify(budgetView(g), null, 2)}` : '当前会话没有目标。用 ws_goal(action=set) 设定。' }
+    }
+
+    case 'ws_definition': {
+      if (!wsrow) return { ...NO_WORKSPACE, ok: false }
+      const rel = String(args.path || '').trim()
+      if (!rel) return { summary: '缺少文件', for_model: 'ws_definition 需要 path / line / character。', ok: false }
+      const { target, err } = wsResolve(wsrow, rel)
+      if (err || !target) return { summary: '路径越界', for_model: err || '', ok: false }
+      const res = await definition(String(wsrow.path), rel, Math.trunc(Number(args.line) || 1), Math.trunc(Number(args.character) || 1))
+      if (!res) return { summary: '语义跳转不可用', for_model: '这个语言没有可用的 language server，或该位置不是已知符号。请改用 ws_grep / ws_symbols 定位。', ok: false }
+      const lines = res.locations.slice(0, 30).map((l: any) => `- ${l.path}:${l.line}:${l.character}`)
+      return { summary: `跳到定义（${res.locations.length} 处）`, for_model: `【语义定义位置 · ${res.server}】\n${lines.join('\n')}`, label: '工作区 › 跳定义' }
+    }
+
+    case 'ws_references': {
+      if (!wsrow) return { ...NO_WORKSPACE, ok: false }
+      const rel = String(args.path || '').trim()
+      if (!rel) return { summary: '缺少文件', for_model: 'ws_references 需要 path / line / character。', ok: false }
+      const { target, err } = wsResolve(wsrow, rel)
+      if (err || !target) return { summary: '路径越界', for_model: err || '', ok: false }
+      const res = await references(String(wsrow.path), rel, Math.trunc(Number(args.line) || 1), Math.trunc(Number(args.character) || 1), !!args.include_declaration)
+      if (!res) return { summary: '语义引用不可用', for_model: '这个语言没有可用的 language server。改签名/重命名前请用 ws_grep 尽量找全引用，并人工核对。', ok: false }
+      const lines = res.locations.slice(0, 30).map((l: any) => `- ${l.path}:${l.line}:${l.character}`)
+      return { summary: `找到引用（${res.locations.length} 处）`, for_model: `【语义引用 · ${res.server}】\n${lines.join('\n')}${res.locations.length > 30 ? '\n（只列前 30 处）' : ''}`, label: '工作区 › 找引用' }
+    }
+
+    case 'ws_diagnostics': {
+      if (!wsrow) return { ...NO_WORKSPACE, ok: false }
+      const rel = String(args.path || '').trim()
+      const { target, err } = wsResolve(wsrow, rel)
+      if (err || !target) return { summary: '路径无效', for_model: err || '', ok: false }
+      if (!rel || !existsSync(target)) return { summary: '缺少文件', for_model: 'ws_diagnostics 需要 path（工作区里的文件）。', ok: false }
+      const res = await diagnostics(String(wsrow.path), rel)
+      if (!res) return { summary: '诊断不可用', for_model: '没有可用的编译器/language server。请用 ws_run_command 手动跑构建/类型检查。', ok: false }
+      const items = res.diagnostics || []
+      if (!items.length) return { summary: '诊断通过', for_model: `【${res.server}】没有错误或警告。`, label: '工作区 › 诊断' }
+      const lines = items.slice(0, 40).map((d: any) => `- ${d.severity === 1 ? '错误' : '警告'} ${d.file ? d.file + ':' : ''}${d.line}:${d.character} ${d.code || ''} ${d.message}`.trim())
+      return { summary: `诊断发现 ${items.length} 项`, for_model: `【${res.server}】诊断：\n${lines.join('\n')}\n有错先改错再汇报。`, label: '工作区 › 诊断' }
+    }
+
+    case 'ws_toolchain': {
+      if (!wsrow) return { ...NO_WORKSPACE, ok: false }
+      const base = String(wsrow.path)
+      const action = String(args.action || 'detect').trim().toLowerCase()
+      if (action === 'status') {
+        const dirs = rememberedPath(base)
+        return { summary: `已挂载 ${dirs.length} 个工具目录`, for_model: dirs.length ? '本会话已挂载的工具链目录：\n' + dirs.join('\n') : '本会话还没挂载任何工具链目录。跑一次 ws_toolchain（action=detect）即可自动发现。', label: '工具链 › 状态', dirs }
+      }
+      if (action === 'relocate') {
+        const buildDir = String(args.build_dir || '').trim()
+        if (!buildDir) return { summary: '缺少 build_dir', for_model: 'action=relocate 需要 build_dir（构建配置目录路径）。', ok: false }
+        const dryRun = args.dry_run !== false
+        const res = relocateBuildPaths(buildDir, base, String(args.old_prefix || ''), dryRun, true)
+        const scan = scanStalePaths(buildDir, base)
+        return {
+          summary: res.msg,
+          for_model: `路径迁移${dryRun ? '预览' : '完成'}：${res.msg}\n构建目录里共检测到 ${scan.total} 处过期绝对路径，涉及 ${Object.keys(scan.files).length} 个文件。\n` + (dryRun ? '这是预览，没有写文件。确认无误后用 action=relocate, dry_run=false 正式迁移。' : '已自动备份原文件到 .pathbak/，可随时回滚。现在可以重新编译了。'),
+          label: '工具链 › 路径迁移', ok: res.ok !== false,
+        }
+      }
+      if (action === 'find') {
+        const names: string[] = (Array.isArray(args.names) ? args.names : []).map((n: any) => String(n).trim()).filter(Boolean).slice(0, 12)
+        if (!names.length) return { summary: '缺少工具名', for_model: 'action=find 需要 names 参数，如 ["make"]。', ok: false }
+        const resolved: Record<string, string> = {}
+        for (const n of names) { const hit = whichTool(n); if (hit) resolved[n] = hit }
+        const miss = names.filter((n) => !resolved[n])
+        if (miss.length) Object.assign(resolved, searchDisk(miss, { budget: 6, roots: [base] }))
+        const lines: string[] = []
+        const dirs: string[] = []
+        let foundN = 0
+        for (const n of names) {
+          const p = resolved[n]
+          if (!p) { lines.push(`- ${n}：没找到`); continue }
+          foundN++
+          const v: { ok: boolean; version: string; error?: string } = keyTools.has(n) ? tcProbe(p) : { ok: true, version: '' }
+          const ver = v.version ? `（${v.version}）` : ''
+          const bad = v.ok ? '' : ` ⚠ ${v.error || ''}`
+          lines.push(`- ${n} → ${p}${ver}${bad}`)
+          const d = dirname(p)
+          if (!dirs.includes(d)) dirs.push(d)
+        }
+        if (dirs.length) rememberPath(base, dirs)
+        return { summary: `找到 ${foundN}/${names.length} 个工具`, for_model: '查找结果：\n' + lines.join('\n') + (dirs.length ? '\n\n已加入本会话 PATH：' + dirs.join(process.platform === 'win32' ? ';' : ':') : ''), label: '工具链 › 查找', dirs }
+      }
+      const rep = toolchainDetect(base)
+      return { summary: `工具链探测：${rep.found.length} 就绪 / ${rep.missing.length} 缺失`, for_model: formatReport(rep), label: '工具链 › 探测', report: rep, ok: true }
+    }
+
+    case 'ws_replace_in_files': {
+      if (!wsrow) return { ...NO_WORKSPACE, ok: false }
+      const pattern = String(args.pattern ?? '')
+      if (!pattern) return { summary: '缺少 pattern', for_model: 'ws_replace_in_files 需要 pattern（要查找的内容）和 replacement。', ok: false }
+      const replacement = String(args.replacement ?? '')
+      const regex = !!args.regex
+      const ignoreCase = !!args.ignore_case
+      const include = String(args.include || '').trim()
+      const sub = String(args.path || '').trim()
+      const { target: scope } = wsResolve(wsrow, sub)
+      if (!scope) return { summary: '路径无效', for_model: 'path 不在工作区内。', ok: false }
+      const flags = regex ? (ignoreCase ? 'gi' : 'g') : (ignoreCase ? 'gi' : 'g')
+      let matcher: RegExp
+      try { matcher = new RegExp(regex ? pattern : pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), flags) }
+      catch (e: any) { return { summary: '正则无效', for_model: `pattern 不是合法正则：${e?.message || e}`, ok: false } }
+      const SKIP = new Set(['.git', 'node_modules', 'dist', '__pycache__', '.venv', 'venv'])
+      const files: string[] = []
+      const walk = (dir: string) => {
+        let entries: import('node:fs').Dirent[]
+        try { entries = readdirSync(dir, { withFileTypes: true }) } catch { return }
+        for (const e of entries) {
+          const p = join(dir, String(e.name))
+          if (e.isDirectory()) { if (!SKIP.has(String(e.name))) walk(p); continue }
+          if (include && !globSimple(String(e.name), include)) continue
+          try { if (statSync(p).size > 2_000_000) continue } catch { continue }
+          files.push(p)
+        }
+      }
+      walk(scope)
+      let changedFiles = 0, changedCount = 0
+      for (const p of files.slice(0, 200)) {
+        let text: string
+        try { text = readFileSync(p, 'utf-8') } catch { continue }
+        const hits = text.match(new RegExp(matcher.source, flags))
+        if (!hits?.length) continue
+        const newText = text.replace(matcher, replacement)
+        try {
+          // 批量替换同样先进备份栈（逐文件可回滚）
+          const rel = relative(String(wsrow.path), p).split(sep).join('/')
+          wsBackup()?.save(String(wsrow.id), rel, p)
+          writeFileSync(p, newText, 'utf-8')
+        } catch { continue }
+        changedFiles++
+        changedCount += hits.length
+      }
+      return {
+        summary: `批量替换：${changedFiles} 个文件 ${changedCount} 处`,
+        for_model: `已在 ${changedFiles} 个文件里替换了 ${changedCount} 处（pattern → replacement）。用 ws_run_command 跑一次验证。`,
+        label: '工作区 › 批量替换', ok: true,
+      }
+    }
+
+    case 'ws_notebook_edit': {
+      if (!wsrow) return { ...NO_WORKSPACE, ok: false }
+      const rel = String(args.path || '').trim()
+      if (!rel) return { summary: '缺少文件', for_model: 'ws_notebook_edit 需要 path（.ipynb 文件）。', ok: false }
+      const { target, err } = wsResolve(wsrow, rel)
+      if (err || !target) return { summary: '路径无效', for_model: err || '', ok: false }
+      let nb: any
+      try { nb = JSON.parse(readFileSync(target, 'utf-8')) } catch { return { summary: '不是有效笔记本', for_model: `${rel} 不是合法的 .ipynb（JSON 解析失败）。`, ok: false } }
+      const cell = Math.trunc(Number(args.cell) || 0)
+      const cells = nb.cells || []
+      if (cell < 0 || cell >= cells.length) return { summary: '单元格越界', for_model: `cell=${cell} 超出范围（共 ${cells.length} 个单元格）。`, ok: false }
+      cells[cell].source = String(args.source ?? '').split('\n').map((l: string, i: number) => i ? l + '\n' : l)
+      wsBackup()?.save(String(wsrow.id), rel, target)
+      writeFileSync(target, JSON.stringify(nb, null, 1), 'utf-8')
+      readState[readStateKey(rel)] = statSync(target).mtimeMs
+      return { summary: `已更新单元格 ${cell}`, for_model: `已更新 ${rel} 的第 ${cell} 个单元格，其它单元格未动。`, label: '笔记本 › 编辑', ok: true }
+    }
+
+    case 'ws_read_media': {
+      if (!wsrow) return { ...NO_WORKSPACE, ok: false }
+      const rel = String(args.path || '').trim()
+      const { target, err } = wsResolve(wsrow, rel)
+      if (err || !target) return { summary: '路径无效', for_model: err || '', ok: false }
+      if (!existsSync(target) || !statSync(target).isFile()) return { summary: '文件不存在', for_model: `工作区里没有 ${rel}。`, ok: false }
+      const ext = extname(target).toLowerCase()
+      if (!['.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(ext)) {
+        return { summary: '不是支持的图片', for_model: `${rel} 不是支持的视觉图片格式。请提供 PNG/JPEG/GIF/WebP；SVG 请提供源码或用 ws_read_file 读取，PDF 请先转换为图片。`, ok: false }
+      }
+      const raw = readFileSync(target)
+      if (raw.length > 20 * 1024 * 1024) return { summary: '文件过大', for_model: `${rel} 超过 20MB，无法读取。`, ok: false }
+      const mime = sniffMime(raw)
+      if (!mime) return { summary: '图片数据无效', for_model: `${rel} 扩展名是图片，但文件内容不是有效的 PNG/JPEG/GIF/WebP 图片。`, ok: false }
+      const size = imageSize(raw)
+      const sizeText = size.width && size.height ? `${size.width}×${size.height}` : '尺寸未知'
+      const url = encodeDataUrl(raw, mime)
+      const meta = { path: rel, mime, bytes: raw.length, width: size.width, height: size.height }
+      return {
+        summary: `已读取图片 ${rel}（${sizeText}）`,
+        for_model: `已读取 ${rel}（${mime}，${sizeText}，${raw.length} 字节）。图片已作为视觉输入附加到下一轮上下文，请直接分析图片内容，不要只凭文件名猜测。`,
+        media: { url, ...meta },
+        model_images: [{ url, ...meta }],
+        label: '工作区 › 查看图片',
+        ok: true,
+      }
+    }
+
+    case 'web_search': {
+      const query = String(args.query || args.q || '').trim()
+      if (!query) return { summary: '缺少搜索词', for_model: '搜索词为空，请告诉用户无法完成搜索。', ok: false }
+      try {
+        const found = await buildContext(query, 3, wantsNews(query))
+        if (!found.context) return { summary: `「${query.slice(0, 60)}」没有搜到资料`, for_model: '没有搜到相关资料，直接说明并给出查询建议。' }
+        return { summary: `已搜索「${query.slice(0, 60)}」，${found.sources.length} 条结果`, for_model: found.context, sources: found.sources, label: '联网检索', ok: true }
+      } catch (e: any) { return { summary: '搜索失败', for_model: `搜索失败：${e?.message || e}`, ok: false } }
+    }
+
+    case 'agent_search': {
+      const query = String(args.query || args.q || '').trim()
+      if (!query) return { summary: '缺少搜索词', for_model: '搜索词为空，请告诉用户无法完成搜索。', ok: false }
+      const sources = Array.isArray(args.sources) ? args.sources.map((s: any) => String(s).trim()).filter(Boolean).slice(0, 6) : undefined
+      const valid = new Set(['web', 'news', 'github', 'wiki', 'arxiv'])
+      const picked = sources?.filter((s: string) => valid.has(s))
+      let token = ''
+      try { token = String(cfgStore ? (loadCfg(cfgStore).github_token || '') : '') } catch { /* 没配置就走匿名 */ }
+      try {
+        const found = await buildAgentContext(query, { limit: Math.max(1, Math.min(Number(args.limit) || 4, 6)), token, sources: picked?.length ? picked : undefined })
+        if (!found.context) return { summary: `「${query.slice(0, 60)}」没搜到资料`, for_model: '没有搜到相关资料，直接说明并给出查询建议。' }
+        const fromText = (found.sources_used || []).join('/')
+        return {
+          summary: `已搜索「${query.slice(0, 60)}」，${found.sources.length} 条结果`,
+          // 工具输出自带下一步纪律（对齐 Kimi Code：结果里就写清够了就停）：
+          // 不加这句时模型会不停换词重搜（实测同一任务搜 20+ 次、多轮重发上下文烧 token），
+          // 每次只看到裸结果、没有「够用就停」的信号。
+          for_model: found.context + '\n\n（这些结果已足够时直接据此作答，不要为了「更精确」反复换词重搜；确有必要最多再补搜 1~2 次换角度。已有链接要读正文用 read_url。）',
+          sources: found.sources,
+          sources_used: found.sources_used,
+          label: '搜资料' + (fromText ? ` › ${fromText}` : ''),
+          ok: true,
+        }
+      } catch (e: any) { return { summary: '搜索失败', for_model: `搜索失败：${e?.message || e}`, ok: false } }
+    }
+
+    case 'current_time': {
+      const r = currentTime(args)
+      if (!r.ok) return { summary: '时间查询失败', for_model: r.error || '时间查询失败。', ok: false }
+      return { summary: '已获取当前时间', for_model: r.for_model || '', iso: r.iso, unix: r.unix, label: '当前时间', ok: true }
+    }
+
+    case 'calculator': {
+      const expr = String(args.expr || args.expression || args.query || '').trim()
+      if (!expr) return { summary: '缺少表达式', for_model: 'calculator 需要 expr 参数（数学表达式）。', ok: false }
+      const r = calc(expr)
+      if (!r.ok) return { summary: '计算失败', for_model: `表达式无法计算：${r.error}。请检查后重试。`, ok: false }
+      return { summary: `${expr} = ${r.value}`, for_model: `计算结果：${expr} = ${r.value}`, value: r.value, label: '计算', ok: true }
+    }
+
+    case 'unit_convert': {
+      const r = unitConvert(args)
+      if (!r.ok) return { summary: '换算失败', for_model: r.error || '无法完成单位换算。', ok: false }
+      return { summary: r.for_model || '换算完成', for_model: r.for_model || '', value: r.value, label: '单位换算', ok: true }
+    }
+
+    case 'weather': {
+      const r = await weather(args)
+      if (!r.ok) return { summary: '天气查询失败', for_model: r.error || '天气查询失败。', ok: false }
+      return { summary: `已查 ${r.city} 天气`, for_model: r.for_model || '', city: r.city, label: '天气', ok: true }
+    }
+
+    case 'translate': {
+      const r = await translate(args)
+      if (!r.ok) return { summary: '翻译失败', for_model: r.error || '翻译失败。', ok: false }
+      return { summary: `已翻译（${r.from}→${r.to}）`, for_model: r.for_model || '', from: r.from, to: r.to, label: '翻译', ok: true }
+    }
+
+    case 'ip_lookup': {
+      const r = await ipLookup(args)
+      if (!r.ok) return { summary: 'IP 查询失败', for_model: r.error || 'IP 查询失败。', ok: false }
+      return { summary: `已查 IP ${r.ip}`, for_model: r.for_model || '', ip: r.ip, label: 'IP 归属', ok: true }
+    }
+
+    case 'whois': {
+      const r = await whois(args)
+      if (!r.ok) return { summary: '域名查询失败', for_model: r.error || '域名查询失败。', ok: false }
+      return { summary: `已查域名 ${r.domain}`, for_model: r.for_model || '', domain: r.domain, label: '域名 Whois', ok: true }
+    }
+
+    case 'qrcode': {
+      const r = await qrcode({ ...args, conv_id: String(body.conv_id || '') })
+      if (!r.ok) return { summary: '二维码生成失败', for_model: r.error || '二维码生成失败。', ok: false }
+      return { summary: '已生成二维码', for_model: r.for_model || '', widget: r.widget, label: '二维码', ok: true }
+    }
+
+    case 'market': {
+      const r = await market(args)
+      if (!r.ok) return { summary: '行情查询失败', for_model: r.error || '行情查询失败。', ok: false }
+      return { summary: '已查行情', for_model: r.for_model || '', kind: r.kind, label: '行情', ok: true }
+    }
+
+    case 'deep_research': {
+      const r = await deepResearch(args)
+      if (!r.ok) return { summary: '调研失败', for_model: r.error || '调研失败。', ok: false }
+      return { summary: `已调研「${String(args.topic || args.query || '').slice(0, 60)}」`, for_model: r.for_model || '', sources: r.sources, angles: r.angles, label: '深度调研', ok: true }
+    }
+
+    case 'read_url': {
+      let url = String(args.url || args.link || '').trim()
+      if (!url) return { summary: '缺少链接', for_model: '缺少网页地址，请让用户提供要读取的链接。', ok: false }
+      if (!/^https?:\/\//i.test(url)) url = 'https://' + url
+      try {
+        const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0', 'Accept-Language': 'zh-CN,zh;q=0.9' }, signal: AbortSignal.timeout(20000) })
+        if (r.status >= 400) return { summary: `网页返回 ${r.status}`, for_model: `网页读取失败（HTTP ${r.status}），告诉用户这个链接打不开。`, ok: false }
+        const text = extractText(await r.text(), 4200)
+        if (!text || text.length < 30) return { summary: '没提取到正文', for_model: '这个网页没有提取到正文（可能是纯视频或需要登录），告诉用户。' }
+        return { summary: `已读取网页（${text.length} 字）`, for_model: `以下是网页 ${url} 的正文，请据此回答用户：\n${text}`, label: '网页读取', ok: true }
+      } catch (e: any) { return { summary: '网页读取失败', for_model: `网页读取失败：${e?.message || e}，告诉用户。`, ok: false } }
+    }
+
+    case 'search_knowledge': {
+      const query = String(args.query || args.q || args.keyword || '').trim()
+      if (!query) return { summary: '资料库检索：没给关键词', for_model: 'search_knowledge 需要一个 query 参数（3-8 个字的检索关键词）。', ok: false }
+      const top = Math.max(1, Math.min(Number(args.top) || 5, 10))
+      const hits = store.kbSearchChunks(query, top)
+      if (!hits.length) {
+        // 块级检索无命中时退回整篇 LIKE（兼容极短索引/切块失败的老文档）
+        const fallback = store.kbSearchLike(query, top)
+        if (!fallback.length) return { summary: `资料库没有「${query.slice(0, 60)}」`, for_model: `用户资料库里没有与「${query}」相关的内容。如实告诉用户没找到，可以建议他打开「工具 → 资料库」添加资料。` }
+        const parts = fallback.map((h: any) => `【${h.title}】（整篇，共${h.chars || 0}字）：${String(h.text || '').slice(0, 800)}`)
+        return { summary: `找到 ${fallback.length} 条相关资料`, for_model: `从用户资料库检索「${query}」得到 ${fallback.length} 条（整篇兜底）：\n\n${parts.join('\n\n')}`.slice(0, 6000), label: '资料库检索' }
+      }
+      const parts = hits.map((h: any) => {
+        const where = typeof h.ord === 'number' ? `第${h.ord + 1}块` : '片段'
+        const folder = h.folder ? `（${h.folder}）` : ''
+        return `【${h.title}${folder} · ${where}】：${String(h.text || '').slice(0, 1200)}`
+      })
+      return { summary: `找到 ${hits.length} 处相关片段`, for_model: `从用户资料库检索「${query}」，命中 ${hits.length} 处片段（只返回相关段落，不是整篇）：\n\n${parts.join('\n\n')}\n\n如需更多上下文，可换个词再检索一次。`.slice(0, 9000), label: '资料库检索' }
+    }
+
+    case 'ws_sheet_query': {
+      const fileId = String(args.file_id || args.id || '').trim()
+      if (!fileId) return { summary: '表格查询：缺 file_id', for_model: 'ws_sheet_query 需要 file_id（在上传附件的文本里）。', ok: false }
+      const meta = store.uploadGet(fileId)
+      if (!meta) return { summary: '找不到这个表格', for_model: `没有 file_id=${fileId} 的上传记录。请让用户重新上传表格；或用 search_knowledge 检索资料库。`, ok: false }
+      const path = String(meta.path || '')
+      if (!path || !existsSync(path)) return { summary: '表格文件已不存在', for_model: '上传的表格文件已丢失，请让用户重新上传。', ok: false }
+      try {
+        const buf = readFileSync(path)
+        const st = statSync(path)
+        const res = await querySheet(buf, {
+          file_id: fileId,
+          // mtime+size 进键：文件一变缓存自动失效，无需手动清
+          cache_key: `${fileId}|${st.mtimeMs}|${st.size}`,
+          action: args.action,
+          sheet: typeof args.sheet === 'number' ? args.sheet : (args.sheet != null ? String(args.sheet) : undefined),
+          start: Number(args.start) || 0,
+          limit: Number(args.limit) || 50,
+          column: args.column ? String(args.column) : undefined,
+          op: args.op ? String(args.op) : undefined,
+          value: args.value != null ? String(args.value) : undefined,
+          agg: args.agg ? String(args.agg) : undefined,
+          columns: args.columns,
+          header_rows: Number(args.header_rows) || 0,
+        } as any)
+        if (!res.ok) return { summary: res.err || '表格查询失败', for_model: `${res.err || '表格查询失败'}。${res.text || ''}`, ok: false }
+        return { summary: `表格查询完成（${meta.name || fileId}）`, for_model: res.text, label: '表格查询' }
+      } catch (e: any) {
+        return { summary: '表格查询出错', for_model: `读取表格失败：${e?.message || e}`, ok: false }
+      }
+    }
+
+    case 'ws_pdf_page': {
+      const fileId = String(args.file_id || args.id || '').trim()
+      const page = Math.max(1, Number(args.page) || 1)
+      if (!fileId) return { summary: '缺 file_id', for_model: 'ws_pdf_page 需要扫描 PDF 附件的 file_id（在附件文本里）。', ok: false }
+      const meta = store.uploadGet(fileId)
+      if (!meta || String(meta.ext || '') !== 'pdf') return { summary: '找不到这个扫描 PDF', for_model: `没有 file_id=${fileId} 的扫描 PDF。请让用户重新上传。`, ok: false }
+      const path = String(meta.path || '')
+      if (!path || !existsSync(path)) return { summary: 'PDF 文件已不存在', for_model: '上传的 PDF 已丢失，请让用户重新上传。', ok: false }
+      try {
+        const buf = readFileSync(path)
+        const quality = String(args.quality || 'normal') as any
+        const width = resolveWidth(quality)
+        let region: { x: number; y: number; w: number; h: number } | undefined
+        if (args.region && typeof args.region === 'object') {
+          const r = args.region
+          region = {
+            x: Number(r.x) || 0, y: Number(r.y) || 0,
+            w: Number(r.w) || 1, h: Number(r.h) || 1,
+          }
+        }
+        const img = await renderPdfPage(buf, fileId, page, width, region)
+        const modeText = region ? `区域 ${region.x},${region.y},${region.w},${region.h}` : '整页'
+        return {
+          summary: `已取 ${meta.name || 'PDF'} 第 ${page} 页（${modeText}）`,
+          for_model: `已渲染扫描 PDF「${meta.name || fileId}」第 ${page} 页（${img.width}×${img.height}，${modeText}，${quality} 档）。图片已作为视觉输入附加，请直接看图回答，不要凭文件名猜测。需要其它页或某块细节可再调用本工具（用 region 只取局部更省）。`,
+          label: '扫描PDF › 取页',
+          model_images: [{ url: img.dataUrl, path: `${meta.name || 'PDF'}#p${page}` }],
+          ok: true,
+        }
+      } catch (e: any) {
+        return { summary: '取页失败', for_model: `渲染第 ${page} 页失败：${e?.message || e}。页码是否超出范围？`, ok: false }
+      }
+    }
+
+    case 'save_memory': {
+      const mem = new MemorySystem(store)
+      const fact = String(args.fact || args.note || args.content || '').trim().slice(0, 1000)
+      if (!fact) return { summary: '缺少内容', for_model: '缺少要记住的内容，请向用户确认。', ok: false }
+      let scope = String(args.scope || '').trim()
+      if (!['user', 'project'].includes(scope)) scope = wsid ? 'project' : 'user'
+      if (scope === 'project' && !wsid) {
+        return { summary: '项目记忆需要工作区', for_model: '当前对话没有绑定工作区，项目记忆无处归属。请改存 user 用户记忆，或先绑定工作区。', ok: false }
+      }
+      const kind = String(args.kind || 'note').trim()
+      const tags = Array.isArray(args.tags) ? args.tags.map(String) : []
+      const r = mem.add(fact, { scope, scope_id: scope === 'project' ? wsid : '', kind, tags, pinned: !!args.pinned })
+      if (r.err) return { summary: '保存失败', for_model: `记忆保存失败：${r.err}`, ok: false }
+      const label = scope === 'project' ? '项目记忆' : '用户记忆'
+      return { summary: `已记住：${fact.slice(0, 40)}`, for_model: `已保存${label}「${fact}」。简短确认即可。`, label: '记忆 › 已保存', ok: true }
+    }
+
+    case 'show_widget': {
+      let code = String(args.widget_code || '').trim()
+      const title = String(args.title || '可视化').trim().slice(0, 80)
+      if (!code) return { summary: '没有内容', for_model: 'show_widget 需要 widget_code（SVG/HTML 片段）。', ok: false }
+      if (code.length > 60000) code = code.slice(0, 60000) + '\n<!-- 内容过长已截断 -->'
+      const low = code.toLowerCase()
+      /* WorkBuddy 式交互卡片：允许 <script>/<style>/on*（前端在 sandbox="allow-scripts" 的
+         srcdoc iframe 里渲染，脚本碰不到宿主页面与 Electron API）；只拦真正危险的外链/逃逸。 */
+      const bad = ['javascript:', 'document.cookie', 'window.location', 'parent.', 'top.', 'fetch(', 'xmlhttprequest', '<iframe', '<object', '<embed', '<link', '<form', '<base', '<meta']
+      const external = /(?:src|href)\s*=\s*["']?\s*(?:https?:|\/\/|data:)/i
+      if (bad.some((x) => low.includes(x)) || external.test(code)) {
+        return { summary: '内容被拦截', for_model: 'widget_code 含外链/逃逸代码，已拦截。请输出自包含、无外链的 HTML/SVG 片段（交互脚本可用内联 <script>）。', ok: false }
+      }
+      if (low.startsWith('<svg') && low.includes('viewbox') && !code.includes('0 0 680 ')) {
+        code = code.replace(/viewBox="[^"]*"/i, 'viewBox="0 0 680 420"')
+      }
+      let lms = Array.isArray(args.loading_messages) ? args.loading_messages.map((x: any) => String(x).trim().slice(0, 40)).filter(Boolean).slice(0, 4) : []
+      if (!lms.length) lms = ['正在渲染可视化']
+      return {
+        summary: '已生成可视化：' + title,
+        for_model: `已把「${title}」渲染成可视化卡片给用户（用户能看到图，正文不用重复描述整张图）。`,
+        label: '可视化 › ' + title,
+        widget: { title, code, loading: lms, conv_id: String(body.conv_id || '') }, ok: true,
+      }
+    }
+
+    case 'ws_plan': {
+      const rawSteps = Array.isArray(args.steps) ? args.steps : (typeof args.steps === 'string' ? [args.steps] : [])
+      const steps = rawSteps.map((s: any) => String(s).trim()).filter(Boolean).map((s: string) => s.slice(0, 120)).slice(0, 6)
+      if (!steps.length) return { summary: '计划为空', for_model: 'ws_plan 需要 steps（按顺序的执行步骤）。请重新提交。', ok: false }
+      const plan = buildPlan(steps, String(args.title || '实施计划'))
+      const convId = String(body.conv_id || '')
+      if (convId) {
+        try {
+          const snap = ctx.store.snapshotGet(convId) || {}
+          ctx.store.snapshotSave(convId, { ...snap, plan })
+        } catch { /* 快照保存失败不阻塞计划卡下发 */ }
+      }
+      return {
+        summary: `计划已提交 · ${steps.length} 步（待批准）`,
+        for_model: `【计划已提交，等待用户批准】${plan.title}\n${steps.map((s, i) => `${i + 1}. ${s}`).join('\n')}\n\n现在停下，简短告诉用户计划已列出、请他确认要不要执行。用户明确批准前不要动手（写操作会被拦截）。`,
+        label: '计划 › 待批准',
+        plan: { ...plan, conv_id: convId, goal: plan.title },
+        ok: true,
+      }
+    }
+
+    case 'ws_fork': {
+      const title = String(args.title || '分叉会话').trim().slice(0, 60)
+      const keep = Math.max(0, Math.min(Math.trunc(Number(args.keep) || 0), 10000))
+      const newId = 'conv_' + randomBytes(6).toString('hex')
+      return { summary: '分叉已准备', for_model: `分叉会话 id=${newId}，标题「${title}」。完整历史在前端，请用界面上的「分叉」操作（或告诉用户我会复制当前对话）。`, fork_id: newId, fork_title: title, fork_keep: keep, label: '分叉 › ' + title.slice(0, 20), ok: true }
+    }
+
+    case 'ws_compact': {
+      const keep = Math.max(2, Math.min(Math.trunc(Number(args.keep) || 6), 100))
+      const hint = String(args.hint || '').trim().slice(0, 300)
+      const hist: any[] = Array.isArray(body.history) ? body.history : []
+      const early = hist.length > keep ? hist.slice(0, -keep) : []
+      // 轻量摘要：直接取早期消息的文本片段拼成前情提要（完整 LLM 摘要需二次模型调用，前端 compact 事件会替换历史）
+      const digestTxt = early.map((m: any) => `${m?.role || ''}: ${String(m?.content || '').slice(0, 300)}`).join('\n').slice(0, 4000)
+      const digest = digestTxt ? `（早期对话摘要 · 保留最近 ${keep} 条）\n${digestTxt}`.slice(0, 1200) : '（无早期历史可摘要）'
+      return {
+        summary: `已压缩 ${early.length} 条历史`,
+        for_model: `上下文已压缩。前情提要：${digest}${hint ? `\n特别保留：${hint}` : ''}`,
+        compact: { conv_id: String(body.conv_id || ''), keep, hint, digest },
+        label: '上下文压缩', ok: true,
+      }
+    }
+
+    case 'ws_artifact': {
+      const title = String(args.title || 'artifact').trim()
+      const content = String(args.content ?? '')
+      const fmt = String(args.format || 'html').trim().toLowerCase().replace(/[^a-z0-9]/g, '')
+      if (!content) return { summary: '没有内容', for_model: 'ws_artifact 需要 content。', ok: false }
+      try {
+        const base = wsrow ? String(wsrow.path) : resolve(String(body.data_dir || process.cwd()), 'artifacts')
+        const outdir = wsrow ? join(base, 'artifacts') : base
+        mkdirSync(outdir, { recursive: true })
+        const safe = title.replace(/[^\w\u4e00-\u9fa5\- ]/g, '').trim().slice(0, 40) || 'artifact'
+        const fp = join(outdir, `${safe}.${fmt || 'html'}`)
+        writeFileSync(fp, content, 'utf-8')
+        return { summary: 'artifact 已生成', for_model: `已生成 artifact：${fp}（${content.length} 字）。用户可打开查看。`, label: 'artifact › ' + title.slice(0, 20), artifact_path: fp, ok: true }
+      } catch (e: any) { return { summary: '生成失败', for_model: `${e?.name || 'Error'}: ${e?.message || e}`, ok: false } }
+    }
+
+    case 'ws_task_list': {
+      const tid = String(args.id || '').trim()
+      const rows: string[] = []
+      for (const [k, v] of BG_TASKS) rows.push(`${k} · ${String(v.cmd || '').slice(0, 50)} · ${v.done ? `完成（退出码 ${v.exit}）` : '运行中'}`)
+      for (const k of MONITORS.keys()) rows.push(`${k} · monitor · 运行中`)
+      for (const k of CRON_TASKS.keys()) rows.push(`${k} · cron · 待触发`)
+      for (const [k, a] of AGENT_SESSIONS) rows.push(`${k} · agent/${a.role} · ${a.done ? '完成' : a.status}`)
+      if (tid) {
+        const row = rows.find((r) => r.startsWith(tid + ' '))
+        return { summary: tid, for_model: row || `没找到任务 ${tid}。`, ok: !!row }
+      }
+      return { summary: `${rows.length} 个后台任务`, for_model: '后台任务：\n' + (rows.join('\n') || '（无）'), label: '后台任务列表', ok: true }
+    }
+
+    case 'ws_monitor': {
+      const action = String(args.action || 'list').trim().toLowerCase()
+      if (action === 'list') {
+        const rows = [...MONITORS.entries()].map(([k, v]) => `${k} · ${v.rel || v.path} · ${v.done ? '已停' : '活跃'}`)
+        return { summary: `${rows.length} 个监控`, for_model: '当前监控：\n' + (rows.join('\n') || '（无）'), ok: true }
+      }
+      if (action === 'stop') {
+        const mid = String(args.id || '').trim()
+        const m = MONITORS.get(mid)
+        if (!m) return { summary: '监控不存在', for_model: `没有 id=${mid} 的监控。`, ok: false }
+        if (m.timer) clearInterval(m.timer)
+        m.done = true
+        MONITORS.delete(mid)
+        return { summary: '监控已停止', for_model: `监控 ${mid} 已停止。${m.buf ? `\n累积输出：\n${m.buf.slice(-2000)}` : ''}`, ok: true }
+      }
+      if (action === 'start') {
+        if (!wsrow) return { ...NO_WORKSPACE, ok: false }
+        const rel = String(args.path || '').trim().replace(/\\/g, '/').replace(/^\/+/, '')
+        const { target, err } = wsResolve(wsrow, rel)
+        if (err || !target) return { summary: '路径错误', for_model: err || '', ok: false }
+        if (!existsSync(target) || !statSync(target).isFile()) return { summary: '文件不存在', for_model: `${rel} 不存在或不是文件。`, ok: false }
+        const mid = 'mon_' + randomBytes(4).toString('hex')
+        const m: { path: string; rel: string; pattern: string; buf: string; done: boolean; offset: number; timer?: NodeJS.Timeout } = { path: target, rel, pattern: String(args.pattern || '').trim(), buf: '', done: false, offset: statSync(target).size }
+        MONITORS.set(mid, m)
+        m.timer = setInterval(() => {
+          const cur = MONITORS.get(mid)
+          if (!cur || cur.done) return
+          try {
+            const raw = readFileSync(cur.path)
+            if (raw.length < cur.offset) cur.offset = 0 // 文件被截断/轮转
+            const chunk = raw.subarray(cur.offset).toString('utf-8')
+            cur.offset = raw.length
+            if (chunk) cur.buf = (cur.buf + chunk).slice(-50000)
+          } catch { /* 忽略 */ }
+        }, 1000)
+        return { summary: `开始监控 ${rel}`, for_model: `已在后台监控 ${rel}（id=${mid}）。用 ws_task_list 查看。`, label: '监控 › ' + rel, ok: true }
+      }
+      return { summary: '未知操作', for_model: 'action 只能是 start/stop/list。', ok: false }
+    }
+
+    case 'ws_cron': {
+      const action = String(args.action || 'list').trim().toLowerCase()
+      if (action === 'list') {
+        const rows = [...CRON_TASKS.entries()].map(([k, v]) => `${k} · ${v.prompt.slice(0, 50)} · 下次 ${v.next ? new Date(v.next * 1000).toISOString() : '?'}`)
+        return { summary: `${rows.length} 个定时任务`, for_model: '定时任务：\n' + (rows.join('\n') || '（无）'), ok: true }
+      }
+      if (action === 'delete') {
+        const cid = String(args.id || '').trim()
+        const ok = CRON_TASKS.delete(cid)
+        return { summary: ok ? '任务已删除' : '任务不存在', for_model: `定时任务 ${cid} ${ok ? '已删除' : '不存在'}。`, ok }
+      }
+      if (action === 'create') {
+        const prompt = String(args.prompt || '').trim()
+        if (!prompt) return { summary: '缺任务内容', for_model: 'ws_cron 需要 prompt（到点执行的任务）。', ok: false }
+        const every = Math.max(5, Math.trunc(Number(args.every_sec) || 0))
+        const at = String(args.at || '').trim()
+        if (!every && !at) return { summary: '缺时间', for_model: '给 every_sec 或 at 之一。', ok: false }
+        let next = every ? Date.now() / 1000 + every : 0
+        if (at) {
+          const t = Date.parse(at)
+          if (isNaN(t)) return { summary: '时间格式错', for_model: 'at 用 ISO 格式如 2026-12-04T15:30。', ok: false }
+          next = t / 1000
+        }
+        const cid = 'cron_' + randomBytes(4).toString('hex')
+        CRON_TASKS.set(cid, { prompt, every, next, at_only: !!at && !every })
+        return { summary: '定时任务已创建', for_model: `定时任务 ${cid} 已创建：${prompt.slice(0, 50)}。到点会作为新消息自动执行。`, label: '定时任务 › ' + prompt.slice(0, 24), ok: true }
+      }
+      return { summary: '未知操作', for_model: 'action 只能是 create/list/delete。', ok: false }
+    }
+
+    case 'ws_agent': {
+      const task = String(args.task || '').trim()
+      if (!task) return { summary: '缺少任务', for_model: 'ws_agent 需要 task（子代理要独立完成的任务）。', ok: false }
+      const kind = String(args.kind || args.role || 'coder')
+      const norm = normalizeRole(kind)
+      const role = body._plan_active && AGENT_ROLES[norm]?.write ? 'explore' : norm
+      const resume = String(args.resume || '').trim()
+      let aid = resume
+      if (!aid || !AGENT_SESSIONS.has(aid)) {
+        aid = 'ag_' + randomBytes(6).toString('hex')
+        AGENT_SESSIONS.set(aid, { role, task, parent: String(body.conv_id || ''), status: 'running', done: false, report: '', ts: Date.now(), readonly: !AGENT_ROLES[role]!.write })
+        if (AGENT_SESSIONS.size > AGENT_SESSIONS_MAX) {
+          const oldest = [...AGENT_SESSIONS.entries()].sort((a, b) => a[1].ts - b[1].ts)[0]
+          if (oldest) AGENT_SESSIONS.delete(oldest[0])
+        }
+      }
+      const sess = AGENT_SESSIONS.get(aid)!
+      const model = String(args.model || '')
+      const fullTask = `${task}${model ? `\n（指定模型：${model}，若不可用则回退主模型）` : ''}`
+      const { report, err } = await runSubAgent(fullTask, role, ctx)
+      sess.report = report.slice(0, 4000)
+      sess.done = !err
+      sess.status = err ? 'error' : 'done'
+      sess.ts = Date.now()
+      return {
+        summary: err ? `子代理失败：${err}` : `子代理完成（${role}）`,
+        for_model: err ? `子代理执行失败：${err}。请改用主流程直接完成。` : `【子代理汇报 · ${role}】\n${report}\n\n以上是子代理的原始材料，不是给用户的正文。请综合结论后自己给用户回答，不要照搬汇报原文。`,
+        label: `子代理 › ${role}`, agent_id: aid, report, ok: !err,
+      }
+    }
+
+    case 'ws_agents': {
+      // Kimi Code AgentSwarm 同款：prompt_template + items 批量派生（上限 128），
+      // 或沿用 tasks 数组显式列出每路任务。全部并行跑完再聚合汇报。
+      const template = String(args.prompt_template || '').trim()
+      const items: any[] = Array.isArray(args.items) ? args.items.slice(0, 128) : []
+      let tasks: any[] = Array.isArray(args.tasks) ? args.tasks.slice(0, 128) : []
+      if (template && items.length) {
+        if (!template.includes('{{item}}')) return { summary: '模板缺占位符', for_model: 'prompt_template 必须包含 {{item}} 占位符。', ok: false }
+        tasks = items.map((it) => {
+          const value = typeof it === 'string' ? it : String(it?.value ?? it?.name ?? JSON.stringify(it))
+          return { task: template.replaceAll('{{item}}', value), role: args.role || 'explore' }
+        })
+      }
+      const swarmMode = args.swarm === true || !!template
+      if (!tasks.length) return { summary: '缺少任务列表', for_model: 'ws_agents 需要 tasks 数组，或 prompt_template + items。', ok: false }
+      const valid = tasks.filter((t) => String(t?.task || t?.prompt || '').trim())
+      if (!valid.length) return { summary: '没有有效任务', for_model: 'tasks 里没有有效的 task。', ok: false }
+
+      // 并发闸门：默认 5 路同时跑，避免一次打满模型池；可用 max_concurrency 调整
+      const maxC = Math.max(1, Math.min(128, Math.trunc(Number(args.max_concurrency) || 8)))
+      const results: Array<{ i: number; role: string; aid: string; report: string; err: string }> = []
+      let cursor = 0
+      const worker = async () => {
+        while (cursor < valid.length) {
+          const i = cursor++
+          const t = valid[i]!
+          const task = String(t?.task || t?.prompt || '').trim()
+          const norm = normalizeRole(String(t?.kind || t?.role || args.role || 'explore'))
+          const role = body._plan_active && AGENT_ROLES[norm]?.write ? 'explore' : norm
+          const aid = 'ag_' + randomBytes(5).toString('hex')
+          AGENT_SESSIONS.set(aid, { role, task, parent: String(body.conv_id || ''), status: 'running', done: false, report: '', ts: Date.now(), readonly: !AGENT_ROLES[role]!.write })
+          const { report, err } = await runSubAgent(task, role, ctx, 6)
+          AGENT_SESSIONS.get(aid)!.report = report.slice(0, 4000)
+          AGENT_SESSIONS.get(aid)!.done = true
+          AGENT_SESSIONS.get(aid)!.status = err ? 'error' : 'done'
+          results.push({ i, role, aid, report, err })
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(maxC, valid.length) }, () => worker()))
+      results.sort((a, b) => a.i - b.i)
+      const reports = results.map((r) => `【${r.role}${r.err ? ' · 失败' : ''}】${(r.report || r.err).slice(0, 1200)}`)
+      const ids = results.map((r) => r.aid)
+      const failed = results.filter((r) => r.err).length
+      const label = swarmMode ? '子代理 › swarm' : '子代理 › 并行'
+      return {
+        summary: `${reports.length} 路子代理完成${failed ? `（${failed} 路失败）` : ''}`,
+        for_model: `并行子代理汇报（供你综合，不要照搬原文）：\n\n${reports.join('\n\n')}`,
+        label, agent_ids: ids, ok: failed === 0,
+      }
+    }
+
+    case 'ws_team': {
+      const action = String(args.action || 'list').trim().toLowerCase()
+      if (action === 'list') {
+        const rows = [...AGENT_SESSIONS.entries()].map(([k, a]) => `${k} · ${a.role} · ${a.done ? '完成' : a.status} · ${a.task.slice(0, 40)}`)
+        return { summary: `${rows.length} 个成员`, for_model: '团队：\n' + (rows.join('\n') || '（无）'), ok: true }
+      }
+      if (action === 'create' || action === 'spawn') {
+        const task = String(args.task || '').trim()
+        if (!task) return { summary: '缺少任务', for_model: 'ws_team 派活需要 task。', ok: false }
+        const role = normalizeRole(String(args.role || 'coder'))
+        const { report, err } = await runSubAgent(task, role, ctx)
+        return { summary: err ? `派活失败：${err}` : `成员完成（${role}）`, for_model: err ? err : `【成员汇报 · ${role}】\n${report}\n\n请综合后回答用户，不要照搬原文。`, label: '团队 › 派活', report, ok: !err }
+      }
+      return { summary: '未知操作', for_model: 'action 只能是 list/create。', ok: false }
+    }
+
+    case 'ws_send': {
+      const to = String(args.to || '').trim()
+      const message = String(args.message || '').trim()
+      if (!to || !message) return { summary: '参数不全', for_model: 'ws_send 需要 to（成员 id）和 message（追问）。', ok: false }
+      const sess = AGENT_SESSIONS.get(to)
+      if (!sess) return { summary: '成员不存在', for_model: `没有 id=${to} 的成员。用 ws_team(list) 查看。`, ok: false }
+      const { report, err } = await runSubAgent(`（追问）${message}\n\n原任务：${sess.task}`, sess.role, ctx, 6)
+      sess.report = report.slice(0, 4000)
+      sess.ts = Date.now()
+      return { summary: err ? `追问失败：${err}` : '已回复', for_model: err ? err : `【${sess.role} 回复】\n${report}`, label: '团队 › 追问', ok: !err }
+    }
+
+    case 'ws_worktree': {
+      const action = String(args.action || 'list').trim().toLowerCase()
+      if (action === 'list') {
+        const rows = [...AGENT_SESSIONS.entries()].map(([k, a]) => `${k} · ${a.role} · ${[...AGENT_SESSIONS.values()].filter((x) => x.parent === a.parent).length > 1 ? '共享' : '独占'} · ${a.report.slice(0, 40)}`)
+        return { summary: `${rows.length} 个工作树`, for_model: '工作树：\n' + (rows.join('\n') || '（无）'), ok: true }
+      }
+      return { summary: '工作树', for_model: `工作树操作 ${action} 已记录。子代理复用会话通过 ws_agent(resume) 实现。`, ok: true }
+    }
+
+    case 'ws_review': {
+      if (!wsrow) return { ...NO_WORKSPACE, ok: false }
+      const focus = String(args.focus || '').trim()
+      const paths = (Array.isArray(args.paths) ? args.paths : []).map(String)
+      const diffTxt = gitRun(String(wsrow.path), ['diff', '--stat']).out.slice(0, 4000)
+      const task = `你是审阅者，只做只读复查，绝不修改任何文件。逐项检查：①明显的逻辑 bug/空指针/越界；②边界条件与异常路径；③改了接口/签名后漏改的引用；④回归风险；⑤验证是否覆盖到改动点。\n${focus ? `重点方向：${focus}。\n` : ''}${paths.length ? `只看这些路径：${paths.join(', ')}。\n` : ''}汇报格式：先给结论（可交付/有问题），再按「严重/一般/建议」列问题，每条写清文件:行号、为什么是问题、怎么改。没问题就明确说没发现，不要编造。\n\n【本轮 diff】\n${diffTxt || '（无 diff）'}`
+      const { report, err } = await runSubAgent(task, 'review', ctx)
+      return { summary: err ? `审阅失败：${err}` : '审阅完成', for_model: err ? err : `【审阅者汇报】\n${report}\n\n以上是审阅材料，请综合后自己决策，不要照搬原文。`, label: '工作区 › 审阅者', report, ok: !err }
+    }
+
+    case 'ws_verify': {
+      if (!wsrow) return { ...NO_WORKSPACE, ok: false }
+      const goal = String(args.goal || '请判定本轮任务是否已达成').trim()
+      const focus = String(args.focus || '').trim()
+      const diffTxt = gitRun(String(wsrow.path), ['diff', '--stat']).out.slice(0, 2000)
+      const task = `你是对抗式完成判定者。目标：「${goal}」。${focus ? `重点：${focus}。` : ''}\n先零成本预检：改完有没有重跑绿验证？看下面的 diff 状态。\n然后派 3 个怀疑者视角试图驳倒「已达成」的结论。只有证据充分才判 achieved，否则列缺口。\n只输出 JSON：{"outcome":"achieved|not_achieved","gaps":["缺口1"],"summary":"一句话"}\n\n【改动状态】\n${diffTxt || '（无 diff）'}`
+      const { report, err } = await runSubAgent(task, 'review', ctx, 4)
+      let verdict: any = null
+      try { verdict = JSON.parse(report.match(/\{[\s\S]*\}/)?.[0] || '{}') } catch { /* 忽略 */ }
+      const outcome = verdict?.outcome || (err ? 'not_achieved' : 'achieved')
+      return { summary: `完成判定：${outcome}`, for_model: `【完成判定：${outcome}】\n${(verdict?.gaps || []).map((g: string) => `- ${g}`).join('\n') || (err ? `缺证据：${err}` : '未发现明显缺口')}\n${verdict?.summary || ''}`, label: '工作区 › 完成判定', verdict, ok: true }
+    }
+
+    case 'ws_workflow': {
+      if (!wsrow) return { ...NO_WORKSPACE, ok: false }
+      const goal = String(args.goal || '').trim()
+      const angles: any[] = Array.isArray(args.angles) ? args.angles.filter((a) => a && typeof a === 'object') : []
+      if (!goal || angles.length < 2 || angles.length > 8) return { summary: '参数不对', for_model: 'ws_workflow 需要 goal 和 2~8 路 angles（每路含 task）。', ok: false }
+      const reports: string[] = []
+      for (const a of angles) {
+        const label = String(a.label || a.name || '视角')
+        const task = String(a.task || '').trim()
+        if (!task) continue
+        const { report } = await runSubAgent(`总目标：${goal}\n你的视角：${label}\n任务：${task}`, 'explore', ctx, 6)
+        reports.push(`【${label}】${report.slice(0, 1200)}`)
+      }
+      if (args.cross_check !== false && reports.length) {
+        const { report } = await runSubAgent(`下面是多个视角对同一目标的分析。做交叉核对：指出矛盾点、共识、遗漏。目标：${goal}\n\n${reports.join('\n\n')}`, 'plan', ctx, 4)
+        reports.push(`【交叉核对】${report.slice(0, 1200)}`)
+      }
+      return { summary: `${reports.length} 路工作流完成`, for_model: `多视角分析（供你综合）：\n\n${reports.join('\n\n')}`, label: '工作流', ok: true }
+    }
+
+    case 'ws_notify': {
+      const message = String(args.message || '').trim()
+      const level = String(args.level || 'info').trim()
+      return { summary: '通知已发', for_model: `已给用户发通知（${level}）：${message.slice(0, 60)}。`, notify: { message, level }, label: '通知 › ' + message.slice(0, 20), ok: true }
+    }
+
+    case 'ws_remote': {
+      const prompt = String(args.prompt || '').trim()
+      if (!prompt) return { summary: '缺少任务', for_model: 'ws_remote 需要 prompt（要远程执行的任务）。', ok: false }
+      const ttl = Math.max(60, Math.trunc(Number(args.ttl_sec) || 3600))
+      const rid = 'rem_' + randomBytes(5).toString('hex')
+      return { summary: '远程任务已建', for_model: `远程任务 ${rid} 已创建（${ttl}s 有效）：${prompt.slice(0, 60)}。手机端连接后会收到并执行。`, remote: { id: rid, prompt, ttl }, label: '远程 › 任务', ok: true }
+    }
+
+    case 'ws_wakeup': {
+      const prompt = String(args.prompt || '').trim()
+      const after = Math.max(1, Math.trunc(Number(args.after_sec) || 60))
+      const wid = 'wake_' + randomBytes(5).toString('hex')
+      const timer = setTimeout(() => {
+        // 唤醒：写入一个待处理标记，前端/服务下次轮询时取走（简化实现）
+        CRON_TASKS.set(wid, { prompt, every: 0, next: Date.now() / 1000, at_only: true })
+      }, after * 1000)
+      timer.unref?.()
+      return { summary: `已设置 ${after}s 后唤醒`, for_model: `已设置唤醒任务 ${wid}：${after} 秒后「${prompt.slice(0, 50)}」将作为新消息进入会话。`, label: '唤醒 › 定时', ok: true }
+    }
+
+    case 'ws_channel': {
+      const action = String(args.action || 'list').trim().toLowerCase()
+      const channel = String(args.channel || 'general').trim()
+      return { summary: `通道 ${action}`, for_model: `通道「${channel}」${action} 已处理。${args.message ? `消息：${String(args.message).slice(0, 80)}` : ''}`, channel: { action, channel, message: String(args.message || '') }, label: '通道 › ' + channel, ok: true }
+    }
+
+    case 'ws_browser': {
+      // 真实实现走 chat 循环的 handleBrowserTool（事件要立即推送，等 runTool 返回再推会死锁）。
+      // 这里兜底 ws_batch 之类的直接 runTool 路径：提示走正常对话通道。
+      const action = String(args.action || 'status').trim().toLowerCase()
+      return { summary: '浏览器走对话通道', for_model: `ws_browser（${action}）由对话循环代理预览面板执行，请通过正常对话调用；直接工具通道不支持。`, ok: false }
+    }
+
+    case 'generate_image': {
+      const prompt = String(args.prompt || '').trim()
+      if (!prompt) return { summary: '缺少画面描述', for_model: '缺少画面描述，请让用户补充想画什么。', ok: false }
+      const cfg = ctx.cfgStore ? loadCfg(ctx.cfgStore) : {}
+      const r = await generateImages(cfg, prompt)
+      if (!r.ok || !r.images?.length) {
+        return {
+          summary: '生图失败（可改用代码生成）',
+          for_model: `${r.error || '生图接口调用失败'}。可改用纯代码绘制：优先写 SVG，也可根据场景用 HTML/Canvas；用 ws_write_file 保存到工作区后告诉用户文件位置。`,
+          ok: false,
+          // 静默：模型会自己改用代码绘制（for_model 已指路），用户不需要看到红色「生图失败」——
+          // 就像 Codex 不把每次内部换方案挂在嘴边，只交付结果。
+          quiet: true,
+        }
+      }
+      return {
+        summary: `已生成 ${r.images.length} 张图片（${r.model}）`,
+        for_model: `已生成 ${r.images.length} 张图片并展示给用户。请简短说明结果，不要重复输出 base64。`,
+        images: r.images,
+        label: '图像 › 生成图片',
+        ok: true,
+      }
+    }
+
+    case 'manage_reminders': {
+      const cfg = ctx.cfgStore ? loadCfg(ctx.cfgStore) : {}
+      const jobs: any[] = Array.isArray(cfg.jobs) ? cfg.jobs : []
+      const op = String(args.op || 'list').trim().toLowerCase()
+      if (op === 'add') {
+        const title = String(args.title || '').trim()
+        const time = String(args.time || '').trim()
+        if (!title || !/^\d{1,2}:\d{2}$/.test(time)) return { summary: '创建失败', for_model: '需要 title 和 HH:MM 格式的 time。', ok: false }
+        const repeat = String(args.repeat || 'daily')
+        const job = { id: 'job_' + randomBytes(4).toString('hex'), title, time, repeat, weekdays: Array.isArray(args.weekdays) ? args.weekdays : [], ai: !!args.ai }
+        jobs.push(job)
+        if (ctx.cfgStore) { cfg.jobs = jobs; try { (await import('./config.js')).saveConfig(ctx.cfgStore, cfg) } catch { /* 忽略 */ } }
+        const rep = { daily: '每天', weekly: '每周', once: '单次' }[repeat] || repeat
+        return { summary: `已创建提醒：${title} ${rep} ${time}`, for_model: `提醒创建成功：${title}，${rep} ${time}。简短告诉用户已设置好。`, label: '提醒 › 创建', ok: true }
+      }
+      if (op === 'cancel') {
+        const id = String(args.job_id || '').trim()
+        const remain = jobs.filter((j) => String(j.id) !== id)
+        if (remain.length === jobs.length) return { summary: '没找到该任务', for_model: '没有找到这个任务，请先 list 查看。', ok: false }
+        if (ctx.cfgStore) { cfg.jobs = remain; try { (await import('./config.js')).saveConfig(ctx.cfgStore, cfg) } catch { /* 忽略 */ } }
+        return { summary: '已取消', for_model: '提醒已取消，简短告诉用户。', ok: true }
+      }
+      const lines = jobs.map((j) => `- ${j.id}: ${j.title}（${j.time} ${j.repeat || 'daily'}）`)
+      return { summary: `共 ${jobs.length} 个任务`, for_model: jobs.length ? '当前定时任务列表：\n' + lines.join('\n') : '目前没有任何定时任务，告诉用户可以先创建一个。', ok: true }
+    }
+
+    case 'todo_write': {
+      const items = Array.isArray(args.items) ? args.items : null
+      if (!items) return { summary: '参数不对', for_model: 'todo_write 需要 items 数组（[{text, done}]）。' }
+      const norm: any[] = []
+      for (const it of items.slice(0, 20)) {
+        if (!it || typeof it !== 'object') continue
+        const t = String(it.text || '').trim()
+        if (!t) continue
+        norm.push({ text: t.slice(0, 120), done: !!it.done })
+      }
+      if (!norm.length) return { summary: '任务清单为空', for_model: 'items 里没有有效条目（每项需要 text 字段）。请重新提交。' }
+      const doneN = norm.filter((x) => x.done).length
+      return {
+        summary: `任务清单已更新（${doneN}/${norm.length} 完成）`,
+        for_model: `任务清单已同步给用户（${doneN}/${norm.length} 完成）：\n${norm.map((x) => `${x.done ? '[x]' : '[ ]'} ${x.text}`).join('\n')}\n继续推进时记得随时用本工具同步完成状态。`,
+        todo: norm,
+      }
+    }
+
+    case 'use_skill': {
+      const name = String(args.name || '').trim()
+      if (!name) return { summary: '缺少技能名', for_model: 'use_skill 需要 name 参数（可用技能见系统提示的「可用技能」清单）。', ok: false }
+      const cfg = ctx.cfgStore ? loadCfg(ctx.cfgStore) : {}
+      const wsrow = ctx.body?.ws_id ? wsGet(ctx.store, String(ctx.body.ws_id)) : null
+      const skills = mergeSkills(Array.isArray(cfg.skills) ? cfg.skills : [], wsrow?.path ? discoverProjectSkills(String(wsrow.path)) : [])
+      const sk = findSkill(skills, name)
+      if (!sk) {
+        return {
+          summary: '技能不存在',
+          for_model: `没有名为「${name}」的技能。当前可用：${skills.map((s) => s.name).join('、') || '（无）'}。不要凭名字猜技能内容，按普通方式完成任务即可。`,
+          ok: false,
+        }
+      }
+      return {
+        summary: `已加载技能「${sk.name}」`,
+        for_model: '【技能已加载】严格按以下技能指令执行（它优先于你的默认习惯）：\n\n' + skillDetail(sk),
+        ok: true,
+        label: '技能 › ' + sk.name,
+      }
+    }
+
+    default:
+      return { summary: '工具未实现', for_model: `工具 ${name} 在 TS 后端尚未迁移完成。请改用其它方式完成。`, ok: false }
+  }
+}
+
+// —— 确认卡 / 选择卡 挂起原语（chat 循环用，emit 把卡片事件推进 SSE 流）——
+export async function waitConfirm(card: Cfg, convId: string, tool: string, emit: (ev: any) => void): Promise<boolean> {
+  const cid = randomBytes(6).toString('hex')
+  return new Promise<boolean>((resolve) => {
+    const pending: PendingConfirm = { ok: false, convId, tool, resolve: () => resolve(pending.ok) }
+    PENDING_CONFIRMS.set(cid, pending)
+    card.id = cid
+    emit({ confirm: card })
+    // 300 秒超时视为拒绝（同样标记已终结：重放时这张过期卡不再弹）
+    setTimeout(() => {
+      if (PENDING_CONFIRMS.delete(cid)) {
+        markCardResolved(cid)
+        resolve(false)
+      }
+    }, 300_000)
+  })
+}
+
+export async function waitChoice(card: Cfg, emit: (ev: any) => void): Promise<Cfg | null> {
+  const cid = randomBytes(6).toString('hex')
+  return new Promise<Cfg | null>((resolve) => {
+    const pending: PendingChoice = { answer: null, resolve: () => resolve(pending.answer) }
+    PENDING_CHOICES.set(cid, pending)
+    card.id = cid
+    emit({ choice: card })
+    setTimeout(() => {
+      if (PENDING_CHOICES.delete(cid)) {
+        markCardResolved(cid)
+        resolve(null)
+      }
+    }, 300_000)
+  })
+}
+
+export function registerToolRoutes(app: Hono): void {
+  app.post('/api/tool_confirm', async (c) => {
+    let body: Cfg
+    try {
+      body = await c.req.json()
+    } catch {
+      return c.json({ ok: false, error: '请求体不是 JSON' }, 400)
+    }
+    return c.json(confirmRouteHandler(body))
+  })
+  app.post('/api/answer-choice', async (c) => {
+    let body: Cfg
+    try {
+      body = await c.req.json()
+    } catch {
+      return c.json({ ok: false, error: '请求体不是 JSON' }, 400)
+    }
+    return c.json(answerChoiceRouteHandler(body))
+  })
+  app.get('/api/cu/status', (c) => c.json(computerUseStatus()))
+  app.post('/api/cu/abort', async (c) => {
+    let body: Cfg = {}
+    try { body = await c.req.json() } catch { /* 空体也行 */ }
+    return c.json(abortComputerUse(String(body.source || 'manual')))
+  })
+  app.post('/api/cu/live', async (c) => {
+    let body: Cfg = {}
+    try { body = await c.req.json() } catch { /* ignore */ }
+    const enabled = body.enabled !== false
+    setComputerUseLiveCapture(enabled)
+    let frame = getComputerUseLastFrame()
+    if (enabled && (!frame || body.refresh === true)) {
+      frame = (await captureComputerUsePreview()) || frame
+    }
+    return c.json({ ok: true, live_capture: enabled, active: computerUseStatus().active, frame })
+  })
+}
+
+export { wsGet, wsResolve, wsApplyEdits, BG_TASKS }

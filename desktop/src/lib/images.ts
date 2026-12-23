@@ -1,4 +1,6 @@
 import { state, toast } from './state'
+import { t } from './i18n'
+import { activeModelMeta, activeModel } from './models'
 
 /* 图像输入预算：和服务端 vision_image.py 保持一致。
  *
@@ -31,7 +33,7 @@ export function shrinkDataUrl(url: string, maxSide = 1024, quality = 0.85): Prom
         reject(e)
       }
     }
-    img.onerror = () => reject(new Error('图片无法读取'))
+    img.onerror = () => reject(new Error(t('图片无法读取')))
     img.src = url
   })
 }
@@ -81,7 +83,7 @@ export function compressImage(file: File, maxSide = MAX_SIDE, byteBudget = BYTE_
     }
     img.onerror = () => {
       URL.revokeObjectURL(url)
-      reject(new Error('图片无法读取'))
+      reject(new Error(t('图片无法读取')))
     }
     img.src = url
   })
@@ -92,11 +94,18 @@ export function compressImage(file: File, maxSide = MAX_SIDE, byteBudget = BYTE_
  * 选文件 / Ctrl+V 粘贴 / 拖拽进来都走这里，保证 4 张上限和压缩参数一致。
  */
 export async function addImageFiles(files: File[] | FileList, max = 4): Promise<number> {
+  // 视觉能力门禁：当前模型不支持看图时，粘贴/拖拽/相册选图统一在这里拦下——
+  // 不让图进输入框（进了也只会被服务端剥掉），直接告诉用户换支持视觉的模型
+  const imgs = Array.from(files).filter((f) => f.type.startsWith('image/'))
+  if (imgs.length && !(activeModelMeta().caps || []).includes('vision')) {
+    toast(t('当前模型 {model} 不支持图片识别，换支持视觉的模型后再贴图', { model: activeModel().model || '' }).replace(/\s+/g, ' ').trim())
+    return 0
+  }
   let added = 0
   for (const f of Array.from(files)) {
     if (!f.type.startsWith('image/')) continue
     if (state.pendingImages.length >= max) {
-      toast(`最多 ${max} 张图片`)
+      toast(t('最多 {n} 张图片', { n: String(max) }))
       break
     }
     try {
@@ -106,7 +115,7 @@ export async function addImageFiles(files: File[] | FileList, max = 4): Promise<
       state.pendingImages.push(data)
       added++
     } catch (err: any) {
-      toast(err.message || '图片处理失败')
+      toast(err.message || t('图片处理失败'))
     }
   }
   return added

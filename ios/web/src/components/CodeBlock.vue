@@ -60,7 +60,7 @@ const dotColor = computed(() => EXT_COLOR[(baseName.value.split('.').pop() || ''
   background: #1f1f1f;
   overflow: hidden;
   color: #cccccc;
-  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, Menlo, monospace;
+  font-family: var(--font-mono);
 }
 .cb-head {
   display: flex;
@@ -86,7 +86,7 @@ const dotColor = computed(() => EXT_COLOR[(baseName.value.split('.').pop() || ''
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: 'Cascadia Code', Consolas, Menlo, monospace;
+  font-family: var(--font-mono);
 }
 .cb-meta {
   flex: 1;

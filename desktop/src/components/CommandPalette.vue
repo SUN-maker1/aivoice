@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
 import { computed, nextTick, ref, watch } from 'vue'
 import { state, theme, setTheme, newConv, saveStore, toast, type Conv } from '../lib/state'
 import { openSettings, openWsSheet, openSkills, withToken, apiHeaders } from '../lib/api'
-import { shell, palette, closePalette, toggleSidebar, togglePanel } from '../lib/shell'
+import { shell, palette, closePalette, toggleSidebar, togglePanel, setPanelTab } from '../lib/shell'
 import Icon from './Icon.vue'
 import { dayLabel } from '../lib/time'
 
@@ -15,24 +16,27 @@ type Cmd = { id: string; label: string; icon: string; kbd?: string; run: () => v
 const commands = computed<Cmd[]>(() => {
   const light = theme.mode === 'light' || (theme.mode === 'system' && matchMedia('(prefers-color-scheme: light)').matches)
   return [
-    { id: 'new', label: '新建对话', icon: 'plus', kbd: 'Ctrl ⇧ O', run: () => newConv() },
-    { id: 'ws', label: '管理工作区（添加 / 删除文件夹）', icon: 'folder', run: () => openWsSheet() },
-  { id: 'plugins', label: '插件中心（插件 / Skill / 连接器）', icon: 'sparkle', run: () => openSkills() },
-    { id: 'settings', label: '打开设置', icon: 'settings', kbd: 'Ctrl ,', run: () => openSettings(false) },
-    { id: 'terminal', label: '终端（后台命令输出）', icon: 'terminal', run: () => togglePanel('terminal') },
-    { id: 'panel', label: shell.panel ? '收起右侧面板' : '展开右侧面板', icon: 'panel-right', kbd: 'Ctrl ⇧ E', run: () => togglePanel() },
-    { id: 'sb', label: shell.sidebar ? '收起侧栏' : '展开侧栏', icon: 'sidebar', kbd: 'Ctrl B', run: () => toggleSidebar() },
+    { id: 'new', label: t('新建对话'), icon: 'plus', kbd: 'Ctrl ⇧ O', run: () => newConv() },
+    { id: 'ws', label: t('管理工作区（添加 / 删除文件夹）'), icon: 'folder', run: () => openWsSheet() },
+  { id: 'plugins', label: t('插件中心（插件 / Skill / 连接器）'), icon: 'sparkle', run: () => openSkills() },
+    { id: 'settings', label: t('打开设置'), icon: 'settings', kbd: 'Ctrl ,', run: () => openSettings(false) },
+    { id: 'terminal', label: t('终端（后台命令输出）'), icon: 'terminal', run: () => togglePanel('terminal') },
+    { id: 'panel', label: shell.panel ? t('收起右侧面板') : t('展开右侧面板'), icon: 'panel-right', kbd: 'Ctrl ⇧ E', run: () => togglePanel() },
+    { id: 'sb', label: shell.sidebar ? t('收起侧栏') : t('展开侧栏'), icon: 'sidebar', kbd: 'Ctrl B', run: () => toggleSidebar() },
     {
       id: 'theme',
-      label: light ? '切换到深色主题' : '切换到浅色主题',
+      label: light ? t('切换到深色主题') : t('切换到浅色主题'),
       icon: light ? 'moon' : 'sun',
       run: () => setTheme(light ? 'dark' : 'light'),
     },
-    { id: 'theme-sys', label: '主题跟随系统', icon: 'settings', run: () => setTheme('system') },
-    { id: 'perm-plan', label: '权限模式：计划（只读，先出方案）', icon: 'shield', run: () => setPerm('plan') },
-    { id: 'perm-auto', label: '权限模式：自动（安全操作放行）', icon: 'shield', run: () => setPerm('auto') },
-    { id: 'perm-default', label: '权限模式：默认（按工作区确认）', icon: 'shield', run: () => setPerm('default') },
-    { id: 'compact', label: '压缩当前会话上下文（前情提要）', icon: 'sparkle', run: () => window.dispatchEvent(new CustomEvent('aivoice-compact')) },
+    { id: 'theme-sys', label: t('主题跟随系统'), icon: 'settings', run: () => setTheme('system') },
+    { id: 'perm-plan', label: t('权限模式：计划（只读，先出方案）'), icon: 'shield', run: () => setPerm('plan') },
+    { id: 'perm-auto', label: t('权限模式：自动（安全操作放行）'), icon: 'shield', run: () => setPerm('auto') },
+    { id: 'perm-default', label: t('权限模式：默认（按工作区确认）'), icon: 'shield', run: () => setPerm('default') },
+    { id: 'compact', label: t('压缩当前会话上下文（前情提要）'), icon: 'sparkle', run: () => window.dispatchEvent(new CustomEvent('aivoice-compact')) },
+    { id: 'inbox', label: t('收件箱：待审批 / 后台任务 / 失败 / 产物'), icon: 'message', run: () => window.dispatchEvent(new CustomEvent('aivoice-inbox')) },
+    { id: 'artifacts', label: t('产物：按任务看计划 / 验收报告 / 截图'), icon: 'layers', run: () => setPanelTab('artifacts') },
+    { id: 'verify', label: t('验收一下：出带截图的验收报告并归档'), icon: 'check', run: () => window.dispatchEvent(new CustomEvent('aivoice-verify-ask', { detail: {} })) },
   ]
 })
 
@@ -44,27 +48,68 @@ async function setPerm(mode: string) {
       body: JSON.stringify({ mode }),
     })
     const j = await res.json().catch(() => ({}))
-    if (j.ok) { state.cfg.perm_mode = mode; toast('权限模式已切到 ' + mode) }
+    if (j.ok) { state.cfg.perm_mode = mode; toast(t('权限模式已切到 ') + mode) }
   } catch { /* ignore */ }
 }
 function norm(s: string) {
   return s.toLowerCase().replace(/\s+/g, '')
 }
+/** 子序列模糊匹配：连续段/开头命中给更高分，用于「命中有先后」而不是简单 includes。
+ *  返回 0 = 不匹配；分数越大越靠前。 */
+function fuzzyScore(text: string, query: string): number {
+  const tx = norm(text)
+  const qn = norm(query)
+  if (!qn) return 1
+  if (tx === qn) return 1000
+  if (tx.startsWith(qn)) return 800 - tx.length * 0.1
+  const at = tx.indexOf(qn)
+  if (at >= 0) return 600 - at * 2 - tx.length * 0.1
+  // 子序列：逐字符顺序命中
+  let ti = 0
+  let score = 300
+  let streak = 0
+  for (const ch of qn) {
+    const found = tx.indexOf(ch, ti)
+    if (found < 0) return 0
+    streak = found === ti ? streak + 1 : 0
+    score += streak * 3 - (found - ti) * 2
+    ti = found + 1
+  }
+  return score
+}
+/** 最近打开的命令/对话：本地计数，权重加在排序上（Linear/Codex 的「最近使用」手感） */
+const LS_FREQ = 'aivoice.cpal.freq'
+let freqInit: Record<string, number> = {}
+try { freqInit = JSON.parse(localStorage.getItem(LS_FREQ) || '{}') } catch { freqInit = {} }
+const freq = ref<Record<string, number>>(freqInit)
+function bump(key: string) {
+  freq.value = { ...freq.value, [key]: (freq.value[key] || 0) + 1 }
+  localStorage.setItem(LS_FREQ, JSON.stringify(freq.value))
+}
+/** `>` 前缀 = 只看命令；否则命令+对话混排 */
+const commandOnly = computed(() => /^>/.test(q.value.trim()))
+const rawQuery = computed(() => q.value.trim().replace(/^>\s*/, ''))
+
 const cmdMatches = computed(() => {
-  const k = norm(q.value)
+  const k = rawQuery.value
   if (!k) return commands.value
-  return commands.value.filter((c) => norm(c.label).includes(k) || norm(c.id).includes(k))
+  return commands.value
+    .map((c) => ({ c, score: Math.max(fuzzyScore(c.label, k), fuzzyScore(c.id, k) * 0.9) + Math.min(freq.value['cmd:' + c.id] || 0, 10) }))
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .map((x) => x.c)
 })
 
 const convMatches = computed<{ conv: Conv; snippet: string }[]>(() => {
-  const k = q.value.trim().toLowerCase()
+  if (commandOnly.value) return []
+  const k = rawQuery.value.toLowerCase()
   const all = [...state.convs].sort((a, b) => (b.ts || 0) - (a.ts || 0))
   if (!k) return all.slice(0, 8).map((conv) => ({ conv, snippet: '' }))
-  const out: { conv: Conv; snippet: string }[] = []
+  const scored: { conv: Conv; snippet: string; score: number }[] = []
   for (const conv of all) {
-    if (out.length >= 12) break
-    if ((conv.title || '').toLowerCase().includes(k)) {
-      out.push({ conv, snippet: '' })
+    const titleScore = fuzzyScore(conv.title || t('新对话'), k)
+    if (titleScore > 0) {
+      scored.push({ conv, snippet: '', score: titleScore + Math.min(freq.value['conv:' + conv.id] || 0, 20) })
       continue
     }
     // 正文命中：截一段命中位置前后的上下文当副标题，看得出为什么匹配
@@ -73,10 +118,14 @@ const convMatches = computed<{ conv: Conv; snippet: string }[]>(() => {
       const t = (hit.content || '').replace(/\s+/g, ' ').trim()
       const at = t.toLowerCase().indexOf(k)
       const from = Math.max(0, at - 24)
-      out.push({ conv, snippet: (from > 0 ? '…' : '') + t.slice(from, from + 72) + (from + 72 < t.length ? '…' : '') })
+      scored.push({
+        conv,
+        snippet: (from > 0 ? '…' : '') + t.slice(from, from + 72) + (from + 72 < t.length ? '…' : ''),
+        score: 200 + Math.min(freq.value['conv:' + conv.id] || 0, 20),
+      })
     }
   }
-  return out
+  return scored.sort((a, b) => b.score - a.score).slice(0, 12).map(({ conv, snippet }) => ({ conv, snippet }))
 })
 
 const total = computed(() => cmdMatches.value.length + convMatches.value.length)
@@ -96,6 +145,7 @@ function run() {
   if (selIdx.value < c) {
     const cmd = cmdMatches.value[selIdx.value]
     closePalette()
+    bump('cmd:' + cmd.id)
     cmd.run()
   } else {
     const conv = convMatches.value[selIdx.value - c]
@@ -105,12 +155,14 @@ function run() {
 
 function pick(id: string) {
   state.activeId = id
+  bump('conv:' + id)
   saveStore()
   closePalette()
 }
 
 function runCmd(cmd: Cmd) {
   closePalette()
+  bump('cmd:' + cmd.id)
   cmd.run()
 }
 
@@ -131,14 +183,14 @@ watch(
   <Transition name="cpal">
       <div v-if="palette.open" class="cpal-root">
         <div class="cpal-backdrop" @click="closePalette"></div>
-        <div class="cpal" role="dialog" aria-label="命令面板" @keydown.esc.prevent="closePalette">
+        <div class="cpal" role="dialog" :aria-label="t('命令面板')" @keydown.esc.prevent="closePalette">
           <div class="cpal-in">
             <Icon name="search" :size="16" class="cpal-ico" />
             <input
               ref="inp"
               v-model="q"
               type="text"
-              placeholder="搜索对话，或输入命令…"
+              :placeholder="t('搜索对话或命令 · 输入 > 只看命令')"
               autocomplete="off"
               spellcheck="false"
               @keydown.down.prevent="move(1)"
@@ -150,7 +202,7 @@ watch(
 
           <div class="cpal-list">
             <template v-if="cmdMatches.length">
-              <div class="cpal-sec">命令</div>
+              <div class="cpal-sec">{{ t('命令') }}</div>
               <button
                 v-for="(c, i) in cmdMatches"
                 :key="c.id"
@@ -164,7 +216,7 @@ watch(
                 <kbd v-if="c.kbd">{{ c.kbd }}</kbd>
               </button>
             </template>
-            <div class="cpal-sec">{{ q ? '对话' : '最近对话' }}</div>
+            <div v-if="!commandOnly" class="cpal-sec">{{ rawQuery ? t('对话') : t('最近对话') }}</div>
             <button
               v-for="(item, i) in convMatches"
               :key="item.conv.id"
@@ -175,18 +227,18 @@ watch(
             >
               <Icon :name="item.conv.starred ? 'star-filled' : item.conv.ws ? 'folder' : 'message'" :size="15" class="i" :class="{ star: item.conv.starred }" />
               <span class="t">
-                <span class="t1">{{ item.conv.title || '新对话' }}</span>
+                <span class="t1">{{ item.conv.title || t('新对话') }}</span>
                 <span v-if="item.snippet" class="t2">{{ item.snippet }}</span>
               </span>
               <small>{{ dayLabel(item.conv.ts) }}</small>
             </button>
-            <div v-if="!total" class="cpal-empty">没有匹配「{{ q }}」的对话或命令</div>
+            <div v-if="!total" class="cpal-empty">{{ t('没有匹配「{q}」的对话或命令', { q }) }}</div>
           </div>
 
           <div class="cpal-foot">
-            <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
-            <span><kbd>Enter</kbd> 打开</span>
-            <span><kbd>Esc</kbd> 关闭</span>
+            <span><kbd>↑</kbd><kbd>↓</kbd> {{ t('选择') }}</span>
+            <span><kbd>Enter</kbd> {{ t('打开') }}</span>
+            <span><kbd>Esc</kbd> {{ t('关闭') }}</span>
             <span class="brand">SCODE</span>
           </div>
         </div>
@@ -198,7 +250,7 @@ watch(
 .cpal-root {
   position: fixed;
   inset: 0;
-  z-index: 160;
+  z-index: var(--z-palette);
 }
 .cpal-backdrop {
   position: absolute;

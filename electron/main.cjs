@@ -1,14 +1,13 @@
 /**
- * AI 语音助手 · Electron 壳
+ * SCODE · Electron 壳（纯 TypeScript 后端）
  *
- * 与 pywebview 版（desktop.py）等价的行为：
- *   单实例锁 → 拉起后端（PyInstaller 产物，--no-window 只跑服务，数据目录 %APPDATA%\AIVoice）
- *   → 随机空闲端口（不再固定 8080，避免与 prod.bat / 手机端服务打架）
+ *   单实例锁 → 进程内启动 TS Hono 后端（数据目录默认 %APPDATA%\AIVoice，可用 AIVOICE_DATA 覆盖）
+ *   → 随机空闲端口（不与 8080 独立服务打架）
  *   → 轮询 /desktop/ 就绪 → 读 config.json 里的访问口令 → 开窗加载 /desktop/?token=xxx
  *   外部链接交给系统浏览器；导出自动落「下载」文件夹；关窗 = 后端随之退出。
  */
 
-const { spawn, execFile, spawnSync } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 const net = require('net');
@@ -90,16 +89,121 @@ if (process.env.AIVOICE_INSTALL_TASK || helperArgIndex >= 0) {
   process.exit(0);
 }
 
-const { app, BrowserWindow, shell, dialog, ipcMain, nativeTheme } = require('electron');
+const { app, BrowserWindow, shell, dialog, ipcMain, nativeTheme, Menu, Notification, globalShortcut } = require('electron');
+
+// 文字发虚修复：GPU 光栅化下 Chromium 对文字用灰度抗锯齿（丢掉 ClearType 子像素渲染），
+// 整屏文字偏软发花。第一级：关掉 GPU 光栅化；仍发虚（部分 AMD/老驱动连合成层也走灰度 AA）
+// 则第二级连 GPU 合成一起关（全部软件渲染，文字必锐利，动画/滚动 CPU 略升）。
+// 必须在 app ready 之前设置。
+try { app.commandLine.appendSwitch('disable-gpu-rasterization') } catch { /* 设置失败就算了 */ }
+if (process.env.AIVOICE_SHARP_TEXT === '1') {
+  try { app.commandLine.appendSwitch('disable-gpu-compositing') } catch { /* ignore */ }
+}
+
+// ---------------- 应用菜单：跟随界面语言（前端 setLang 时经 IPC 重建） ----------------
+// 不建自定义菜单的话 Electron 按系统语言出默认菜单（中文系统永远是「文件/编辑/视图」），
+// 界面切了英文菜单还挂着中文。这里用 role 保持原生行为，只换标签。
+let currentLang = 'zh';
+function buildAppMenu(lang) {
+  currentLang = lang === 'en' ? 'en' : 'zh';
+  const zh = currentLang !== 'en';
+  const L = {
+    file: zh ? '文件' : 'File',
+    quit: zh ? '退出' : 'Quit',
+    edit: zh ? '编辑' : 'Edit',
+    undo: zh ? '撤销' : 'Undo',
+    redo: zh ? '重做' : 'Redo',
+    cut: zh ? '剪切' : 'Cut',
+    copy: zh ? '复制' : 'Copy',
+    paste: zh ? '粘贴' : 'Paste',
+    selectAll: zh ? '全选' : 'Select All',
+    view: zh ? '视图' : 'View',
+    reload: zh ? '重新加载' : 'Reload',
+    forceReload: zh ? '强制重新加载' : 'Force Reload',
+    devTools: zh ? '开发者工具' : 'Toggle Developer Tools',
+    resetZoom: zh ? '实际大小' : 'Actual Size',
+    zoomIn: zh ? '放大' : 'Zoom In',
+    zoomOut: zh ? '缩小' : 'Zoom Out',
+    fullscreen: zh ? '切换全屏' : 'Toggle Full Screen',
+    window: zh ? '窗口' : 'Window',
+    minimize: zh ? '最小化' : 'Minimize',
+    close: zh ? '关闭' : 'Close',
+    help: zh ? '帮助' : 'Help',
+  };
+  const template = [
+    ...(process.platform === 'darwin' ? [{ role: 'appMenu' }] : []),
+    {
+      label: L.file,
+      submenu: [process.platform === 'darwin' ? { role: 'close', label: L.close } : { role: 'quit', label: L.quit }],
+    },
+    {
+      label: L.edit,
+      submenu: [
+        { role: 'undo', label: L.undo },
+        { role: 'redo', label: L.redo },
+        { type: 'separator' },
+        { role: 'cut', label: L.cut },
+        { role: 'copy', label: L.copy },
+        { role: 'paste', label: L.paste },
+        { role: 'selectAll', label: L.selectAll },
+      ],
+    },
+    {
+      label: L.view,
+      submenu: [
+        { role: 'reload', label: L.reload },
+        { role: 'forceReload', label: L.forceReload },
+        { role: 'toggleDevTools', label: L.devTools },
+        { type: 'separator' },
+        { role: 'resetZoom', label: L.resetZoom },
+        { role: 'zoomIn', label: L.zoomIn },
+        { role: 'zoomOut', label: L.zoomOut },
+        { type: 'separator' },
+        { role: 'togglefullscreen', label: L.fullscreen },
+      ],
+    },
+    {
+      label: L.window,
+      submenu: [
+        { role: 'minimize', label: L.minimize },
+        { role: 'close', label: L.close },
+      ],
+    },
+    {
+      label: L.help,
+      submenu: [{ label: `SCODE v${app.getVersion()}`, enabled: false }],
+    },
+  ];
+  try {
+    Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+  } catch {
+    /* 菜单重建失败不影响主流程 */
+  }
+}
+ipcMain.on('aivoice:lang', (_e, l) => buildAppMenu(l));
 
 const APP_NAME = 'SCODE';
 
-// 打包后后端在 resources\backend；开发态直接用 ../dist-exe/AI语音助手
+// ---------------- TS 后端进程内模式（唯一后端） ----------------
+// 进程内启动 server/dist 的 Hono 服务；打包后入口在 resources\server.cjs。
 const isPackaged = app.isPackaged;
-const resourcesBase = isPackaged ? process.resourcesPath : path.join(__dirname, '..', 'dist-exe');
-const backendDir = path.join(resourcesBase, isPackaged ? 'backend' : 'AI语音助手');
-const backendExe = path.join(backendDir, 'AI语音助手.exe');
-const dataDir = path.join(app.getPath('appData'), 'AIVoice');
+const dataDir = String(process.env.AIVOICE_DATA || '').trim() || path.join(app.getPath('appData'), 'AIVoice');
+// 隔离调试/验证模式：独立 Electron userData（含独立单实例锁与 localStorage 分区），不抢正在运行的主实例
+if (process.env.AIVOICE_USER_DATA) {
+  try { app.setPath('userData', path.resolve(String(process.env.AIVOICE_USER_DATA))); } catch { /* ignore */ }
+}
+const tsServerEntry = isPackaged
+  ? path.join(process.resourcesPath, 'server.cjs')
+  : path.join(__dirname, '..', 'server', 'dist', 'server.cjs');
+const tsDesktopDist = isPackaged
+  ? path.join(process.resourcesPath, 'desktop-dist')
+  : path.join(__dirname, '..', 'desktop', 'dist');
+const tsWebDist = isPackaged
+  ? path.join(process.resourcesPath, 'web-dist')
+  : path.join(__dirname, '..', 'ios', 'web', 'dist');
+const tsMarketDir = isPackaged
+  ? path.join(process.resourcesPath, 'market')
+  : path.join(__dirname, '..', 'ios', 'market');
 
 // ---------------- localStorage 跨端口持久化 ----------------
 // 后端每次启动用随机空闲端口，而 localStorage 按「协议+主机+端口」隔离：
@@ -107,6 +211,12 @@ const dataDir = path.join(app.getPath('appData'), 'AIVoice');
 // 这里把快照落到数据目录：preload 启动时同步取回注入（早于页面脚本），
 // 页面运行期间由 preload 轮询变更回写（contextIsolation 下无法 monkey-patch 页面的 localStorage）。
 const lsFile = path.join(dataDir, 'desktop-localstorage.json');
+try {
+  const savedLs = JSON.parse(fs.readFileSync(lsFile, 'utf8'));
+  buildAppMenu(savedLs && savedLs['aivoice.lang'] === 'en' ? 'en' : 'zh');
+} catch {
+  buildAppMenu('zh');
+}
 ipcMain.on('aivoice:ls-load', (e) => {
   try {
     e.returnValue = JSON.parse(fs.readFileSync(lsFile, 'utf8'));
@@ -124,10 +234,376 @@ ipcMain.on('aivoice:ls-save', (_e, obj) => {
 });
 
 let win = null;
+let skydiveWin = null;
+let skydiveMinimizedMain = false;
+let skydiveFrameGuard = null;
+let cuMarkWin = null; // 全屏透明协作标注层（圈选/框选/箭头/涟漪），跟随 Skydive 悬浮球开关
 let backend = null;
 let backendPort = 0;
-let backendRestarts = 0;
-let quitting = false;
+const skydivePosFile = path.join(dataDir, 'skydive-pos.json');
+const skydiveAnchor = { cx: 0, y: 0, w: 280, h: 150, dragPos: null };
+
+function loadSkydiveAnchor() {
+  try {
+    const p = JSON.parse(fs.readFileSync(skydivePosFile, 'utf8'));
+    if (Number.isFinite(p.cx) && Number.isFinite(p.y)) return { cx: p.cx, y: p.y };
+  } catch { /* ignore */ }
+  const { screen } = require('electron');
+  const wa = screen.getPrimaryDisplay().workArea;
+  return { cx: Math.round(wa.x + wa.width / 2), y: wa.y + 4 };
+}
+
+function saveSkydiveAnchor() {
+  try { fs.writeFileSync(skydivePosFile, JSON.stringify({ cx: Math.round(skydiveAnchor.cx), y: Math.round(skydiveAnchor.y) })); } catch { /* ignore */ }
+}
+
+function stopSkydiveFrameGuard() {
+  if (!skydiveFrameGuard) return;
+  try { skydiveFrameGuard.kill(); } catch { /* ignore */ }
+  skydiveFrameGuard = null;
+}
+
+function kickSkydiveFrameGuard() { /* 守护进程按 200ms 周期自检，无需 stdin 唤醒 */ }
+
+function startSkydiveFrameGuard(bw) {
+  if (process.platform !== 'win32') return;
+  stopSkydiveFrameGuard();
+  let hwnd = 0;
+  try {
+    const buf = bw.getNativeWindowHandle();
+    hwnd = buf.length >= 8 ? Number(buf.readBigUInt64LE(0)) : buf.readUInt32LE(0);
+  } catch { return; }
+  if (!hwnd) return;
+  const script = `
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public class SkFw {
+  [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] public static extern IntPtr GetLong(IntPtr h, int i);
+  [DllImport("user32.dll", EntryPoint="SetWindowLongPtrW")] public static extern IntPtr SetLong(IntPtr h, int i, IntPtr v);
+  [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint f);
+  [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out int v, int s);
+  [DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr h, int a, ref int v, int s);
+  [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
+  [DllImport("user32.dll")] public static extern bool GetCursorPos(out Pt p);
+  [StructLayout(LayoutKind.Sequential)] public struct Pt { public int X; public int Y; }
+  public static string CursorXY() { Pt p; GetCursorPos(out p); return p.X + " " + p.Y; }
+}
+'@
+$h = [IntPtr]${hwnd}
+$clearMask = [int64]0x00C00000 -bor [int64]0x00040000 -bor [int64]0x00080000 -bor [int64]0x00020000 -bor [int64]0x00010000 -bor [int64]0x40000000
+function Invoke-Fix {
+  if (-not [SkFw]::IsWindow($h)) { return }
+  $style = [SkFw]::GetLong($h, -16).ToInt64()
+  $newStyle = ($style -band (-bnot $clearMask)) -bor [int64]0x80000000
+  if ($newStyle -ne $style) {
+    [void][SkFw]::SetLong($h, -16, [IntPtr]$newStyle)
+    [void][SkFw]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, 0, 0, 0x0037)
+  }
+  $ncr = 0
+  [void][SkFw]::DwmGetWindowAttribute($h, 1, [ref]$ncr, 4)
+  if ($ncr -ne 0) { $pol = 1; [void][SkFw]::DwmSetWindowAttribute($h, 2, [ref]$pol, 4) }
+}
+Invoke-Fix
+$wasDown = $false
+$tick = 0
+while ([SkFw]::IsWindow($h)) {
+  Start-Sleep -Milliseconds 40
+  $tick++
+  if (($tick % 5) -eq 0) { Invoke-Fix }
+  $down = ([SkFw]::GetAsyncKeyState(0x01) -band 0x8000) -ne 0
+  if ($down -and (-not $wasDown)) {
+    Write-Output ("CLICK " + [SkFw]::CursorXY())
+  }
+  $wasDown = $down
+}
+`;
+  try {
+    const { spawn } = require('child_process');
+    const child = spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    });
+    let clickBuf = '';
+    child.stdout.on('data', (chunk) => {
+      clickBuf += chunk.toString();
+      const lines = clickBuf.split('\n');
+      clickBuf = lines.pop() || '';
+      for (const line of lines) {
+        const m = /^CLICK\s+(-?\d+)\s+(-?\d+)/.exec(line.trim());
+        if (!m || !skydiveWin || skydiveWin.isDestroyed()) continue;
+        try {
+          const { screen } = require('electron');
+          const dip = screen.screenToDipPoint({ x: Number(m[1]), y: Number(m[2]) });
+          const [wx, wy] = skydiveWin.getPosition();
+          skydiveWin.webContents.send('aivoice:skydive-global-down', { x: dip.x - wx, y: dip.y - wy });
+        } catch { /* ignore */ }
+      }
+    });
+    child.on('error', () => {});
+    child.on('exit', () => { if (skydiveFrameGuard === child) skydiveFrameGuard = null; });
+    skydiveFrameGuard = child;
+    kickSkydiveFrameGuard();
+  } catch { /* ignore */ }
+}
+
+function applySkydiveBounds(w, h) {
+  if (!skydiveWin || skydiveWin.isDestroyed()) return;
+  const { screen } = require('electron');
+  const width = Math.max(120, Math.min(860, Math.round(Number(w) || 260)));
+  const height = Math.max(60, Math.min(920, Math.round(Number(h) || 150)));
+  skydiveAnchor.w = width;
+  skydiveAnchor.h = height;
+  let x = Math.round(skydiveAnchor.cx - width / 2);
+  const y = Math.round(skydiveAnchor.y);
+  const disp = screen.getDisplayNearestPoint({ x: skydiveAnchor.cx, y: Math.max(0, y + 20) });
+  const wa = disp.workArea;
+  if (x < wa.x + 4) x = wa.x + 4;
+  if (x + width > wa.x + wa.width - 4) x = wa.x + wa.width - 4 - width;
+  const next = { x, y: Math.max(wa.y + 4, y), width, height };
+  const cur = skydiveWin.getBounds();
+  if (cur.x !== next.x || cur.y !== next.y || cur.width !== next.width || cur.height !== next.height) {
+    skydiveWin.setBounds(next, false);
+  }
+  kickSkydiveFrameGuard();
+}
+
+function minimizeMainForSkydive() {
+  if (!win || win.isDestroyed()) return;
+  if (win.isVisible() && !win.isMinimized()) {
+    skydiveMinimizedMain = true;
+    win.minimize();
+  }
+}
+
+function restoreMainAfterSkydive() {
+  if (!skydiveMinimizedMain) return;
+  skydiveMinimizedMain = false;
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  if (!win.isVisible()) win.show();
+  win.focus();
+}
+
+function closeSkydiveWindow() {
+  stopSkydiveFrameGuard();
+  closeCuMarkWindow();
+  if (skydiveWin && !skydiveWin.isDestroyed()) {
+    try { skydiveWin.close(); } catch { /* ignore */ }
+  }
+  skydiveWin = null;
+  restoreMainAfterSkydive();
+}
+
+async function openSkydiveWindow(opts = {}) {
+  if (!backendPort) return { ok: false, error: 'backend not ready' };
+  minimizeMainForSkydive();
+  if (skydiveWin && !skydiveWin.isDestroyed()) {
+    skydiveWin.showInactive();
+    skydiveWin.setAlwaysOnTop(true, 'screen-saver');
+    return { ok: true, already: true };
+  }
+  const init = loadSkydiveAnchor();
+  skydiveAnchor.cx = init.cx;
+  skydiveAnchor.y = init.y;
+  const token = readToken();
+  skydiveWin = new BrowserWindow({
+    width: 240,
+    height: 180,
+    transparent: true,
+    backgroundColor: '#00000000',
+    frame: false,
+    hasShadow: false,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    thickFrame: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    focusable: true,
+    show: false,
+    title: 'Skydive',
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      spellcheck: false,
+      backgroundThrottling: false,
+      preload: path.join(__dirname, 'preload.cjs'),
+    },
+  });
+  skydiveWin.setAlwaysOnTop(true, 'screen-saver');
+  skydiveWin.setIgnoreMouseEvents(false, { forward: true });
+  startSkydiveFrameGuard(skydiveWin);
+  const localPrefix = `http://127.0.0.1:${backendPort}`;
+  try {
+    skydiveWin.webContents.session.setPermissionRequestHandler((_wc, permission, cb) => cb(permission === 'media' || permission === 'microphone'));
+    skydiveWin.webContents.session.setPermissionCheckHandler((_wc, permission) => permission === 'media' || permission === 'microphone');
+  } catch { /* ignore */ }
+  skydiveWin.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/i.test(url) && !url.startsWith(localPrefix)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  skydiveWin.webContents.on('will-navigate', (e, url) => {
+    if (!url.startsWith(localPrefix)) { e.preventDefault(); if (/^https?:/i.test(url)) shell.openExternal(url); }
+  });
+  skydiveWin.webContents.on('did-finish-load', () => {
+    if (skydiveWin && !skydiveWin.isDestroyed()) {
+      skydiveWin.showInactive();
+      skydiveWin.setAlwaysOnTop(true, 'screen-saver');
+    }
+  });
+  skydiveWin.on('restore', () => { kickSkydiveFrameGuard(); });
+  skydiveWin.on('show', () => { kickSkydiveFrameGuard(); });
+  skydiveWin.on('closed', () => {
+    stopSkydiveFrameGuard();
+    skydiveWin = null;
+    restoreMainAfterSkydive();
+    try { if (win && !win.isDestroyed()) win.webContents.send('aivoice:skydive-state', { open: false }); } catch { /* ignore */ }
+  });
+  applySkydiveBounds(240, 180);
+  const url = `${localPrefix}/desktop/?token=${encodeURIComponent(token)}&skydive=1${opts.conv_id ? `&conv_id=${encodeURIComponent(String(opts.conv_id))}` : ''}`;
+  await skydiveWin.loadURL(url);
+  void ensureCuMarkWindow(); // 悬浮球打开时同步拉起全屏透明标注层
+  try { if (win && !win.isDestroyed()) win.webContents.send('aivoice:skydive-state', { open: true }); } catch { /* ignore */ }
+  return { ok: true };
+}
+
+ipcMain.handle('skydive:open', (_e, opts) => openSkydiveWindow(opts || {}));
+ipcMain.handle('skydive:close', () => { closeSkydiveWindow(); return { ok: true }; });
+ipcMain.handle('skydive:is-open', () => !!(skydiveWin && !skydiveWin.isDestroyed()));
+ipcMain.on('skydive:resize', (e, size) => {
+  if (!skydiveWin || skydiveWin.isDestroyed() || e.sender !== skydiveWin.webContents) return;
+  applySkydiveBounds(size?.width, size?.height);
+});
+ipcMain.on('skydive:ignore-mouse', (e, ignore) => {
+  if (!skydiveWin || skydiveWin.isDestroyed() || e.sender !== skydiveWin.webContents) return;
+  skydiveWin.setIgnoreMouseEvents(!!ignore, { forward: true });
+});
+ipcMain.on('skydive:drag-begin', (e) => {
+  if (!skydiveWin || skydiveWin.isDestroyed() || e.sender !== skydiveWin.webContents) return;
+  const [x, y] = skydiveWin.getPosition();
+  skydiveAnchor.dragPos = { x, y, cx: skydiveAnchor.cx, cy: skydiveAnchor.y };
+});
+ipcMain.on('skydive:drag-to', (e, pos) => {
+  if (!skydiveWin || skydiveWin.isDestroyed() || e.sender !== skydiveWin.webContents || !skydiveAnchor.dragPos) return;
+  const dx = Number(pos?.dx) || 0, dy = Number(pos?.dy) || 0;
+  skydiveAnchor.cx = skydiveAnchor.dragPos.cx + dx;
+  skydiveAnchor.y = skydiveAnchor.dragPos.cy + dy;
+  applySkydiveBounds(skydiveAnchor.w, skydiveAnchor.h);
+});
+ipcMain.on('skydive:drag-end', (e) => {
+  if (!skydiveWin || skydiveWin.isDestroyed() || e.sender !== skydiveWin.webContents) return;
+  skydiveAnchor.dragPos = null;
+  saveSkydiveAnchor();
+});
+// ---------------- 全屏透明协作标注层（Skydive 式屏幕圈选/画框/箭头/文字） ----------------
+// 关键约束：标注层绝不能污染 CU 的桌面截图（否则模型会把标注当画面、指纹也会误判变化）。
+// Windows 上用 WDA_EXCLUDEFROMCAPTURE(0x11) 让 GDI/BitBlt 截图跳过本窗口，用户肉眼可见但抓不到。
+function markWindowExcludeFromCapture(bw) {
+  if (process.platform !== 'win32' || !bw || bw.isDestroyed()) return;
+  let hwnd = 0;
+  try {
+    const buf = bw.getNativeWindowHandle();
+    hwnd = buf.length >= 8 ? Number(buf.readBigUInt64LE(0)) : buf.readUInt32LE(0);
+  } catch { return; }
+  if (!hwnd) return;
+  const script = `
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public class CuMarkAffinity {
+  [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr h, uint f);
+}
+'@
+[void][CuMarkAffinity]::SetWindowDisplayAffinity([IntPtr]${hwnd}, 0x11)
+`;
+  try {
+    const { spawn } = require('child_process');
+    spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
+      stdio: 'ignore', windowsHide: true,
+    }).on('error', () => {});
+  } catch { /* ignore */ }
+}
+
+function cuMarkBounds() {
+  const { screen } = require('electron');
+  return screen.getPrimaryDisplay().bounds;
+}
+
+function closeCuMarkWindow() {
+  if (cuMarkWin && !cuMarkWin.isDestroyed()) {
+    try { cuMarkWin.close(); } catch { /* ignore */ }
+  }
+  cuMarkWin = null;
+}
+
+async function ensureCuMarkWindow() {
+  if (!backendPort) return { ok: false };
+  if (cuMarkWin && !cuMarkWin.isDestroyed()) {
+    cuMarkWin.showInactive();
+    return { ok: true, already: true };
+  }
+  const b = cuMarkBounds();
+  const token = readToken();
+  cuMarkWin = new BrowserWindow({
+    x: b.x, y: b.y, width: b.width, height: b.height,
+    transparent: true,
+    backgroundColor: '#00000000',
+    frame: false,
+    hasShadow: false,
+    resizable: false,
+    maximizable: false,
+    minimizable: false,
+    focusable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    show: false,
+    title: 'Skydive Mark',
+    webPreferences: {
+      contextIsolation: true,
+      nodeIntegration: false,
+      spellcheck: false,
+      backgroundThrottling: false,
+      preload: path.join(__dirname, 'preload.cjs'),
+    },
+  });
+  cuMarkWin.setAlwaysOnTop(true, 'screen-saver');
+  cuMarkWin.setIgnoreMouseEvents(true); // 全程鼠标穿透，绝不挡任何点击
+  cuMarkWin.on('did-finish-load', () => {
+    if (!cuMarkWin || cuMarkWin.isDestroyed()) return;
+    cuMarkWin.showInactive();
+    cuMarkWin.setAlwaysOnTop(true, 'screen-saver');
+    markWindowExcludeFromCapture(cuMarkWin);
+  });
+  cuMarkWin.on('closed', () => { cuMarkWin = null; });
+  const disp = require('electron').screen.getPrimaryDisplay();
+  const originX = disp.bounds.x, originY = disp.bounds.y, scale = disp.scaleFactor || 1;
+  const url = `http://127.0.0.1:${backendPort}/desktop/?token=${encodeURIComponent(token)}&cumark=1&ox=${originX}&oy=${originY}&scale=${scale}`;
+  try { await cuMarkWin.loadURL(url); } catch { /* ignore */ }
+  return { ok: true };
+}
+
+ipcMain.handle('cumark:open', () => ensureCuMarkWindow());
+ipcMain.handle('cumark:close', () => { closeCuMarkWindow(); return { ok: true }; });
+ipcMain.handle('cumark:is-open', () => !!(cuMarkWin && !cuMarkWin.isDestroyed()));
+
+ipcMain.handle('aivoice:show-main', () => { focusMainWindow(); return true; });
+
+// 必须与 electron-builder.yml 的 appId 一致：决定 toast 右下角显示的应用名/图标归属。
+// 不设置时 Windows 把通知当「来历不明」，界面没有应用信息；必须在 app ready 之前调用。
+try { app.setAppUserModelId('com.gt029604.aivoice') } catch { /* 非 Windows 平台忽略 */ }
+
+/** 点击 toast → 还原/显示并聚焦主窗口（第二实例激活同款逻辑） */
+function focusMainWindow() {
+  skydiveMinimizedMain = false
+  if (!win || win.isDestroyed()) return
+  if (win.isMinimized()) win.restore()
+  if (!win.isVisible()) win.show()
+  win.focus()
+}
 
 // 页面主题切换 → 原生标题栏跟随（nativeTheme 驱动 Windows 标题栏深/浅色）
 ipcMain.on('aivoice:theme', (_e, mode) => {
@@ -138,8 +614,8 @@ ipcMain.on('aivoice:theme', (_e, mode) => {
       if (win && !win.isDestroyed() && win.setTitleBarOverlay) {
         win.setTitleBarOverlay(
           mode === 'dark'
-            ? { color: '#0d0d0d', symbolColor: '#ececec' }
-            : { color: '#f7f7f7', symbolColor: '#1f1f1f' },
+            ? { color: '#1c1c1c', symbolColor: '#ececec', height: 35 }
+            : { color: '#f7f7f7', symbolColor: '#1f1f1f', height: 35 },
         );
       }
     } catch {
@@ -183,7 +659,12 @@ if (isPackaged) {
             const sha = await upd.sha512File(saved.dest);
             if (sha === saved.sha512) {
               pendingSetup = saved.dest;
-              sendUpdate({ status: 'ready', version: saved.version });
+              sendUpdate({
+                status: 'ready',
+                version: saved.version,
+                notes: checked.notes,
+                date: checked.date,
+              });
             } else {
               fs.rmSync(saved.dest, { force: true });
               fs.rmSync(savedMetaPath, { force: true });
@@ -266,16 +747,6 @@ if (isPackaged) {
       if (!downloading && pendingSetup && fs.existsSync(pendingSetup)) installPending();
     });
 
-    ipcMain.handle('aivoice:app-version', () => app.getVersion());
-    // 原生目录选择器：新建项目「点击添加可读写文件夹」直接弹系统浏览窗口（不再用内置目录 UI）
-    ipcMain.handle('aivoice:pick-folder', async () => {
-      const r = await dialog.showOpenDialog(win, {
-        title: '选择项目目录',
-        buttonLabel: '选择此文件夹',
-        properties: ['openDirectory', 'createDirectory'],
-      });
-      return r.canceled ? null : r.filePaths[0] || null;
-    });
     ipcMain.handle('aivoice:check-update', async () => {
       // Gitee / GitHub 双源，失败自动重试 3 次（网络抖动是常态）
       const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -283,7 +754,8 @@ if (isPackaged) {
       for (let attempt = 0; attempt < 3; attempt++) {
         try {
           // 手动检查强制刷新：后台快照再新也不能代替用户这一次点击
-          return { version: (await getMeta({ force: true })).version };
+          const m = await getMeta({ force: true });
+          return { version: m.version, notes: m.notes, date: m.date };
         } catch (e) {
           lastErr = (e && e.message) || String(e);
           console.warn('[updater] check 失败，第', attempt + 1, '次：', lastErr);
@@ -309,7 +781,7 @@ if (isPackaged) {
           log: ulog,
         });
         pendingSetup = r.dest;
-        sendUpdate({ status: 'ready', version: r.version });
+        sendUpdate({ status: 'ready', version: r.version, notes: meta.notes, date: meta.date });
         return { ok: true, via: r.via };
       } catch (e) {
         console.warn('[updater] 下载失败：', e && e.message);
@@ -333,7 +805,13 @@ function scheduleUpdateChecks() {
       // 用户决定制：发现新版只推送提醒（后台不自动下载）
       // 下载中/已就绪时不要再推 available，否则界面状态机被回退，按钮闪来闪去
       if (!downloading && !pendingSetup && upd.isNewer(meta.version, app.getVersion())) {
-        sendUpdate({ status: 'available', version: meta.version });
+        sendUpdate({
+          status: 'available',
+          version: meta.version,
+          notes: meta.notes,
+          date: meta.date,
+          currentVersion: app.getVersion(),
+        });
       }
     } catch {
       /* 网络抖动下次再查 */
@@ -343,6 +821,15 @@ function scheduleUpdateChecks() {
   setInterval(check, 6 * 60 * 60 * 1000); // 之后每 6 小时
 }
 
+// 右下角系统通知点击后要唤起本应用：注册自有协议 scodeself://，
+// toast 用 activationType=protocol + launch=scodeself://wake，点击即走协议拉起实例。
+// 开发态（未打包）用 process.execPath 兜底，Windows 下用当前 exe；注册失败静默，不影响主流程。
+try {
+  app.setAsDefaultProtocolClient('scodeself', process.execPath, isPackaged ? [] : [path.resolve(__dirname, 'main.cjs')]);
+} catch (e) {
+  /* 协议注册失败：通知点击退化为无响应，不影响其它功能 */
+}
+
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
@@ -350,22 +837,74 @@ if (!app.requestSingleInstanceLock()) {
 }
 
 function main() {
-  app.on('second-instance', () => {
+  ipcMain.handle('aivoice:app-version', () => app.getVersion());
+  ipcMain.handle('aivoice:pick-folder', async () => {
+    const zh = currentLang !== 'en';
+    const r = await dialog.showOpenDialog(win, {
+      title: zh ? '选择项目目录' : 'Choose project folder',
+      buttonLabel: zh ? '选择此文件夹' : 'Select Folder',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    return r.canceled ? null : r.filePaths[0] || null;
+  });
+  ipcMain.handle('aivoice:pick-files', async () => {
+    const zh = currentLang !== 'en';
+    const owner = skydiveWin && !skydiveWin.isDestroyed() ? skydiveWin : win;
+    const r = await dialog.showOpenDialog(owner, {
+      title: zh ? '选择要发送或附加的文件' : 'Choose files',
+      buttonLabel: zh ? '添加文件' : 'Add files',
+      properties: ['openFile', 'multiSelections'],
+    });
+    return r.canceled ? [] : r.filePaths;
+  });
+  // Windows 下协议激活会作为「第二实例」带 URL 进来；macOS 走 open-url（下方单独监听）
+  app.on('second-instance', (_event, argv) => {
     if (win) {
       if (win.isMinimized()) win.restore();
+      if (!win.isVisible()) win.show();
+      win.focus();
+    }
+  });
+  app.on('open-url', (e) => {
+    e.preventDefault();
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      if (!win.isVisible()) win.show();
       win.focus();
     }
   });
   app.on('window-all-closed', () => {
-    quitting = true;
     killBackend();
     app.quit();
   });
   app.on('before-quit', () => {
-    quitting = true;
+    stopSkydiveFrameGuard();
+    try { globalShortcut.unregisterAll(); } catch { /* ignore */ }
     killBackend();
   });
   app.whenReady().then(bootstrap);
+}
+
+/** Ctrl+Alt+Esc 全局急停：直接打本地后端 /api/cu/abort（即使渲染层卡住也能停掉鼠标键盘接管），
+ *  再通知前端面板切到「已急停」状态并闪烁任务栏提醒。 */
+async function triggerCuEmergencyStop(source) {
+  try {
+    await fetch(`http://127.0.0.1:${backendPort}/api/cu/abort`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Access-Token': readToken() },
+      body: JSON.stringify({ source: source || 'electron-hotkey' }),
+    });
+  } catch { /* 后端未就绪时忽略 */ }
+  try {
+    if (win && !win.isDestroyed()) {
+      win.webContents.send('aivoice:cu-abort', { ts: Date.now() });
+      win.flashFrame(true);
+    }
+    if (skydiveWin && !skydiveWin.isDestroyed()) {
+      skydiveWin.webContents.send('aivoice:cu-abort', { ts: Date.now() });
+    }
+  } catch { /* ignore */ }
+  closeCuMarkWindow(); // 急停时立即收掉标注层，桌面控制权彻底归还用户
 }
 
 function findFreePort() {
@@ -379,30 +918,44 @@ function findFreePort() {
   });
 }
 
-function startBackend(p) {
-  // 把 Electron 自带的 node 路径传给后端：LSP 语言服务器（pyright 等）是 JS，
-  // 换电脑没装 Node 时用这个执行打包内的 pyright，保证语义分析离线可用。
-  const backendEnv = { ...process.env, AIVOICE_NODE: process.execPath };
-  backend = spawn(backendExe, ['--no-window', '--port', String(p)], {
-    cwd: backendDir,
-    windowsHide: true,
-    env: backendEnv,
-    stdio: 'ignore', // desktop.py 检测到 stdout 为 None 会把日志落到 %APPDATA%\AIVoice\desktop.log
-  });
-  backend.on('exit', () => {
-    backend = null;
-    if (quitting) return;
-    if (backendRestarts < 3) {
-      backendRestarts += 1;
-      setTimeout(() => startBackend(p), 1500);
-    } else if (win) {
-      dialog.showErrorBox(
-        APP_NAME,
-        '后台服务多次异常退出，应用将关闭。\n日志：%APPDATA%\\AIVoice\\desktop.log',
-      );
-      app.quit();
-    }
-  });
+// 进程内起 Hono（127.0.0.1 随机端口），生命周期跟主进程走，没有子进程可重启。
+// AIVOICE_NODE 传给工作区工具链：语言服务器（pyright 等）可用 Electron 内置 Node 执行。
+async function startBackend(p) {
+  process.env.AIVOICE_NODE = process.execPath;
+  global.__aivoiceNotify = (title, body) => {
+    try {
+      const n = new Notification({
+        title: String(title || 'SCODE').slice(0, 80),
+        body: String(body || '').slice(0, 400),
+        icon: path.join(__dirname, '../app.ico'),
+      });
+      // 点击通知 = 唤起应用：没这个处理时点了只是消失（用户反馈「点弹窗没有弹我的应用」）
+      n.on('click', focusMainWindow);
+      n.show();
+    } catch { /* 系统通知失败不影响对话 */ }
+  };
+  let srv;
+  try {
+    srv = require(tsServerEntry);
+  } catch (e) {
+    dialog.showErrorBox(APP_NAME, '后端加载失败：\n' + tsServerEntry + '\n\n' + ((e && e.message) || e));
+    app.quit();
+    return;
+  }
+  try {
+    const running = await srv.startServer({
+      dataDir,
+      port: p,
+      host: '127.0.0.1',
+      desktopDist: fs.existsSync(tsDesktopDist) ? tsDesktopDist : undefined,
+      webDist: fs.existsSync(path.join(tsWebDist, 'index.html')) ? tsWebDist : undefined,
+      marketDir: fs.existsSync(tsMarketDir) ? tsMarketDir : undefined,
+    });
+    backend = { ts: running };
+  } catch (e) {
+    dialog.showErrorBox(APP_NAME, '后端启动失败：\n' + ((e && e.message) || e));
+    app.quit();
+  }
 }
 
 function readToken() {
@@ -429,9 +982,9 @@ async function waitReady(p, seconds) {
 }
 
 function killBackend() {
-  if (!backend || !backend.pid) return;
+  if (!backend) return;
   try {
-    execFile('taskkill', ['/PID', String(backend.pid), '/T', '/F'], { windowsHide: true }, () => {});
+    backend.ts.close();
   } catch {
     /* 退出阶段尽力而为 */
   }
@@ -439,23 +992,20 @@ function killBackend() {
 }
 
 async function bootstrap() {
-  if (!fs.existsSync(backendExe)) {
-    dialog.showErrorBox(APP_NAME, '找不到后台服务：\n' + backendExe);
-    app.quit();
-    return;
-  }
   try {
     backendPort = await findFreePort();
   } catch {
     backendPort = 18888;
   }
   startBackend(backendPort);
+  if (!process.env.AIVOICE_NO_GLOBAL_HOTKEY) {
+    try {
+      globalShortcut.register('Control+Alt+Escape', () => { void triggerCuEmergencyStop('electron-hotkey'); });
+    } catch { /* 热键被其它程序占用时由 PowerShell daemon 侧兜底 */ }
+  }
   const ok = await waitReady(backendPort, 120);
   if (!ok) {
-    dialog.showErrorBox(
-      APP_NAME,
-      '后台服务启动超时。\n日志：%APPDATA%\\AIVoice\\desktop.log',
-    );
+    dialog.showErrorBox(APP_NAME, '后台服务启动超时。');
     app.quit();
     return;
   }
@@ -469,16 +1019,18 @@ async function createWindow() {
     minWidth: 960,
     minHeight: 620,
     title: APP_NAME,
-    backgroundColor: '#121212',
+    backgroundColor: '#181818',
     autoHideMenuBar: true,
     // 无边框化：去掉原生标题栏的图标和「AI 语音助手」文字，保留右上角原生
     // 最小化/最大化/关闭按钮（overlay），顶部 36px 由前端做拖拽区。
     // 初始颜色跟随系统深浅色，之后主题切换由前端 aivoice:theme 消息热同步。
     titleBarStyle: 'hidden',
     titleBarOverlay: {
-      color: nativeTheme.shouldUseDarkColors ? '#0d0d0d' : '#f7f7f7',
+      color: nativeTheme.shouldUseDarkColors ? '#1c1c1c' : '#f7f7f7',
       symbolColor: nativeTheme.shouldUseDarkColors ? '#ececec' : '#1f1f1f',
-      height: 36,
+      // 比前端顶栏（36px）矮 1px：让顶栏底部分隔线能贯穿到最右侧原生按钮区下方，
+      // 否则 overlay 盖住右半截，横线看起来只画了一半。
+      height: 35,
     },
     show: true,
     webPreferences: {
@@ -529,8 +1081,15 @@ async function createWindow() {
     }, 2500);
   });
 
+  win.on('restore', () => {
+    if (!win.isMinimized()) skydiveMinimizedMain = false;
+  });
+
   win.on('closed', () => {
     win = null;
+    skydiveMinimizedMain = false;
+    closeSkydiveWindow();
+    closeCuMarkWindow();
   });
 
   const token = readToken();

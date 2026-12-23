@@ -5,10 +5,12 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "test": "vitest run",
     "build": "vue-tsc -b && vite build",
     "preview": "vite preview"
   },
   "dependencies": {
+    "@fontsource-variable/inter": "^5.3.2",
     "dompurify": "^3.5.0",
     "highlight.js": "^11.12.0",
     "html2canvas": "^1.4.1",
@@ -20,9 +22,12 @@
   "devDependencies": {
     "@types/node": "^24.19.2",
     "@vitejs/plugin-vue": "^6.0.10",
+    "@vue/test-utils": "^2.6.0",
     "@vue/tsconfig": "^0.9.1",
+    "jsdom": "^26.1.0",
     "typescript": "~6.0.3",
     "vite": "^8.3.6",
+    "vitest": "^3.2.7",
     "vue-tsc": "^3.3.14"
   }
 }

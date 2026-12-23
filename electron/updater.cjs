@@ -35,6 +35,19 @@ try {
 } catch {
   /* 没有配置文件就用上面的默认值 */
 }
+// 安装目录外的那份配置（与 exe 同目录）优先：现场改更新源不用重新打包。
+// 也用于本地更新链路测试（_verify_data/updateserver）。
+try {
+  Object.assign(CFG, JSON.parse(fs.readFileSync(path.join(path.dirname(process.execPath), 'release-config.json'), 'utf8')));
+} catch {
+  /* 没有外部配置就用打包内的 */
+}
+
+// 更新源基准地址：默认 gitee.com；可用环境变量 AIVOICE_UPDATE_BASE 或
+// release-config.json 的 updateBase 指向私有镜像 / 本地测试源（http 亦可，全链路已支持）。
+// 本地测试：AIVOICE_UPDATE_BASE=http://127.0.0.1:8787 即可让检查/下载全走 mock 源。
+const UPDATE_BASE = String(process.env.AIVOICE_UPDATE_BASE || CFG.updateBase || '').trim().replace(/\/+$/, '')
+const GITEE_ORIGIN = UPDATE_BASE || 'https://gitee.com'
 
 // 发版链路现在只走 Gitee（release.ps1 默认不 -AlsoGitHub）。
 // GitHub 及其镜像仅作可选兜底；默认关闭，避免国内请求 GitHub 白等超时。
@@ -49,9 +62,9 @@ const GH_MIRRORS = ['https://gh-proxy.com/', 'https://ghfast.top/'];
 const PART_SIZE = 8 * 1024 * 1024;
 
 const GH_DL_BASE = `https://github.com/${CFG.githubOwner}/${CFG.githubRepo}/releases/download`;
-const GITEE_DL_BASE = `https://gitee.com/${CFG.giteeOwner}/${CFG.giteeRepo}/releases/download`;
-const GITEE_LATEST_API = `https://gitee.com/api/v5/repos/${CFG.giteeOwner}/${CFG.giteeRepo}/releases/latest`;
-const GITEE_LIST_API = `https://gitee.com/api/v5/repos/${CFG.giteeOwner}/${CFG.giteeRepo}/releases`;
+const GITEE_DL_BASE = `${GITEE_ORIGIN}/${CFG.giteeOwner}/${CFG.giteeRepo}/releases/download`;
+const GITEE_LATEST_API = `${GITEE_ORIGIN}/api/v5/repos/${CFG.giteeOwner}/${CFG.giteeRepo}/releases/latest`;
+const GITEE_LIST_API = `${GITEE_ORIGIN}/api/v5/repos/${CFG.giteeOwner}/${CFG.giteeRepo}/releases`;
 const GH_LATEST_API = `https://api.github.com/repos/${CFG.githubOwner}/${CFG.githubRepo}/releases/latest`;
 
 const UA = 'aivoice-updater';
@@ -133,7 +146,7 @@ function cmpVer(a, b) {
  */
 async function fetchLatestMeta() {
   // 指针文件：仓库里的静态 JSON（release.ps1 每次发版同步更新），raw 直链走 CDN 无 API 限流
-  const LATEST_POINTER = `https://gitee.com/${CFG.giteeOwner}/${CFG.giteeRepo}/raw/master/update/latest.json`;
+  const LATEST_POINTER = `${GITEE_ORIGIN}/${CFG.giteeOwner}/${CFG.giteeRepo}/raw/master/update/latest.json`;
   const cands = [];
   const errs = [];
   const assetsOf = (rel) =>
@@ -152,6 +165,9 @@ async function fetchLatestMeta() {
     return {
       from: 'pointer',
       tag: ver,
+      // 发版脚本会把 changelog 写进 latest.json；界面「发现新版本」弹窗直接展示它
+      notes: typeof j.notes === 'string' ? j.notes : typeof j.body === 'string' ? j.body : '',
+      date: String(j.date || j.published_at || j.updated || ''),
       assets: [
         { name: exeName, size: 0, url: `${GITEE_DL_BASE}/v${ver}/${exeName}` },
         { name: 'latest.yml', size: 0, url: `${GITEE_DL_BASE}/v${ver}/latest.yml` },
@@ -167,7 +183,15 @@ async function fetchLatestMeta() {
           const j = JSON.parse(await httpText(u, 8000));
           const rel = Array.isArray(j) ? j[0] : j;
           const tag = String((rel && rel.tag_name) || '').replace(/^v/, '');
-          return tag ? { from: 'gitee', tag, assets: assetsOf(rel) } : null;
+          return tag
+            ? {
+                from: 'gitee',
+                tag,
+                notes: String((rel && rel.body) || ''),
+                date: String((rel && (rel.published_at || rel.created_at)) || ''),
+                assets: assetsOf(rel),
+              }
+            : null;
         } catch (e) {
           errs.push(`gitee: ${(e && e.message) || e}`);
           return null;
@@ -201,7 +225,15 @@ async function fetchLatestMeta() {
   if (!cands.length) throw new Error('Gitee 所有源都拿不到版本信息（' + errs.join('；') + '）');
   // 多源可能各报各的（pointer 与 Gitee API 不同步）：取版本号最新的一份
   cands.sort((a, b) => -cmpVer(a.tag, b.tag));
-  return cands[0];
+  const best = cands[0];
+  // pointer 走 CDN 优先但可能没带 notes（旧版发版脚本写的指针没这字段），
+  // 同版本的 Gitee API 结果里有就把说明/日期补上。
+  for (const c of cands) {
+    if (c.tag !== best.tag) continue;
+    if (!best.notes && c.notes) best.notes = c.notes;
+    if (!best.date && c.date) best.date = c.date;
+  }
+  return best;
 }
 
 /**
@@ -290,6 +322,9 @@ async function checkUpdate({ log = () => {} } = {}) {
   return {
     version,
     from: meta.from,
+    // 「更新内容」弹窗用的发布说明与日期（Gitee Release body / latest.json.notes）
+    notes: meta.notes || '',
+    date: meta.date || '',
     assetNames: meta.assets.map((a) => a.name),
     exe: { urls: exeUrls, size: exeSize, sha512: (yml && yml.sha512) || '' },
     zip: { urls: zipAssets.length ? chain(zipAssets[0]) : [], size: (zipAssets[0] && zipAssets[0].size) || 0 },

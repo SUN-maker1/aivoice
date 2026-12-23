@@ -1,0 +1,3 @@
+const fs = require('fs');
+const lines = fs.readFileSync('dashboard.html', 'utf8').split('\n');
+console.log(lines.slice(470, 560).join('\n'));

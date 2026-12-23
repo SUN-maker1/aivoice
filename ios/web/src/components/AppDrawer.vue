@@ -1,7 +1,32 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { state, ui, saveStore, newConv, type Conv, type Workspace } from '../lib/state'
+import { state, ui, saveStore, newConv, toast, type Conv, type Workspace } from '../lib/state'
 import { closeDrawer, openSettings, openPairSheet, loadWorkspaces, openWsSheet, openSkills } from '../lib/api'
+import { resumeStoredTasks } from '../lib/chat'
+
+/**
+ * 标题超长时的「朦胧带过」：右缘 22px 渐隐（ChatGPT 侧栏式），溢出才 Fade，
+ * 由 ResizeObserver 在挂载 / 抽屉宽度变化 / 改名后重算。
+ */
+const fadeRO = typeof ResizeObserver !== 'undefined' ? new ResizeObserver((entries) => {
+  for (const e of entries) {
+    const el = e.target as HTMLElement
+    el.classList.toggle('fade', el.scrollWidth > el.clientWidth + 2)
+  }
+}) : null
+function checkFade(el: HTMLElement) {
+  requestAnimationFrame(() => el.classList.toggle('fade', el.scrollWidth > el.clientWidth + 2))
+}
+const vFade = {
+  mounted(el: HTMLElement) {
+    fadeRO?.observe(el)
+    checkFade(el)
+  },
+  updated: checkFade,
+  unmounted(el: HTMLElement) {
+    fadeRO?.unobserve(el)
+  },
+}
 
 const query = ref('')
 
@@ -28,6 +53,14 @@ const filtered = computed(() => {
   if (ff === '__ungrouped__') list = list.filter((c) => !c.folder)
   else if (ff) list = list.filter((c) => c.folder === ff)
   const q = query.value.trim().toLowerCase()
+  // 运行中的对话置顶：手机端切后台回来先看到还在干活的那个
+  list = [...list].sort((a, b) => {
+    const rank = (c: Conv) => (state.streamingConvId === c.id ? 3 : c.resumeTasks?.length ? 2 : 0)
+    const ar = rank(a)
+    const br = rank(b)
+    if (ar !== br) return br - ar
+    return (b.ts || 0) - (a.ts || 0)
+  })
   if (!q) return list
   return list.filter(
     (c) =>
@@ -75,6 +108,24 @@ function pick(id: string) {
   state.activeId = id
   saveStore()
   closeDrawer()
+}
+
+function resumeLabel(c: Conv) {
+  const count = c.resumeTasks?.length || 0
+  if (!count) return ''
+  const expired = c.resumeTasks?.some((task) => task.status === 'expired')
+  return `${expired ? '已过期' : '待恢复'}${count > 1 ? ` ${count}` : ''} · 继续`
+}
+
+function continueStored(id: string) {
+  if (state.streaming) {
+    toast('当前回答结束后再继续')
+    return
+  }
+  state.activeId = id
+  saveStore()
+  closeDrawer()
+  void resumeStoredTasks(id)
 }
 
 function del(id: string, e: Event) {
@@ -183,7 +234,8 @@ function onPlugins() {
                 @click="pick(c.id)"
                 @keydown.enter.prevent="pick(c.id)"
               >
-                <span class="t">{{ c.title || '新对话' }}</span>
+                <span class="t" v-fade>{{ c.title || '新对话' }}</span>
+                <button v-if="resumeLabel(c)" class="resume-state" :class="{ expired: c.resumeTasks?.some((task) => task.status === 'expired') }" @click.stop="continueStored(c.id)">{{ resumeLabel(c) }}</button>
                 <button class="star" :class="{ on: c.starred }" :aria-label="c.starred ? '取消收藏' : '收藏'" @click="star(c.id, $event)">
                   <svg v-if="c.starred" width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.1 6.5L12 17.4 6.2 20.5l1.1-6.5L2.5 9.4l6.6-.9z" /></svg>
                   <svg v-else width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.1 6.5L12 17.4 6.2 20.5l1.1-6.5L2.5 9.4l6.6-.9z" /></svg>
@@ -200,7 +252,8 @@ function onPlugins() {
         <template v-if="starred.length">
           <div class="group-label">已收藏</div>
           <div v-for="c in starred" :key="c.id" class="conv-item" :class="{ active: c.id === state.activeId }" tabindex="0" role="button" @click="pick(c.id)" @keydown.enter.prevent="pick(c.id)">
-            <span class="t">{{ c.title || '新对话' }}</span>
+            <span class="t" v-fade>{{ c.title || '新对话' }}</span>
+            <button v-if="resumeLabel(c)" class="resume-state" :class="{ expired: c.resumeTasks?.some((task) => task.status === 'expired') }" @click.stop="continueStored(c.id)">{{ resumeLabel(c) }}</button>
             <button class="star on" aria-label="取消收藏" @click="star(c.id, $event)">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.1 6.5L12 17.4 6.2 20.5l1.1-6.5L2.5 9.4l6.6-.9z" /></svg>
             </button>
@@ -214,7 +267,8 @@ function onPlugins() {
         </template>
         <div v-if="others.length && (hasStarred || query || wsGroups.length)" class="group-label">{{ wsGroups.length ? '普通对话' : hasStarred ? '全部对话' : '对话' }}</div>
         <div v-for="c in others" :key="c.id" class="conv-item" :class="{ active: c.id === state.activeId }" tabindex="0" role="button" @click="pick(c.id)" @keydown.enter.prevent="pick(c.id)">
-          <span class="t">{{ c.title || '新对话' }}</span>
+          <span class="t" v-fade>{{ c.title || '新对话' }}</span>
+          <button v-if="resumeLabel(c)" class="resume-state" :class="{ expired: c.resumeTasks?.some((task) => task.status === 'expired') }" @click.stop="continueStored(c.id)">{{ resumeLabel(c) }}</button>
           <button class="star" aria-label="收藏" @click="star(c.id, $event)">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.1 6.5L12 17.4 6.2 20.5l1.1-6.5L2.5 9.4l6.6-.9z" /></svg>
           </button>
@@ -292,6 +346,22 @@ function onPlugins() {
 .group-label { padding: 10px 12px 4px; font-size: 11px; letter-spacing: .08em; color: var(--txt-faint); }
 .star { color: var(--txt-faint); padding: 2px 4px; flex: none; display: flex; }
 .star.on { color: #e8b339; }
+.resume-state {
+  flex: none;
+  padding: 3px 7px;
+  border-radius: 7px;
+  border: 1px solid rgba(var(--accent-rgb), .35);
+  background: rgba(var(--accent-rgb), .1);
+  color: var(--accent-text);
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.resume-state.expired {
+  border-color: rgba(var(--danger-rgb, 255, 107, 107), .4);
+  background: rgba(var(--danger-rgb, 255, 107, 107), .1);
+  color: var(--danger);
+}
 .none { padding: 16px 12px; color: var(--txt-faint); font-size: 13px; }
 
 /* 工作区一级分组 / 二级对话 */

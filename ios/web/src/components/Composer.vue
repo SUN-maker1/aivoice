@@ -1,29 +1,81 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { state, ui, activeConv, toast, WS_PERM_OPTS, wsPermLabel, type WsPerm } from '../lib/state'
+import { state, ui, live, activeConv, toast, undoLastPrompt, WS_PERM_OPTS, wsPermLabel, type WsPerm } from '../lib/state'
 import { sendMessage, scrollToBottom } from '../lib/chat'
-import { openToolSheet, openModelSheet, openWsSheet, saveModelMeta, setWsPerm, cancelChat } from '../lib/api'
+import { openToolSheet, openModelSheet, openWsSheet, saveModelMeta, setWsPerm, cancelChat, setPermMode, initGuide, refreshProvider } from '../lib/api'
 import { openVoice, startVoiceTurn } from '../lib/recorder'
 import { isTouch } from '../lib/state'
 import { stopSpeaking } from '../lib/tts'
 import { fmtTokens, messagesTokens } from '../lib/context'
-import { activeModelMeta, activeModel, fmtCtx, THINK_INFO, THINK_LEVELS } from '../lib/models'
+import { activeModelMeta, activeModel, allProviders, fmtCtx, THINK_INFO, THINK_LEVELS } from '../lib/models'
+import { addFiles, isDocFile, fileBadge } from '../lib/files'
+import { addImageFiles } from '../lib/images'
 
 const text = ref('')
 const ta = ref<HTMLTextAreaElement | null>(null)
-const modelName = computed(() => state.cfg.model || '未配置模型')
+/** 生成中显示服务端下发的实际模型；结束后从最后一条消息的 usage 回退，
+ *  这样降级/报错后胶囊仍显示真正用过的模型，不偷偷弹回「所选」 */
+const selectedModel = computed(() => state.nextModel?.model || activeModel().model || state.cfg.model || '未配置模型')
+const lastUsageOfConv = computed(() => {
+  const msgs = activeConv()?.messages || []
+  for (let i = msgs.length - 1; i >= 0; i--) if (msgs[i].role === 'assistant' && msgs[i].usage) return msgs[i].usage!
+  return null
+})
+const runtime = computed(() => {
+  if (live.active) return live.runtimeModel
+  const u = lastUsageOfConv.value
+  if (!u?.model) return null
+  return { model: u.model, provider: String((u as any).provider || ''), reason: String(u.reason || 'default'), requested: String(u.requested || '') }
+})
+const modelName = computed(() => runtime.value?.model || selectedModel.value)
+const modelSwitched = computed(() => !!runtime.value && runtime.value.model !== (runtime.value.requested || live.requestedModel || selectedModel.value))
 
-/* 上下文用量：历史消息 + 正在输入的这段，按字符类别粗估 token */
+/* 上下文用量：优先末次请求真实 last_prompt（含工具/系统开销），本地历史估算兜底 */
 const ctxUsed = computed(() => {
   const conv = activeConv()
   const msgs = conv ? [...conv.messages] : []
   const draft = text.value.trim()
   if (draft) msgs.push({ role: 'user', content: draft, ts: 0 })
-  return messagesTokens(msgs, state.cfg.system_prompt || '')
+  const local = messagesTokens(msgs, state.cfg.system_prompt || '')
+  const u = lastUsageOfConv.value
+  const server = u?.last_prompt || u?.prompt || 0
+  if (!live.active && server > 0) return Math.max(server, local)
+  return local
 })
-const ctxLimit = computed(() => activeModelMeta().ctx || 128_000)
-const ctxPct = computed(() => Math.min(1, ctxUsed.value / ctxLimit.value))
-const ctxLeft = computed(() => Math.max(0, ctxLimit.value - ctxUsed.value))
+/* 上限只认上游返回 / 用户手填 / 名称推断；都没有就是未知，不用 128k 冒充 */
+const ctxMeta = computed(() => activeModelMeta())
+const ctxLimit = computed(() => Number(ctxMeta.value.ctx) || 0)
+const ctxKnown = computed(() => ctxLimit.value > 0)
+const ctxOver = computed(() => ctxKnown.value && ctxUsed.value > ctxLimit.value)
+const ctxPct = computed(() => (ctxKnown.value ? Math.min(1, Math.max(0, ctxUsed.value / ctxLimit.value)) : 0))
+const ctxLeft = computed(() => (ctxKnown.value ? Math.max(0, ctxLimit.value - ctxUsed.value) : 0))
+const CTX_SOURCE_LABEL: Record<string, string> = {
+  upstream: '上游返回', manual: '手动设置', inferred: '名称推断', unknown: '未提供',
+}
+const ctxSource = computed(() => ctxMeta.value.ctx_source || (ctxKnown.value ? 'inferred' : 'unknown'))
+const ctxEdit = ref('')
+const ctxSaving = ref(false)
+const ctxTarget = computed(() => {
+  const model = state.nextModel?.model || activeModel().model || state.cfg.model || ''
+  let provider = activeModel().provider
+  if (!provider && model) provider = allProviders().find((p) => (p.models || []).includes(model))?.id || ''
+  return { provider, model }
+})
+async function saveCtxLimit() {
+  if (ctxSaving.value) return
+  const n = Number(String(ctxEdit.value || '').replace(/[^\d]/g, ''))
+  if (!n || n < 1000 || n > 20_000_000) { toast('请填 1000 ~ 20000000 之间的数字', 2600); return }
+  if (!ctxTarget.value.provider || !ctxTarget.value.model) { toast('没找到当前模型所属的运营商', 3000); return }
+  ctxSaving.value = true
+  try {
+    await saveModelMeta(ctxTarget.value.provider, ctxTarget.value.model, { ctx: n })
+    toast('上下文窗口已保存', 2000)
+  } catch (e: any) {
+    toast(String(e?.message || e || '保存失败'), 2800)
+  } finally {
+    ctxSaving.value = false
+  }
+}
 /* 思考强度：ChatGPT 桌面版式渐变滑条，直接改当前模型的 meta.thinking（与「模型 ⋯」「工具面板」同一数据源） */
 const thinkOpen = ref(false)
 const thinkPill = ref<HTMLButtonElement | null>(null)
@@ -106,6 +158,13 @@ function thinkTapLevel(i: number) {
   thinkCommit(i)
 }
 const ctxOpen = ref(false)
+function toggleCtxPop() {
+  ctxOpen.value = !ctxOpen.value
+  ctxEdit.value = ctxKnown.value ? String(ctxLimit.value) : ''
+  if (ctxOpen.value && ctxSource.value !== 'manual' && ctxSource.value !== 'upstream' && ctxTarget.value.provider) {
+    void refreshProvider(ctxTarget.value.provider, true)
+  }
+}
 // iOS 上 :active 有时不会自己恢复，用 JS 控制按压态并兜底清除
 const chipDown = ref(false)
 let chipTimer: ReturnType<typeof setTimeout> | undefined
@@ -187,6 +246,14 @@ function doSend() {
   const images = state.pendingImages.slice()
   const files = state.pendingFiles.slice()
   if (!t && !images.length && !files.length) return
+  // 提示历史与桌面端共用同一份 localStorage（桌面存的历史手机上也能反搜到）
+  try {
+    const h = JSON.parse(localStorage.getItem('aivoice.promptHistory') || '[]')
+    const arr = Array.isArray(h) ? h.filter((x: any) => typeof x === 'string' && x !== t) : []
+    arr.push(t)
+    if (arr.length > 200) arr.splice(0, arr.length - 200)
+    localStorage.setItem('aivoice.promptHistory', JSON.stringify(arr))
+  } catch { /* 历史写失败不影响发送 */ }
   text.value = ''
   state.pendingImages = []
   state.pendingFiles = []
@@ -215,7 +282,56 @@ function onFocus() {
   scrollToBottom(true, true)
 }
 
+/* 输入框内 / 斜杠命令：只在行首或空白后触发，手机端点选执行 */
+const slashOpen = ref(false)
+const slashFrom = ref(0)
+const slashCmds = [
+  { id: 'compact', label: '/compact', hint: '压缩当前会话上下文' },
+  { id: 'undo', label: '/undo', hint: '撤销最近一条提示词及其回答（不回滚代码）', run: () => {
+    if (state.streaming) { toast('请先停止当前回答再撤销'); return }
+    toast(undoLastPrompt(activeConv()?.id || '') ? '已撤销最近一条提示词' : '没有可撤销的提示词')
+  } },
+  { id: 'verify', label: '/verify', hint: '出带截图的验收报告' },
+  { id: 'inbox', label: '/inbox', hint: '看待审批与后台任务' },
+  { id: 'clear', label: '/clear', hint: '清空当前输入' },
+  { id: 'init', label: '/init', hint: '生成 AGENTS.md 项目约定' },
+]
+function onTextInput() {
+  autoResize()
+  const el = ta.value
+  if (!el) return
+  const before = text.value.slice(0, el.selectionStart)
+  slashOpen.value = /(^|\s)\/[^\s/]*$/.test(before)
+  if (slashOpen.value) slashFrom.value = before.lastIndexOf('/')
+}
+function runSlash(id: string) {
+  const el = ta.value
+  if (el) text.value = text.value.slice(0, slashFrom.value) + text.value.slice(el.selectionStart)
+  slashOpen.value = false
+  if (id === 'clear') text.value = ''
+  else if (id === 'init') {
+    const ws = activeConv()?.ws
+    if (!ws) { toast('先绑定工作区'); return }
+    void (async () => {
+      toast('正在扫描工程…')
+      const preview = await initGuide(ws)
+      if (!preview.ok) { toast(preview.error || '生成失败'); return }
+      if (preview.exists) { toast('AGENTS.md 已存在，未覆盖'); return }
+      const r = await initGuide(ws, true)
+      toast(r.written ? '已生成 AGENTS.md' : (r.error || '写入失败'))
+    })()
+  } else window.dispatchEvent(new CustomEvent(id === 'compact' ? 'aivoice-compact' : id === 'verify' ? 'aivoice-verify-ask' : 'aivoice-inbox', { detail: {} }))
+  nextTick(() => { autoResize(); el?.focus() })
+}
 function onEnter(e: KeyboardEvent) {
+  if (slashOpen.value) {
+    if (e.key === 'Escape') { e.preventDefault(); slashOpen.value = false; return }
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault()
+      runSlash(slashCmds[0].id)
+      return
+    }
+  }
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     if (isTouch) return
     e.preventDefault()
@@ -231,18 +347,63 @@ function removeFile(i: number) {
   state.pendingFiles.splice(i, 1)
 }
 
+/* Ctrl+V 粘贴 / 拖拽：图片和文档都接住（文档按扩展名识别，MIME 常为空） */
+function onPaste(e: ClipboardEvent) {
+  const cd = e.clipboardData
+  if (!cd) return
+  const imgs: File[] = []
+  const docs: File[] = []
+  for (const item of Array.from(cd.items || [])) {
+    if (item.kind !== 'file') continue
+    const f = item.getAsFile()
+    if (!f) continue
+    if (f.type.startsWith('image/')) imgs.push(f)
+    else if (isDocFile(f)) docs.push(f)
+  }
+  if (!imgs.length && !docs.length) return
+  e.preventDefault()
+  if (imgs.length) void addImageFiles(imgs)
+  if (docs.length) void addFiles(docs)
+}
+const dragOver = ref(false)
+function onDragOver(e: DragEvent) {
+  if (!Array.from(e.dataTransfer?.types || []).includes('Files')) return
+  e.preventDefault()
+  dragOver.value = true
+}
+function onDragLeave(e: DragEvent) {
+  if ((e.currentTarget as HTMLElement)?.contains(e.relatedTarget as Node)) return
+  dragOver.value = false
+}
+function onDrop(e: DragEvent) {
+  dragOver.value = false
+  const all = Array.from(e.dataTransfer?.files || [])
+  if (!all.length) return
+  e.preventDefault()
+  const imgs = all.filter((f) => f.type.startsWith('image/'))
+  const docs = all.filter((f) => !f.type.startsWith('image/'))
+  if (imgs.length) void addImageFiles(imgs)
+  if (docs.length) void addFiles(docs)
+}
+
 function onMic() {
   openVoice()
   startVoiceTurn()
 }
 
-/* 输入区上方工具状态条：随时看清当前激活的工具 */
-const searchLabel = computed(() => ({ auto: '·自动', on: '·开', off: '·关' })[state.searchMode] || '·自动')
-function cycleSearch() {
-  const order = ['auto', 'on', 'off'] as const
-  state.searchMode = order[(order.indexOf(state.searchMode) + 1) % 3]
-  localStorage.setItem('aivoice.search', state.searchMode)
+/* 全局权限切换（Codex 式，与桌面端一致）：默认权限 ↔ 完全访问（只读询问时点一下回默认） */
+const MODE_LABEL: Record<string, string> = { auto: '默认权限', bypass: '完全访问', default: '只读询问', acceptEdits: '默认权限', plan: '计划中' }
+const modeLabel = computed(() => MODE_LABEL[String((state.cfg as any)?.perm_mode || 'auto')] || '默认权限')
+async function cycleMode() {
+  const cur = String((state.cfg as any)?.perm_mode || 'auto')
+  const next = cur === 'bypass' ? 'auto' : cur === 'auto' ? 'bypass' : 'auto'
+  if (await setPermMode(next)) {
+    ;(state.cfg as any).perm_mode = next
+    toast('权限 → ' + MODE_LABEL[next])
+  } else toast('权限切换失败')
 }
+
+/* 输入区上方工具状态条：随时看清当前激活的工具 */
 /* 工作区：chip 显示当前会话绑定的文件夹；点击上拉工作区面板（一级工作区/二级对话） */
 const wsName = computed(() => {
   const id = activeConv()?.ws
@@ -306,7 +467,8 @@ async function pickPerm(v: WsPerm) {
 
     <div v-if="state.pendingFiles.length" id="fileBar">
       <div v-for="(f, i) in state.pendingFiles" :key="f.name + i" class="file-chip-att">
-        <span class="fc-name">📄 {{ f.name }} · {{ f.chars }} 字{{ f.truncated ? '（截断）' : '' }}</span>
+        <span class="fc-badge" :style="{ color: fileBadge(f.name).c, background: `color-mix(in srgb, ${fileBadge(f.name).c} 18%, transparent)` }">{{ fileBadge(f.name).t }}</span>
+        <span class="fc-name">{{ f.name }} · {{ f.chars }} 字{{ f.truncated ? '（截断）' : '' }}</span>
         <button aria-label="移除" @click.stop="removeFile(i)">×</button>
       </div>
     </div>
@@ -333,8 +495,8 @@ async function pickPerm(v: WsPerm) {
     <div class="model-row">
       <button
         class="model-chip"
-        :class="{ down: chipDown }"
-        :title="modelName"
+        :class="{ down: chipDown, routed: modelSwitched }"
+        :title="live.runtimeModel ? `本轮实际：${live.runtimeModel.provider || '当前运营商'} / ${live.runtimeModel.model}` : `当前模型：${selectedModel}`"
         @pointerdown="chipPress"
         @pointerup="chipRelease"
         @pointercancel="chipRelease"
@@ -343,45 +505,61 @@ async function pickPerm(v: WsPerm) {
       >
         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="12" rx="3" /><path d="M8 3.5v3.5M16 3.5v3.5M7.5 13h.01M12 13h.01M16.5 13h.01" /></svg>
         <span>{{ modelName }}</span>
+        <span v-if="modelSwitched" class="runtime-tag">实际</span>
         <svg class="chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
       </button>
       <div class="ctx-wrap">
         <button
           class="ctx-chip"
-          :class="{ warn: ctxPct >= 0.7 && ctxPct < 0.9, danger: ctxPct >= 0.9 }"
-          :title="`上下文约 ${fmtTokens(ctxUsed)} / ${fmtCtx(ctxLimit)} tokens`"
-          @click="ctxOpen = !ctxOpen"
+          :class="{ warn: ctxPct >= 0.7 && ctxPct < 0.9, danger: ctxOver || ctxPct >= 0.9, unknown: !ctxKnown }"
+          :title="ctxKnown
+            ? `上下文 ${fmtTokens(ctxUsed)} / ${fmtCtx(ctxLimit)}（${CTX_SOURCE_LABEL[ctxSource]}）`
+            : `上下文 已用 ${fmtTokens(ctxUsed)} · 上限未知（点这里填写真实窗口）`"
+          @click="toggleCtxPop"
         >
           <span class="ctx-bar"><i :style="{ width: Math.max(3, ctxPct * 100) + '%' }"></i></span>
-          <span class="ctx-num">{{ fmtTokens(ctxUsed) }}/{{ fmtCtx(ctxLimit) }}</span>
+          <span class="ctx-num">{{ fmtTokens(ctxUsed) }}/{{ ctxKnown ? fmtCtx(ctxLimit) : '?' }}</span>
         </button>
 
         <div v-if="ctxOpen" class="ctx-backdrop" @click="ctxOpen = false"></div>
         <div v-if="ctxOpen" class="ctx-pop">
           <div class="ctx-pop-title">上下文用量</div>
           <div class="ctx-pop-row"><span>已用</span><b>{{ fmtTokens(ctxUsed) }} tokens</b></div>
-          <div class="ctx-pop-row"><span>上限</span><b>{{ fmtCtx(ctxLimit) }}</b></div>
-          <div class="ctx-pop-row"><span>剩余</span><b>{{ fmtTokens(ctxLeft) }}</b></div>
-          <p>上限就是该模型能容纳的上下文窗口，可在「模型 → ⋯ → 上下文」里改；满了就新建对话。</p>
+          <div class="ctx-pop-row"><span>上限</span><b>{{ ctxKnown ? fmtCtx(ctxLimit) : '未知' }} <em class="ctx-src">{{ CTX_SOURCE_LABEL[ctxSource] }}</em></b></div>
+          <div class="ctx-pop-row"><span>剩余</span><b>{{ ctxKnown ? fmtTokens(ctxLeft) : '—' }}</b></div>
+          <div v-if="ctxOver || !ctxKnown" class="ctx-pop-warn">
+            {{ ctxOver ? '已用超过当前上限：上游真实窗口可能更大，建议填真实值。' : '上游没有返回窗口大小，模型名也认不出来。填真实值后进度条才有意义。' }}
+          </div>
+          <div class="ctx-edit">
+            <input v-model="ctxEdit" type="number" min="1000" step="1000" placeholder="真实窗口 token" @keydown.enter.prevent="saveCtxLimit" />
+            <button :disabled="ctxSaving" @click="saveCtxLimit">保存</button>
+          </div>
+          <p>上限来源：上游返回 &gt; 手动设置 &gt; 名称推断。推断值仅供参考。</p>
         </div>
       </div>
     </div>
 
     <div class="tools-strip">
+      <button class="ts-pill mode-pill" title="点击循环权限模式" @click="cycleMode">模式·{{ modeLabel }}</button>
       <button class="ts-pill" :class="{ on: !!wsName }" @click="openWsSheet()">工作区{{ wsName ? '·' + wsName : '' }}</button>
       <button v-if="wsName" ref="permPill" class="ts-pill" :class="{ on: wsPerm !== 'ask' }" @click="togglePerm">权限·{{ wsPermLabel(wsPerm) }}</button>
-      <button class="ts-pill" :class="{ on: state.searchMode === 'on', dim: state.searchMode === 'off' }" @click="cycleSearch">联网{{ searchLabel }}</button>
+      <span class="ts-pill search-pill" role="note" title="由模型按需要决定是否联网搜索">联网·自动</span>
       <button ref="thinkPill" class="ts-pill" :class="{ on: thinkShow !== 'auto' }" @click="toggleThink">思考{{ thinkSuffix }}</button>
       <button class="ts-pill" :class="{ on: state.toolsMode }" @click="state.toolsMode = !state.toolsMode">工具{{ state.toolsMode ? '·开' : '' }}</button>
       <button class="ts-pill" :class="{ on: state.realtimeMode }" @click="toggleRealtime">实时{{ state.realtimeMode ? '·开' : '' }}</button>
     </div>
 
-    <div class="composer-inner">
+    <div class="composer-inner" :class="{ dragover: dragOver }" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
       <button id="btnTools" :class="{ open: ui.toolSheet }" aria-label="更多工具" @click="openToolSheet">
         <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg>
       </button>
 
-      <textarea ref="ta" id="input" v-model="text" rows="1" placeholder="给 AI 发消息…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" @input="autoResize" @keydown="onEnter" @focus="onFocus"></textarea>
+      <textarea ref="ta" id="input" v-model="text" rows="1" placeholder="给 AI 发消息…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" @input="onTextInput" @keydown="onEnter" @focus="onFocus" @paste="onPaste"></textarea>
+      <div v-if="slashOpen" class="slash-menu" role="listbox" aria-label="斜杠命令">
+        <button v-for="c in slashCmds" :key="c.id" class="slash-item" @mousedown.prevent="runSlash(c.id)">
+          <span class="slash-cmd">{{ c.label }}</span><span class="slash-hint">{{ c.hint }}</span>
+        </button>
+      </div>
 
       <!-- 和 GPT 一样：空输入时右侧是麦克风，一有文字就变成发送键 -->
       <button v-if="!state.streaming && !text.trim() && !state.pendingImages.length" id="btnMic" aria-label="语音" @click="onMic">
@@ -454,6 +632,11 @@ async function pickPerm(v: WsPerm) {
 .model-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-chip .chev { color: var(--txt-faint); flex: none; }
 .model-chip.down { background: var(--surface-2); }
+.model-chip.routed { color: #ffd479; border-color: rgba(255, 212, 121, 0.35); }
+.model-chip .runtime-tag {
+  flex: none; overflow: visible !important; padding: 1px 4px; border-radius: 4px;
+  font-size: 9px; font-weight: 600; color: #ffd479; background: rgba(255, 212, 121, 0.14);
+}
 .model-chip.on {
   background: var(--accent);
   color: #fff;
@@ -491,8 +674,8 @@ async function pickPerm(v: WsPerm) {
   border-color: transparent;
   font-weight: 600;
 }
-.ts-pill.dim {
-  opacity: 0.55;
+.search-pill {
+  cursor: default;
 }
 .model-chip:focus { outline: none; }
 .model-chip:focus-visible { outline: none; }
@@ -511,6 +694,25 @@ async function pickPerm(v: WsPerm) {
 .ctx-pop-title { font-size: 11.5px; color: var(--txt-faint); margin-bottom: 7px; letter-spacing: .2px; }
 .ctx-pop-row { display: flex; align-items: baseline; justify-content: space-between; font-size: 13px; color: var(--txt-dim); padding: 2.5px 0; }
 .ctx-pop-row b { color: var(--txt); font-variant-numeric: tabular-nums; font-weight: 600; }
+.ctx-src { font-style: normal; font-size: 10px; font-weight: 500; color: var(--txt-faint); }
+.ctx-pop-warn {
+  margin: 7px 0 2px; padding: 6px 8px; border-radius: 8px;
+  background: rgba(224, 108, 117, .1); border: 1px solid rgba(224, 108, 117, .24);
+  font-size: 10.5px; line-height: 1.55; color: #e6a0a6;
+}
+.ctx-edit { display: flex; align-items: center; gap: 5px; margin-top: 7px; }
+.ctx-edit input {
+  flex: 1; min-width: 0; height: 27px; padding: 0 7px; border-radius: 7px;
+  border: 1px solid var(--line); background: rgba(var(--w-rgb), .05);
+  color: var(--txt); font-size: 11px; font-family: inherit; outline: none;
+}
+.ctx-edit input:focus { border-color: var(--accent); }
+.ctx-edit button {
+  flex: none; height: 27px; padding: 0 9px; border-radius: 7px;
+  border: 1px solid var(--line); background: transparent; color: var(--txt-dim);
+  font-size: 11px; cursor: pointer;
+}
+.ctx-edit button:disabled { opacity: .5; }
 
 /* 写入权限：Teleport 到 body 的上拉菜单（fixed 定位，不被工具条裁剪） */
 .perm-backdrop {
@@ -600,6 +802,8 @@ async function pickPerm(v: WsPerm) {
 .ctx-chip.warn .ctx-bar i { background: #c98a2e; }
 .ctx-chip.danger { color: #d9534f; }
 .ctx-chip.danger .ctx-bar i { background: #d9534f; }
+.ctx-chip.unknown { color: var(--txt-faint); opacity: .72; }
+.ctx-chip.unknown .ctx-bar i { background: var(--txt-faint); }
 
 /* 思考强度：流动渐变轨道 + 星点闪烁 + 白色圆钮（桌面版 GPT 式） */
 .think-backdrop { position: fixed; inset: 0; z-index: 190; }
@@ -704,6 +908,20 @@ async function pickPerm(v: WsPerm) {
   font-size: 12px;
   color: var(--txt-dim);
 }
+.file-chip-att .fc-badge {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 3px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.3px;
+}
 .file-chip-att .fc-name {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -733,4 +951,18 @@ async function pickPerm(v: WsPerm) {
 .gen-status i:nth-child(2) { animation-delay: .15s; }
 .gen-status i:nth-child(3) { animation-delay: .3s; }
 @keyframes genbounce { 0%,60%,100% { opacity: .3; transform: translateY(0) } 30% { opacity: 1; transform: translateY(-3px) } }
+.composer-inner { position: relative; }
+.composer-inner.dragover { outline: 2px dashed var(--accent, #4c8bf5); outline-offset: 3px; border-radius: 12px; }
+.slash-menu {
+  position: absolute; left: 8px; right: 8px; bottom: calc(100% + 6px); z-index: 40;
+  max-height: 260px; overflow-y: auto; padding: 5px;
+  border: 1px solid var(--line); border-radius: 11px; background: var(--sheet); box-shadow: var(--shadow-pop);
+}
+.slash-item {
+  display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 9px;
+  border-radius: 7px; text-align: left; background: transparent; color: var(--txt-dim);
+}
+.slash-item:active { background: rgba(var(--accent-rgb), 0.14); }
+.slash-cmd { flex: none; min-width: 70px; font-family: var(--font-mono); font-size: 12px; color: var(--accent-text); }
+.slash-hint { flex: 1; min-width: 0; font-size: 11.5px; color: var(--txt-faint); }
 </style>

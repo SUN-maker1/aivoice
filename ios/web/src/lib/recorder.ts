@@ -1,9 +1,10 @@
-import { state, ui, toast, hooks, activeConv, saveStore } from './state'
+import { reactive } from 'vue'
+import { state, ui, toast, hooks, activeConv, newConv } from './state'
 import { sendMessage } from './chat'
 import { stopSpeaking, ttsBusy } from './tts'
 import { apiHeaders, withToken } from './api'
 import { startAsrStream, type AsrStreamHandle } from './asrstream'
-import { startRealtime, stopRealtime, rtActive } from './realtime'
+import { startRealtime, stopRealtime, rtActive, flushRealtimeTranscript, setRealtimeMuted } from './realtime'
 
 interface Rec {
   stream: MediaStream | null
@@ -21,6 +22,7 @@ interface Rec {
   noSpeech?: boolean
   stoppedSilently?: boolean
   cancelStart?: boolean
+  finishPromise?: Promise<void>
 }
 
 const sr: Rec = {
@@ -55,8 +57,12 @@ function extFor(mime: string) {
 }
 
 export function openVoice() {
+  const conv = activeConv() || newConv()
+  ui.voiceConvId = conv.id
+  ui.voiceDraft = ''
+  ui.voiceMuted = false
   ui.voiceOpen = true
-  ui.toastTop = true
+  ui.toastTop = false
   ui.phase = 'idle'
   ui.voiceDim = true
   ui.voiceText = ''
@@ -66,39 +72,59 @@ export function openVoice() {
   if (state.realtimeMode) startRealtime()
 }
 
-/** 把实时会话里的转写记录落进当前会话 */
-function saveRealtimeTranscript() {
-  const result = stopRealtime()
-  if (!result) return
-  const conv = activeConv()
+function voiceConv() {
+  return state.convs.find((c) => c.id === ui.voiceConvId) || null
+}
+
+export const voiceQueue = reactive<{ text: string; convId: string }[]>([])
+let voiceQueueTimer: ReturnType<typeof setInterval> | null = null
+
+function sendVoiceText(text: string) {
+  const content = text.trim()
+  if (!content) return
+  const conv = voiceConv()
   if (!conv) return
-  const n = Math.max(result.user.length, result.assistant.length)
-  let added = false
-  for (let i = 0; i < n; i++) {
-    const u = result.user[i]
-    const a = result.assistant[i]
-    if (u) {
-      conv.messages.push({ role: 'user', content: u, ts: Date.now() })
-      added = true
+  if (state.streaming) {
+    voiceQueue.push({ text: content, convId: conv.id })
+    if (!voiceQueueTimer) {
+      voiceQueueTimer = setInterval(() => {
+        if (state.streaming || !voiceQueue.length) return
+        const item = voiceQueue.shift()!
+        state.activeId = item.convId
+        void sendMessage(item.text)
+        if (!voiceQueue.length && voiceQueueTimer) {
+          clearInterval(voiceQueueTimer)
+          voiceQueueTimer = null
+        }
+      }, 250)
     }
-    if (a) {
-      conv.messages.push({ role: 'assistant', content: a, ts: Date.now() })
-      added = true
-    }
+    return
   }
-  if (added) {
-    if (conv.title === '新对话' && result.user[0]) {
-      conv.title = result.user[0].slice(0, 18) + (result.user[0].length > 18 ? '…' : '')
-    }
-    conv.ts = Date.now()
-    saveStore()
-  }
+  state.activeId = conv.id
+  void sendMessage(content)
+}
+
+export async function sendVoiceDraft() {
+  const text = ui.voiceDraft.trim()
+  if (!text) return
+  ui.voiceDraft = ''
+  await stopRecording(false)
+  flushRealtimeTranscript()
+  sendVoiceText(text)
+}
+
+export function toggleVoiceMute() {
+  ui.voiceMuted = !ui.voiceMuted
+  if (rtActive()) setRealtimeMuted(ui.voiceMuted)
+  sr.stream?.getAudioTracks().forEach((track) => { track.enabled = !ui.voiceMuted })
+  toast(ui.voiceMuted ? '麦克风已静音' : '麦克风已取消静音')
 }
 
 export function closeVoice() {
   ui.voiceOpen = false
-  if (rtActive()) saveRealtimeTranscript()
-  stopRecording(true)
+  flushRealtimeTranscript()
+  if (rtActive()) stopRealtime()
+  void stopRecording(true)
   stopSpeaking()
   ui.toastTop = false
 }
@@ -129,6 +155,7 @@ export async function startVoiceTurn(opts: { hold?: boolean } = {}) {
     sr.noSpeech = false
     sr.stoppedSilently = false
     asrHold.handle = handle
+    handle.stream.getAudioTracks().forEach((track) => { track.enabled = !ui.voiceMuted })
     // 手指在连接建立期间就松开了：直接收尾
     if (sr.cancelStart) {
       sr.cancelStart = false
@@ -169,6 +196,7 @@ async function startRecording(opts: { hold?: boolean } = {}) {
     return
   }
 
+  stream.getAudioTracks().forEach((track) => { track.enabled = !ui.voiceMuted })
   sr.stream = stream
   sr.chunks = []
   sr.active = true
@@ -198,7 +226,6 @@ async function startRecording(opts: { hold?: boolean } = {}) {
     sr.rec.ondataavailable = (e) => {
       if (e.data && e.data.size) sr.chunks.push(e.data)
     }
-    sr.rec.onstop = () => finishRecording()
     sr.rec.start(250)
   }
 
@@ -282,7 +309,7 @@ function startVad(stream: MediaStream, hold: boolean) {
   }
 }
 
-function stopRecording(silent: boolean) {
+async function stopRecording(silent: boolean): Promise<void> {
   if (!sr.active) return
   sr.active = false
   ui.recording = false
@@ -302,32 +329,35 @@ function stopRecording(silent: boolean) {
   if (asrHold.handle) {
     const handle = asrHold.handle
     asrHold.handle = null
-    void (async () => {
-      const text = (await handle.stop()).trim()
-      if (silent) return
-      if (!text) {
-        ui.phase = ui.voiceOpen ? 'idle' : ui.phase
-        ui.voiceDim = true
-        ui.voiceText = '没听清，再说一次'
-        return
-      }
-      ui.phase = 'thinking'
-      ui.voiceDim = false
-      ui.voiceText = text
-      await sendMessage(text)
-    })()
+    const text = (await handle.stop()).trim()
+    if (silent) return
+    if (!text) {
+      ui.phase = ui.voiceOpen ? 'idle' : ui.phase
+      ui.voiceDim = true
+      ui.voiceText = '没听清，再说一次'
+      return
+    }
+    ui.phase = 'thinking'
+    ui.voiceDim = false
+    ui.voiceText = text
+    sendVoiceText(text)
     return
   }
   if (sr.rec && sr.rec.state !== 'inactive') {
     sr.stoppedSilently = !!silent
-    try {
-      sr.rec.stop()
-    } catch {
-      finishRecording()
-    }
+    sr.finishPromise = new Promise<void>((resolve) => {
+      const rec = sr.rec!
+      rec.addEventListener('stop', () => { void finishRecording().finally(resolve) }, { once: true })
+      try {
+        rec.stop()
+      } catch {
+        resolve()
+      }
+    })
+    await sr.finishPromise
   } else {
     releaseStream()
-    if (!silent) finishRecording()
+    if (!silent) await finishRecording()
   }
 }
 
@@ -394,21 +424,19 @@ async function finishRecording() {
 
   ui.voiceDim = false
   ui.voiceText = text
-  await sendMessage(text)
+  sendVoiceText(text)
 }
 
 /* ---------------- 按住说话 ---------------- */
 export function beginHold(e?: Event) {
   if (e) e.preventDefault()
   if (state.realtimeMode) {
-    // 实时模式下点麦克风 = 结束本次对话并保存记录
-    if (rtActive()) saveRealtimeTranscript()
-    closeVoice()
+    if (ui.voiceMuted) toggleVoiceMute()
+    else toast('实时对话中，说话即可；可静音或结束对话')
     return
   }
   if (state.streaming) {
-    state.abort?.abort()
-    stopSpeaking()
+    toast('正在生成，语音内容将排队发送')
     return
   }
   if (ttsBusy()) stopSpeaking()

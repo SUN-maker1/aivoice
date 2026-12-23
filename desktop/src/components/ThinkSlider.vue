@@ -1,50 +1,76 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { toast } from '../lib/state'
 import { saveModelMeta } from '../lib/api'
-import { activeModel, activeModelMeta, THINK_INFO, THINK_LEVELS } from '../lib/models'
+import { activeModel, activeModelMeta, THINK_DRAG_LEVELS } from '../lib/models'
+import { t } from '../lib/i18n'
 
 /**
- * 思考强度滑条（ZCode 式活水渐变：绿→青→蓝匀速流动 + 白色圆点同向漂流）。
- * 自包含：直接读写当前模型的 meta.thinking；放在模型选择弹层底部（Kimi Code 同款位置）。
+ * 思考强度滑条（Codex 式）。
+ *   头部：左上 Off 开关 + 居中档位名/当前模型 › + 右上 ↺ 重置回自动
+ *   轨道：可拖 4 档（轻/中/高/超高），档位刻度点 + 流光填充 + 粒子漂移（canvas）
+ *   ∞ 按钮：独立切换「持续」（Persistent）——拖不到它，防误触；开启后整轨紫色满灌、
+ *   思考恒为最高预算且跨轮保持推理链（服务端语义）
+ * 自包含：直接读写当前模型的 meta.thinking。
  */
 const level = computed(() => activeModelMeta().thinking || 'auto')
-const showIdx = computed(() => Math.max(0, (THINK_LEVELS as readonly string[]).indexOf(level.value)))
-const label = computed(() => THINK_INFO[level.value]?.label || '自动')
 
 const track = ref<HTMLDivElement | null>(null)
 const dragging = ref(false)
+/** 拖动中的连续位置（0~1 分数，-1 = 未拖动） */
 const draft = ref(-1)
 const pend = ref('')
 
-const shownIdx = computed(() => (dragging.value && draft.value >= 0 ? draft.value : showIdx.value))
-const shownLevel = computed(() => THINK_LEVELS[shownIdx.value] || 'auto')
-const shownLabel = computed(() => THINK_INFO[shownLevel.value]?.label || '自动')
+/** 目标档位：乐观值优先——点击/松手瞬间就锁定动画终点，不等异步保存返回，由 CSS transition 丝滑滑过去 */
+const curIdx = computed(() => {
+  const lv = pend.value || level.value
+  if (lv === 'persistent') return THINK_DRAG_LEVELS.length - 1
+  return Math.max(0, THINK_DRAG_LEVELS.indexOf(lv as (typeof THINK_DRAG_LEVELS)[number]))
+})
+const dragIdx = computed(() => (dragging.value && draft.value >= 0 ? Math.round(draft.value * (THINK_DRAG_LEVELS.length - 1)) : curIdx.value))
+const dragLevel = computed(() => THINK_DRAG_LEVELS[Math.min(dragIdx.value, THINK_DRAG_LEVELS.length - 1)] || 'high')
+const displayLevel = computed(() => (dragging.value && draft.value >= 0 ? dragLevel.value : pend.value || level.value))
+const isPersistent = computed(() => displayLevel.value === 'persistent')
+const displayLabel = computed(() => t(`think.${displayLevel.value}`))
+/** 连续跟手位置（0~1 分数）：拖动中逐帧 1:1 跟随手指；松手退回档位分数，由 CSS transition 弹簧归位 */
+const shownFrac = computed(() => (dragging.value && draft.value >= 0 ? draft.value : dragIdx.value / (THINK_DRAG_LEVELS.length - 1)))
+const STOP_INSET = 16
 const shownLeft = computed(
-  () => `calc(14px + (100% - 28px) * ${shownIdx.value / (THINK_LEVELS.length - 1)})`,
+  () => `calc(${STOP_INSET}px + (100% - ${STOP_INSET * 2}px) * ${shownFrac.value})`,
 )
+const stopLeft = (i: number) => `calc(${STOP_INSET}px + (100% - ${STOP_INSET * 2}px) * ${i / (THINK_DRAG_LEVELS.length - 1)})`
 
-function idxFromEvent(e: PointerEvent) {
-  const el = track.value
-  if (!el) return 0
-  const r = el.getBoundingClientRect()
-  const x = Math.min(Math.max(e.clientX - r.left, 0), r.width)
-  const idx = Math.round(((x - 14) / (r.width - 28)) * (THINK_LEVELS.length - 1))
-  return Math.min(Math.max(idx, 0), THINK_LEVELS.length - 1)
+/** 手指位置 → 连续分数（不取整：跟手的关键；吸附只在松手时发生） */
+function fracFromX(clientX: number) {
+  const r = trackRect
+  if (!r || !r.width) return 0
+  return Math.min(Math.max((clientX - r.left - STOP_INSET) / (r.width - STOP_INSET * 2), 0), 1)
 }
-
+/* 按下时缓存轨道矩形：拖动中每帧都 getBoundingClientRect 会反复触发布局计算，是卡顿主因之一 */
+let trackRect: { left: number; width: number } | null = null
 function down(e: PointerEvent) {
   const el = track.value
   if (!el) return
   dragging.value = true
-  draft.value = idxFromEvent(e)
+  const r = el.getBoundingClientRect()
+  trackRect = { left: r.left, width: r.width }
+  draft.value = fracFromX(e.clientX)
   el.setPointerCapture(e.pointerId)
   el.addEventListener('pointermove', move)
   el.addEventListener('pointerup', up)
   el.addEventListener('pointercancel', up)
 }
+let moveRaf = 0
+let pendingX = 0
 function move(e: PointerEvent) {
-  if (dragging.value) draft.value = idxFromEvent(e)
+  // rAF 节流：pointermove 频率高于刷新率，一帧最多改一次位置，其余事件合并丢弃
+  if (!dragging.value) return
+  pendingX = e.clientX
+  if (moveRaf) return
+  moveRaf = requestAnimationFrame(() => {
+    moveRaf = 0
+    if (dragging.value) draft.value = fracFromX(pendingX)
+  })
 }
 async function up(e: PointerEvent) {
   const el = track.value
@@ -52,13 +78,15 @@ async function up(e: PointerEvent) {
   el.removeEventListener('pointermove', move)
   el.removeEventListener('pointerup', up)
   el.removeEventListener('pointercancel', up)
-  const idx = idxFromEvent(e)
+  if (moveRaf) { cancelAnimationFrame(moveRaf); moveRaf = 0 }
+  const idx = Math.round(fracFromX(e.clientX) * (THINK_DRAG_LEVELS.length - 1))
   dragging.value = false
   draft.value = -1
-  await commit(idx)
+  trackRect = null
+  // 松手吸附：dragging 变 false → shownFrac 退回档位分数，CSS transition 接管做归位动画
+  await commit(THINK_DRAG_LEVELS[Math.min(Math.max(idx, 0), THINK_DRAG_LEVELS.length - 1)] || 'high')
 }
-async function commit(idx: number) {
-  const lv = THINK_LEVELS[idx] || 'auto'
+async function commit(lv: string) {
   if (lv === level.value) return
   const { provider, model } = activeModel()
   if (!provider || !model) {
@@ -74,80 +102,286 @@ async function commit(idx: number) {
     pend.value = ''
   }
 }
-function tapLevel(i: number) {
-  void commit(i)
+/** ∞：独立切换持续档（再点退回「高」） */
+function togglePersistent() {
+  void commit(isPersistent.value ? 'high' : 'persistent')
 }
+/** ↺：重置回自动（跟随模型默认） */
+function resetAuto() {
+  void commit('auto')
+}
+function onTrackKey(e: KeyboardEvent) {
+  let next = ''
+  const cur = THINK_DRAG_LEVELS.indexOf(displayLevel.value as (typeof THINK_DRAG_LEVELS)[number])
+  if (e.key === 'ArrowRight' || e.key === 'ArrowUp') next = THINK_DRAG_LEVELS[Math.min(cur + 1, THINK_DRAG_LEVELS.length - 1)] || 'low'
+  else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') next = cur <= 0 ? 'off' : THINK_DRAG_LEVELS[cur - 1] || 'off'
+  else if (e.key === 'Home') next = 'low'
+  else if (e.key === 'End') next = 'xhigh'
+  if (!next) return
+  e.preventDefault()
+  void commit(next)
+}
+const modelLabel = computed(() => activeModel().model || '')
+
+/* ---------------- 粒子层（canvas）：紫色调星光微粒在填充区里向左漂移 ----------------
+   用 canvas 而不用 DOM 粒子：每帧只重画一块 30px 高的小画布，
+   不碰 DOM、不触发 layout/paint，拖动时照样丝滑。 */
+const fx = ref<HTMLCanvasElement | null>(null)
+let fxRaf = 0
+let fxLast = 0
+type P = { x: number; y: number; r: number; vx: number; ph: number; star: boolean; tint: string }
+let parts: P[] = []
+const TINTS_BLUE = ['255,255,255', '190,220,255', '150,195,255', '220,238,255']
+const TINTS_PURPLE = ['255,255,255', '216,200,255', '188,160,255', '236,214,255']
+
+function fxSpawn(w: number, h: number, atRight = false): P {
+  return {
+    x: atRight ? w + 6 : Math.random() * w,
+    y: 4 + Math.random() * Math.max(4, h - 8),
+    r: 0.8 + Math.random() * 1.5,
+    vx: -(8 + Math.random() * 14),
+    ph: Math.random() * Math.PI * 2,
+    star: Math.random() < 0.35,
+    tint: (isPersistent.value ? TINTS_PURPLE : TINTS_BLUE)[(Math.random() * 4) | 0],
+  }
+}
+function fxLoop(t: number) {
+  fxRaf = requestAnimationFrame(fxLoop)
+  const c = fx.value
+  if (!c) return
+  const dt = Math.min(0.05, (t - fxLast) / 1000 || 0.016)
+  fxLast = t
+  const ctx = c.getContext('2d')
+  if (!ctx) return
+  const dpr = Math.min(2, window.devicePixelRatio || 1)
+  const w = c.clientWidth
+  const h = c.clientHeight
+  if (!w || !h) return
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+    c.width = Math.round(w * dpr)
+    c.height = Math.round(h * dpr)
+  }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.clearRect(0, 0, w, h)
+  if (displayLevel.value === 'off') return
+  // 档位越高：粒子越多、漂得越快（思考的「浓度」）；持续档满槽加量
+  const speed = isPersistent.value ? 1.8 : dragIdx.value >= 4 ? 1.6 : dragIdx.value >= 3 ? 1.3 : 1
+  const target = isPersistent.value ? 20 : dragIdx.value >= 3 ? 14 : dragIdx.value >= 2 ? 10 : 7
+  while (parts.length < target) parts.push(fxSpawn(w, h))
+  if (parts.length > target) parts.length = target
+  for (const p of parts) {
+    p.x += p.vx * speed * dt
+    p.ph += dt * 3
+    if (p.x < -6) Object.assign(p, fxSpawn(w, h, true))
+    const a = 0.22 + 0.55 * (0.5 + 0.5 * Math.sin(p.ph))
+    ctx.fillStyle = `rgba(${p.tint},${a.toFixed(3)})`
+    if (p.star) {
+      // 四角星（sparkle 简化形）
+      const s = p.r * 2.2
+      ctx.beginPath()
+      ctx.moveTo(p.x, p.y - s)
+      ctx.quadraticCurveTo(p.x, p.y, p.x + s, p.y)
+      ctx.quadraticCurveTo(p.x, p.y, p.x, p.y + s)
+      ctx.quadraticCurveTo(p.x, p.y, p.x - s, p.y)
+      ctx.quadraticCurveTo(p.x, p.y, p.x, p.y - s)
+      ctx.fill()
+    } else {
+      ctx.beginPath()
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2)
+      ctx.fill()
+    }
+  }
+}
+onMounted(() => {
+  if (!matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    fxRaf = requestAnimationFrame(fxLoop)
+  }
+})
+onUnmounted(() => cancelAnimationFrame(fxRaf))
 </script>
 
 <template>
-  <div class="ts-root">
+  <div class="ts-root" :class="{ persistent: isPersistent }">
     <div class="ts-head">
-      <span class="ts-t">思考强度</span>
-      <b class="ts-cur">{{ dragging ? shownLabel : label }}</b>
-    </div>
-    <div
-      ref="track"
-      class="ts-track"
-      :class="['lv-' + (dragging ? shownLevel : level), { dragging }]"
-      @pointerdown="down"
-      @pointermove="move"
-      @pointerup="up"
-      @pointercancel="up"
-    >
-      <div class="ts-fill" :style="{ width: shownLeft }">
-        <i class="fl f1"></i><i class="fl f2"></i>
-        <i class="sp s1"></i><i class="sp s2"></i><i class="sp s3"></i>
+      <button
+        type="button"
+        class="ts-off"
+        :class="{ on: displayLevel === 'off' }"
+        :title="t('关闭当前模型思考（DeepSeek 映射为 reasoning_effort=none，千问/GLM 映射为 enable_thinking=false）；只记在当前模型上，再点一次恢复自动')"
+        @click="commit(displayLevel === 'off' ? 'auto' : 'off')"
+      >{{ t('think.off') }}</button>
+      <div class="ts-head-center">
+        <span class="ts-t">{{ displayLabel }}</span>
+        <span class="ts-model" :title="modelLabel">{{ modelLabel }} ›</span>
       </div>
-      <div class="ts-knob" :style="{ left: shownLeft }"></div>
+      <button type="button" class="ts-reset" :title="t('重置回自动')" @click="resetAuto">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7" /><path d="M3 4v5h5" /></svg>
+      </button>
     </div>
-    <div class="ts-scale">
-      <span v-for="(lv, i) in THINK_LEVELS" :key="lv" :class="{ on: i === shownIdx }" @click="tapLevel(i)">{{ THINK_INFO[lv].label }}</span>
+    <div class="ts-track-row">
+      <div
+        ref="track"
+        class="ts-track"
+        :class="['lv-' + (isPersistent ? 'persistent' : displayLevel), { dragging }]"
+        role="slider"
+        tabindex="0"
+        :aria-label="t('思考强度')"
+        :aria-valuenow="isPersistent ? THINK_DRAG_LEVELS.length : dragIdx + 1"
+        :aria-valuetext="displayLabel"
+        @keydown="onTrackKey"
+        @pointerdown="down"
+        @pointermove="move"
+        @pointerup="up"
+        @pointercancel="up"
+      >
+        <div class="ts-fill" :style="{ width: isPersistent ? '100%' : shownLeft }">
+          <i class="fl f1"></i>
+          <canvas ref="fx" class="ts-fx"></canvas>
+        </div>
+        <div class="ts-dots">
+          <i v-for="(_, i) in THINK_DRAG_LEVELS" :key="i" :style="{ left: stopLeft(i) }"></i>
+        </div>
+        <div class="ts-knob" :style="{ left: shownLeft }"></div>
+      </div>
+      <button
+        type="button"
+        class="ts-inf"
+        :class="{ on: isPersistent }"
+        :title="t('think.hint.persistent')"
+        @click="togglePersistent"
+      >∞</button>
     </div>
   </div>
 </template>
 
 <style scoped>
 .ts-root {
-  padding: 12px 14px 14px;
-  border-top: 1px solid var(--line);
+  padding: 14px 16px 15px;
+}
+/* 持续档：整卡染一层极淡紫晕 */
+.ts-root.persistent {
+  background: radial-gradient(120% 90% at 50% 0%, rgba(150, 110, 255, 0.1), transparent 70%);
 }
 .ts-head {
+  position: relative;
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  margin-bottom: 10px;
+  justify-content: center;
+  min-height: 39px;
+}
+.ts-head-center {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 44px;
 }
 .ts-t {
-  font-size: 13px;
+  font-size: 14px;
+  line-height: 20px;
   font-weight: 600;
+  /* 蓝彩渐变流动字（普通档，Codex High 同款蓝） */
+  background: linear-gradient(90deg, #5ea4ff, #a8d0ff, #5ea4ff);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: tstextflow 4s linear infinite;
+}
+/* 持续档：紫彩 */
+.ts-root.persistent .ts-t {
+  background: linear-gradient(90deg, #9a7bff, #d0b0ff, #9a7bff);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+}
+.ts-model {
+  max-width: 100%;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--txt-faint);
+  cursor: default;
+}
+.ts-off {
+  position: absolute;
+  left: 0;
+  top: 1px;
+  height: 22px;
+  padding: 0 9px;
+  border: 1px solid rgba(var(--w-rgb), 0.15);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--txt-faint);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+.ts-off:hover { color: var(--txt); background: rgba(var(--w-rgb), 0.08); }
+.ts-off.on {
+  background: rgba(59, 130, 246, 0.14);
+  border-color: rgba(59, 130, 246, 0.38);
+  color: #4da3ff;
+  font-weight: 600;
+}
+.ts-reset {
+  position: absolute;
+  right: -2px;
+  top: 0;
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--txt-faint);
+  cursor: pointer;
+}
+.ts-reset:hover {
+  background: rgba(var(--w-rgb), 0.1);
   color: var(--txt);
 }
-.ts-cur {
-  font-size: 12px;
-  color: var(--accent-text);
+@keyframes tstextflow {
+  from { background-position: 0% 0; }
+  to { background-position: -200% 0; }
+}
+.ts-track-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 13px;
 }
 .ts-track {
   position: relative;
-  height: 30px;
-  border-radius: 15px;
+  flex: 1;
+  height: 28px;
+  border-radius: 14px;
   touch-action: none;
   cursor: pointer;
   user-select: none;
-  background: #0d0f14;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  background: #191b22;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.07);
+}
+.ts-track:focus-visible {
+  outline: 2px solid rgba(94, 164, 255, 0.65);
+  outline-offset: 3px;
 }
 .ts-fill {
   position: absolute;
   left: 0;
   top: 0;
   bottom: 0;
-  border-radius: 15px;
+  border-radius: 14px;
   overflow: hidden;
-  transition: width 0.18s cubic-bezier(0.3, 0.85, 0.3, 1);
-  box-shadow: inset 0 0 8px rgba(255, 255, 255, 0.22);
+  transition: width var(--dur-3) var(--ease-out), opacity var(--dur-2) var(--ease-out);
+  box-shadow: inset 0 0 8px rgba(255, 255, 255, 0.16);
 }
-/* 流动层（ZCode 式）：绿→青→蓝主色流 + 白色圆点同向匀速流动，translateX(-50%)
-   配合 200% 宽 repeating 图无缝循环，linear 不停顿 */
+/* 流动层：紫→粉紫渐变，200% 宽无缝循环缓慢流动 */
 .ts-fill .fl {
   position: absolute;
   top: 0;
@@ -155,30 +389,19 @@ function tapLevel(i: number) {
   left: 0;
   width: 200%;
   pointer-events: none;
+  will-change: transform;
 }
 .ts-fill .f1 {
-  /* 丝滑液体渐变（GPT/Claude 式）：无硬色块，一整条绿→青→蓝匀速流过 */
-  background: linear-gradient(90deg, #10b981 0%, #14b8a6 30%, #0ea5e9 55%, #3b82f6 75%, #14b8a6 92%, #10b981 100%);
-  animation: flmove 5s linear infinite;
+  background: linear-gradient(90deg, #2f6bdf 0%, #3f8cff 22%, #5ea4ff 45%, #8cc0ff 62%, #5ea4ff 80%, #2f6bdf 92%, #2f6bdf 100%);
+  animation: flmove 6s linear infinite;
 }
-.ts-fill .f2 {
-  background-image:
-    radial-gradient(circle 2.4px at 14px 8px, rgba(255, 255, 255, 0.95) 98%, transparent),
-    radial-gradient(circle 1.7px at 52px 20px, rgba(255, 255, 255, 0.7) 98%, transparent),
-    radial-gradient(circle 2px at 96px 12px, rgba(255, 255, 255, 0.85) 98%, transparent),
-    radial-gradient(circle 1.4px at 140px 22px, rgba(255, 255, 255, 0.6) 98%, transparent);
-  background-size: 168px 30px;
-  background-repeat: repeat;
-  animation: flmove 5s linear infinite;
-  opacity: 0.85;
+/* 持续档：整轨紫色满灌 */
+.ts-root.persistent .ts-fill .f1 {
+  background: linear-gradient(90deg, #6d4de0 0%, #8f6bff 22%, #b48cff 45%, #d9a7ff 62%, #b48cff 80%, #6d4de0 92%, #6d4de0 100%);
 }
 @keyframes flmove {
-  from {
-    transform: translateX(0);
-  }
-  to {
-    transform: translateX(-50%);
-  }
+  from { transform: translateX(0); }
+  to { transform: translateX(-50%); }
 }
 .ts-fill::after {
   content: '';
@@ -196,103 +419,114 @@ function tapLevel(i: number) {
     rgba(255, 255, 255, 0) 100%
   );
   transform: translateX(-160%) skewX(-16deg);
-  animation: tsshine 1.9s linear infinite;
+  animation: tsshine 2.2s linear infinite;
   pointer-events: none;
+  will-change: transform;
 }
 .ts-track.lv-off .ts-fill::after {
   content: none;
 }
 @keyframes tsshine {
-  0% {
-    transform: translateX(-160%) skewX(-16deg);
-  }
-  100% {
-    transform: translateX(320%) skewX(-16deg);
-  }
+  0% { transform: translateX(-160%) skewX(-16deg); }
+  100% { transform: translateX(320%) skewX(-16deg); }
 }
-/* 档位配色：开着的档位都是绿→蓝活水（ZCode 同款），仅关=灰 */
+/* 档位配色：开着的档位统一紫色流光（不跳色），仅「关」= 灰 */
 .ts-track.lv-off .ts-fill {
-  background-image: linear-gradient(90deg, #3d434d, #565e6b);
+  opacity: 0;
 }
 .ts-track.lv-off .ts-fill .fl {
   display: none;
 }
-/* 档位越高色域越宽：低档只有绿家族，最高档绿→青→蓝→主题色→紫（适配主题 accent） */
-.ts-track.lv-auto .ts-fill {
-  background: linear-gradient(90deg, #134e4a, #155e75);
-}
-.ts-track.lv-low .ts-fill {
-  background: linear-gradient(90deg, #065f46, #059669);
-}
-.ts-track.lv-medium .ts-fill {
-  background: linear-gradient(90deg, #065f46, #0d9488, #0284c7);
-}
-.ts-track.lv-high .ts-fill {
-  background: linear-gradient(90deg, #065f46, #0d9488, #2563eb, var(--accent), #7c3aed);
-}
-.ts-fill .sp {
+/* 粒子画布：铺满填充层，随填充宽度被裁剪；不参与布局，纯绘制 */
+.ts-fx {
   position: absolute;
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: rgba(255, 255, 255, 0.95);
-  animation: tsspark 2.4s ease-in-out infinite;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   pointer-events: none;
 }
-.ts-fill .s1 {
-  left: 20%;
-  top: 28%;
+.ts-dots {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
 }
-.ts-fill .s2 {
-  left: 47%;
-  top: 62%;
-  animation-delay: 0.8s;
-}
-.ts-fill .s3 {
-  left: 73%;
-  top: 30%;
-  animation-delay: 1.5s;
-}
-@keyframes tsspark {
-  0%,
-  100% {
-    opacity: 0.12;
-    transform: scale(0.7);
-  }
-  50% {
-    opacity: 1;
-    transform: scale(1.25);
-  }
+.ts-dots i {
+  position: absolute;
+  top: 50%;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.3);
+  transform: translate(-50%, -50%);
 }
 .ts-knob {
   position: absolute;
+  z-index: 2;
   top: 50%;
-  width: 24px;
-  height: 24px;
+  width: 32px;
+  height: 32px;
   border-radius: 50%;
   background: #fff;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(0, 0, 0, 0.06);
+  /* 旋钮辉光：柔和蓝晕 */
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.38),
+    0 0 0 1px rgba(0, 0, 0, 0.05),
+    0 0 12px 2px rgba(110, 165, 255, 0.4);
   transform: translate(-50%, -50%);
-  transition: left 0.18s cubic-bezier(0.3, 0.85, 0.3, 1);
+  transition: left var(--dur-3) var(--ease-out);
   pointer-events: none;
+}
+/* 最高档：旋钮呼吸脉动（「活着」的感觉）；拖动中暂停——box-shadow 逐帧动画是拖动卡顿的另一主因 */
+.ts-track.lv-xhigh .ts-knob {
+  animation: tsknobpulse 1.8s ease-in-out infinite;
+}
+.ts-track.dragging .ts-knob {
+  animation: none;
+}
+@keyframes tsknobpulse {
+  0%, 100% {
+    box-shadow:
+      0 2px 8px rgba(0, 0, 0, 0.45),
+      0 0 0 1px rgba(0, 0, 0, 0.06),
+      0 0 10px 2px rgba(110, 165, 255, 0.45);
+  }
+  50% {
+    box-shadow:
+      0 2px 8px rgba(0, 0, 0, 0.45),
+      0 0 0 1px rgba(0, 0, 0, 0.06),
+      0 0 20px 6px rgba(140, 185, 255, 0.6);
+  }
 }
 .ts-track.dragging .ts-knob,
 .ts-track.dragging .ts-fill {
   transition: none;
 }
-.ts-scale {
-  display: flex;
-  justify-content: space-between;
-  margin-top: 8px;
-  padding: 0 6px;
-  font-size: 11px;
-  color: var(--txt-faint);
-}
-.ts-scale span {
-  cursor: pointer;
-}
-.ts-scale span.on {
+/* ∞ 持续档按钮：独立于拖轨道，点按切换 */
+.ts-inf {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  border: 1px solid rgba(var(--w-rgb), 0.12);
+  background: rgba(var(--w-rgb), 0.06);
   color: var(--txt);
-  font-weight: 600;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+  transition:
+    border-color var(--dur-1) var(--ease-out),
+    color var(--dur-1) var(--ease-out),
+    background var(--dur-1) var(--ease-out),
+    box-shadow var(--dur-2) var(--ease-out);
+}
+.ts-inf:hover {
+  border-color: #9a7bff;
+  color: #c9b0ff;
+}
+.ts-inf.on {
+  background: linear-gradient(135deg, #7a55f0, #b07cff);
+  border-color: transparent;
+  color: #fff;
+  box-shadow: 0 0 14px rgba(150, 110, 255, 0.45);
 }
 </style>

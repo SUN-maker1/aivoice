@@ -1,10 +1,14 @@
 ﻿# AI 语音助手 - 一键发版
 # 版本号自动 +1 → 电脑端前端构建 → Electron 打包（NSIS）→ git 提交推送
 # → GitHub Release 上传 → Gitee Release 双发（国内主下载源，令牌放 gitee-token.txt）
-# 注意：只改了 ios/ 后端代码时，先喊 AI 跑 build_exe.py 更新 dist-exe，再跑本脚本
+# 纯 TypeScript 架构：发版会自动构建 server（TS 后端）+ desktop（电脑端）+ ios/web（手机端）
 param([string]$Ver = "", [switch]$DevPack, [switch]$AlsoGitHub)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
+
+# electron-builder 打包时要下载 electron 发行包；默认源 github 在这台机器上超时。
+# 固定走 npmmirror 二进制镜像（与 ~/.npmrc 的 registry 同源），打包不再卡下载。
+$env:ELECTRON_MIRROR = 'https://npmmirror.com/mirrors/electron/'
 
 # ---- 1. 版本号：读 electron/package.json，默认 patch +1（也可 -Ver 1.2.0 指定）----
 if ($DevPack) {
@@ -13,6 +17,7 @@ if ($DevPack) {
     $pkgPath = Join-Path $root 'electron\package.json'
     $pkgRaw = Get-Content $pkgPath -Raw -Encoding UTF8
     $cur = ([regex]::Match($pkgRaw, '"version":\s*"([^"]+)"')).Groups[1].Value
+    if ($DevPack -and -not $Ver) { $Ver = $cur }
     if (-not $Ver) {
         $p = $cur.Split('.'); $p[2] = [string]([int]$p[2] + 1); $Ver = $p -join '.'
     }
@@ -35,31 +40,17 @@ $ErrorActionPreference = $_eap
 Pop-Location
 if ($_buildCode -ne 0) { Write-Host '[x] 前端构建失败。' -ForegroundColor Red; exit 1 }
 
-# ---- 3. Electron 打包（NSIS 安装包 + latest.yml + blockmap）----
-# ---- 2.4 后端产物同步：dist-exe 比 bundle 里的新（=跑过 build_exe.py）→ 整体刷新 ----
-$beSrc = Join-Path $root 'dist-exe\AI语音助手'
-$beDst = Join-Path $root 'electron\backend-bundle'
-$innerDist = Join-Path $beDst '_internal\desktop\dist'
-if (Test-Path "$beSrc\AI语音助手.exe") {
-    $srcExe = Get-Item (Join-Path $beSrc 'AI语音助手.exe')
-    $dstExe = Get-Item (Join-Path $beDst 'AI语音助手.exe') -ErrorAction SilentlyContinue
-    if (-not $dstExe -or $srcExe.LastWriteTime -gt $dstExe.LastWriteTime) {
-        Remove-Item -Recurse -Force $beDst
-        Copy-Item -Recurse -Force $beSrc $beDst
-        Write-Host '  已同步最新后端（dist-exe，含 main.py）进 backend-bundle'
-    }
+# ---- 1.5 TS 后端构建（electron-builder 直接把 server/dist/server.cjs 打进 resources）----
+Write-Host '[1.5/4] 构建 TS 后端（server/）……'
+Push-Location (Join-Path $root 'server')
+$ErrorActionPreference = 'Continue'
+& npm.cmd run build 2>&1 | Select-Object -Last 2 | ForEach-Object { Write-Host "  $_" }
+$_srvCode = $LASTEXITCODE
+$ErrorActionPreference = $_eap
+Pop-Location
+if ($_srvCode -ne 0 -or -not (Test-Path (Join-Path $root 'server\dist\server.cjs'))) {
+    Write-Host '[x] TS 后端构建失败。' -ForegroundColor Red; exit 1
 }
-
-# ---- 2.5 把最新前端同步进 backend-bundle（electron-builder 从这里取桌面端资源）----
-# 没有这一步，安装包里永远是旧的前端！
-$innerDist = Join-Path $root 'electron\backend-bundle\_internal\desktop\dist'
-if (-not (Test-Path (Join-Path $root 'electron\backend-bundle\_internal'))) {
-    Write-Host '[x] 缺 electron\backend-bundle（后端产物包）。先跑 build_exe.py + build_electron.py 生成后再发版。' -ForegroundColor Red
-    exit 1
-}
-if (Test-Path $innerDist) { Remove-Item -Recurse -Force $innerDist }
-Copy-Item -Recurse -Force (Join-Path $root 'desktop\dist') $innerDist
-Write-Host '  已把最新 desktop/dist 同步进 backend-bundle'
 
 Write-Host '[2/4] 打包 Electron 安装包（几分钟）……'
 # 每次发版用全新输出目录：老 win-unpacked 里的 app.asar 常被系统/杀软锁住，
@@ -77,7 +68,7 @@ if ($_packCode -ne 0) { Write-Host '[x] 打包失败。' -ForegroundColor Red; e
 if ($DevPack) {
     Write-Host ''
     Write-Host '================= 本地打包完成（未发版） =================' -ForegroundColor Green
-    Write-Host '直接运行验收：dist-electron\win-unpacked\SCODE.exe'
+    Write-Host "直接运行验收：$outDir\win-unpacked\SCODE.exe（安装包在 $outDir\AIVoice-Setup-$Ver.exe）"
     exit 0
 }
 
@@ -105,7 +96,13 @@ if ($exeTooLarge) {
     $exeShaHex = (Get-FileHash -Algorithm SHA512 -LiteralPath $exeFullPath).Hash
 }
 
-$body = @"
+# 更新内容：优先读仓库根目录 update/notes.md（Markdown，写「优化 / 修复」条目），
+# 客户端「发现新版本」弹窗会原文展示；没有该文件时退回原来的安装说明，不影响老流程。
+$notesFile = Join-Path $PSScriptRoot 'update\notes.md'
+if (Test-Path -LiteralPath $notesFile) {
+    $body = [System.IO.File]::ReadAllText($notesFile, [System.Text.Encoding]::UTF8)
+} else {
+    $body = @"
 ## AI 语音助手 v$Ver（Windows 安装版）
 
 ### 安装
@@ -114,6 +111,7 @@ $body = @"
 ### 已装旧版？
 不用手动下载——应用启动后会自动后台下载新版，退出再打开即为新版本。
 "@
+}
 
 $gReleaseBody = $body
 if ($exeTooLarge) {
@@ -277,7 +275,8 @@ try {
         # 版本指针：仓库里的 update/latest.json（客户端检查更新优先读它——raw 直链走 CDN，
         # 不受 Gitee 未鉴权 API 的限流影响；客户端旧版仍会走 API 兜底）
         try {
-            $ptrContent = @{ version = "$Ver"; tag = "v$Ver"; updated = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ") } | ConvertTo-Json -Compress
+            # notes = 弹窗「更新内容」（Markdown），date = 弹窗「发布于」；避免 base64 编码问题用 ConvertTo-Json + UTF8 字节
+            $ptrContent = @{ version = "$Ver"; tag = "v$Ver"; updated = [DateTime]::UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ"); date = [DateTime]::UtcNow.ToString("yyyy-MM-dd"); notes = "$body" } | ConvertTo-Json -Compress
             $ptrBytes = [System.Text.Encoding]::UTF8.GetBytes($ptrContent)
             $ptrB64 = [Convert]::ToBase64String($ptrBytes)
             $ptrPath = "update/latest.json"

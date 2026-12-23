@@ -1,4 +1,5 @@
 import { reactive, watch } from 'vue'
+import type { ToolDetail } from './toolDetail'
 
 export interface Source {
   index: number
@@ -11,10 +12,20 @@ export interface Source {
 /** 一次回答的 token 用量与估算费用（服务端在回答结束时下发，挂在回答下方） */
 export interface Usage {
   model: string
+  /** 实际模型的运营商名（降级后是备用那家） */
+  provider?: string
+  /** 路由原因：selected/default/coding/vision/failover */
+  reason?: string
+  /** 用户原本选的模型；与实际不同时可提示「已路由/降级」 */
+  requested?: string
   prompt: number
   completion: number
   /** 缓存命中的输入 tokens */
   cached?: number
+  /** 末次请求的 prompt / 缓存 tokens（上下文窗口占用口径，非多轮累计） */
+  last_prompt?: number
+  last_cached?: number
+  verify?: 'passed' | 'failed' | 'unverified' | 'none'
   /** 估算费用（人民币元）；null = 单价表没收录，算不出 */
   cost: number | null
   price_source?: string
@@ -32,6 +43,8 @@ export interface Msg {
   activeBranch?: number
   sources?: Source[]
   error?: string
+  /** 本轮非正常结束：用户手动停止 / 出错中断（下一轮发「1/继续」时注入断点上下文） */
+  interrupted?: 'stopped' | 'error'
   /** 本轮回答里 AI 读/写过的工作区文件（点开进代码阅读器） */
   wsFiles?: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[]
   /** 本条消息引用过的技能名（插件中心引用后随消息落库，用于对话记录里展示） */
@@ -43,9 +56,9 @@ export interface Msg {
   /** AI 干活时维护的任务清单（todo_write 工具同步） */
   todo?: { text: string; done: boolean }[]
   /** 工具活动历史（聚合摘要用） */
-  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[]
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null }[]
   /** 思考分段（两次工具调用之间的思考各一段） */
-  thinkSegs?: { sec: number; at: number; text?: string; tl?: number }[]
+  thinkSegs?: { sec: number; at: number; text?: string; tl?: number; commentary?: boolean }[]
   usage?: Usage
   /** 本轮回答总耗时（毫秒，前端从发送计到落库） */
   elapsed?: number
@@ -56,11 +69,19 @@ export interface Msg {
 /** 工具活动的分类（聚合摘要「查阅 N 项 · 修改 N 文件 · 工具 N 次」用） */
 export type ActivityKind = '查阅' | '修改' | '执行' | '搜索'
 
+export interface ResumeTask {
+  taskId: string
+  cursor: number
+  startedAt: number
+  status: 'pending' | 'expired'
+}
+
 export interface Conv {
   id: string
   title: string
   messages: Msg[]
   ts: number
+  resumeTasks?: ResumeTask[]
   starred?: boolean
   /** 会话所属文件夹（自由命名标签，空 = 未分组） */
   folder?: string
@@ -141,8 +162,10 @@ export interface ChoiceCardData {
 export interface ModelMeta {
   /** vision 看图 · image 生图 · audio 语音 · video 视频 · reasoning 推理 · realtime 实时 */
   caps: string[]
-  /** 上下文窗口（token） */
+  /** 上下文窗口（token）；0 = 未知，不要冒充 128k */
   ctx: number
+  /** 上限来源：upstream / manual / inferred / unknown */
+  ctx_source?: 'upstream' | 'manual' | 'inferred' | 'unknown'
   /** 思考强度：auto / off / low / medium / high */
   thinking: string
   custom?: boolean
@@ -218,8 +241,10 @@ export const state = reactive({
   speakOn: true,
   // 回答完成的提示音效（气泡音），设置里可关（默认开）
   soundOn: localStorage.getItem('aivoice.sound') !== '0',
+  /** 多 agent 槽位模型（1~6 → 模型 ID），随请求体 agent_models 发给后端 */
+  agentModels: JSON.parse(localStorage.getItem('aivoice.agentModels') || '{}') as Record<string, string>,
   handsFree: false,
-  searchMode: (localStorage.getItem('aivoice.search') || 'auto') as 'auto' | 'on' | 'off',
+
   pendingImages: [] as string[],
   // 插件中心「引用到对话」：下一条消息显式携带的技能（输入框出现引用标识，发送后清空）
   goal: null as null | { id: string; goal: string; criteria: string; state: string; rounds: number; max: number },
@@ -231,7 +256,6 @@ export const state = reactive({
   providers: [] as Provider[],
   openGroups: new Set<string>(),
   editingProvider: null as string | null,
-  resumeTask: null as null | { convId: string; taskId: string },
   activeTask: null as string | null,
   abort: null as AbortController | null,
   models: [] as string[],
@@ -246,7 +270,7 @@ export const state = reactive({
   // 实时语音（全双工、服务端 VAD、可打断）
   realtimeMode: localStorage.getItem('aivoice.rt') === '1',
   // 待发送的文件附件（解析后的文本）
-  pendingFiles: [] as { name: string; chars: number; truncated?: boolean; text: string }[],
+  pendingFiles: [] as { name: string; chars: number; truncated?: boolean; text: string; file_id?: string; kb_id?: number }[],
   // 流式识别：按住说话边说边出字（用上游 step-asr-*-stream）
   streamAsr: localStorage.getItem('aivoice.sasr') === '1',
   // 语音回答长度档位：short=简短（≤120字），detail=详细（≤400字）
@@ -258,7 +282,7 @@ export const state = reactive({
   // 每个会话各自的草稿，切走再回来不丢
   drafts: {} as Record<
     string,
-    { text: string; images: string[]; files?: { name: string; chars: number; truncated?: boolean; text: string }[] }
+    { text: string; images: string[]; files?: { name: string; chars: number; truncated?: boolean; text: string; file_id?: string; kb_id?: number }[] }
   >,
   // 电脑上登记的工作区列表（打开工作区面板时从服务端拉）
   workspaces: [] as Workspace[],
@@ -285,6 +309,9 @@ export const ui = reactive({
   tokenPrompt: false,
   phase: 'idle' as 'idle' | 'listening' | 'thinking' | 'speaking',
   voiceText: '',
+  voiceDraft: '',
+  voiceConvId: null as string | null,
+  voiceMuted: false,
   voiceDim: true,
   level: 0,
   holding: false,
@@ -350,6 +377,16 @@ export const live = reactive({
   thinking: false,
   streaming: false,
   usage: null as Usage | null,
+  /** 用户所选 / 本轮实际调用的模型（服务端首帧与 failover 时下发） */
+  requestedModel: '',
+  runtimeModel: null as null | {
+    model: string
+    provider: string
+    reason: string
+    requested?: string
+    detail?: string
+    thinking?: string
+  },
   /** 流式进行中的秒数（每秒跳动，回答结束后归零） */
   elapsedSec: 0,
   /** 思考开始的时间戳（首个 reasoning 事件）；null = 还没开始思考 */
@@ -361,9 +398,9 @@ export const live = reactive({
   /** AI 干活时维护的任务清单 */
   todo: null as { text: string; done: boolean }[] | null,
   /** 工具活动历史（不覆盖，逐条追加；ts=发生时间，命令类带 cmd/out/exit 供时间线展开） */
-  activity: [] as { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[],
+  activity: [] as { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null }[],
   /** 思考分段：两次工具调用之间的思考各算一段（时间线里的「思考过程 · Ns」行） */
-  thinkSegs: [] as { sec: number; at: number; text?: string; tl?: number }[],
+  thinkSegs: [] as { sec: number; at: number; text?: string; tl?: number; commentary?: boolean }[],
   /** 本轮已读/写的工作区文件（含 diff 行级数据，时间线里的修改行靠它下拉展开） */
   wsFiles: null as { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[] | null,
   /** 有 bash 命令正在执行（后台 Bash 芯片的「运行中」态） */
@@ -415,11 +452,18 @@ export function activeConv(): Conv | null {
 
 export function loadStore() {
   try {
-    state.convs = JSON.parse(localStorage.getItem(LS_CONV) || '[]')
+    const convs = JSON.parse(localStorage.getItem(LS_CONV) || '[]')
+    state.convs = Array.isArray(convs)
+      ? convs.map((c) => ({
+          ...c,
+          resumeTasks: Array.isArray(c.resumeTasks)
+            ? c.resumeTasks.filter((t: Partial<ResumeTask> | null) => t && typeof t.taskId === 'string' && t.taskId)
+            : [],
+        }))
+      : []
   } catch {
     state.convs = []
   }
-  if (!Array.isArray(state.convs)) state.convs = []
   try {
     state.deletedIds = JSON.parse(localStorage.getItem('aivoice.deleted') || '[]')
   } catch {
@@ -430,15 +474,47 @@ export function loadStore() {
   if (!state.convs.some((c) => c.id === state.activeId)) state.activeId = state.convs[0]?.id || ''
 }
 
+/* 会话级 undo：发送前压快照，/undo 恢复上一份（不回滚代码） */
+interface UndoSnap { messages: Msg[]; ts: number }
+const UNDO_STACK = new Map<string, UndoSnap[]>()
+export function pushUndoSnapshot(convId: string): void {
+  if (!convId) return
+  const conv = state.convs.find((c) => c.id === convId)
+  if (!conv) return
+  const list = UNDO_STACK.get(convId) || []
+  list.push({ messages: JSON.parse(JSON.stringify(conv.messages || [])), ts: Date.now() })
+  if (list.length > 10) list.shift()
+  UNDO_STACK.set(convId, list)
+}
+export function undoLastPrompt(convId: string): boolean {
+  const list = UNDO_STACK.get(convId)
+  if (!list || !list.length) return false
+  const conv = state.convs.find((c) => c.id === convId)
+  if (!conv) return false
+  conv.messages = list.pop()!.messages
+  conv.ts = Date.now()
+  saveStore(true)
+  return true
+}
+
 let saveTimer: ReturnType<typeof setTimeout> | undefined
+
+function storedConvs(): Conv[] {
+  const stored = state.convs.slice(0, 80)
+  for (const conv of state.convs.slice(80)) {
+    if (conv.resumeTasks?.length) stored.push(conv)
+  }
+  return stored
+}
 
 export function saveStore(immediate = false) {
   const write = () => {
     saveTimer = undefined
-    localStorage.setItem(LS_CONV, JSON.stringify(state.convs.slice(0, 80)))
+    localStorage.setItem(LS_CONV, JSON.stringify(storedConvs()))
     if (state.activeId) localStorage.setItem(LS_ACTIVE, state.activeId)
     else localStorage.removeItem(LS_ACTIVE)
     localStorage.setItem('aivoice.deleted', JSON.stringify(state.deletedIds.slice(-100)))
+    localStorage.setItem('aivoice.agentModels', JSON.stringify(state.agentModels))
   }
   if (immediate) {
     clearTimeout(saveTimer)
@@ -496,31 +572,44 @@ export async function syncToServer() {
         convs: state.convs,
         deleted_ids: state.deletedIds,
         since: Number(localStorage.getItem('aivoice.sync.ts') || 0),
+        // 增量同步：老客户端不带 rev 时服务端回退全量
+        rev: Number(localStorage.getItem('aivoice.sync.rev') || 0),
       }),
     })
     const j = await res.json()
     if (!j?.ok || !Array.isArray(j.convs)) return
-    // 其它设备的删除：本地同步移除
+    // 其它设备的删除：本地同步移除。
+    // 生成中整体延后（游标不推进，删除会随下次同步重发）——否则任务还在跑，
+    // 对话框却被同步隔空抹掉，且 activeId 被切走。
     const gone: string[] = j.deleted_ids || []
-    if (gone.length) {
+    if (gone.length && !state.streaming) {
       const set = new Set(gone)
       state.convs = state.convs.filter((c) => !set.has(c.id))
     }
     // 按更新时间合并：服务端版本只有比本地新（或本地没有）才采纳。
     // 否则"发送后 3s 的旧快照"的慢响应会在回答刚生成完时把它冲掉。
-    if (!state.streaming) {
+    const canMerge = !state.streaming
+    if (canMerge) {
       const local = new Map(state.convs.map((c) => [c.id, c]))
       for (const sc of j.convs) {
         const lc = local.get(sc.id)
-        if (!lc || (sc.ts || 0) >= (lc.ts || 0)) local.set(sc.id, sc)
+        if (!lc || (sc.ts || 0) >= (lc.ts || 0)) {
+          const merged: Conv = { ...sc }
+          if (lc?.resumeTasks?.length) merged.resumeTasks = lc.resumeTasks
+          local.set(sc.id, merged)
+        }
       }
       state.convs = [...local.values()].sort((a, b) => (b.ts || 0) - (a.ts || 0))
       if (state.activeId && !state.convs.some((c) => c.id === state.activeId)) {
         state.activeId = state.convs[0]?.id || ''
       }
     }
-    localStorage.setItem('aivoice.sync.ts', String(j.now || Date.now()))
-    localStorage.setItem(LS_CONV, JSON.stringify(state.convs.slice(0, 80)))
+    // 生成中跳过合并时不能推进游标，否则其它设备的会话会被永久漏掉
+    if (canMerge) {
+      localStorage.setItem('aivoice.sync.ts', String(j.now || Date.now()))
+      if (Number.isFinite(Number(j.rev))) localStorage.setItem('aivoice.sync.rev', String(j.rev))
+    }
+    localStorage.setItem(LS_CONV, JSON.stringify(storedConvs()))
     state.deletedIds = []
     localStorage.setItem('aivoice.deleted', '[]')
   } catch {

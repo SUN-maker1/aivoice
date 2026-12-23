@@ -25,6 +25,7 @@ const NAMES: Record<string, string> = {
   ws_workflow: '编排任务',
   ws_plan: '制定计划',
   ws_preview: '打开预览',
+  cu_desktop: '操控电脑',
   ws_goal: '设定目标',
   ws_fork: '分叉会话',
   ws_compact: '压缩上下文',
@@ -57,4 +58,49 @@ const NAMES: Record<string, string> = {
 export function humanizeToolNames(s: string): string {
   if (!s) return ''
   return s.replace(/\b([A-Za-z_][\w]*)\b/g, (m) => NAMES[m] || m)
+}
+
+/** 过滤模型写进正文的「边做边说」过程旁白（对齐 Kimi：正文只给结论）。
+ *  只在整段明显是旁白时丢弃；含验证结论的句子保留。 */
+const NARRATION = [
+  /^(正在|现在|接着|然后|先|再|同时)(编辑|写入|修改|插入|确认|检查|查看|读取|重跑|重新执行|编译|构建|定位|搜索|尝试)/,
+  /^已(插入|写入|修改|改好|读取|确认)[^。！\n]{0,40}(现在|接下来|开始|准备)(确认|检查|查看|编译|重跑|执行|搜索|读取|尝试)/,
+  /^让我(看看|看一下|检查|确认|直接|先|再|试试|读)/,
+  /^(这说明|说明这个|这意味着|看来|问题可能是|原因可能是|可能是因为)/,
+  /^(需要先|需要查看|需要确认|得先|得看一下)/,
+  /^(make|编译|构建)\s*(命令)?\s*报错说明/,
+  /^(构建|编译)(目录|工具链)(默认)?(存在|未就绪|已挂载|已就绪)/,
+  /^(我来|我帮你|我先|我去|我接着)(帮你)?(搜|查|找|看|读|试|确认|检查|整理|翻)/,
+  /^(搜索|检索|查询)(结果)?[^。！\n]{0,20}(不理想|偏泛|不够|太少|不准)[^。！\n]{0,60}(换|再试|精确|调整|换个)/,
+  /^(结果|搜到)[^。！\n]{0,20}(不理想|偏泛|不够|太少|不准)[^。！\n]{0,60}(换|再试|精确|调整|换个)/,
+  /^(我)?(换个|换一个|换种|换几种)(方式|思路|关键词|角度|方向|方法)/,
+  /^我再(换|试|搜|找|用)[^。！\n]{0,30}(关键词|方式|思路|方向|试试|搜索)/,
+]
+function isNarration(line: string): boolean {
+  const t = line.trim()
+  if (!t) return false
+  if (/编译通过|退出码\s*0|构建成功|已生成\s*[\w./-]+\.(elf|bin|hex|exe)|验证通过|全部(完成|通过)/.test(t)) return false
+  return NARRATION.some((r) => r.test(t))
+}
+export function stripNarration(s: string): string {
+  if (!s) return ''
+  return s
+    .split(/\n{2,}/)
+    .map((para) => {
+      const kept = para.split('\n').filter((l) => !isNarration(l))
+      return kept.length ? kept.join('\n').trim() : ''
+    })
+    .filter(Boolean)
+    .join('\n\n')
+}
+
+
+export function retractTrailingCommentary(source: string, commentary: string): { text: string; removed: boolean } {
+  const raw = String(commentary || '')
+  const target = raw.trim()
+  if (!target) return { text: source, removed: false }
+  if (source.endsWith(raw)) return { text: source.slice(0, source.length - raw.length).trimEnd(), removed: true }
+  const endTrim = source.trimEnd()
+  if (endTrim.endsWith(target)) return { text: endTrim.slice(0, endTrim.length - target.length).trimEnd(), removed: true }
+  return { text: source, removed: false }
 }

@@ -1,6 +1,8 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { pairWatch, pairPanelVisible, approveWatched, denyWatched, type WatchedReq } from '../lib/pairwatch'
+import UiModal from './ui/UiModal.vue'
 
 /**
  * 全局配对确认弹窗（AutoClaw 式）：手机扫码登记后，任何界面都会弹出——
@@ -26,7 +28,7 @@ const leftSec = computed(() => {
 })
 const leftText = computed(() => {
   const s = leftSec.value
-  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} 后自动关闭`
+  return t('{m}:{s} 后自动关闭', { m: String(Math.floor(s / 60)), s: String(s % 60).padStart(2, '0') })
 })
 
 /** 确认码 4 位数字拆成 2+2 展示（AutoClaw 是 1855 一组，这里保间距好核对） */
@@ -41,79 +43,30 @@ async function deny() {
 </script>
 
 <template>
-  <Teleport to="body">
-    <div v-if="show && req" class="pw-wrap">
-      <div class="pw-backdrop" @click="deny"></div>
-      <div class="pw-card" role="dialog" aria-modal="true" :aria-label="`允许 ${req.name} 连接`">
-        <h3 class="pw-title">允许「{{ req.name }}」连接这台电脑？</h3>
-        <p class="pw-sub">请核对手机屏幕上显示的确认码与下面一致，再点允许。</p>
+  <UiModal
+    :open="show && !!req"
+    :width="460"
+    :title="t('允许「{name}」连接这台电脑？', { name: req?.name || '' })"
+    :label="t('允许 {name} 连接', { name: req?.name || '' })"
+    @close="deny"
+  >
+    <p class="pw-sub">{{ t('请核对手机屏幕上显示的确认码与下面一致，再点允许。') }}</p>
 
-        <div class="pw-coderow">
-          <span class="pw-label">确认码</span>
-          <b class="pw-code">{{ confirmText }}</b>
-          <span class="pw-left" :class="{ stale: leftSec <= 30 }">{{ leftText }}</span>
-        </div>
-
-        <div class="pw-btns">
-          <button class="pw-deny" :disabled="pairWatch.busy" @click="deny">拒绝</button>
-          <button class="pw-allow" :disabled="pairWatch.busy" @click="allow">允许</button>
-        </div>
-      </div>
+    <div class="pw-coderow">
+      <span class="pw-label">{{ t('确认码') }}</span>
+      <b class="pw-code">{{ confirmText }}</b>
+      <span class="pw-left" :class="{ stale: leftSec <= 30 }">{{ leftText }}</span>
     </div>
-  </Teleport>
+
+    <template #footer>
+      <button class="pw-deny" :disabled="pairWatch.busy" @click="deny">{{ t('拒绝') }}</button>
+      <button class="pw-allow" :disabled="pairWatch.busy" @click="allow">{{ t('允许') }}</button>
+    </template>
+  </UiModal>
 </template>
 
 <style scoped>
-.pw-wrap {
-  position: fixed;
-  inset: 0;
-  z-index: 240;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-}
-.pw-backdrop {
-  position: absolute;
-  inset: 0;
-  background: rgba(0, 0, 0, 0.45);
-  animation: pwfade 0.15s ease both;
-}
-@keyframes pwfade {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-.pw-card {
-  position: relative;
-  width: min(460px, 100%);
-  padding: 26px 28px 22px;
-  border-radius: 18px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  box-shadow: var(--shadow-pop);
-  animation: pwpop 0.18s var(--ease) both;
-}
-@keyframes pwpop {
-  from {
-    opacity: 0;
-    transform: translateY(10px) scale(0.97);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-.pw-title {
-  margin: 0 0 8px;
-  font-size: 17px;
-  font-weight: 700;
-  color: var(--txt);
-  letter-spacing: -0.2px;
-}
+/* 遮罩 / 卡片 / 进退场 / Esc 都交给 UiModal，这里只管确认码和两个按钮 */
 .pw-sub {
   margin: 0 0 18px;
   font-size: 12.5px;
@@ -148,12 +101,8 @@ async function deny() {
 .pw-left.stale {
   color: var(--danger);
 }
-.pw-btns {
-  display: flex;
-  justify-content: flex-end;
-  gap: 10px;
-}
-.pw-btns button {
+.pw-deny,
+.pw-allow {
   height: 36px;
   min-width: 86px;
   padding: 0 18px;
@@ -177,7 +126,8 @@ async function deny() {
 .pw-allow:hover {
   filter: brightness(1.08);
 }
-.pw-btns button:disabled {
+.pw-deny:disabled,
+.pw-allow:disabled {
   opacity: 0.55;
   pointer-events: none;
 }

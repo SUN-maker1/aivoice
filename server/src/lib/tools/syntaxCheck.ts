@@ -1,0 +1,85 @@
+// 写后语法校验门（对齐 ios/main.py 的 _syntax_check_on_write）：
+// 写完立刻做廉价语法检查，模型下一轮就能看到真实报错，而不是等整套构建跑完才发现写坏了。
+// 支持 py / json / js(mjs,cjs) / ts(tsx,vue)；无错返回 ''，有错返回给模型的提示文本。
+import { spawnSync } from 'node:child_process'
+import { extname, join } from 'node:path'
+import { writeFileSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { transformSync } from 'esbuild'
+
+export function syntaxCheck(content: string, rel: string, base?: string): string {
+  const ext = extname(rel).toLowerCase()
+  try {
+    if (ext === '.py') return pyCheck(content, rel)
+    if (ext === '.json') return jsonCheck(content)
+    if (['.js', '.mjs', '.cjs'].includes(ext)) return jsCheck(content, rel, base)
+    if (['.ts', '.tsx', '.vue'].includes(ext)) return tsCheck(content, rel)
+  } catch { /* 校验器本身失败不该阻塞写入 */ }
+  return ''
+}
+
+function pyCheck(content: string, rel: string): string {
+  // 用 python -c "compile(...)" 检查语法，源码从 stdin 送入避免命令行转义问题
+  const code = 'import sys\nsrc=sys.stdin.read()\ntry:\n compile(src, sys.argv[1], "exec")\nexcept SyntaxError as e:\n print(f"{e.msg}（第 {e.lineno} 行）")\n line=(e.text or "").strip()\n if line: print("> "+line)\n sys.exit(1)\n'
+  const p = spawnSync('python', ['-c', code, rel], { input: content, encoding: 'utf-8', timeout: 10000, windowsHide: true })
+  if (p.status === 0) return ''
+  return `Python 语法错误：\n${String(p.stdout || '') + String(p.stderr || '')}`.trim().slice(0, 800)
+}
+
+function jsonCheck(content: string): string {
+  try { JSON.parse(content); return '' }
+  catch (e: any) {
+    const msg = String(e?.message || e)
+    // Node 不同版本：有的把位置写进 message（position N），有的放在 error.position
+    let pos = Number((e as any)?.position) || Number(msg.match(/position (\d+)/)?.[1]) || 0
+    if (!pos && (e as any)?.pos != null) pos = Number((e as any).pos)
+    // Node 20+ 的错误消息形如 `Unexpected token '}', "{"a": }" is not valid JSON`，
+    // 没有 position 字段：用 token 字符在原文中兜底定位
+    if (!pos) {
+      const tok = msg.match(/Unexpected token '([^']*)'/)?.[1]
+      if (tok) pos = content.indexOf(tok) + 1
+    }
+    let loc = ''
+    if (pos > 0) {
+      const before = content.slice(0, pos)
+      loc = `（第 ${before.split('\n').length} 行第 ${pos - before.lastIndexOf('\n')} 列）`
+    }
+    return `JSON 语法错误${loc}：${msg.slice(0, 200)}`
+  }
+}
+
+function jsCheck(content: string, rel: string, base?: string): string {
+  // node --check 对 ESM/CJS 都适用；用临时文件避免把源码拼进命令行
+  let tmp = ''
+  try {
+    tmp = mkdtempSync(join(tmpdir(), 'aivoice-jscheck-'))
+    const f = join(tmp, rel.endsWith('.mjs') ? 'check.mjs' : 'check.js')
+    writeFileSync(f, content, 'utf-8')
+    const p = spawnSync(process.execPath, ['--check', f], { encoding: 'utf-8', timeout: 10000, windowsHide: true })
+    if (p.status === 0) return ''
+    const err = String(p.stderr || p.stdout || '').trim()
+    return `JS 语法错误：\n${err.slice(0, 800)}`
+  } catch (e: any) { return '' }
+  finally { if (tmp) { try { rmSync(tmp, { recursive: true, force: true }) } catch { /* 忽略 */ } } }
+}
+
+function tsCheck(content: string, rel: string): string {
+  // esbuild transform 是毫秒级的语法检查（不做类型检查），支持 ts/tsx；vue 取 <script> 段
+  try {
+    let code = content
+    let loader: 'ts' | 'tsx' | 'js' = 'ts'
+    if (rel.endsWith('.vue')) {
+      const m = content.match(/<script[^>]*>([\s\S]*?)<\/script>/)
+      if (!m) return '' // 没有 script 段的 vue 模板不做检查
+      code = m[1] || ''
+      loader = /lang=["']ts["']/.test(content) ? 'ts' : 'js'
+    } else if (rel.endsWith('.tsx')) loader = 'tsx'
+    transformSync(code, { loader, target: 'es2022' })
+    return ''
+  } catch (e: any) {
+    const msg = String(e?.message || e)
+    const loc = e?.errors?.[0]?.location
+    const where = loc ? `（第 ${loc.line} 行第 ${loc.column} 列）` : ''
+    return `TS/JS 语法错误${where}：\n${msg.slice(0, 800)}`
+  }
+}

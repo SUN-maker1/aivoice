@@ -1,63 +1,62 @@
-AI 语音助手 · 电脑端
-====================
+SCODE · 电脑端
+==============
 
 【日常使用】
-  双击「AI语音助手.exe」（在 dist-exe\AI语音助手\ 里）。
-  整个「AI语音助手」文件夹可以挪到任意位置（桌面、D:\ 都行），
-  但 _internal 文件夹必须和 exe 待在一起，缺了就打不开。
+  双击桌面快捷方式「SCODE」，或运行安装后的 SCODE.exe。
+  整个应用是纯 Electron + TypeScript 架构，不需要安装 Python。
 
   启动后会发生什么：
-    · 第一次运行自动把 ios\ 里的 config.json / sessions.db / kb.db / certs 复制到
-      %APPDATA%\AIVoice\，之后以这里为准（API 密钥、会话都带过来了）
-    · 8080 端口没有服务就在程序内部起一个（和手机端共用同一个服务端代码）；
-      已经有服务在跑（比如手机端先启动了）就直接复用，不重复起
-    · 关掉窗口 = 退出；如果手机端正连着这个服务，也会跟着断开
+    · 主进程在进程内启动 TS 后端（随机空闲端口，不与 8080 冲突）
+    · 数据默认放在 %APPDATA%\AIVoice\（API 密钥、会话库、知识库）
+    · 关掉窗口 = 退出，后端随主进程一起关闭
 
-【界面】
-  三栏：左侧栏（工作区树 / 收藏 / 按时间分组的对话）｜ 对话区 ｜ 右侧面板（文件 / 变更 / 手机）
+【界面与快捷键】
+  三栏：左侧栏（工作区树 / 对话）｜ 对话区 ｜ 右侧面板（文件 / 变更 / 子代理 / 产物）
+
+  输入框左下角（Codex 同款）：
+    权限胶囊  —— 默认权限（自动改文件跑常规命令，危险操作问你）
+                 / 只读询问（每次写文件、每条命令都问）/ 完全访问（不再弹卡）
+    计划开关  —— 独立于权限：开启后只读探索、先出实施计划，你批准后才动手；
+                 输入框上方会出现紫色「计划模式」状态条，可随时退出
+  斜杠命令：
+    /plan     开关计划模式
+    /agent    切回默认权限
+    /fast     下一条减少思考快速出结果（不改变权限）
+    /perm     展开权限选择器
 
   快捷键
-    Ctrl + K          命令面板：搜对话（正文命中会显示上下文片段）、切主题、开设置……
-    Ctrl + F          本对话内查找：Enter 下一个 / Shift+Enter 上一个，命中的消息会闪高亮
+    Shift + Tab       在 默认权限 ↔ 完全访问 之间一步切换
+    Ctrl + K          命令面板：搜对话、切主题、开设置……
+    Ctrl + F          本对话内查找
     Ctrl + Shift + O  新建对话
     Ctrl + B          收起 / 展开左侧栏
     Ctrl + Shift + E  展开 / 收起右侧面板
     Ctrl + ,          设置
-    Space（按住）      说话，松开即发送（光标不在输入框时，任何位置都行）
-    Enter 发送 · Shift + Enter 换行 · 对话标题双击可重命名
+    Space（按住）      说话，松开即发送（光标不在输入框时）
+    Enter 发送 · Shift + Enter 换行
 
-  并行生成
-    一个对话还在输出时，可以直接新建/切换到别的对话继续聊（各自用各自的模型），
-    老对话在后台继续生成，侧栏它的条目会转圈；语音播报只跟当前对话走。
+【源码开发】
+  电脑端.bat          启动 TS 后端服务（0.0.0.0:8080，数据目录用仓库的 ios\）并自动打开浏览器
+  server\             TS 后端（Hono）：npm run dev / typecheck / test / build（build 同时产出 server.cjs + cli.cjs）
+  desktop\            电脑端前端（Vue3 + Vite）：npm run build
+  ios\web\            手机端前端（Vue3 + Vite）：npm run build
+  electron\           Electron 壳与打包配置（electron-builder.yml）
 
-  右侧面板
-    文件  当前会话工作区的文件树，点文件直接预览，⤢ 打开完整代码阅读器
-    变更  本对话里 AI 读 / 写过的工作区文件
-    手机  配对二维码（局域网 / 公网）+ 在线设备
+【源码模式下的手机端】
+  · 后端监听 0.0.0.0:8080，手机与电脑连同一 Wi-Fi，浏览器打开 http://电脑IP:8080
+  · 电脑端侧栏「手机连接」出二维码，扫码即关联；按 config.json 的 tunnel_port/https_port
+    自动拉起 8443 隧道回源与 8444 本地 HTTPS 监听（证书在数据目录 certs\）
+  · 公网隧道：装了 SakuraFrp 启动器时，面板开关直接拉起/停止；也可手动跑 tunnel.bat（cloudflared）
 
-【文件说明】
-  AI语音助手.exe      打包好的应用（发给别人只给 dist-exe\AI语音助手 这个文件夹）
-  desktop.py          应用入口（源码启动 + 打包入口）
-  电脑端.bat          开发用：源码方式启动（和 exe 行为一致，数据放在 ios\ 里）
-  desktop\            电脑端界面工程（Vue3 + Vite）
-    src\              界面源码（只改这里；手机端 web\ 完全独立）
-    dist\             构建产物
-  build_exe.py        一键重新打包
-  make_icon.py        生成 app.ico
-  app.ico             应用图标
-  dist-exe\           打包输出
-  .backup\            改版前界面源码备份（src-before-redesign-*.zip）
-
-【改界面 → 重新打包】
-  1. 改 desktop\src
-  2. 在 desktop\ 目录执行：npm run build
-     源码模式（电脑端.bat）重启窗口即可看到
-  3. 要更新 exe：C:\Python314\python.exe build_exe.py
+【重新打包 / 发版】
+  1. 改代码后跑一遍质量门禁：
+     cd server && npm run typecheck && npm test && npm run build
+     cd desktop && npm run build
+     cd ios/web && npm run build
+  2. 本地预览安装包：双击「打包预览.bat」（不改版本号、不推 git）
+  3. 正式发布：双击「3-发布新版.bat」（版本号 +1 → 构建 → NSIS → 推送 → Release）
 
 【数据与手机端】
-  · 数据目录：%APPDATA%\AIVoice（config.json、sessions.db、kb.db、certs、desktop.log）
-    临时换位置：AI语音助手.exe --data D:\某目录，或设环境变量 AIVOICE_DATA
-  · 手机端继续用 tunnel.bat（cloudflared → localhost:8080）；扫码入口：侧栏「手机连接」
-  · 服务端代码来自 ios\（main.py 等）打包时一起进了 exe；
-    改了服务端代码要重新跑 build_exe.py 才会更新到 exe
-  · 手机端局域网直连要麦克风：AI语音助手.exe --https（和 python main.py --https 一样签本地证书）
+  · 数据目录：%APPDATA%\AIVoice（config.json、sessions.db、kb.db、certs）
+  · 临时换数据目录：设置环境变量 AIVOICE_DATA=D:\某目录 后启动
+  · 手机端：侧栏「手机连接」出二维码，局域网或公网隧道均可扫码配对

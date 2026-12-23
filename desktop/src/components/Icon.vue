@@ -56,6 +56,8 @@ const P: Record<string, string> = {
   back: 'M19 12H5M12 19l-7-7 7-7',
   wrap: 'M3 6h18M3 12h15a3 3 0 1 1 0 6h-4M16 16l4-4M3 18h7',
   bolt: 'M13 2L4 14h7l-1 8 9-12h-7z',
+  monitor: 'M3 4h18v12H3zM8 20h8M12 16v4',
+  cursor: 'M5 3l14 8-6.5 1.5L16 19l-3 1.5-3.5-6.5L5 18z',
 }
 
 /* 实心图标：描边改为填充 */

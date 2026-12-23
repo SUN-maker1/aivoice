@@ -1,0 +1,16 @@
+/* UNFOLD — style.css
+   暖米白纸感 / 细线 / 等宽小标签 / 陶土橙点缀
+   无霓虹、无深色、无发光阴影 */
+
+/* ============================================================
+   1. 变量（契约规定，一个不少）
+   ============================================================ */
+:root{
+  --bg:#F7F6F2; --bg-2:#EFEDE6; --paper:#FFFFFF;
+  --ink:#1A1917; --ink-2:#57544E; --ink-3:#8C8880;
+  --line:#DEDBD2; --line-2:#C9C5BA;
+  --accent:#C96442; --accent-soft:#EADFD8;
+  --mono: ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;
+  --sans: -apple-system,"Inter","Segoe UI",system-ui,"PingFang SC",sans-serif;
+  --ease: cubic-bezier(.16,1,.3,1);
+}

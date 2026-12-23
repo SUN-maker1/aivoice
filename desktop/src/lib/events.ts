@@ -1,4 +1,7 @@
-import { toast, syncToServer, state } from './state'
+import { toast, syncToServer, state, upsertResumeTask, saveStore } from './state'
+import { t } from './i18n'
+import { refreshBtasks } from './btasks'
+import { resumeStoredTasks } from './chat'
 
 /**
  * 跨设备实时事件：连接后端的 /api/events WebSocket。
@@ -46,7 +49,18 @@ export function startEvents() {
       const j = JSON.parse(e.data)
       if (j?.type === 'convs-changed') {
         void syncToServer()
-        if (document.hidden) toast('手机端有新消息', 3000)
+        if (document.hidden) toast(t('手机端有新消息'), 3000)
+      } else if (j?.type === 'btask') {
+        // 后台命令状态变化（启动/完成/失败）：刷新「终端」页任务列表
+        void refreshBtasks()
+      } else if (j?.type === 'btask_resume' && j.task_id && j.conv_id) {
+        // 后台任务完成且本会话空闲时，服务端自动起了新回合并把结果喂给模型。
+        // 登记这个 task 再接回它的 SSE 流，否则界面看不到自动续跑的正文。
+        if (j.conv_id === state.activeId) {
+          upsertResumeTask(j.conv_id, { taskId: j.task_id, cursor: 0, startedAt: Date.now(), status: 'running' })
+          saveStore(true)
+          void resumeStoredTasks(j.conv_id)
+        }
       }
     } catch {
       /* 非 JSON 消息忽略 */

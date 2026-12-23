@@ -1,6 +1,11 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import type { MascotMood } from '../lib/mascot'
+
+/** 表情种类（原全局情绪总线已拆，类型就地定义；目前只有「工作中」指示条在用） */
+export type MascotMood =
+  | 'idle' | 'curious' | 'thinking' | 'working' | 'listening' | 'speaking'
+  | 'happy' | 'celebrate' | 'sad' | 'error' | 'sleepy' | 'love' | 'surprised' | 'wink'
 
 /**
  * SCODE 小助手 2.0：球形机器人头（NOMI / Kimi Code 的调性）。
@@ -246,7 +251,7 @@ const hearts = [
     :class="[shown, { petting, pressed, interactive }]"
     :style="rootStyle"
     role="img"
-    :aria-label="`SCODE 小助手（${shown}）`"
+    :aria-label="t('SCODE 小助手（{state}）', { state: shown })"
     @pointerenter="hovered = true"
     @pointerleave="hovered = false"
     @pointerdown="onDown"
@@ -507,7 +512,7 @@ const hearts = [
   animation: m-blink 5.8s infinite;
 }
 .pupils {
-  transition: transform 0.32s cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition: transform 0.32s var(--ease-press);
 }
 /* 干活：眼睛左右扫（动画优先级高于内联的跟随位移，切走状态后自动恢复） */
 .eyes.scanning .pupils {

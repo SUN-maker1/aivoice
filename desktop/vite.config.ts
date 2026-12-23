@@ -44,5 +44,23 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
+    // 拆块后最大块约 579KB（原 1.05MB），剩余是聊天/状态核心；异步组件化后再降阈值。
+    chunkSizeWarningLimit: 600,
+    // 主包 1MB+ 会拖慢首屏；把稳定的第三方库拆出来，让应用代码改动不使整包失效。
+    rolldownOptions: {
+      output: {
+        manualChunks(id: string) {
+          if (id.includes('node_modules')) {
+            if (/[\\/]node_modules[\\/](vue|@vue)[\\/]/.test(id)) return 'vue-vendor'
+            if (/katex|marked|markdown|highlight|shiki|dompurify/i.test(id)) return 'markdown-vendor'
+            if (/qrcode|jsqr|html2canvas/i.test(id)) return 'media-vendor'
+            return 'vendor'
+          }
+          if (/[\\/]src[\\/]components[\\/]/.test(id)) return 'ui-components'
+          if (/[\\/]src[\\/]lib[\\/]/.test(id)) return 'app-lib'
+          return undefined
+        },
+      },
+    },
   },
 })

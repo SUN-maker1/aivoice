@@ -368,7 +368,7 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
   color: #cccccc;
   display: flex;
   flex-direction: column;
-  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, Menlo, monospace;
+  font-family: var(--font-mono);
 }
 /* 标题栏：padding-top 带上刘海安全区（与应用顶栏同一变量），按钮 40×40 好点 */
 .cv-top {

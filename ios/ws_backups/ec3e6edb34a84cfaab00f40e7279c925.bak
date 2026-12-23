@@ -1,0 +1,6 @@
+const fs = require('fs');
+const html = fs.readFileSync('contra.html', 'utf8');
+const m = html.match(/<script>([\s\S]*?)<\/script>/);
+if (!m) { console.log('NO SCRIPT FOUND'); process.exit(1); }
+fs.writeFileSync('contra_extracted.js', m[1]);
+console.log('extracted bytes:', m[1].length);

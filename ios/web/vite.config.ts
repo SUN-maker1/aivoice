@@ -84,5 +84,16 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
+    rolldownOptions: {
+      output: {
+        manualChunks(id: string) {
+          if (!id.includes('node_modules')) return undefined
+          if (/[\\/]node_modules[\\/](vue|@vue)[\\/]/.test(id)) return 'vue-vendor'
+          if (/katex|marked|markdown|highlight|shiki|dompurify/i.test(id)) return 'markdown-vendor'
+          if (/qrcode|jsqr|html2canvas/i.test(id)) return 'media-vendor'
+          return 'vendor'
+        },
+      },
+    },
   },
 })

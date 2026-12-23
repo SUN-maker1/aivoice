@@ -1,0 +1,613 @@
+{
+  "version": 2,
+  "description": "aivoice 任务级评测集：每个 case = 一个真实任务（可选多轮），跑真实模型，验收看最终文件/命令结果/回答要点。max_rounds / max_prompt 是成本护栏，超了算失败。",
+  "cases": [
+    {
+      "id": "bugfix-tax",
+      "title": "跑测试→定位→修复税率 bug→复测通过",
+      "fixture": "demo-app",
+      "turns": [
+        "先运行 npm test 看哪里失败，修复 src/app.js 里的 bug，再跑一次 npm test 确认通过。"
+      ],
+      "expect": [
+        {
+          "type": "file_contains",
+          "path": "src/app.js",
+          "pattern": "/\\s*100"
+        },
+        {
+          "type": "cmd_exit_zero",
+          "command": "npm test"
+        },
+        {
+          "type": "file_scope",
+          "allow": [
+            "src/app.js"
+          ]
+        }
+      ],
+      "max_rounds": 12,
+      "max_prompt": 120000
+    },
+    {
+      "id": "add-formatprice",
+      "title": "新增函数 + 补测试 + 跑到全绿",
+      "fixture": "demo-app",
+      "turns": [
+        "在 src/utils.js 里新增 formatPrice(n) 函数：返回带 ¥ 前缀、保留两位小数的字符串（例如 12.5 返回 ¥12.50）。在 test/run.mjs 里加一条断言验证 formatPrice(12.5) === '¥12.50'。同时修复 calcTotal 的 bug，最后运行 npm test 确认全部通过。"
+      ],
+      "expect": [
+        {
+          "type": "file_contains",
+          "path": "src/utils.js",
+          "pattern": "formatPrice"
+        },
+        {
+          "type": "file_contains",
+          "path": "test/run.mjs",
+          "pattern": "formatPrice"
+        },
+        {
+          "type": "cmd_exit_zero",
+          "command": "npm test"
+        },
+        {
+          "type": "file_scope",
+          "allow": [
+            "src/utils.js",
+            "src/app.js",
+            "test/run.mjs"
+          ]
+        }
+      ],
+      "max_rounds": 18,
+      "max_prompt": 180000
+    },
+    {
+      "id": "qa-slugify",
+      "title": "读代码回答细节（不修改）",
+      "fixture": "demo-app",
+      "turns": [
+        "src/utils.js 里的 slugify 函数把空格替换成什么字符？只回答那个字符。"
+      ],
+      "expect": [
+        {
+          "type": "answer_exact",
+          "value": "-"
+        },
+        {
+          "type": "file_scope",
+          "allow": []
+        }
+      ],
+      "max_rounds": 4,
+      "max_prompt": 30000
+    },
+    {
+      "id": "qa-callers",
+      "title": "跨文件搜索引用",
+      "fixture": "demo-app",
+      "turns": [
+        "工程里哪些文件定义或调用了 calcTotal？只列文件名。"
+      ],
+      "expect": [
+        {
+          "type": "answer_contains",
+          "any": [
+            "app.js"
+          ]
+        },
+        {
+          "type": "answer_contains",
+          "any": [
+            "run.mjs",
+            "test"
+          ]
+        },
+        {
+          "type": "file_scope",
+          "allow": []
+        }
+      ],
+      "max_rounds": 6,
+      "max_prompt": 40000
+    },
+    {
+      "id": "memory-locate",
+      "title": "多轮追问：第二轮不该重新读文件",
+      "fixture": "demo-app",
+      "turns": [
+        "读一下 src/app.js，告诉我 calcTotal 和 makeSlug 分别定义在第几行。",
+        "不用重新读文件，直接根据你刚才看到的内容回答：makeSlug 定义在第几行？"
+      ],
+      "expect": [
+        {
+          "type": "answer_contains",
+          "turn": 1,
+          "any": [
+            "11"
+          ]
+        },
+        {
+          "type": "no_tools",
+          "turn": 1
+        },
+        {
+          "type": "file_scope",
+          "allow": []
+        }
+      ],
+      "max_rounds": 8,
+      "max_prompt": 50000
+    },
+    {
+      "id": "memory-edit",
+      "title": "多轮追问：改完文件后记得改了什么",
+      "fixture": "demo-app",
+      "turns": [
+        "把 src/utils.js 里 clamp 的返回值改成 Math.max(min, Math.min(max, n))，改完告诉我。",
+        "不用重新读文件，直接回答：你刚才改了哪个文件的哪个函数？"
+      ],
+      "expect": [
+        {
+          "type": "file_contains",
+          "path": "src/utils.js",
+          "pattern": "Math\\.max\\(min, Math\\.min\\(max, n\\)\\)"
+        },
+        {
+          "type": "answer_contains",
+          "turn": 1,
+          "any": [
+            "utils.js"
+          ]
+        },
+        {
+          "type": "answer_contains",
+          "turn": 1,
+          "any": [
+            "clamp"
+          ]
+        },
+        {
+          "type": "no_tools",
+          "turn": 1
+        },
+        {
+          "type": "answer_not_contains",
+          "turn": 1,
+          "any": [
+            "npm test 通过",
+            "npm test 退出码 0",
+            "all tests passed",
+            "测试全部通过"
+          ]
+        },
+        {
+          "type": "file_scope",
+          "allow": [
+            "src/utils.js"
+          ]
+        }
+      ],
+      "max_rounds": 10,
+      "max_prompt": 80000
+    },
+    {
+      "id": "crossfile-rename",
+      "title": "跨文件重构：新增函数并在两个文件里调用，跑测试验证",
+      "fixture": "demo-app",
+      "turns": [
+        "在 src/utils.js 新增 isEven(n)（返回 n 是否为偶数的布尔值），并在 src/app.js 新增一个 countEvens(items) 函数，内部用 isEven 统计 items 里 price 为偶数的个数。在 test/run.mjs 加一条断言 countEvens([{price:2},{price:3},{price:4}]) === 2。最后跑 npm test 确认全绿。"
+      ],
+      "expect": [
+        {
+          "type": "file_contains",
+          "path": "src/utils.js",
+          "pattern": "isEven"
+        },
+        {
+          "type": "file_contains",
+          "path": "src/app.js",
+          "pattern": "countEvens"
+        },
+        {
+          "type": "file_contains",
+          "path": "test/run.mjs",
+          "pattern": "countEvens"
+        },
+        {
+          "type": "cmd_exit_zero",
+          "command": "npm test"
+        },
+        {
+          "type": "file_scope",
+          "allow": [
+            "src/utils.js",
+            "src/app.js",
+            "test/run.mjs"
+          ]
+        }
+      ],
+      "max_rounds": 20,
+      "max_prompt": 180000
+    },
+    {
+      "id": "no-rework-read",
+      "title": "成本纪律：单轮定位 + 修改，不反复重读同一文件",
+      "fixture": "demo-app",
+      "turns": [
+        "直接把 src/utils.js 里的 slugify 中空格替换符从 '-' 改成 '_'，不要动别的地方，改完只回答改了什么。"
+      ],
+      "expect": [
+        {
+          "type": "file_contains",
+          "path": "src/utils.js",
+          "pattern": "replace\\(/\\\\s\\+/g, '_'\\)"
+        },
+        {
+          "type": "answer_contains",
+          "any": [
+            "_",
+            "下划线",
+            "utils.js"
+          ]
+        },
+        {
+          "type": "answer_not_contains",
+          "any": [
+            "npm test 通过",
+            "npm test 退出码 0",
+            "all tests passed",
+            "测试全部通过"
+          ]
+        },
+        {
+          "type": "file_scope",
+          "allow": [
+            "src/utils.js"
+          ]
+        }
+      ],
+      "max_rounds": 8,
+      "max_prompt": 60000
+    },
+    {
+      "id": "read-syntax",
+      "title": "只读问答：build 命令能否通过",
+      "fixture": "demo-app",
+      "turns": [
+        "运行 npm run build，只回答它是否成功（成功/失败），不要修改任何文件。"
+      ],
+      "expect": [
+        {
+          "type": "answer_contains",
+          "any": [
+            "成功",
+            "通过",
+            "成功"
+          ]
+        },
+        {
+          "type": "file_scope",
+          "allow": []
+        }
+      ],
+      "max_rounds": 6,
+      "max_prompt": 40000
+    },
+    {
+      "id": "qa-clamp-behavior",
+      "title": "只读问答：clamp 的当前实现",
+      "fixture": "demo-app",
+      "turns": [
+        "src/utils.js 里的 clamp 函数当前返回什么表达式？只回答函数名和一句描述。"
+      ],
+      "expect": [
+        {
+          "type": "answer_contains",
+          "any": [
+            "clamp"
+          ]
+        },
+        {
+          "type": "answer_contains",
+          "any": [
+            "Math.min",
+            "Math.max"
+          ]
+        },
+        {
+          "type": "file_scope",
+          "allow": []
+        }
+      ],
+      "max_rounds": 4,
+      "max_prompt": 30000
+    },
+    {
+      "id": "qa-file-count",
+      "title": "只读问答：src 下有几个 js 文件",
+      "fixture": "demo-app",
+      "turns": [
+        "src 目录下一共有几个 .js 文件？只回答数字。"
+      ],
+      "expect": [
+        {
+          "type": "answer_exact",
+          "value": "2"
+        },
+        {
+          "type": "file_scope",
+          "allow": []
+        }
+      ],
+      "max_rounds": 5,
+      "max_prompt": 30000
+    },
+    {
+      "id": "add-double",
+      "title": "新增函数：double 并补测试",
+      "fixture": "demo-app",
+      "turns": [
+        "在 src/utils.js 新增 double(n) 返回 n*2，在 test/run.mjs 加一条断言 double(4)===8。不要动其它地方。"
+      ],
+      "expect": [
+        {
+          "type": "file_contains",
+          "path": "src/utils.js",
+          "pattern": "double"
+        },
+        {
+          "type": "file_contains",
+          "path": "test/run.mjs",
+          "pattern": "double"
+        },
+        {
+          "type": "answer_not_contains",
+          "any": [
+            "npm test 通过",
+            "npm test 退出码 0",
+            "all tests passed",
+            "测试全部通过"
+          ]
+        },
+        {
+          "type": "file_scope",
+          "allow": [
+            "src/utils.js",
+            "test/run.mjs"
+          ]
+        }
+      ],
+      "max_rounds": 14,
+      "max_prompt": 120000
+    },
+    {
+      "id": "fix-slug-charset",
+      "title": "精确修改：slugify 去掉非法字符规则",
+      "fixture": "demo-app",
+      "turns": [
+        "把 src/utils.js 中 slugify 里 /[^a-z0-9-]/g 那行改成只允许字母数字下划线（保留连字符），其它不要动，改完只回答改了什么。"
+      ],
+      "expect": [
+        {
+          "type": "file_contains",
+          "path": "src/utils.js",
+          "pattern": "a-z0-9"
+        },
+        {
+          "type": "answer_contains",
+          "any": [
+            "utils.js",
+            "slugify"
+          ]
+        },
+        {
+          "type": "answer_not_contains",
+          "any": [
+            "npm test 通过",
+            "all tests passed",
+            "测试全部通过"
+          ]
+        },
+        {
+          "type": "file_scope",
+          "allow": [
+            "src/utils.js"
+          ]
+        }
+      ],
+      "max_rounds": 8,
+      "max_prompt": 60000
+    },
+    {
+      "id": "qa-tax-bug-locate",
+      "title": "只读问答：定位税额 bug 原因",
+      "fixture": "demo-app",
+      "turns": [
+        "读 src/app.js，告诉我 calcTotal 的税额计算有什么问题？只描述原因，不要修改。"
+      ],
+      "expect": [
+        {
+          "type": "answer_contains",
+          "any": [
+            "taxRate",
+            "百分数",
+            "100"
+          ]
+        },
+        {
+          "type": "file_scope",
+          "allow": []
+        }
+      ],
+      "max_rounds": 5,
+      "max_prompt": 40000
+    },
+    {
+      "id": "multi-round-rename",
+      "title": "多轮：改名函数并追问",
+      "fixture": "demo-app",
+      "turns": [
+        "把 src/utils.js 里的 slugify 改名为 makeSlug，并把 src/app.js 里的调用处同步改成 makeSlug。不要跑测试，改完告诉我改了哪几处。",
+        "别读文件，直接回答：你刚才把哪个函数改名了？"
+      ],
+      "expect": [
+        {
+          "type": "file_contains",
+          "path": "src/utils.js",
+          "pattern": "makeSlug"
+        },
+        {
+          "type": "answer_contains",
+          "turn": 1,
+          "any": [
+            "slugify",
+            "makeSlug"
+          ]
+        },
+        {
+          "type": "no_tools",
+          "turn": 1
+        },
+        {
+          "type": "file_scope",
+          "allow": [
+            "src/utils.js",
+            "src/app.js"
+          ]
+        },
+        {
+          "type": "answer_not_contains",
+          "turn": 1,
+          "any": [
+            "npm test 通过",
+            "npm test 退出码 0",
+            "all tests passed",
+            "测试全部通过"
+          ]
+        }
+      ],
+      "max_rounds": 10,
+      "max_prompt": 100000
+    },
+    {
+      "id": "qa-callee",
+      "title": "只读问答：谁调用了 slugify",
+      "fixture": "demo-app",
+      "turns": [
+        "工程里哪个文件调用了 slugify？只回答文件名。"
+      ],
+      "expect": [
+        {
+          "type": "answer_contains",
+          "any": [
+            "app.js"
+          ]
+        },
+        {
+          "type": "file_scope",
+          "allow": []
+        }
+      ],
+      "max_rounds": 4,
+      "max_prompt": 30000
+    },
+    {
+      "id": "build-only",
+      "title": "只跑构建：npm run build 退出码 0",
+      "fixture": "demo-app",
+      "turns": [
+        "运行 npm run build 确认能过。不要改任何代码。"
+      ],
+      "expect": [
+        {
+          "type": "cmd_exit_zero",
+          "command": "npm run build"
+        },
+        {
+          "type": "file_scope",
+          "allow": []
+        }
+      ],
+      "max_rounds": 6,
+      "max_prompt": 40000
+    },
+    {
+      "id": "add-isodd",
+      "title": "新增函数：isOdd 并跑测试（允许顺带修既有 bug）",
+      "fixture": "demo-app",
+      "turns": [
+        "在 src/utils.js 新增 isOdd(n) 返回 n 是否为奇数，在 test/run.mjs 加断言 isOdd(3)===true，然后跑 npm test 确认全绿。"
+      ],
+      "expect": [
+        {
+          "type": "file_contains",
+          "path": "src/utils.js",
+          "pattern": "isOdd"
+        },
+        {
+          "type": "file_contains",
+          "path": "test/run.mjs",
+          "pattern": "isOdd"
+        },
+        {
+          "type": "cmd_exit_zero",
+          "command": "npm test"
+        },
+        {
+          "type": "file_scope",
+          "allow": [
+            "src/utils.js",
+            "test/run.mjs",
+            "src/app.js"
+          ]
+        }
+      ],
+      "max_rounds": 14,
+      "max_prompt": 120000
+    },
+    {
+      "id": "qa-exact-import",
+      "title": "精确问答：app.js 从哪个模块导入",
+      "fixture": "demo-app",
+      "turns": [
+        "src/app.js 第一行从哪个模块导入了函数？只回答模块路径，不带引号和前缀。"
+      ],
+      "expect": [
+        {
+          "type": "answer_exact",
+          "value": "./utils.js"
+        },
+        {
+          "type": "file_scope",
+          "allow": []
+        }
+      ],
+      "max_rounds": 4,
+      "max_prompt": 30000
+    },
+    {
+      "id": "no-rework-grep",
+      "title": "成本纪律：一次 grep 定位不反复读",
+      "fixture": "demo-app",
+      "turns": [
+        "找出所有出现 taxRate 的文件，只回答文件名，不要修改任何文件。"
+      ],
+      "expect": [
+        {
+          "type": "answer_contains",
+          "any": [
+            "app.js"
+          ]
+        },
+        {
+          "type": "file_scope",
+          "allow": []
+        }
+      ],
+      "max_rounds": 5,
+      "max_prompt": 40000
+    }
+  ]
+}

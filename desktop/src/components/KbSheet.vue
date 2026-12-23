@@ -1,11 +1,16 @@
 <script setup lang="ts">
+import { t, lang } from '../lib/i18n'
 import { reactive, ref, watch } from 'vue'
 import { ui, toast } from '../lib/state'
 import {
   closeKbSheet, loadKbDocs, loadKbFolders, addKbDoc, uploadKbFile, getKbDoc, delKbDoc,
   type KbDoc, type KbFolder,
 } from '../lib/api'
-import { useSheetDrag } from '../lib/sheetDrag'
+import UiSheet from './ui/UiSheet.vue'
+import UiChip from './ui/UiChip.vue'
+import UiField from './ui/UiField.vue'
+import UiInput from './ui/UiInput.vue'
+import UiTextarea from './ui/UiTextarea.vue'
 
 const q = ref('')
 const docs = ref<KbDoc[]>([])
@@ -88,7 +93,7 @@ function setFolder(f: string) {
 function createFolder() {
   const name = newFolder.value.trim()
   if (!name) {
-    toast('先输入分区名')
+    toast(t('先输入分区名'))
     return
   }
   folder.value = name
@@ -101,7 +106,7 @@ function createFolder() {
 function fmtDate(ts?: number) {
   if (!ts) return ''
   const d = new Date(ts * 1000)
-  return `${d.getMonth() + 1}月${d.getDate()}日`
+  return lang.value === 'en' ? d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : `${d.getMonth() + 1}月${d.getDate()}日`
 }
 
 async function toggleView(d: KbDoc) {
@@ -119,7 +124,7 @@ async function toggleView(d: KbDoc) {
   viewText.value = ''
   try {
     const doc = await getKbDoc(d.id)
-    const text = doc?.text || '（读取失败）'
+    const text = doc?.text || t('（读取失败）')
     textCache.set(d.id, text)
     if (viewing.value === d.id) viewText.value = text
   } finally {
@@ -139,16 +144,16 @@ async function del(d: KbDoc) {
     await delKbDoc(d.id)
     textCache.delete(d.id)
     if (viewing.value === d.id) viewing.value = null
-    toast('已删除')
+    toast(t('已删除'))
   } catch (e: any) {
-    toast(e.message || '删除失败')
+    toast(e.message || t('删除失败'))
   }
   refresh()
 }
 
 async function saveAdd() {
   if (!addForm.text.trim()) {
-    toast('先粘贴一些内容')
+    toast(t('先粘贴一些内容'))
     return
   }
   adding.value = true
@@ -159,15 +164,15 @@ async function saveAdd() {
       folder: addForm.folder.trim() || targetFolder(),
     })
     if (j.ok) {
-      toast(`已入库${j.truncated ? '（超长已截断）' : ''}：${j.chars ?? 0} 字`)
+      toast(t('已入库{trunc}：{n} 字', { trunc: j.truncated ? t('（超长已截断）') : '', n: String(j.chars ?? 0) }))
       addForm.title = ''
       addForm.text = ''
       addOpen.value = false
     } else {
-      toast(j.error || '保存失败', 4200)
+      toast(j.error || t('保存失败'), 4200)
     }
   } catch (e: any) {
-    toast(e.message || '保存失败', 4200)
+    toast(e.message || t('保存失败'), 4200)
   } finally {
     adding.value = false
     refresh()
@@ -184,15 +189,15 @@ async function onFiles(ev: Event) {
   try {
     for (const f of list) {
       if (f.size > 25 * 1024 * 1024) {
-        toast(f.name + ' 超过 25MB')
+        toast(t('{name} 超过 25MB', { name: f.name }))
         continue
       }
       const j = await uploadKbFile(f, targetFolder())
       if (j.ok) {
         okCount++
-        toast(`已入库：${j.title || f.name}（${j.chars ?? 0} 字）`)
+        toast(t('已入库：{title}（{n} 字）', { title: j.title || f.name, n: String(j.chars ?? 0) }))
       } else {
-        toast(j.error || f.name + ' 入库失败', 4600)
+        toast(j.error || t('{name} 入库失败', { name: f.name }), 4600)
       }
     }
   } finally {
@@ -201,84 +206,69 @@ async function onFiles(ev: Event) {
   }
 }
 
-function sheetEl() {
-  return document.getElementById('kbSheet')
-}
-const { down: onHeadDown } = useSheetDrag(sheetEl, closeKbSheet)
 </script>
 
 <template>
-  <div id="kbSheet" class="sheet" :class="{ open: ui.kbSheet }" :inert="!ui.kbSheet">
-    <div class="sheet-head" @pointerdown="onHeadDown">
-      <button class="icon-btn" aria-label="关闭" @click="closeKbSheet">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
-      </button>
-      <h2>资料库</h2>
-      <span style="width: 40px"></span>
-    </div>
-
-    <div class="sheet-body">
-      <div class="field">
+  <UiSheet id="kbSheet" :open="ui.kbSheet" :title="t('资料库')" @close="closeKbSheet">
+      <UiField>
         <div class="row">
-          <input v-model="q" type="text" placeholder="搜资料内容，如：预算 / 体检 / 老李" autocapitalize="off" spellcheck="false" @keydown.enter="doSearch" />
-          <button class="mini-btn" :disabled="loading" @click="doSearch">{{ loading ? '…' : '搜索' }}</button>
+          <UiInput v-model="q" :placeholder="t('搜资料内容，如：预算 / 体检 / 老李')" autocapitalize="off" spellcheck="false" @keydown.enter="doSearch" />
+          <button class="mini-btn" :disabled="loading" @click="doSearch">{{ loading ? '…' : t('搜索') }}</button>
         </div>
-              </div>
+      </UiField>
 
-      <div class="field">
+      <UiField>
         <div class="kb-chips">
-          <button :class="{ on: folder === '' }" @click="setFolder('')">全部</button>
-          <button :class="{ on: folder === '-' }" @click="setFolder('-')">未分组</button>
-          <button v-for="f in chipList" :key="f.name" :class="{ on: folder === f.name }" @click="setFolder(f.name)">
+          <UiChip :active="folder === ''" @click="setFolder('')">{{ t('全部') }}</UiChip>
+          <UiChip :active="folder === '-'" @click="setFolder('-')">{{ t('未分组') }}</UiChip>
+          <UiChip v-for="f in chipList" :key="f.name" style="max-width: 100%" :active="folder === f.name" @click="setFolder(f.name)">
             {{ f.name }}<small v-if="f.n"> {{ f.n }}</small>
-          </button>
-          <button class="kb-add-chip" @click="newFolderMode = !newFolderMode">＋</button>
+          </UiChip>
+          <UiChip class="kb-add-chip" @click="newFolderMode = !newFolderMode">＋</UiChip>
         </div>
         <div v-if="newFolderMode" class="row" style="margin-top: 8px">
-          <input v-model="newFolder" type="text" placeholder="新分区名，如：工作 / 健康 / 报销" autocapitalize="off" spellcheck="false" @keydown.enter="createFolder" />
-          <button class="mini-btn" @click="createFolder">建好</button>
+          <UiInput v-model="newFolder" :placeholder="t('新分区名，如：工作 / 健康 / 报销')" autocapitalize="off" spellcheck="false" @keydown.enter="createFolder" />
+          <button class="mini-btn" @click="createFolder">{{ t('建好') }}</button>
         </div>
-      </div>
+      </UiField>
 
-      <div class="field">
+      <UiField>
         <div class="row">
-          <button class="mini-btn" :disabled="uploading" @click="fileInput?.click()">{{ uploading ? '上传入库中…' : '上传文件入库' }}</button>
-          <button class="mini-btn" @click="addOpen = !addOpen">{{ addOpen ? '收起' : '粘贴文本入库' }}</button>
+          <button class="mini-btn" :disabled="uploading" @click="fileInput?.click()">{{ uploading ? t('上传入库中…') : t('上传文件入库') }}</button>
+          <button class="mini-btn" @click="addOpen = !addOpen">{{ addOpen ? t('收起') : t('粘贴文本入库') }}</button>
           <input ref="fileInput" type="file" multiple accept=".pdf,.docx,.xlsx,.xls,.txt,.md,.csv,.json,.log,.py,.js,.ts,.html,.css,.xml,text/*,application/pdf" style="display: none" @change="onFiles" />
         </div>
-                <div v-if="addOpen" class="kb-add stack">
-          <input v-model="addForm.title" type="text" placeholder="标题（可留空，自动用日期）" autocapitalize="off" spellcheck="false" />
-          <input v-model="addForm.folder" type="text" list="kbFolderList" placeholder="分区（可选）" autocapitalize="off" spellcheck="false" />
+        <div v-if="addOpen" class="kb-add stack">
+          <UiInput v-model="addForm.title" :placeholder="t('标题（可留空，自动用日期）')" autocapitalize="off" spellcheck="false" />
+          <UiInput v-model="addForm.folder" list="kbFolderList" :placeholder="t('分区（可选）')" autocapitalize="off" spellcheck="false" />
           <datalist id="kbFolderList">
             <option v-for="f in folders" :key="f.name" :value="f.name" />
           </datalist>
-          <textarea v-model="addForm.text" rows="6" placeholder="粘贴文字内容：笔记、导出的聊天记录、账单说明……"></textarea>
+          <UiTextarea v-model="addForm.text" rows="6" :placeholder="t('粘贴文字内容：笔记、导出的聊天记录、账单说明……')" />
           <div class="row">
-            <button class="mini-btn" :disabled="adding" @click="saveAdd">{{ adding ? '保存中…' : '存入资料库' }}</button>
+            <button class="mini-btn" :disabled="adding" @click="saveAdd">{{ adding ? t('保存中…') : t('存入资料库') }}</button>
           </div>
         </div>
-      </div>
+      </UiField>
 
-      <div class="field">
-        <label>{{ searching ? `搜索结果（${docs.length}）` : `资料（${docs.length}）` }}</label>
+      <UiField :label="searching ? t('搜索结果（{n}）', { n: String(docs.length) }) : t('资料（{n}）', { n: String(docs.length) })">
         <div v-for="d in docs" :key="d.id" class="kb-row" :class="{ open: viewing === d.id }">
           <div class="kb-line" @click="toggleView(d)">
             <span class="kb-title">{{ d.title }}</span>
-            <span class="kb-meta">{{ d.chars }} 字{{ d.truncated ? '·截' : '' }} · {{ fmtDate(d.ts) }}</span>
+            <span class="kb-meta">{{ t('{n} 字{trunc} · {date}', { n: String(d.chars), trunc: d.truncated ? t('·截') : '', date: fmtDate(d.ts) }) }}</span>
           </div>
           <div v-if="d.snip && viewing !== d.id" class="kb-snip">{{ d.snip }}</div>
-          <pre v-if="viewing === d.id" class="kb-view">{{ viewLoading ? '读取中…' : viewText }}</pre>
+          <pre v-if="viewing === d.id" class="kb-view">{{ viewLoading ? t('读取中…') : viewText }}</pre>
           <div class="kb-ops">
-            <span class="kb-folder">{{ d.folder || '未分组' }}</span>
-            <button class="mini-btn danger" @click="del(d)">{{ confirmDel === d.id ? '确认删除' : '删除' }}</button>
+            <span class="kb-folder">{{ d.folder || t('未分组') }}</span>
+            <button class="mini-btn danger" @click="del(d)">{{ confirmDel === d.id ? t('确认删除') : t('删除') }}</button>
           </div>
         </div>
         <div v-if="!docs.length && !loading" class="hint">
-          {{ searching ? '没搜到。换更短的关键词再试。' : '还没有资料。' }}
+          {{ searching ? t('没搜到。换更短的关键词再试。') : t('还没有资料。') }}
         </div>
-              </div>
-    </div>
-  </div>
+      </UiField>
+  </UiSheet>
 </template>
 
 <style scoped>
@@ -287,24 +277,7 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeKbSheet)
   flex-wrap: wrap;
   gap: 5px;
 }
-.kb-chips button {
-  padding: 5px 10px;
-  border-radius: 10px;
-  font-size: 12.5px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  color: var(--txt-dim);
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.kb-chips button.on {
-  background: var(--accent);
-  color: #fff;
-  border-color: transparent;
-}
-.kb-chips button small {
+.kb-chips small {
   opacity: 0.75;
   font-size: 11px;
 }
@@ -369,6 +342,7 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeKbSheet)
   padding: 10px 11px;
   border-radius: 10px;
   background: var(--surface-2);
+  font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.55;
   white-space: pre-wrap;

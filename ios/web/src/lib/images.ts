@@ -1,4 +1,5 @@
 import { state, toast } from './state'
+import { activeModelMeta, activeModel } from './models'
 
 /* 图像输入预算：和服务端 vision_image.py 保持一致。
  *
@@ -92,6 +93,12 @@ export function compressImage(file: File, maxSide = MAX_SIDE, byteBudget = BYTE_
  * 选文件 / Ctrl+V 粘贴 / 拖拽进来都走这里，保证 4 张上限和压缩参数一致。
  */
 export async function addImageFiles(files: File[] | FileList, max = 4): Promise<number> {
+  // 视觉能力门禁：当前模型不支持看图时，粘贴/拖拽/拍照选图统一在这里拦下（与桌面端一致）
+  const imgs = Array.from(files).filter((f) => f.type.startsWith('image/'))
+  if (imgs.length && !(activeModelMeta().caps || []).includes('vision')) {
+    toast(`当前模型 ${activeModel().model || ''} 不支持图片识别，换支持视觉的模型后再贴图`.replace(/\s+/g, ' ').trim())
+    return 0
+  }
   let added = 0
   for (const f of Array.from(files)) {
     if (!f.type.startsWith('image/')) continue

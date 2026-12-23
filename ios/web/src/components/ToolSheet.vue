@@ -7,21 +7,8 @@ import { pickFiles } from '../lib/files'
 import { useSheetDrag } from '../lib/sheetDrag'
 import { activeModelMeta, fmtCtx } from '../lib/models'
 
-const MODES = ['auto', 'on', 'off'] as const
-const LABELS: Record<string, string> = { auto: '自动', on: '开', off: '关' }
-const HINTS: Record<string, string> = {
-  auto: '按问题自动判断是否需要搜索',
-  on: '每次回答前都会先搜索',
-  off: '不联网，只用模型自带知识',
-}
-
 const modelName = computed(() => state.cfg.model || '未配置')
 const modelCtx = computed(() => fmtCtx(activeModelMeta().ctx))
-function cycleSearch() {
-  const i = MODES.indexOf(state.searchMode)
-  state.searchMode = MODES[(i + 1) % 3]
-  localStorage.setItem('aivoice.search', state.searchMode)
-}
 
 function toggleImageGen() {
   state.imageGen = !state.imageGen
@@ -99,13 +86,13 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeToolSheet)
       <span style="width: 40px"></span>
     </div>
     <div class="tool-list">
-      <button class="tool-row" :class="{ on: state.searchMode !== 'off' }" @click="cycleSearch">
+      <div class="tool-row search-info" aria-disabled="true">
         <span class="ico">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" /><path d="M3 12h18M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18z" /></svg>
         </span>
-        <span class="txt"><b>联网搜索</b><small>{{ HINTS[state.searchMode] }}</small></span>
-        <span class="state">{{ LABELS[state.searchMode] }}</span>
-      </button>
+        <span class="txt"><b>联网·自动</b><small>由模型按需要决定是否联网搜索</small></span>
+        <span class="state">自动</span>
+      </div>
 
       <button class="tool-row" :class="{ on: state.imageGen }" @click="toggleImageGen">
         <span class="ico">
@@ -192,3 +179,16 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeToolSheet)
     </div>
   </div>
 </template>
+
+<style scoped>
+.search-info {
+  cursor: default;
+  width: 100%;
+  text-align: left;
+}
+.search-info:hover,
+.search-info:active {
+  background: transparent;
+  transform: none;
+}
+</style>

@@ -2,19 +2,37 @@
 chcp 65001 >nul
 cd /d "%~dp0"
 
+if exist "%~dp0ios\tools\node\node.exe" (
+  set "NODE=%~dp0ios\tools\node\node.exe"
+  set "NPM=%~dp0ios\tools\node\npm.cmd"
+) else (
+  set "NODE=node"
+  set "NPM=npm"
+)
+
+if not exist "server\dist\server.cjs" (
+  echo [¹¹½¨] È±ÉÙºó¶Ë²úÎï£¬ÕıÔÚ¹¹½¨ server¡­¡­
+  pushd server
+  call "%NPM%" run build
+  popd
+)
+if not exist "server\dist\server.cjs" (
+  echo [X] ºó¶Ë²úÎïÈ±Ê§£ºÇëÔÚ server Ä¿Â¼ÊÖ¶¯Ö´ĞĞ npm run build ºóÖØÊÔ¡£
+  pause
+  exit /b 1
+)
+if not exist "desktop\dist\index.html" echo [¾¯¸æ] È±ÉÙµçÄÔ¶Ë½çÃæ desktop\dist£¬½çÃæ»á»ØÍËÊÖ»ú°æ£¨ÔÚ desktop Ä¿Â¼Ö´ĞĞ npm run build ¿É¹¹½¨£©¡£
+if not exist "ios\web\dist\index.html" echo [¾¯¸æ] È±ÉÙÊÖ»ú¶Ë½çÃæ ios\web\dist£¬ÊÖ»ú¶ËÍøÒ³²»¿ÉÓÃ£¨ÔÚ ios\web Ä¿Â¼Ö´ĞĞ npm run build ¿É¹¹½¨£©¡£
+
 echo ================================================================
-echo   AI è¯­éŸ³åŠ©æ‰‹ Â· ç”µè„‘ç«¯ï¼ˆç‹¬ç«‹æ–‡ä»¶å¤¹ç‰ˆï¼‰
-echo   - è‡ªåŠ¨æ‰¾åˆ°/æ‹‰èµ·å…±äº«æœåŠ¡ï¼ˆæ‰‹æœºç«¯åŒä¸€ä¸ª main.pyï¼‰
-echo   - çª—å£å·¦æ ã€Œæ‰‹æœºè¿æ¥ã€å‡ºäºŒç»´ç ï¼Œæ‰‹æœºæ‰«ç å³å…³è”
-echo   - å…³é—­çª—å£å³é€€å‡ºï¼ˆæœ¬çª—å£æ‹‰èµ·çš„æœåŠ¡éšä¹‹ç»“æŸï¼‰
-echo   - æœåŠ¡åœ¨åˆ«çš„æ–‡ä»¶å¤¹æ‰¾ä¸åˆ°æ—¶ï¼šsetx AIVOICE_HOME æœåŠ¡å·¥ç¨‹è·¯å¾„
+echo   AI ÓïÒôÖúÊÖ ¡¤ µçÄÔ¶Ë£¨TS ºó¶Ë°æ£©
+echo   - ·şÎñ¼àÌı 0.0.0.0:8080£¬Êı¾İÄ¿Â¼ ios\£¨µçÄÔ/ÊÖ»ú¹²ÓÃÍ¬Ò»·İ£©
+echo   - ä¯ÀÀÆ÷×Ô¶¯´ò¿ªµçÄÔ¶Ë½çÃæ£»ÊÖ»úÔÚ²àÀ¸¡¸ÊÖ»úÁ¬½Ó¡¹É¨Âë¹ØÁª
+echo   - ÊÖ»ú¾ÖÓòÍøÖ±Á¬µØÖ·¼ûÈÕÖ¾£¨Ä¬ÈÏ http://µçÄÔIP:8080£©
+echo   - ¹Ø±Õ±¾´°¿Ú¼´ÍË³ö·şÎñ£¨8443 »ØÔ´ / 8444 HTTPS °´ÅäÖÃ×Ô¶¯À­Æğ£©
 echo ================================================================
 echo.
 
-if exist "C:\Python314\python.exe" (
-  "C:\Python314\python.exe" desktop.py
-) else (
-  python desktop.py
-)
+"%NODE%" server\dist\cli.cjs --port 8080 --data "%~dp0ios" --desktop-dist "%~dp0desktop\dist" --web-dist "%~dp0ios\web\dist" --market-dir "%~dp0ios\market" --open
 
 if errorlevel 1 pause

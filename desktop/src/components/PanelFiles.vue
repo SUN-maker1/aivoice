@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { state, activeConv, toast } from '../lib/state'
 import {
@@ -14,7 +15,12 @@ import {
   type WsTreeEntry,
 } from '../lib/api'
 import { highlightLines, langOf } from '../lib/codehl'
+import { copyText } from '../lib/clipboard'
 import Icon from './Icon.vue'
+import UiMenu from './ui/UiMenu.vue'
+import UiMenuItem from './ui/UiMenuItem.vue'
+import UiMenuSep from './ui/UiMenuSep.vue'
+import UiConfirm from './ui/UiConfirm.vue'
 
 /**
  * 右面板「文件」页（VSCode 资源管理器式）：
@@ -203,6 +209,39 @@ function openInViewer() {
   if (w && sel.value) void openCodeViewer(w.id, sel.value, true)
 }
 
+/* ---------------- 在右视图「预览」页渲染 ----------------
+   可预览 = 浏览器能直接渲染的网页/标记/矢量/位图/PDF。
+   走 aivoice-preview 自定义事件：RightPanel 常驻监听，收到后自动切到预览页并传内容；
+   PanelPreview 按扩展名决定 srcdoc / URL 渲染。文本文件仍走代码阅读器。 */
+const PREVIEW_EXT = /\.(html?|svg|md|markdown|png|jpe?g|gif|webp|bmp|pdf)$/i
+function previewable(name: string) {
+  return PREVIEW_EXT.test(name || '')
+}
+async function previewInPanel(path: string) {
+  const w = ws.value
+  if (!w || !path) return
+  const name = path.split('/').pop() || path
+  const staticUrl = `/api/preview/${w.id}/${path.split('/').map(encodeURIComponent).join('/')}`
+  // HTML/SVG/图片/PDF 都走服务端静态资源 URL：相对路径的 CSS/JS 才能加载，
+  // 否则 srcdoc 基准是 about:srcdoc，游戏页只剩白底纯文字。只有 MD 需要读文本转 HTML。
+  const isMd = /\.(md|markdown)$/i.test(name)
+  let content = ''
+  if (isMd) {
+    try {
+      const f = await wsFile(w.id, path)
+      content = f.text || ''
+      if (f.truncated) toast(t('文件较大，预览可能不完整'))
+    } catch (e: any) {
+      toast(e?.message || t('读取失败'))
+      return
+    }
+  }
+  window.dispatchEvent(new CustomEvent('aivoice-preview', {
+    detail: { url: staticUrl, content, wsid: w.id },
+  }))
+  closeMenu()
+}
+
 /* 软换行：窄面板下默认开（长行自动折行，不用到底部横向拖）；记忆在 localStorage，可一键关回编辑器式横向滚动 */
 const LS_WRAP = 'aivoice.pfwrap'
 const wrap = ref(localStorage.getItem(LS_WRAP) !== '0')
@@ -299,11 +338,17 @@ function fileIcon(name: string) {
   const base = lower.split('/').pop() || lower
   if (FILE_ICON[base]) return FILE_ICON[base]
   const ext = base.includes('.') ? base.split('.').pop() || '' : ''
-  return FILE_ICON[ext] || { t: (base[0] || '·').toUpperCase(), c: '#6e7681' }
+  return FILE_ICON[ext] || { t: (base[0] || '·').toUpperCase(), c: '#8b949e' }
+}
+
+/** 类型色 → 半透明底色（彩色小徽标，VSCode 观感；color-mix WebView2/Chromium 均支持） */
+function iconBg(c: string) {
+  return `color-mix(in srgb, ${c} 18%, transparent)`
 }
 
 /* ---------------- 右键菜单 / 重命名 / 新建 / 删除 ---------------- */
 const menu = ref<{ x: number; y: number; node: Node | null } | null>(null)
+const menuNode = computed(() => menu.value?.node ?? null)
 const renaming = ref<{ p: string; name: string } | null>(null)
 const creating = ref<{ parent: string; dir: boolean; name: string } | null>(null)
 const confirmNode = ref<Node | null>(null)
@@ -312,10 +357,8 @@ const busy = ref(false)
 function openMenu(e: MouseEvent, node: Node | null) {
   e.preventDefault()
   e.stopPropagation()
-  // 菜单别贴边溢出
-  const x = Math.min(e.clientX, window.innerWidth - 200)
-  const y = Math.min(e.clientY, window.innerHeight - 280)
-  menu.value = { x, y, node }
+  // 放不下时 UiMenu 会自己翻面 / 夹进视口，这里只记光标位置
+  menu.value = { x: e.clientX, y: e.clientY, node }
   if (node && node.dir) expanded.value.add(node.p)
 }
 function closeMenu() {
@@ -359,7 +402,7 @@ async function commitRename() {
     renaming.value = null
     await loadTree()
   } catch (e: any) {
-    toast(e?.message || '重命名失败', 4000)
+    toast(e?.message || t('重命名失败'), 4000)
   } finally {
     busy.value = false
   }
@@ -391,7 +434,7 @@ async function commitCreate() {
     creating.value = null
     await loadTree()
   } catch (e: any) {
-    toast(e?.message || '创建失败', 4000)
+    toast(e?.message || t('创建失败'), 4000)
   } finally {
     busy.value = false
   }
@@ -412,9 +455,9 @@ async function doDelete() {
     confirmNode.value = null
     if (sel.value === n.p) backToList()
     await loadTree()
-    toast(`已删除 ${n.name}（数据目录 ws_trash 里可找回）`, 4000)
+    toast(t('已删除 {name}（数据目录 ws_trash 里可找回）', { name: n.name }), 4000)
   } catch (e: any) {
-    toast(e?.message || '删除失败', 4000)
+    toast(e?.message || t('删除失败'), 4000)
   } finally {
     busy.value = false
   }
@@ -427,17 +470,17 @@ async function reveal(n: Node) {
   try {
     await wsReveal(w.id, n.p)
   } catch (e: any) {
-    toast(e?.message || '打开失败', 3000)
+    toast(e?.message || t('打开失败'), 3000)
   }
 }
 
 async function copyPath(n: Node) {
   closeMenu()
   try {
-    await navigator.clipboard.writeText(n.p)
-    toast('已复制相对路径', 1800)
+    await copyText(n.p)
+    toast(t('已复制相对路径'), 1800)
   } catch {
-    toast('复制失败', 2000)
+    toast(t('复制失败'), 2000)
   }
 }
 
@@ -445,19 +488,13 @@ function collapseAll() {
   expanded.value = new Set()
 }
 
-/* 菜单/输入框的全局收尾：点别处关闭、Esc 取消 */
-function onGlobalDown() {
-  if (menu.value) closeMenu()
-}
+/* 行内输入框的全局收尾：Esc 取消（菜单 / 删除确认由 UiMenu / UiModal 自己收） */
 function onKey(e: KeyboardEvent) {
   if (e.key !== 'Escape') return
-  if (menu.value) closeMenu()
-  else if (renaming.value) renaming.value = null
+  if (renaming.value) renaming.value = null
   else if (creating.value) creating.value = null
-  else if (confirmNode.value) confirmNode.value = null
 }
 onMounted(() => {
-  window.addEventListener('pointerdown', onGlobalDown)
   window.addEventListener('keydown', onKey)
 })
 </script>
@@ -470,16 +507,16 @@ onMounted(() => {
         <div class="pf-tree-head">
           <span class="pf-ws" :title="ws.path"><Icon name="folder" :size="13" />{{ ws.name }}</span>
           <span class="pf-acts">
-            <button class="pf-mini" title="新建文件" @click="startCreate(false)"><Icon name="plus" :size="14" /></button>
-            <button class="pf-mini" title="新建文件夹" @click="startCreate(true)"><Icon name="folder-plus" :size="14" /></button>
-            <button class="pf-mini" title="全部折叠" @click="collapseAll"><Icon name="collapse" :size="14" /></button>
-            <button class="pf-mini" title="刷新" @click="loadTree"><Icon name="refresh" :size="13" /></button>
+            <button class="pf-mini" :title="t('新建文件')" @click="startCreate(false)"><Icon name="plus" :size="14" /></button>
+            <button class="pf-mini" :title="t('新建文件夹')" @click="startCreate(true)"><Icon name="folder-plus" :size="14" /></button>
+            <button class="pf-mini" :title="t('全部折叠')" @click="collapseAll"><Icon name="collapse" :size="14" /></button>
+            <button class="pf-mini" :title="t('刷新')" @click="loadTree"><Icon name="refresh" :size="13" /></button>
           </span>
         </div>
         <div class="pf-list" @contextmenu.self.prevent="openMenu($event, null)">
-          <div v-if="loading" class="pf-note">读取文件树…</div>
+          <div v-if="loading" class="pf-note">{{ t('读取文件树…') }}</div>
           <div v-else-if="treeErr" class="pf-note err">{{ treeErr }}</div>
-          <div v-else-if="!visible.length" class="pf-note">空文件夹</div>
+          <div v-else-if="!visible.length" class="pf-note">{{ t('空文件夹') }}</div>
 
           <!-- 根目录新建输入 -->
           <div v-if="creating && creating.parent === ''" class="pf-row creating" :style="{ paddingLeft: '8px' }">
@@ -488,7 +525,7 @@ onMounted(() => {
             <input
               v-model="creating.name"
               class="pf-create-input"
-              :placeholder="creating.dir ? '新文件夹名，回车确认' : '新文件名，回车确认'"
+              :placeholder="creating.dir ? t('新文件夹名，回车确认') : t('新文件名，回车确认')"
               @keydown.enter.prevent="commitCreate"
               @keydown.esc.prevent="creating = null"
               @blur="commitCreate"
@@ -515,7 +552,7 @@ onMounted(() => {
               <Icon v-if="n.dir" name="chevron-right" :size="11" class="chev" :class="{ open: expanded.has(n.p) }" />
               <span v-else class="chev-sp"></span>
               <span v-if="n.dir" class="pf-ic dir"><Icon name="folder" :size="13" /></span>
-              <span v-else class="pf-ic" :style="{ color: fileIcon(n.name).c }">{{ fileIcon(n.name).t }}</span>
+              <span v-else class="pf-ic" :style="{ color: fileIcon(n.name).c, background: iconBg(fileIcon(n.name).c) }">{{ fileIcon(n.name).t }}</span>
 
               <input
                 v-if="renaming && renaming.p === n.p"
@@ -528,7 +565,15 @@ onMounted(() => {
               />
               <span v-else class="n">{{ n.name }}</span>
 
-              <button class="pf-row-act" title="更多操作" @click.stop="openMenu($event, n)">
+              <button
+                v-if="!n.dir && previewable(n.name)"
+                class="pf-row-act pf-row-preview"
+                :title="t('在右视图预览')"
+                @click.stop="previewInPanel(n.p)"
+              >
+                <Icon name="globe" :size="13" />
+              </button>
+              <button class="pf-row-act" :title="t('更多操作')" @click.stop="openMenu($event, n)">
                 <Icon name="more" :size="13" />
               </button>
             </div>
@@ -544,7 +589,7 @@ onMounted(() => {
               <input
                 v-model="creating.name"
                 class="pf-create-input"
-                :placeholder="creating.dir ? '新文件夹名，回车确认' : '新文件名，回车确认'"
+                :placeholder="creating.dir ? t('新文件夹名，回车确认') : t('新文件名，回车确认')"
                 @keydown.enter.prevent="commitCreate"
                 @keydown.esc.prevent="creating = null"
                 @blur="commitCreate"
@@ -557,20 +602,21 @@ onMounted(() => {
       <!-- 阅读态：整页预览 -->
       <div v-else class="pf-view">
         <div class="pf-view-head">
-          <button class="pf-mini" title="返回文件列表" @click="backToList"><Icon name="back" :size="14" /></button>
+          <button class="pf-mini" :title="t('返回文件列表')" @click="backToList"><Icon name="back" :size="14" /></button>
           <span class="pf-ic" :style="{ color: fileIcon(selName).c }">{{ fileIcon(selName).t }}</span>
           <span class="pf-name" :title="sel">{{ sel }}</span>
-          <span v-if="!fileLoading && !fileErr" class="pf-meta">{{ lang === 'txt' ? '纯文本' : lang.toUpperCase() }} · {{ lineTotal }} 行</span>
-          <button class="pf-mini" :class="{ on: wrap }" :title="wrap ? '关闭软换行（改横向滚动）' : '开启软换行（长行自动折行）'" @click="toggleWrap"><Icon name="wrap" :size="13" /></button>
-          <button class="pf-mini" title="刷新" @click="reloadFile"><Icon name="refresh" :size="13" /></button>
-          <button class="pf-mini" title="在代码阅读器中打开" @click="openInViewer"><Icon name="external" :size="13" /></button>
+          <span v-if="!fileLoading && !fileErr" class="pf-meta">{{ lang === 'txt' ? t('纯文本') : lang.toUpperCase() }} · {{ lineTotal }} {{ t('行') }}</span>
+          <button v-if="previewable(selName)" class="pf-mini" :title="t('在右视图预览（渲染效果）')" @click="previewInPanel(sel)"><Icon name="globe" :size="13" /></button>
+          <button class="pf-mini" :class="{ on: wrap }" :title="wrap ? t('关闭软换行（改横向滚动）') : t('开启软换行（长行自动折行）')" @click="toggleWrap"><Icon name="wrap" :size="13" /></button>
+          <button class="pf-mini" :title="t('刷新')" @click="reloadFile"><Icon name="refresh" :size="13" /></button>
+          <button class="pf-mini" :title="t('在代码阅读器中打开')" @click="openInViewer"><Icon name="external" :size="13" /></button>
         </div>
         <div class="pf-code">
-          <div v-if="fileLoading" class="pf-note">读取文件…</div>
+          <div v-if="fileLoading" class="pf-note">{{ t('读取文件…') }}</div>
           <div v-else-if="fileErr" class="pf-note err">{{ fileErr }}</div>
           <template v-else>
-            <div v-if="lineTotal > MAX_LINES" class="pf-notice">只显示前 {{ MAX_LINES }} 行 · 点右上 ⤸ 在阅读器中看全部</div>
-            <div v-else-if="truncated" class="pf-notice">文件过大，只加载了前 300 KB</div>
+            <div v-if="lineTotal > MAX_LINES" class="pf-notice">{{ t('只显示前') }} {{ MAX_LINES }} {{ t('行 · 点右上 ⤸ 在阅读器中看全部') }}</div>
+            <div v-else-if="truncated" class="pf-notice">{{ t('文件过大，只加载了前 300 KB') }}</div>
             <div class="pf-lines" :class="{ wrap: wrap }">
               <div v-for="(h, i) in lines" :key="i" class="pf-line"><span class="ln">{{ i + 1 }}</span><span class="lc" v-html="h || ' '"></span></div>
             </div>
@@ -581,51 +627,53 @@ onMounted(() => {
 
     <div v-else class="pf-none">
       <Icon name="folder-plus" :size="28" />
-      <b>还没有工作区</b>
-      <p>添加一个文件夹作为工作区，这里会显示它的文件树，AI 也能读写里面的文件。</p>
-      <button class="pf-btn" @click="openWsSheet(true)">添加工作区</button>
+      <b>{{ t('还没有工作区') }}</b>
+      <p>{{ t('添加一个文件夹作为工作区，这里会显示它的文件树，AI 也能读写里面的文件。') }}</p>
+      <button class="pf-btn" @click="openWsSheet(true)">{{ t('添加工作区') }}</button>
     </div>
 
-    <!-- 右键菜单 / 删除确认 -->
-    <Teleport to="body">
-      <div v-if="menu" class="pf-menu-bd" @pointerdown="closeMenu" @contextmenu.prevent="closeMenu">
-        <div class="pf-menu" :style="{ left: menu.x + 'px', top: menu.y + 'px' }" @pointerdown.stop>
-          <template v-if="menu.node">
-            <button @click="openFile(menu.node!)">
-              <Icon :name="menu.node!.dir ? 'folder' : 'file'" :size="13" />{{ menu.node!.dir ? '展开 / 收起' : '打开' }}
-            </button>
-            <button @click="reveal(menu.node!)"><Icon name="external" :size="13" />在文件夹中显示</button>
-            <div class="sep"></div>
-            <button @click="startRename(menu.node!)"><Icon name="edit" :size="13" />重命名</button>
-            <button @click="copyPath(menu.node!)"><Icon name="copy" :size="13" />复制相对路径</button>
-            <template v-if="menu.node!.dir">
-              <div class="sep"></div>
-              <button @click="startCreate(false, menu.node)"><Icon name="plus" :size="13" />在此新建文件</button>
-              <button @click="startCreate(true, menu.node)"><Icon name="folder-plus" :size="13" />在此新建文件夹</button>
-            </template>
-            <div class="sep"></div>
-            <button class="danger" @click="askDelete(menu.node!)"><Icon name="trash" :size="13" />删除</button>
+    <!-- 右键菜单 / 删除确认（各自 Teleport 到 body） -->
+    <UiMenu :open="!!menu" :point="menu" :label="t('文件操作')" @close="closeMenu">
+        <template v-if="menuNode">
+          <UiMenuItem @click="openFile(menuNode!)">
+            <template #icon><Icon :name="menuNode!.dir ? 'folder' : 'file'" :size="13" /></template>{{ menuNode!.dir ? t('展开 / 收起') : t('打开') }}
+          </UiMenuItem>
+          <UiMenuItem v-if="!menuNode!.dir && previewable(menuNode!.name)" @click="previewInPanel(menuNode!.p)">
+            <template #icon><Icon name="globe" :size="13" /></template>{{ t('在右视图预览') }}
+          </UiMenuItem>
+          <UiMenuItem @click="reveal(menuNode!)"><template #icon><Icon name="external" :size="13" /></template>{{ t('在文件夹中显示') }}</UiMenuItem>
+          <UiMenuSep />
+          <UiMenuItem @click="startRename(menuNode!)"><template #icon><Icon name="edit" :size="13" /></template>{{ t('重命名') }}</UiMenuItem>
+          <UiMenuItem @click="copyPath(menuNode!)"><template #icon><Icon name="copy" :size="13" /></template>{{ t('复制相对路径') }}</UiMenuItem>
+          <template v-if="menuNode!.dir">
+            <UiMenuSep />
+            <UiMenuItem @click="startCreate(false, menuNode)"><template #icon><Icon name="plus" :size="13" /></template>{{ t('在此新建文件') }}</UiMenuItem>
+            <UiMenuItem @click="startCreate(true, menuNode)"><template #icon><Icon name="folder-plus" :size="13" /></template>{{ t('在此新建文件夹') }}</UiMenuItem>
           </template>
-          <template v-else>
-            <button @click="startCreate(false)"><Icon name="plus" :size="13" />新建文件</button>
-            <button @click="startCreate(true)"><Icon name="folder-plus" :size="13" />新建文件夹</button>
-            <div class="sep"></div>
-            <button @click="loadTree(); closeMenu()"><Icon name="refresh" :size="13" />刷新</button>
-          </template>
-        </div>
-      </div>
+          <UiMenuSep />
+          <UiMenuItem danger @click="askDelete(menuNode!)"><template #icon><Icon name="trash" :size="13" /></template>{{ t('删除') }}</UiMenuItem>
+        </template>
+        <template v-else>
+          <UiMenuItem @click="startCreate(false)"><template #icon><Icon name="plus" :size="13" /></template>{{ t('新建文件') }}</UiMenuItem>
+          <UiMenuItem @click="startCreate(true)"><template #icon><Icon name="folder-plus" :size="13" /></template>{{ t('新建文件夹') }}</UiMenuItem>
+          <UiMenuSep />
+          <UiMenuItem @click="loadTree(); closeMenu()"><template #icon><Icon name="refresh" :size="13" /></template>{{ t('刷新') }}</UiMenuItem>
+        </template>
+      </UiMenu>
 
-      <div v-if="confirmNode" class="pf-confirm-bd" @pointerdown.self="confirmNode = null">
-        <div class="pf-confirm">
-          <b>删除「{{ confirmNode.name }}」？</b>
-          <p>{{ confirmNode.dir ? '这个文件夹及其内容' : '这个文件' }}会被移到数据目录的 ws_trash（不会直接销毁），需要时可以找回。</p>
-          <div class="pf-confirm-acts">
-            <button class="ghost" @click="confirmNode = null">取消</button>
-            <button class="danger" :disabled="busy" @click="doDelete">删除</button>
-          </div>
-        </div>
-      </div>
-    </Teleport>
+      <UiConfirm
+        :open="!!confirmNode"
+        :title="t('删除「{name}」？', { name: confirmNode?.name || '' })"
+        :width="320"
+        z="950"
+        danger
+        :confirm-label="t('删除')"
+        :busy="busy"
+        @cancel="confirmNode = null"
+        @confirm="doDelete"
+      >
+        {{ confirmNode?.dir ? t('这个文件夹及其内容会被移到数据目录的 ws_trash（不会直接销毁），需要时可以找回。') : t('这个文件会被移到数据目录的 ws_trash（不会直接销毁），需要时可以找回。') }}
+      </UiConfirm>
   </div>
 </template>
 
@@ -706,35 +754,35 @@ onMounted(() => {
   width: 100%;
   display: flex;
   align-items: center;
-  gap: 5px;
-  height: 24px;
+  gap: 6px;
+  height: 26px;
   padding-right: 4px;
-  border-radius: 5px;
+  border-radius: 6px;
   text-align: left;
   font-size: 12.5px;
-  color: var(--txt-dim);
+  color: var(--txt);
   cursor: pointer;
   user-select: none;
 }
 .pf-row:hover {
-  background: rgba(var(--w-rgb), 0.06);
-  color: var(--txt);
+  background: rgba(var(--w-rgb), 0.09);
 }
 .pf-row.on {
-  background: rgba(var(--w-rgb), 0.09);
+  background: rgba(var(--accent-rgb), 0.14);
   color: var(--txt);
+  box-shadow: inset 2px 0 0 var(--accent);
 }
 .pf-guide {
   position: absolute;
   top: 0;
   bottom: 0;
   width: 1px;
-  background: rgba(var(--w-rgb), 0.13);
+  background: rgba(var(--w-rgb), 0.09);
   pointer-events: none;
 }
 .pf-row .chev {
   flex: none;
-  color: var(--txt-faint);
+  color: var(--txt-dim);
   transition: transform 0.13s var(--ease);
 }
 .pf-row .chev.open {
@@ -744,25 +792,31 @@ onMounted(() => {
   flex: none;
   width: 11px;
 }
-/* 类型徽标：小号等宽字母，颜色跟文件类型（VSCode 图标观感） */
+/* 类型徽标：彩色底小方块（VSCode 图标观感），亮色型别一眼可辨 */
 .pf-ic {
   flex: none;
-  width: 16px;
+  width: 17px;
+  height: 17px;
+  border-radius: 4.5px;
   overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   text-align: center;
   font-family: var(--font-mono);
-  font-size: 8.5px;
-  font-weight: 700;
+  font-size: 8px;
+  font-weight: 800;
   letter-spacing: -0.02em;
   line-height: 1;
-  opacity: 0.95;
+  opacity: 1;
 }
 .pf-ic.dir {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: #7f9cc0;
-  opacity: 0.85;
+  color: #8ab4f8;
+  background: color-mix(in srgb, #8ab4f8 16%, transparent);
+  border-radius: 4.5px;
 }
 .pf-row .n {
   flex: 1;
@@ -770,7 +824,7 @@ onMounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: var(--font-mono);
+  font-family: var(--font-ui);
 }
 .pf-row-act {
   flex: none;
@@ -790,6 +844,10 @@ onMounted(() => {
 .pf-row-act:hover {
   background: rgba(var(--w-rgb), 0.12);
   color: var(--txt);
+}
+.pf-row-preview:hover {
+  color: var(--accent);
+  background: rgba(var(--accent-rgb), 0.14);
 }
 .pf-rename-input,
 .pf-create-input {
@@ -813,98 +871,7 @@ onMounted(() => {
 }
 
 /* 右键菜单 */
-.pf-menu-bd {
-  position: fixed;
-  inset: 0;
-  z-index: 900;
-}
-.pf-menu {
-  position: fixed;
-  min-width: 180px;
-  padding: 4px;
-  border-radius: 9px;
-  border: 1px solid var(--line-strong);
-  background: var(--sheet, #161616);
-  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5);
-}
-.pf-menu button {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 28px;
-  padding: 0 8px;
-  border-radius: 6px;
-  font-size: 12.5px;
-  color: var(--txt-dim);
-  text-align: left;
-}
-.pf-menu button:hover {
-  background: rgba(var(--w-rgb), 0.08);
-  color: var(--txt);
-}
-.pf-menu button.danger {
-  color: var(--danger);
-}
-.pf-menu button.danger:hover {
-  background: rgba(var(--danger-rgb), 0.14);
-}
-.pf-menu .sep {
-  height: 1px;
-  margin: 4px 6px;
-  background: var(--line);
-}
-
-/* 删除确认 */
-.pf-confirm-bd {
-  position: fixed;
-  inset: 0;
-  z-index: 950;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: rgba(0, 0, 0, 0.5);
-}
-.pf-confirm {
-  width: 320px;
-  padding: 18px;
-  border-radius: 12px;
-  border: 1px solid var(--line-strong);
-  background: var(--sheet, #161616);
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
-}
-.pf-confirm b {
-  display: block;
-  font-size: 13.5px;
-  color: var(--txt);
-  margin-bottom: 6px;
-}
-.pf-confirm p {
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--txt-faint);
-}
-.pf-confirm-acts {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 14px;
-}
-.pf-confirm-acts button {
-  height: 30px;
-  padding: 0 14px;
-  border-radius: 8px;
-  font-size: 12.5px;
-  font-weight: 600;
-}
-.pf-confirm-acts .ghost {
-  color: var(--txt-dim);
-  background: rgba(var(--w-rgb), 0.07);
-}
-.pf-confirm-acts .danger {
-  color: #fff;
-  background: var(--danger);
-}
+/* 右键菜单交给 UiMenu + UiMenuItem，删除确认交给 UiConfirm */
 
 /* 预览（阅读态占满） */
 .pf-view {
@@ -928,7 +895,7 @@ onMounted(() => {
 .pf-name {
   flex: 1;
   min-width: 0;
-  font-family: var(--font-mono);
+  font-family: var(--font-ui);
   font-size: 11.5px;
   font-weight: 600;
   color: var(--txt);

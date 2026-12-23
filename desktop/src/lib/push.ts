@@ -7,6 +7,7 @@
  * - 授权必须发生在用户手势里（设置页的开关点击即是）
  * - 页面必须通过 HTTPS 访问（隧道域名满足）
  */
+import { t } from './i18n'
 import { state } from './state'
 import { apiHeaders, withToken } from './api'
 
@@ -48,28 +49,28 @@ export async function pushReady(): Promise<PushReady> {
 
 export async function enablePush(): Promise<{ ok: boolean; error: string }> {
   if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-    return { ok: false, error: '此浏览器不支持推送' }
+    return { ok: false, error: t('此浏览器不支持推送') }
   }
   if (!isStandalone()) {
     return {
       ok: false,
       error:
-        '请先用 iPhone Safari 的「分享 → 添加到主屏幕」把助手装成应用，再从主屏幕图标打开本页，回来开启通知',
+        t('请先用 iPhone Safari 的「分享 → 添加到主屏幕」把助手装成应用，再从主屏幕图标打开本页，回来开启通知'),
     }
   }
   const perm = await Notification.requestPermission()
   if (perm !== 'granted') {
-    return { ok: false, error: '通知权限未授予（可在系统设置 → 通知里打开）' }
+    return { ok: false, error: t('通知权限未授予（可在系统设置 → 通知里打开）') }
   }
   try {
     await navigator.serviceWorker.register('/sw.js')
     await navigator.serviceWorker.ready
   } catch (e: any) {
-    return { ok: false, error: 'Service Worker 注册失败：' + (e.message || e.name) }
+    return { ok: false, error: t('Service Worker 注册失败：') + (e.message || e.name) }
   }
   const vapid = String(state.cfg.vapid_public || '')
   if (!vapid) {
-    return { ok: false, error: '服务端推送密钥未就绪，重启服务后重试' }
+    return { ok: false, error: t('服务端推送密钥未就绪，重启服务后重试') }
   }
   let sub: PushSubscription
   try {
@@ -77,7 +78,7 @@ export async function enablePush(): Promise<{ ok: boolean; error: string }> {
       r.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlB64ToUint8Array(vapid) })
     )
   } catch (e: any) {
-    return { ok: false, error: '订阅失败：' + (e.message || e.name) }
+    return { ok: false, error: t('订阅失败：') + (e.message || e.name) }
   }
   try {
     const res = await fetch(withToken('/api/push/subscribe'), {
@@ -86,10 +87,10 @@ export async function enablePush(): Promise<{ ok: boolean; error: string }> {
       body: JSON.stringify(sub.toJSON()),
     })
     const j = await res.json()
-    if (!j?.ok) return { ok: false, error: j?.error || '订阅保存失败' }
+    if (!j?.ok) return { ok: false, error: j?.error || t('订阅保存失败') }
     return { ok: true, error: '' }
   } catch (e: any) {
-    return { ok: false, error: '订阅上传失败：' + (e.message || e.name) }
+    return { ok: false, error: t('订阅上传失败：') + (e.message || e.name) }
   }
 }
 

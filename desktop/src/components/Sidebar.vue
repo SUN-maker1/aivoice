@@ -1,9 +1,44 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { state, saveStore, newConv, startNewChat, toast, ui, liveFor, clearJobs, aborts, type Conv, type Workspace, type LiveState, type JobRecord } from '../lib/state'
-import { openSettings, openWsSheet, openSkills, closeSkills, loadWorkspaces, pairDevices, apiHeaders, withToken, loadAgents, retryAgentApi, cancelChat, type AgentRow } from '../lib/api'
-import { shell, openPalette, toggleRemotePage, setSbW, SB_W_DEFAULT } from '../lib/shell'
+import { state, saveStore, newConv, startNewChat, toast, ui, removeJobsByConv, setFocus, type Conv, type Workspace } from '../lib/state'
+import { openSettings, openWsSheet, openInbox, loadWorkspaces, pairDevices, apiHeaders, withToken, loadAgents, cancelChat, type AgentRow } from '../lib/api'
+import { abortStream } from '../lib/chat'
+import { removeArtifactsByConv } from '../lib/artifacts'
+import { shell, toggleRemotePage, togglePluginsPage, setSbW, SB_W_DEFAULT } from '../lib/shell'
+import { inboxVisibleCount } from '../lib/inbox'
+import { t } from '../lib/i18n'
 import Icon from './Icon.vue'
+import SkydiveIcon from './SkydiveIcon.vue'
+import { skydiveState, openSkydive, closeSkydive } from '../lib/skydiveBus'
+import UiMenu from './ui/UiMenu.vue'
+import UiMenuItem from './ui/UiMenuItem.vue'
+import UiSpinner from './ui/UiSpinner.vue'
+import UiListRow from './ui/UiListRow.vue'
+
+/**
+ * 标题超长时的「朦胧带过」（对齐 ChatGPT 侧栏）：右缘固定宽度渐隐，不是省略号。
+ * 纯 CSS 做不到「只有溢出才渐隐」（短标题不该被 Fade），这里用 ResizeObserver 按行判定：
+ * 挂载 / 侧栏拖拽改宽 / 标题改名后重算 scrollWidth，溢出才挂 .fade。
+ */
+const fadeRO = typeof ResizeObserver !== 'undefined' ? new ResizeObserver((entries) => {
+  for (const e of entries) {
+    const el = e.target as HTMLElement
+    el.classList.toggle('fade', el.scrollWidth > el.clientWidth + 2)
+  }
+}) : null
+function checkFade(el: HTMLElement) {
+  requestAnimationFrame(() => el.classList.toggle('fade', el.scrollWidth > el.clientWidth + 2))
+}
+const vFade = {
+  mounted(el: HTMLElement) {
+    fadeRO?.observe(el)
+    checkFade(el)
+  },
+  updated: checkFade,
+  unmounted(el: HTMLElement) {
+    fadeRO?.unobserve(el)
+  },
+}
 
 /**
  * 桌面常驻侧栏（WorkBuddy / Claude Desktop 式）：
@@ -66,54 +101,36 @@ async function pollPhones() {
   }
 }
 
-/* ---------------- 子代理任务树（进行中 / 最近任务下方可展开） ---------------- */
+/* ---------------- 子代理任务数据（只给收件箱角标用；任务展示已并入收件箱） ---------------- */
 const agentRows = ref<AgentRow[]>([])
-const agentOpen = ref(new Set<string>())
-const agentsByConv = computed(() => {
-  const m: Record<string, AgentRow[]> = {}
-  for (const a of agentRows.value) {
-    if (a.status === 'retried') continue
-    ;(m[a.conv_id] || (m[a.conv_id] = [])).push(a)
-  }
-  return m
-})
-function agentsFor(convId: string): AgentRow[] {
-  return agentsByConv.value[convId] || []
-}
 async function pollAgents() {
   agentRows.value = await loadAgents()
 }
-function toggleAgentGroup(convId: string) {
-  const s = new Set(agentOpen.value)
-  if (s.has(convId)) s.delete(convId)
-  else s.add(convId)
-  agentOpen.value = s
+/** 收件箱角标：与收件箱待办列表同一口径（lib/inbox.ts 计算后过滤已读），
+ *  不再单独累加产物/任务数——之前列表里被划掉的条目角标还在计，出现「角标 1、打开全空」。 */
+const inboxCount = computed(() => inboxVisibleCount(agentRows.value))
+
+/* ---------------- 个人账号 + Skydive 悬浮球入口 ---------------- */
+const userName = ref(localStorage.getItem('aivoice.profile.name') || t('个人账号'))
+const editingUser = ref(false)
+const userInputEl = ref<HTMLInputElement | null>(null)
+function startEditUser() {
+  editingUser.value = true
+  nextTick(() => { userInputEl.value?.focus(); userInputEl.value?.select() })
 }
-const ROLE_CN: Record<string, string> = { coder: '实现', explore: '摸清', plan: '规划', review: '审阅' }
-function agentRoleText(a: AgentRow): string {
-  return ROLE_CN[a.role] || a.role
+function commitUserName() {
+  const v = userName.value.trim() || t('个人账号')
+  userName.value = v
+  localStorage.setItem('aivoice.profile.name', v)
+  editingUser.value = false
 }
-function agentScopeText(a: AgentRow): string {
-  if (a.readonly) return '只读'
-  if (!a.write_scopes?.length) return '可写'
-  return '限写 ' + a.write_scopes.join('、')
+function cancelUserName() {
+  userName.value = localStorage.getItem('aivoice.profile.name') || t('个人账号')
+  editingUser.value = false
 }
-function agentIcon(status: string): string {
-  if (status === 'running') return '·'
-  if (status === 'error') return '!'
-  return '✓'
-}
-async function retryAgent(id: string) {
-  try {
-    const r = await retryAgentApi(id)
-    if (!r.ok) toast(r.error || '重试失败')
-    else {
-      toast('已重新派发子任务')
-      void pollAgents()
-    }
-  } catch (e: any) {
-    toast(e?.message || '重试失败')
-  }
+function toggleSkydive() {
+  if (skydiveState.open) { closeSkydive(); return }
+  openSkydive({ convId: state.activeId || undefined })
 }
 
 /* ---------------- 工作区树 ---------------- */
@@ -139,30 +156,29 @@ async function revealWs() {
       body: JSON.stringify({ ws_id: m.ws.id }),
     })
     const j = await r.json()
-    if (!j?.ok) toast(j?.error || '打开失败')
+    if (!j?.ok) toast(j?.error || t('打开失败'))
   } catch {
-    toast('打开失败')
+    toast(t('打开失败'))
   }
 }
 function newConvFromMenu() {
   const m = wsMenu.value
   closeWsMenu()
-  if (m) newConv(undefined, m.ws)
+  if (!m) return
+  setFocus('') // 侧栏=导航动作：收掉还开着的弹层（如新建工作区表单），避免遮罩盖着新对话
+  newConv(undefined, m.ws)
 }
 function manageWs() {
   closeWsMenu()
-  openWsSheet(true)
+  openWsSheet()
 }
 /* ---------------- 对话右键菜单（重命名 / 收藏 / 删除） ---------------- */
 const convMenu = ref<{ x: number; y: number; c: Conv } | null>(null)
 function onConvMenu(e: MouseEvent, c: Conv) {
   e.preventDefault()
   e.stopPropagation()
-  convMenu.value = {
-    x: Math.min(e.clientX, window.innerWidth - 190),
-    y: Math.min(e.clientY, window.innerHeight - 150),
-    c,
-  }
+  // 放不下时 UiMenu 会自己翻面 / 夹进视口，这里只记光标位置
+  convMenu.value = { x: e.clientX, y: e.clientY, c }
 }
 function closeConvMenu() {
   convMenu.value = null
@@ -214,6 +230,7 @@ function toggleWs(id: string) {
   wsCollapsed.value = s
 }
 
+/** 工作区下的对话：运行中的置顶（多任务并行时一眼看到谁在干活），其余按时间倒序 */
 const convsByWs = computed(() => {
   const m = new Map<string, Conv[]>()
   for (const c of state.convs) {
@@ -222,13 +239,33 @@ const convsByWs = computed(() => {
     if (arr) arr.push(c)
     else m.set(c.ws, [c])
   }
+  for (const arr of m.values()) {
+    arr.sort((a, b) => {
+      const ar = state.streamingConvIds.includes(a.id) ? 1 : 0
+      const br = state.streamingConvIds.includes(b.id) ? 1 : 0
+      if (ar !== br) return br - ar
+      return (b.ts || 0) - (a.ts || 0)
+    })
+  }
   return m
 })
 
-const activeWs = computed(() => state.convs.find((c) => c.id === state.activeId)?.ws || '')
+/** 会话标题展示：默认标题「新对话」跟随界面语言；自定义标题原样显示 */
+function displayConvTitle(c: Conv): string {
+  return !c.title || c.title === '新对话' ? t('nav.newChat') : c.title
+}
+
+/** 对话行 hover 摘要：标题重复时（「帮我编译一下我的工程」×3）能看出区别 */
+function convHint(c: Conv): string {
+  const first = (c.messages || []).find((m) => m.role === 'user')
+  const text = typeof first?.content === 'string' ? first.content.replace(/\s+/g, ' ').trim().slice(0, 160) : ''
+  const time = c.ts ? relTime(c.ts) : ''
+  return text ? `${displayConvTitle(c)}\n${text}${time ? `\n· ${time}` : ''}` : `${displayConvTitle(c)}${time ? `\n· ${time}` : ''}`
+}
 
 function newWsConv(w: Workspace, e: Event) {
   e.stopPropagation()
+  setFocus('') // 同 newConvFromMenu：侧栏导航动作先收弹层，否则新建工作区表单会一直盖着
   newConv(undefined, w)
 }
 
@@ -244,22 +281,31 @@ const plain = computed(() => {
   const ff = state.folderFilter
   if (ff === '__ungrouped__') list = list.filter((c) => !c.folder)
   else if (ff) list = list.filter((c) => c.folder === ff)
-  return [...list].sort((a, b) => (b.ts || 0) - (a.ts || 0))
+  return [...list].sort((a, b) => {
+    const ar = state.streamingConvIds.includes(a.id) ? 1 : 0
+    const br = state.streamingConvIds.includes(b.id) ? 1 : 0
+    if (ar !== br) return br - ar
+    return (b.ts || 0) - (a.ts || 0)
+  })
 })
 
 const starred = computed(() => plain.value.filter((c) => c.starred))
 
-/* 行尾相对时间（Kimi Code 式「3m / 2h / 5天」），hover 时让位给操作按钮 */
+/* 行尾相对时间：统一成英文缩写（Kimi / Claude 同款）。
+   之前 `m`/`h` 用英文、`天`/`月` 用中文，同一列里「6天 / 1m / 1h / 22m / 1天」混着排，
+   宽度还忽长忽短，扫读时像没对齐。现在从分钟到年一条刻度到底，列宽也稳定。 */
 function relTime(ts: number): string {
   const diff = Date.now() - (ts || 0)
   const m = Math.floor(diff / 60000)
-  if (m < 1) return '刚刚'
+  if (m < 1) return t('nav.justNow')
   if (m < 60) return `${m}m`
   const h = Math.floor(m / 60)
   if (h < 24) return `${h}h`
   const d = Math.floor(h / 24)
-  if (d < 30) return `${d}天`
-  return `${Math.floor(d / 30)}月`
+  if (d < 7) return `${d}d`
+  if (d < 30) return `${Math.floor(d / 7)}w`
+  if (d < 365) return `${Math.floor(d / 30)}mo`
+  return `${Math.floor(d / 365)}y`
 }
 
 /* WorkBuddy 式：按文件夹分组（组名带文件夹图标、可折叠），未分组归到「最近」。
@@ -269,7 +315,7 @@ const groups = computed(() => {
   const idx = new Map<string, number>()
   for (const c of plain.value) {
     if (c.starred) continue
-    const label = c.folder || '最近'
+    const label = c.folder || ''
     let i = idx.get(label)
     if (i === undefined) {
       i = out.length
@@ -280,8 +326,8 @@ const groups = computed(() => {
   }
   // 「最近」排最前，其余文件夹按名字排
   return out.sort((a, b) => {
-    if (a.label === '最近') return -1
-    if (b.label === '最近') return 1
+    if (!a.folder) return -1
+    if (!b.folder) return 1
     return a.label.localeCompare(b.label)
   })
 })
@@ -294,127 +340,20 @@ function toggleGroup(label: string) {
 
 const hasPlain = computed(() => state.convs.some((c) => !c.ws))
 
-/* ---------------- 会话分支树（ws_fork 产生的父子关系） ----------------
-   列表视图按文件夹分组；分支树视图按 parentId 还原「谁分叉出谁」，可逐支折叠。 */
-const treeMode = ref(localStorage.getItem('aivoice.treeMode') === '1')
-function toggleTreeMode() {
-  treeMode.value = !treeMode.value
-  localStorage.setItem('aivoice.treeMode', treeMode.value ? '1' : '0')
-}
-const collapsedBranches = ref<Set<string>>(new Set())
-function toggleBranch(id: string) {
-  const s = new Set(collapsedBranches.value)
-  if (s.has(id)) s.delete(id)
-  else s.add(id)
-  collapsedBranches.value = s
-}
-interface TreeRow { c: Conv; depth: number; hasKids: boolean; last: boolean; parentTitle: string }
-const treeSource = computed(() => {
-  let list = [...state.convs]
-  const ff = state.folderFilter
-  if (ff === '__ungrouped__') list = list.filter((c) => !c.folder)
-  else if (ff) list = list.filter((c) => c.folder === ff)
-  return list.sort((a, b) => (b.ts || 0) - (a.ts || 0))
-})
-const branchRows = computed<TreeRow[]>(() => {
-  const list = treeSource.value
-  const byId = new Map(list.map((c) => [c.id, c]))
-  const kids = new Map<string, Conv[]>()
-  const roots: Conv[] = []
-  for (const c of list) {
-    const p = c.parentId && c.parentId !== c.id ? byId.get(c.parentId) : null
-    if (p) {
-      const arr = kids.get(p.id) || []
-      arr.push(c)
-      kids.set(p.id, arr)
-    } else {
-      roots.push(c)
-    }
-  }
-  const out: TreeRow[] = []
-  const visit = (c: Conv, depth: number, last: boolean, seen: Set<string>) => {
-    const p = c.parentId ? byId.get(c.parentId) : null
-    out.push({ c, depth, hasKids: (kids.get(c.id)?.length || 0) > 0, last, parentTitle: p?.title || '' })
-    if (seen.has(c.id) || collapsedBranches.value.has(c.id)) return
-    const nextSeen = new Set(seen)
-    nextSeen.add(c.id)
-    const cs = [...(kids.get(c.id) || [])].sort((a, b) => (b.ts || 0) - (a.ts || 0))
-    cs.forEach((k, i) => visit(k, depth + 1, i === cs.length - 1, nextSeen))
-  }
-  roots.forEach((r, i) => visit(r, 0, i === roots.length - 1, new Set()))
-  return out
-})
-function treePrefix(row: TreeRow): string {
-  if (!row.depth) return ''
-  return '   '.repeat(row.depth - 1) + (row.last ? '└─ ' : '├─ ')
-}
-
-/* ---------------- 进行中：所有活跃会话的实时状态（WorkBuddy 式全局任务面板） ----------------
-   数据全来自 lives / pendingConfirm，纯展示；点条目跳到那个对话。 */
-const runningJobs = computed(() => {
-  const out: { c: Conv; lv: LiveState; waiting: boolean }[] = []
-  for (const id of state.streamingConvIds) {
-    const c = state.convs.find((x) => x.id === id)
-    if (!c) continue
-    const lv = liveFor(id)
-    out.push({
-      c,
-      lv,
-      waiting: !!state.pendingConfirm && state.pendingConfirm.convId === id,
-    })
-  }
-  // 等待确认的优先排前面
-  return out.sort((a, b) => Number(b.waiting) - Number(a.waiting))
-})
-/* 全局任务面板里直接停止任意一个对话：断服务端 agent 循环 + 断该对话的本地连接。
-   与输入框停止按钮走同一条路径，只是按 convId 定位而不是当前对话。 */
-function stopJob(convId: string, ev: Event) {
-  ev.stopPropagation()
-  cancelChat(null, convId)
-  aborts[convId]?.abort()
-  toast('已停止该任务')
-}
-function jobLabel(lv: LiveState): string {
-  if (lv.prep?.path) return '写入 ' + lv.prep.path.split(/[\\/]/).pop()
-  if (lv.runningTool?.label) return lv.runningTool.label
-  if (lv.bashRunning) return '命令执行中'
-  if (lv.editRunning) return '编辑中'
-  if (lv.thinking || lv.reasoningSec > 0) return '思考中'
-  if (lv.streaming) return '生成中'
-  return '处理中'
-}
-function jobTodo(lv: LiveState): string {
-  if (!lv.todo?.length) return ''
-  const done = lv.todo.filter((t) => t.done).length
-  return `${done}/${lv.todo.length}`
-}
-
-/* 已结束任务：按状态分组（完成 / 失败 / 已停止），默认折叠只显示最近几条 */
-const jobsOpen = ref(true)
-const jobGroups = computed(() => {
-  const g: { key: JobRecord['status']; label: string; items: JobRecord[] }[] = [
-    { key: 'error', label: '失败', items: [] },
-    { key: 'stopped', label: '已停止', items: [] },
-    { key: 'done', label: '已完成', items: [] },
-  ]
-  for (const j of state.recentJobs) g.find((x) => x.key === j.status)?.items.push(j)
-  return g.filter((x) => x.items.length)
-})
-function jobTime(ts: number) {
-  const d = Date.now() - ts
-  if (d < 60_000) return '刚刚'
-  if (d < 3_600_000) return Math.floor(d / 60_000) + ' 分钟前'
-  if (d < 86_400_000) return Math.floor(d / 3_600_000) + ' 小时前'
-  return relTime(ts)
-}
-
 /* ---------------- 操作 ---------------- */
 function pick(id: string) {
+  // 切会话不用 View Transitions：正文列是个随滚动走的高盒子，做共享元素补间时
+  // 旧快照会从上一段滚动位置滑到新位置，正好盖住已经渲染好的会话头。
+  // 进场观感交给每条消息自己的 fade（styles/shell.css .msg）。
+  // 侧栏在 scrim 之上是有意的（点入口直接切换而不是只关弹层），所以这里要主动收弹层，
+  // 否则切了会话，设置/工作区表单等还盖在新会话上面。
+  if (id !== state.activeId) setFocus('')
   state.activeId = id
   saveStore()
 }
 
 function newChat() {
+  setFocus('')
   startNewChat(state.folderFilter)
 }
 
@@ -428,8 +367,14 @@ function star(id: string, e: Event) {
 
 function del(id: string, e?: Event) {
   e?.stopPropagation()
+  // 边界：删除 = 用户明确表示「这活儿不用干了」——立刻掐断本地流 + 取消服务端 agent 循环，
+  // 否则对话没了，后台还在空烧 token / 调工具
+  abortStream(id)
+  cancelChat(null, id)
   state.deletedIds.push(id)
   state.convs = state.convs.filter((x) => x.id !== id)
+  removeJobsByConv(id)
+  removeArtifactsByConv(id) // 产物（截图很占空间）跟着对话一起清，别在收件箱里留「已删除的对话」孤儿
   if (state.activeId === id) state.activeId = state.convs[0]?.id || ''
   saveStore(true)
 }
@@ -439,161 +384,79 @@ function onFolderFilter(e: Event) {
 }
 
 function onPhone() {
-  // 中心视图整页开关（AutoClaw 式「远程控制」页）：已停在该页再点就回到对话
-  closeSkills() // 两个中视图互斥：切到手机连接页时先收起插件中心
+  // 中心视图整页开关（AutoClaw 式）：已停在该页再点就回到对话。
+  // 两个整页互斥——toggleRemotePage 直接把 shell.page 设成 remote，插件中心自动卸载。
+  ui.skills = false
   toggleRemotePage()
+}
+
+function onPlugins() {
+  // 插件中心整页：已停在该页再点就回对话。sync ui.skills 供 PluginCenter 内部 watch 用。
+  const going = shell.page !== 'plugins'
+  ui.skills = going
+  togglePluginsPage()
 }
 </script>
 
 <template>
   <aside v-if="shell.sidebar" class="sb">
-    <div class="sb-resizer" title="拖拽调宽 · 双击复位" @pointerdown="startResize" @dblclick="resetW"></div>
+    <div class="sb-resizer" :title="t('nav.resizeSb')" @pointerdown="startResize" @dblclick="resetW"></div>
     <nav class="sb-nav">
-      <button class="sb-nav-item" title="新建对话  Ctrl+Shift+O" @click="newChat">
+      <button class="sb-nav-item" :title="t('nav.newChatTip')" @click="newChat">
         <Icon name="plus" :size="16" />
-        <span>新对话</span>
+        <span>{{ t('nav.newChat') }}</span>
       </button>
-      <button class="sb-nav-item" title="搜索对话与命令  Ctrl+K" @click="openPalette">
-        <Icon name="search" :size="16" />
-        <span>搜索</span>
-      </button>
-      <button class="sb-nav-item" :class="{ on: ui.skills }" title="插件 / Skill / 连接器，一键安装" @click="ui.skills ? closeSkills() : openSkills()">
+      <button class="sb-nav-item" :class="{ on: shell.page === 'plugins' }" :title="t('nav.pluginsTip')" @click="onPlugins">
         <Icon name="layers" :size="16" />
-        <span>插件中心</span>
+        <span>{{ t('nav.plugins') }}</span>
       </button>
-      <button class="sb-nav-item" :class="{ on: shell.page === 'remote' }" title="手机连接与远程使用" @click="onPhone">
+      <button class="sb-nav-item" :class="{ on: shell.page === 'remote' }" :title="t('nav.phoneTip')" @click="onPhone">
         <Icon name="phone" :size="16" />
-        <span>手机连接</span>
-        <span class="dot" :class="{ on: phoneOnline > 0 }" :title="phoneOnline ? `${phoneOnline} 台在线` : '无设备在线'"></span>
+        <span>{{ t('nav.phone') }}</span>
+        <span class="dot" :class="{ on: phoneOnline > 0 }" :title="phoneOnline ? t('nav.online', { n: String(phoneOnline) }) : t('nav.offline')"></span>
       </button>
     </nav>
 
     <div class="sb-divider"></div>
 
-    <!-- 进行中：全局任务面板（只在有活跃会话时出现） -->
-    <div v-if="runningJobs.length" class="sb-running">
-      <div class="sb-run-head">
-        <span class="sb-run-pulse"></span>
-        <span>进行中</span>
-        <em>{{ runningJobs.length }}</em>
-      </div>
-      <template v-for="j in runningJobs" :key="j.c.id">
-        <div
-          class="sb-run-item"
-          :class="{ act: j.c.id === state.activeId, wait: j.waiting }"
-          role="button"
-          tabindex="0"
-          @click="pick(j.c.id)"
-          @keydown.enter="pick(j.c.id)"
-        >
-          <span class="sb-run-top">
-            <span class="sb-run-title">{{ j.c.title || '新对话' }}</span>
-            <span v-if="j.waiting" class="sb-run-wait">待确认</span>
-            <button class="sb-run-stop" title="停止该任务" @click="stopJob(j.c.id, $event)" @keydown.stop>■</button>
-          </span>
-          <span class="sb-run-label">{{ jobLabel(j.lv) }}</span>
-          <span class="sb-run-meta">
-            <span>{{ j.lv.elapsedSec }}s</span>
-            <span v-if="jobTodo(j.lv)">任务 {{ jobTodo(j.lv) }}</span>
-            <span v-if="j.lv.wsFiles?.length">文件 {{ j.lv.wsFiles.length }}</span>
-          </span>
-          <span v-if="jobTodo(j.lv)" class="sb-run-bar">
-            <i :style="{ width: (100 * j.lv.todo!.filter((t) => t.done).length / j.lv.todo!.length) + '%' }"></i>
-          </span>
-        </div>
-        <div v-if="agentsFor(j.c.id).length" class="sb-agents">
-          <button class="sb-agents-head" @click="toggleAgentGroup(j.c.id)">
-            <Icon name="chevron-right" :size="10" :class="{ open: agentOpen.has(j.c.id) }" />
-            <span>子任务 {{ agentsFor(j.c.id).length }}</span>
-          </button>
-          <template v-if="agentOpen.has(j.c.id)">
-            <div v-for="a in agentsFor(j.c.id)" :key="a.id" class="sb-agent" :class="a.status">
-              <span class="sb-agent-ico">{{ agentIcon(a.status) }}</span>
-              <span class="sb-agent-main">
-                <span class="sb-agent-task" :title="a.task">{{ a.task }}</span>
-                <span class="sb-agent-meta">{{ agentRoleText(a) }} · {{ agentScopeText(a) }}<template v-if="a.secs"> · {{ a.secs }}s</template></span>
-              </span>
-              <button v-if="a.status === 'error' || a.status === 'done'" class="sb-agent-retry" title="重试子任务" @click.stop="retryAgent(a.id)">↻</button>
-            </div>
-          </template>
-        </div>
-      </template>
-    </div>
-
-    <!-- 最近任务：完成 / 失败 / 已停止，结束不消失 -->
-    <div v-if="state.recentJobs.length" class="sb-history">
-      <div class="sb-hist-head">
-        <button class="sb-hist-toggle" @click="jobsOpen = !jobsOpen">
-          <Icon name="chevron-right" :size="11" :class="{ open: jobsOpen }" />
-          <span>最近任务</span><em>{{ state.recentJobs.length }}</em>
-        </button>
-        <button class="sb-hist-clear" title="清空历史" @click="clearJobs()"><Icon name="trash" :size="12" /></button>
-      </div>
-      <template v-if="jobsOpen">
-        <div v-for="g in jobGroups" :key="g.key" class="sb-hist-group">
-          <div class="sb-hist-label" :class="g.key">{{ g.label }} · {{ g.items.length }}</div>
-          <template v-for="j in g.items.slice(0, 8)" :key="j.convId + j.ts">
-            <button
-              class="sb-hist-item"
-              :class="g.key"
-              :title="j.note || j.title"
-              @click="pick(j.convId)"
-            >
-              <span class="sb-hist-ico">{{ g.key === 'done' ? '✓' : g.key === 'error' ? '!' : '■' }}</span>
-              <span class="sb-hist-title">{{ j.title }}</span>
-              <span class="sb-hist-meta">{{ jobTime(j.ts) }}<template v-if="j.secs"> · {{ j.secs }}s</template><template v-if="j.todoAll"> · {{ j.todoDone }}/{{ j.todoAll }}</template></span>
-            </button>
-            <div v-if="agentsFor(j.convId).length" class="sb-agents hist">
-              <button class="sb-agents-head" @click="toggleAgentGroup(j.convId)">
-                <Icon name="chevron-right" :size="10" :class="{ open: agentOpen.has(j.convId) }" />
-                <span>子任务 {{ agentsFor(j.convId).length }}</span>
-              </button>
-              <template v-if="agentOpen.has(j.convId)">
-                <div v-for="a in agentsFor(j.convId)" :key="a.id" class="sb-agent" :class="a.status">
-                  <span class="sb-agent-ico">{{ agentIcon(a.status) }}</span>
-                  <span class="sb-agent-main">
-                    <span class="sb-agent-task" :title="a.task">{{ a.task }}</span>
-                    <span class="sb-agent-meta">{{ agentRoleText(a) }} · {{ agentScopeText(a) }}<template v-if="a.secs"> · {{ a.secs }}s</template></span>
-                  </span>
-                  <button v-if="a.status === 'error' || a.status === 'done'" class="sb-agent-retry" title="重试子任务" @click.stop="retryAgent(a.id)">↻</button>
-                </div>
-              </template>
-            </div>
-          </template>
-        </div>
-      </template>
-    </div>
-
     <div class="sb-scroll">
       <!-- 工作区：一级工作区，二级对话 -->
       <div class="sb-sec">
         <div class="sb-sec-head">
-          <span>工作区</span>
-          <button class="sb-sec-act" title="管理工作区" @click="openWsSheet(true)"><Icon name="folder-plus" :size="14" /></button>
+          <span>{{ t('nav.workspaces') }}</span>
+          <button class="sb-sec-act" :title="t('nav.manageWsShort')" @click="openWsSheet()"><Icon name="folder-plus" :size="14" /></button>
         </div>
         <div v-if="!state.workspaces.length" class="sb-empty">
-          还没有工作区。<button class="lnk" @click="openWsSheet(true)">添加文件夹</button>后，AI 就能读写里面的文件。
+          {{ t('nav.wsEmptyPre') }}<button class="lnk" @click="openWsSheet(true)">{{ t('nav.wsEmptyAdd') }}</button>{{ t('nav.wsEmptyPost') }}
         </div>
         <template v-for="w in state.workspaces" :key="w.id">
-          <div
+          <UiListRow
             class="sb-ws"
-            :class="{ act: activeWs === w.id }"
-            :title="w.path + '（右键：打开所在文件夹）'"
+            size="sm"
+            hover-actions
+            :title="t('nav.wsTip', { path: w.path })"
             @click="toggleWs(w.id)"
             @contextmenu="onWsMenu($event, w)"
           >
-            <Icon class="chev" :class="{ open: !wsCollapsed.has(w.id) }" name="chevron-right" :size="12" />
-            <Icon name="folder" :size="15" />
+            <template #icon>
+              <Icon class="chev" :class="{ open: !wsCollapsed.has(w.id) }" name="chevron-right" :size="12" />
+              <Icon class="ws-ico" name="folder" :size="15" />
+            </template>
             <span class="t" :title="w.path">{{ w.name }}</span>
-            <span v-if="w.exists === false" class="miss">路径不存在</span>
-            <button class="hover-act" title="在此工作区新建对话" @click="newWsConv(w, $event)"><Icon name="plus" :size="14" /></button>
-          </div>
+            <template #trailing><span v-if="w.exists === false" class="miss" :title="t('nav.wsMissing')"></span></template>
+            <template #actions>
+              <button :title="t('nav.newChatInWs')" @click="newWsConv(w, $event)"><Icon name="plus" :size="14" /></button>
+            </template>
+          </UiListRow>
           <template v-if="!wsCollapsed.has(w.id)">
-            <div
+            <UiListRow
               v-for="c in convsByWs.get(w.id) || []"
               :key="c.id"
               class="sb-item sub"
-              :class="{ act: c.id === state.activeId }"
+              size="sm"
+              hover-actions
+              :title="convHint(c)"
+              :active="c.id === state.activeId"
               @click="pick(c.id)"
               @contextmenu="onConvMenu($event, c)"
             >
@@ -606,28 +469,32 @@ function onPhone() {
                 @keydown.esc.prevent="renamingConv = null"
                 @blur="commitRenameConv"
               />
-              <span v-else class="t">{{ c.title || '新对话' }}</span>
-              <span v-if="c.starred" class="star-mini" title="已收藏"><Icon name="star-filled" :size="11" /></span>
-              <span v-if="state.streamingConvIds.includes(c.id)" class="sb-spin" title="正在处理"></span>
-              <span v-else class="sb-time">{{ relTime(c.ts) }}</span>
-            <span class="acts">
-                <button :title="c.starred ? '取消收藏' : '收藏'" @click="star(c.id, $event)"><Icon :name="c.starred ? 'star-filled' : 'star'" :size="13" /></button>
-                <button class="danger" title="删除" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
-              </span>
-            </div>
-            <div v-if="!(convsByWs.get(w.id) || []).length" class="sb-ws-empty">还没有对话，点右侧 ＋ 新建</div>
+              <span v-else class="t" v-fade>{{ displayConvTitle(c) }}</span>
+              <template #trailing>
+                <span v-if="c.starred" class="star-mini" :title="t('nav.starred')"><Icon name="star-filled" :size="11" /></span>
+                <UiSpinner v-if="state.streamingConvIds.includes(c.id)" :title="t('nav.running')" />
+                <span v-else class="sb-time">{{ relTime(c.ts) }}</span>
+              </template>
+              <template #actions>
+                <button :title="c.starred ? t('nav.unstar') : t('nav.star')" @click="star(c.id, $event)"><Icon :name="c.starred ? 'star-filled' : 'star'" :size="13" /></button>
+                <button class="danger" :title="t('nav.delete')" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
+              </template>
+            </UiListRow>
           </template>
         </template>
       </div>
 
       <!-- 收藏 -->
       <div v-if="starred.length" class="sb-sec">
-        <div class="sb-sec-head"><span>收藏</span></div>
-        <div
+        <div class="sb-sec-head"><span>{{ t('nav.starred') }}</span></div>
+        <UiListRow
           v-for="c in starred"
           :key="c.id"
           class="sb-item"
-          :class="{ act: c.id === state.activeId }"
+          size="sm"
+          hover-actions
+          :title="convHint(c)"
+          :active="c.id === state.activeId"
           @click="pick(c.id)"
           @contextmenu="onConvMenu($event, c)"
         >
@@ -640,82 +507,53 @@ function onPhone() {
             @keydown.esc.prevent="renamingConv = null"
             @blur="commitRenameConv"
           />
-          <span v-else class="t">{{ c.title || '新对话' }}</span>
-          <span v-if="c.folder" class="tag">{{ c.folder }}</span>
-          <span v-if="state.streamingConvIds.includes(c.id)" class="sb-spin" title="正在处理"></span>
-          <span v-else class="sb-time">{{ relTime(c.ts) }}</span>
-            <span class="acts">
-            <button title="取消收藏" @click="star(c.id, $event)"><Icon name="star-filled" :size="13" /></button>
-            <button class="danger" title="删除" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
-          </span>
-        </div>
+          <span v-else class="t" v-fade>{{ displayConvTitle(c) }}</span>
+          <template #trailing>
+            <span v-if="c.folder" class="tag">{{ c.folder }}</span>
+            <UiSpinner v-if="state.streamingConvIds.includes(c.id)" :title="t('nav.running')" />
+            <span v-else class="sb-time">{{ relTime(c.ts) }}</span>
+          </template>
+          <template #actions>
+            <button :title="t('nav.unstar')" @click="star(c.id, $event)"><Icon name="star-filled" :size="13" /></button>
+            <button class="danger" :title="t('nav.delete')" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
+          </template>
+        </UiListRow>
       </div>
 
-      <!-- 对话：列表按文件夹分组；「分支」模式按分叉关系还原会话树 -->
-      <div v-if="treeSource.length || !state.workspaces.length" class="sb-sec">
+      <!-- 对话：按文件夹分组的普通列表 -->
+      <div v-if="state.convs.length || !state.workspaces.length" class="sb-sec">
         <div class="sb-sec-head">
-          <span>对话</span>
-          <button class="sb-tree-toggle" :title="treeMode ? '切回列表' : '按分叉关系显示会话树'" @click="toggleTreeMode">
-            {{ treeMode ? '列表' : '分支' }}
-          </button>
+          <span>{{ t('nav.chats') }}</span>
           <select
             v-if="folderNames.length"
             class="sb-filter"
             :value="state.folderFilter"
-            title="按文件夹筛选"
+            :title="t('nav.filterFolder')"
             @change="onFolderFilter"
           >
-            <option value="">全部</option>
-            <option value="__ungrouped__">未分组</option>
+            <option value="">{{ t('nav.all') }}</option>
+            <option value="__ungrouped__">{{ t('nav.ungrouped') }}</option>
             <option v-for="f in folderNames" :key="f" :value="f">{{ f }}</option>
           </select>
         </div>
-        <template v-if="treeMode">
-          <div
-            v-for="row in branchRows"
-            :key="row.c.id"
-            class="sb-item sb-tree-item"
-            :class="{ act: row.c.id === state.activeId }"
-            :title="row.parentTitle ? '分叉自「' + row.parentTitle + '」' : ''"
-            @click="pick(row.c.id)"
-            @contextmenu="onConvMenu($event, row.c)"
-          >
-            <button
-              v-if="row.hasKids"
-              class="sb-tree-caret"
-              :title="collapsedBranches.has(row.c.id) ? '展开分支' : '折叠分支'"
-              @click.stop="toggleBranch(row.c.id)"
-            >{{ collapsedBranches.has(row.c.id) ? '▸' : '▾' }}</button>
-            <span v-else class="sb-tree-caret ph">·</span>
-            <span class="sb-tree-prefix">{{ treePrefix(row) }}</span>
-            <span v-if="row.parentTitle" class="sb-tree-fork" title="分叉">⑂</span>
-            <span class="t">{{ row.c.title || '新对话' }}</span>
-            <span v-if="state.streamingConvIds.includes(row.c.id)" class="sb-spin" title="正在处理"></span>
-            <span v-else class="sb-time">{{ relTime(row.c.ts) }}</span>
-            <span class="acts">
-              <button title="收藏" @click="star(row.c.id, $event)"><Icon name="star" :size="13" /></button>
-              <button class="danger" title="删除" @click="del(row.c.id, $event)"><Icon name="close" :size="13" /></button>
-            </span>
-          </div>
-          <div v-if="!branchRows.length" class="sb-empty">
-            {{ hasPlain ? '当前筛选下没有对话' : '还没有对话。点上方「新对话」开始。' }}
-          </div>
-        </template>
-        <template v-else>
         <template v-for="g in groups" :key="g.label">
           <!-- 只有一个「最近」组时不显示分组行，直接列会话（WorkBuddy 式）；有文件夹时才分组折叠 -->
           <div v-if="groups.length > 1" class="sb-group" @click="toggleGroup(g.label)">
             <Icon :name="g.folder ? 'folder' : 'clock'" :size="14" />
-            <span class="n">{{ g.label }}</span>
+            <span class="n">{{ g.folder ? g.label : t('nav.recent') }}</span>
             <span class="c">{{ g.items.length }}</span>
             <svg class="chev" :class="{ open: !collapsedGroups[g.label] }" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6" /></svg>
           </div>
           <template v-if="!collapsedGroups[g.label]">
-            <div
+            <UiListRow
               v-for="c in g.items"
               :key="c.id"
               class="sb-item"
-              :class="{ act: c.id === state.activeId, 'in-group': groups.length > 1 }"
+              :class="{ 'in-group': groups.length > 1 }"
+              size="sm"
+              hover-actions
+              :title="convHint(c)"
+              :active="c.id === state.activeId"
               @click="pick(c.id)"
               @contextmenu="onConvMenu($event, c)"
             >
@@ -728,72 +566,73 @@ function onPhone() {
                 @keydown.esc.prevent="renamingConv = null"
                 @blur="commitRenameConv"
               />
-              <span v-else class="t">{{ c.title || '新对话' }}</span>
-              <span v-if="state.streamingConvIds.includes(c.id)" class="sb-spin" title="正在处理"></span>
-              <span v-else class="sb-time">{{ relTime(c.ts) }}</span>
-              <span class="acts">
-                <button title="收藏" @click="star(c.id, $event)"><Icon name="star" :size="13" /></button>
-                <button class="danger" title="删除" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
-              </span>
-            </div>
+              <span v-else class="t" v-fade>{{ displayConvTitle(c) }}</span>
+              <template #trailing>
+                <UiSpinner v-if="state.streamingConvIds.includes(c.id)" :title="t('nav.running')" />
+                <span v-else class="sb-time">{{ relTime(c.ts) }}</span>
+              </template>
+              <template #actions>
+                <button :title="t('nav.star')" @click="star(c.id, $event)"><Icon name="star" :size="13" /></button>
+                <button class="danger" :title="t('nav.delete')" @click="del(c.id, $event)"><Icon name="close" :size="13" /></button>
+              </template>
+            </UiListRow>
           </template>
         </template>
         <div v-if="!plain.length" class="sb-empty">
-          {{ hasPlain ? '当前筛选下没有对话' : '还没有普通对话。点上方「新对话」开始。' }}
+          {{ hasPlain ? t('nav.noChatsFilter') : t('nav.noPlainChats') }}
         </div>
-        </template>
       </div>
     </div>
 
     <div class="sb-foot">
+      <button class="sb-foot-item" :title="t('nav.inboxTip')" @click="openInbox()">
+        <Icon name="message" :size="16" />
+        <span>{{ t('nav.inbox') }}</span>
+        <em v-if="inboxCount">{{ inboxCount > 99 ? '99+' : inboxCount }}</em>
+      </button>
       <button class="sb-foot-item" @click="openSettings(false)">
         <Icon name="settings" :size="16" />
-        <span>设置</span>
+        <span>{{ t('nav.settings') }}</span>
       </button>
+      <div class="sb-account-row">
+        <div class="sb-account-left" :title="t('个人账号（点击修改昵称）')">
+          <button type="button" class="sb-avatar" @click="startEditUser">{{ userName.slice(0, 1).toUpperCase() }}</button>
+          <input
+            v-if="editingUser" ref="userInputEl" v-model="userName"
+            class="sb-account-input" maxlength="24"
+            @keydown.enter="commitUserName" @keydown.esc="cancelUserName" @blur="commitUserName"
+          />
+          <button v-else type="button" class="sb-account-name" @click="startEditUser">{{ userName }}</button>
+        </div>
+        <button
+          type="button" class="sb-skydive-btn" :class="{ on: skydiveState.open }"
+          :aria-label="skydiveState.open ? t('停止 Skydive') : t('打开 Skydive')"
+          :data-tip="skydiveState.open ? t('停止 Skydive') : t('打开 Skydive')"
+          @click="toggleSkydive"
+        >
+          <SkydiveIcon :size="22" :active="skydiveState.open" />
+        </button>
+      </div>
     </div>
   </aside>
 
   <!-- 对话右键菜单 -->
-  <Teleport to="body">
-    <div v-if="convMenu" class="ws-menu-bd" @pointerdown="closeConvMenu" @contextmenu.prevent="closeConvMenu">
-      <div class="ws-menu" :style="{ left: convMenu.x + 'px', top: convMenu.y + 'px' }" @pointerdown.stop>
-        <button @click="startRenameConv">重命名</button>
-        <button @click="starFromMenu">{{ convMenu.c.starred ? '取消收藏' : '收藏' }}</button>
-        <button class="danger" @click="delFromMenu">删除对话</button>
-      </div>
-    </div>
-  </Teleport>
+  <UiMenu :open="!!convMenu" :point="convMenu" :label="t('nav.chatActions')" @close="closeConvMenu">
+    <UiMenuItem @click="startRenameConv">{{ t('nav.rename') }}</UiMenuItem>
+    <UiMenuItem @click="starFromMenu">{{ convMenu?.c.starred ? t('nav.unstar') : t('nav.star') }}</UiMenuItem>
+    <UiMenuItem danger @click="delFromMenu">{{ t('nav.deleteChat') }}</UiMenuItem>
+  </UiMenu>
 
   <!-- 工作区右键菜单 -->
-  <Teleport to="body">
-    <div v-if="wsMenu" class="ws-menu-bd" @pointerdown="closeWsMenu" @contextmenu.prevent="closeWsMenu">
-      <div class="ws-menu" :style="{ left: wsMenu.x + 'px', top: wsMenu.y + 'px' }" @pointerdown.stop>
-        <button @click="revealWs">打开所在文件夹</button>
-        <button @click="newConvFromMenu">在此工作区新建对话</button>
-        <button @click="manageWs">管理工作区…</button>
-      </div>
-    </div>
-  </Teleport>
+  <UiMenu :open="!!wsMenu" :point="wsMenu" :label="t('nav.manageWs')" @close="closeWsMenu">
+    <UiMenuItem @click="revealWs">{{ t('nav.openFolder') }}</UiMenuItem>
+    <UiMenuItem @click="newConvFromMenu">{{ t('nav.newChatInWs') }}</UiMenuItem>
+    <UiMenuItem @click="manageWs">{{ t('nav.manageWs') }}</UiMenuItem>
+  </UiMenu>
 </template>
 
 <style scoped>
-/* 对话正在处理时的转圈（Kimi Code 式工作状态指示） */
-.sb-spin {
-  flex: none;
-  width: 12px;
-  height: 12px;
-  border-radius: 50%;
-  border: 1.6px solid rgba(var(--accent-rgb), 0.22);
-  border-top-color: var(--accent);
-  animation: sbspin 0.8s linear infinite;
-  align-self: center;
-}
-@keyframes sbspin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
+/* 对话正在处理时的转圈用 UiSpinner */
 .sb {
   flex: 0 0 var(--sb-w);
   /* 提到 scrim(z40) 之上：弹层开着时侧栏入口仍可直接点，触发互斥中枢切换而不是只关弹层 */
@@ -808,8 +647,28 @@ function onPhone() {
   /* 关键：不写 min-width:0 的话，flex 项的最小尺寸会被内容（长标题）撑大，
      --sb-w 形同虚设（实测 248 被撑到 336），拖窄也拖不动 */
   min-width: 0;
-  background: var(--bg-soft);
+  /* 雾面质感（对齐 ChatGPT 侧栏）：不再是纯 --bg-soft 一块底色。
+     三层极淡渐变叠出纵深——左上角一点品牌色光晕、右下角提亮、纵向中间微凸；
+     再铺一层 SVG 噪点纹理当「磨砂」。浅色系下 --w-rgb 翻转成黑，同一套值自动成立。 */
+  background:
+    radial-gradient(130% 55% at 0% 0%, rgba(var(--accent-rgb), 0.06), transparent 60%),
+    radial-gradient(120% 62% at 100% 105%, rgba(var(--w-rgb), 0.05), transparent 62%),
+    linear-gradient(180deg, rgba(var(--w-rgb), 0.035), rgba(var(--w-rgb), 0.012) 38%, rgba(var(--w-rgb), 0) 72%);
+  background-color: var(--bg-soft);
   border-right: 1px solid var(--line-strong);
+}
+/* 磨砂噪点层：feTurbulence 生成的细颗粒，压在底色之上、内容之下 */
+.sb::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='140' height='140' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E");
+}
+/* 内容层抬到噪点之上（::before 是首个子节点，无定位的滚动区/脚部会压在它上面，显式保险） */
+.sb > * {
+  position: relative;
 }
 /* 右边缘拖拽把手：命中区 7px，hover / 拖拽时显示 2px 强调线 */
 .sb-resizer {
@@ -856,7 +715,7 @@ function onPhone() {
 .sb-run-label { font-size: 11.5px; color: var(--accent); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sb-run-meta { display: flex; gap: 10px; font-size: 10.5px; color: var(--txt-dim); }
 .sb-run-bar { display: block; height: 3px; border-radius: 2px; background: rgba(var(--w-rgb), .1); overflow: hidden; }
-.sb-run-bar i { display: block; height: 100%; background: var(--accent); transition: width .3s; }
+.sb-run-bar i { display: block; height: 100%; background: var(--accent); transition: width var(--dur-3) var(--ease-out); }
 
 /* 子代理任务树：挂在「进行中 / 最近任务」条目下面，默认折叠 */
 .sb-agents { margin: 0 0 4px 12px; padding-left: 8px; border-left: 1px solid var(--line); }
@@ -1067,27 +926,15 @@ function onPhone() {
 }
 /* 组内会话与普通条目同一条竖线（顶格，不额外缩进——用户要求对话列表全部对齐） */
 .sb-item.in-group {
-  padding-left: 10px;
+  --ui-row-pad: 0 6px 0 10px;
 }
 
-/* 工作区行 */
+/* 工作区行：骨架在 UiListRow（sm 尺寸），这里只改外观变量和行内文字。
+   注意：工作区行**不做选中态**——选中的是它下面的那条对话，父行再铺一层底色会变成
+   「两行一起高亮」，看着像选了两个东西。工作区只当分组标题用。 */
 .sb-ws {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 6px 0 4px;
-  border-radius: var(--radius-s);
-  color: var(--txt);
-  cursor: pointer;
-  user-select: none;
-  position: relative;
-}
-.sb-ws:hover {
-  background: rgba(var(--w-rgb), 0.06);
-}
-.sb-ws.act {
-  color: var(--accent-text);
+  --ui-row-pad: 0 6px 0 4px;
+  --ui-row-fg: var(--txt);
 }
 .sb-ws .chev {
   color: var(--txt-faint);
@@ -1096,85 +943,48 @@ function onPhone() {
 .sb-ws .chev.open {
   transform: rotate(90deg);
 }
-.sb-ws > :nth-child(2) {
-  color: var(--txt-dim);
+.sb-ws .ws-ico {
+  color: var(--txt-faint);
 }
-.sb-ws.act > :nth-child(2) {
-  color: var(--accent-text);
-}
+/* 项目名是「分组标签」，不是内容：字号小一档、字重中等、颜色降到 faint。
+   之前 13.5px / 650 / 近白，和下面的对话名（12.5px / 450）抢视线，
+   扫读侧栏时两个层级分不开，整列看着一样重。 */
 .sb-ws .t {
   flex: 1;
   min-width: 0;
-  font-size: 13.5px;
-  font-weight: 650;
+  font-size: 12.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--txt-faint);
 }
-.sb-ws .t {
-  color: inherit;
+.sb-ws:hover .t {
+  color: var(--txt-dim);
 }
+/* 路径失效不再用红字（红色只留给真正阻断操作的状态），
+   降成一个淡淡的警示点，详情走 title 提示 */
 .sb-ws .miss {
   flex: none;
-  font-size: 10.5px;
-  color: var(--danger);
-  opacity: 0.85;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--danger);
+  opacity: 0.55;
 }
 
 /* 通用条目：标题用亮色（--conv-txt），在深色侧栏里更白更醒目；
    顶格对齐分区标题（10px），用户要求对话列表不做额外缩进 */
 .sb-item {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 6px 0 10px;
-  border-radius: var(--radius-s);
-  color: var(--conv-txt);
-  font-size: 13.5px;
-  font-weight: 450;
-  cursor: pointer;
-  user-select: none;
-  position: relative;
+  --ui-row-fg: var(--conv-txt);
+  --ui-row-fw: 450;
 }
 /* 工作区二级对话：缩进两格，一眼看出从属于上面的工作区 */
 .sb-item.sub {
-  padding-left: 30px;
+  --ui-row-pad: 0 6px 0 30px;
 }
 /* 工作区右键菜单 */
-.ws-menu-bd {
-  position: fixed;
-  inset: 0;
-  z-index: 300;
-}
-.ws-menu {
-  position: fixed;
-  min-width: 170px;
-  padding: 5px;
-  background: var(--sheet);
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  box-shadow: var(--shadow-pop);
-  display: flex;
-  flex-direction: column;
-}
-.ws-menu button {
-  text-align: left;
-  padding: 7px 12px;
-  border-radius: 7px;
-  font-size: 12.5px;
-  color: var(--txt-dim);
-}
-.ws-menu button:hover {
-  background: rgba(var(--accent-rgb), 0.12);
-  color: var(--txt);
-}
-.ws-menu button.danger {
-  color: var(--danger);
-}
-.ws-menu button.danger:hover {
-  background: rgba(var(--danger-rgb), 0.14);
-}
 /* 侧栏里的行内重命名输入（VSCode 式，原位改） */
 .sb-rename {
   flex: 1;
@@ -1188,12 +998,7 @@ function onPhone() {
   font-size: 12.5px;
   outline: none;
 }
-.sb-item:hover {
-  background: rgba(var(--w-rgb), 0.06);
-  color: var(--txt);
-}
 .sb-item.act {
-  background: rgba(var(--w-rgb), 0.11);
   color: var(--txt);
   font-weight: 600;
 }
@@ -1201,8 +1006,13 @@ function onPhone() {
   flex: 1;
   min-width: 0;
   overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* 超长标题：右缘 22px 渐隐「朦胧带过」（ChatGPT 侧栏式），由 v-fade 指令判定溢出后挂 .fade，
+   短标题不受影响；hover 时行尾操作区自带同色渐变压上来，两者衔接 */
+.sb-item .t.fade {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
 }
 .star-mini {
   flex: none;
@@ -1226,37 +1036,8 @@ function onPhone() {
   white-space: nowrap;
 }
 
-/* hover 才出现的操作：绝对定位悬浮在行右端（渐变压住文字尾巴），不再把标题挤短 */
-.acts {
-  display: flex;
-  align-items: center;
-  gap: 1px;
-  position: absolute;
-  right: 4px;
-  top: 50%;
-  transform: translateY(-50%);
-  padding-left: 22px;
-  background: linear-gradient(to right, transparent, var(--bg-soft) 32%);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.12s ease;
-}
-.hover-act {
-  position: absolute;
-  right: 4px;
-  top: 50%;
-  transform: translateY(-50%);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 0.12s ease;
-}
-.sb-item:hover .acts,
-.sb-ws:hover .hover-act {
-  opacity: 1;
-  pointer-events: auto;
-}
-.acts button,
-.hover-act {
+/* hover 才出现的操作：定位 / 显隐 / 渐变压住文字尾巴都交给 UiListRow（hoverActions） */
+.ui-row-acts button {
   width: 22px;
   height: 22px;
   border-radius: 5px;
@@ -1265,26 +1046,20 @@ function onPhone() {
   justify-content: center;
   color: var(--txt-faint);
 }
-.acts button:hover {
+.ui-row-acts button:hover {
   background: rgba(var(--w-rgb), 0.12);
   color: var(--txt);
 }
-.acts button.danger:hover {
+.ui-row-acts button.danger:hover {
   color: var(--danger);
 }
-.sb-item:hover .tag {
-  display: none;
-}
-/* 行尾相对时间（Kimi Code 式）：hover 时让位给操作按钮 */
+/* 行尾相对时间（Kimi Code 式）：hover 时由 UiListRow 让位给操作按钮 */
 .sb-time {
   flex: none;
   align-self: center;
   font-size: 10.5px;
   color: var(--txt-faint);
   font-variant-numeric: tabular-nums;
-}
-.sb-item:hover .sb-time {
-  display: none;
 }
 
 .sb-empty {
@@ -1300,11 +1075,7 @@ function onPhone() {
 .sb-empty .lnk:hover {
   text-decoration: underline;
 }
-.sb-ws-empty {
-  padding: 2px 8px 6px 43px;
-  font-size: 12px;
-  color: var(--txt-faint);
-}
+/* 空工作区不再挂任何提示：hover 弹出「还没有对话」被用户视为干扰，零占位零弹窗 */
 
 /* 底部 */
 .sb-foot {
@@ -1362,58 +1133,105 @@ function onPhone() {
   font-size: 15px;
   color: var(--txt-dim);
 }
-
-/* 会话分支树 */
-.sb-tree-toggle {
+.sb-account-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 5px;
+  padding: 5px 6px 4px 8px;
+  border-radius: 12px;
+  background: rgba(var(--w-rgb), 0.035);
+  border: 1px solid rgba(var(--w-rgb), 0.06);
+}
+.sb-account-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex: 1;
+}
+.sb-avatar {
   flex: none;
-  height: 20px;
-  padding: 0 7px;
-  margin-left: auto;
-  border: 1px solid var(--line);
-  border-radius: 6px;
-  background: transparent;
-  color: var(--muted);
-  font-size: 11px;
-  line-height: 1;
-  cursor: pointer;
-}
-.sb-tree-toggle:hover {
-  color: var(--txt);
-  background: rgba(var(--w-rgb), 0.07);
-}
-.sb-sec-head .sb-tree-toggle + .sb-filter {
-  margin-left: 6px;
-}
-.sb-tree-item {
-  gap: 4px;
-  min-height: 30px;
-}
-.sb-tree-caret {
-  flex: none;
-  width: 14px;
-  height: 18px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  font-size: 10px;
-  line-height: 18px;
-  cursor: pointer;
-}
-.sb-tree-caret:hover { color: var(--txt); }
-.sb-tree-caret.ph { cursor: default; opacity: 0.45; }
-.sb-tree-prefix {
-  flex: none;
-  white-space: pre;
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-  font-size: 11px;
-  color: var(--muted);
-  opacity: 0.55;
-}
-.sb-tree-fork {
-  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: none;
+  background: linear-gradient(135deg, #3b82f6, #6366f1);
+  color: #fff;
   font-size: 12px;
-  color: var(--accent-text);
-  opacity: 0.8;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
 }
+.sb-account-name {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  border: none;
+  background: transparent;
+  color: var(--txt);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  padding: 3px 0;
+}
+.sb-account-input {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid var(--accent, #3b82f6);
+  background: var(--bg, #1e1e1e);
+  color: var(--txt);
+  font-size: 12.5px;
+  padding: 0 6px;
+  outline: none;
+}
+.sb-skydive-btn {
+  position: relative;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: rgba(var(--w-rgb), 0.46);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background .18s ease, color .18s ease, transform .12s var(--ease-press, ease);
+}
+.sb-skydive-btn:active { transform: scale(.9); }
+.sb-skydive-btn:hover { background: rgba(var(--w-rgb), 0.08); color: rgba(var(--w-rgb), 0.78); }
+.sb-skydive-btn.on { color: #2f9bff; background: transparent; }
+.sb-skydive-btn.on:hover { background: rgba(var(--w-rgb), 0.08); }
+.sb-skydive-btn::after {
+  content: attr(data-tip);
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 50%;
+  transform: translateX(-50%) translateY(3px);
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: #1b1c1f;
+  color: #f5f6f8;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+  box-shadow: 0 4px 14px rgba(0,0,0,.22);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .16s ease, transform .16s ease;
+  z-index: 200;
+}
+.sb-skydive-btn:hover::after { opacity: 1; transform: translateX(-50%) translateY(0); transition-delay: .35s; }
+
 </style>

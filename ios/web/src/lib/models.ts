@@ -41,7 +41,7 @@ export const THINK_LEVELS = ['auto', 'off', 'low', 'medium', 'high'] as const
 const CAP_WORDS: Record<string, string[]> = {
   image: ['dall-e', 'dalle', 'flux', 'seedream', 'imagen', 'kolors', 'midjourney', 'sd3', 'sdxl', 'text2img', 'image-gen', 'cogview', 'wanx'],
   video: ['sora', 'veo', 'kling', 'hailuo', 'runway', 'pika', 'cogvideo'],
-  vision: ['-vl', 'vl-', 'vision', '-4v', 'omni', 'gemini', 'claude-3', 'claude-4', 'claude-sonnet', 'claude-opus', 'claude-haiku', 'gpt-4o', 'gpt-5', 'gpt-6', 'step-1o'],
+  vision: ['-vl', 'vl-', 'vision', '-4v', 'omni', 'gemini', 'gemma', 'claude-3', 'claude-4', 'claude-sonnet', 'claude-opus', 'claude-haiku', 'gpt-4o', 'gpt-5', 'gpt-6', 'step-1o'],
   audio: ['asr', 'whisper', 'transcribe', 'tts', 'speech', '-audio', 'audio-', 'stepaudio'],
   realtime: ['realtime'],
   reasoning: ['-think', 'thinking', 'reasoner', 'deepseek-r', 'qwq', '-r1'],
@@ -69,10 +69,11 @@ function guessCaps(model: string) {
   })
 }
 
+/** 猜不出窗口就返回 0（未知），不用 128k 冒充真实上限 */
 function guessCtx(model: string) {
   const low = (model || '').toLowerCase()
   for (const [k, v] of CTX_WORDS) if (low.includes(k)) return v
-  return 128_000
+  return 0
 }
 
 /** 优先用已单独加载的 providers，其次用 /api/config 带回的那份 */
@@ -88,8 +89,19 @@ export function providerById(id: string): Provider | undefined {
 
 export function modelMeta(providerId: string, model: string): ModelMeta {
   const meta = providerById(providerId)?.model_meta?.[model]
-  if (meta) return meta
-  return { caps: guessCaps(model), ctx: guessCtx(model), thinking: 'auto' }
+  const inferred = guessCtx(model)
+  if (!meta) {
+    return { caps: guessCaps(model), ctx: inferred, ctx_source: inferred ? 'inferred' : 'unknown', thinking: 'auto' }
+  }
+  // 存储里可能只写了 thinking，缺省字段补回推断值，不能直接当 Unknown
+  const storedCtx = Number(meta.ctx) || 0
+  return {
+    ...meta,
+    caps: Array.isArray(meta.caps) ? meta.caps : guessCaps(model),
+    ctx: storedCtx || inferred,
+    ctx_source: storedCtx ? meta.ctx_source || 'manual' : inferred ? 'inferred' : 'unknown',
+    thinking: meta.thinking || 'auto',
+  }
 }
 
 export function activeModel(): { provider: string; model: string } {

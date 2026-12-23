@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
 import { computed, ref } from 'vue'
 import { activeConv, state, ui, toast } from '../lib/state'
 import { openCodeViewer, openWsSheet, revertWsFile } from '../lib/api'
-import { shell } from '../lib/shell'
+import { setPanelTab } from '../lib/shell'
 import Icon from './Icon.vue'
 
 /** 右面板「变更」页：本对话里 AI 读 / 写过的工作区文件（Kimi Code 式：M/R 徽章 + 列表/树形切换） */
@@ -128,7 +129,7 @@ function open(c: Change) {
   }
 }
 function goFiles() {
-  shell.tab = 'files'
+  setPanelTab('files')
 }
 
 const hasWs = computed(() => !!ws.value)
@@ -151,15 +152,46 @@ async function revertView() {
   reverting.value = true
   try {
     const r = await revertWsFile(v.wsId, v.path)
-    toast(`已还原 ${v.path.split('/').pop()}（还剩 ${r.left} 份备份可继续撤销）`)
+    toast(t('已还原 {name}（还剩 {n} 份备份可继续撤销）', { name: v.path.split('/').pop() || '', n: String(r.left) }))
     closeView()
   } catch (e: any) {
-    toast(e?.message || '还原失败')
+    toast(e?.message || t('还原失败'))
   } finally {
     reverting.value = false
   }
 }
 const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
+
+/* diff 行内批注（Codex 式）：hover 一行点 +，写下反馈后预填进输入框发给 AI。
+ * 行号按「新文件」口径：+ 和上下文行递增，- 行不递增。 */
+const annotateIdx = ref(-1)
+const annotateText = ref('')
+function lineNo(idx: number): number {
+  let n = 0
+  for (let i = 0; i <= idx; i++) {
+    const t = (view.value?.diff || [])[i]?.t
+    if (t === '+' || t === ' ') n++
+  }
+  return n
+}
+function openAnnotate(idx: number) {
+  annotateIdx.value = annotateIdx.value === idx ? -1 : idx
+  annotateText.value = ''
+}
+function sendAnnotate(idx: number) {
+  const why = annotateText.value.trim()
+  const v = view.value
+  if (!why || !v) return
+  const no = lineNo(idx)
+  const ln = v.diff[idx]
+  const snippet = (ln?.s || '').trim().slice(0, 120)
+  state.prefill = {
+    text: t('请按我对 {path} 第 {no} 行的批注修改：{why}{snippet}。改动范围尽量小，改完跑验证。', { path: v.path, no: String(no), why, snippet: snippet ? t('\n（这一行现在是：{snippet}）', { snippet }) : '' }),
+    seq: Date.now(),
+  }
+  annotateIdx.value = -1
+  toast(t('批注已填进输入框，确认措辞后发送'))
+}
 </script>
 
 <template>
@@ -174,63 +206,85 @@ const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
         <span v-if="view.added != null || view.removed != null" class="pcv-diff">
           <i v-if="view.added" class="d-add">+{{ view.added }}</i><i v-if="view.removed" class="d-rem">-{{ view.removed }}</i>
         </span>
-        <button class="pcv-full" :disabled="reverting" title="撤销这次改动（还原到改动前）" @click="revertView">
+        <button class="pcv-full" :disabled="reverting" :title="t('撤销这次改动（还原到改动前）')" @click="revertView">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10h11a5 5 0 0 1 0 10h-3" /><path d="M8 6l-4 4 4 4" /></svg>
         </button>
-        <button class="pcv-full" title="全屏查看当前文件" @click="openFullFromView">
+        <button class="pcv-full" :title="t('全屏查看当前文件')" @click="openFullFromView">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" /></svg>
         </button>
       </div>
       <div v-if="view.diff && view.diff.length" class="pcv-lines">
-        <div v-for="(ln, i) in view.diff" :key="i" class="dl" :class="{ add: ln.t === '+', del: ln.t === '-', ctx: ln.t === ' ' }">
-          <span class="dl-sign">{{ ln.t }}</span><span class="dl-txt">{{ ln.s || ' ' }}</span>
-        </div>
-        <div v-if="view.truncated" class="dl more">… 改动超过 240 行已截断，点右上角图标看完整文件</div>
+        <template v-for="(ln, i) in view.diff" :key="i">
+          <div class="dl-wrap">
+            <div class="dl" :class="{ add: ln.t === '+', del: ln.t === '-', ctx: ln.t === ' ' }">
+              <span class="dl-no">{{ lineNo(i) || '' }}</span>
+              <span class="dl-sign">{{ ln.t }}</span><span class="dl-txt">{{ ln.s || ' ' }}</span>
+              <button
+                v-if="ln.t !== '-'"
+                class="dl-anno-btn"
+                :class="{ on: annotateIdx === i }"
+                :title="t('批注这一行，反馈发给 AI')"
+                @click="openAnnotate(i)"
+              >+</button>
+            </div>
+            <div v-if="annotateIdx === i" class="dl-anno">
+              <input
+                v-model="annotateText"
+                type="text"
+                :placeholder="t('第 {n} 行要怎么改？', { n: String(lineNo(i)) })"
+                @keydown.enter.prevent="sendAnnotate(i)"
+                @keydown.esc.prevent="annotateIdx = -1"
+              />
+              <button :disabled="!annotateText.trim()" @click="sendAnnotate(i)">{{ t('发送批注') }}</button>
+            </div>
+          </div>
+        </template>
+        <div v-if="view.truncated" class="dl more">{{ t('… 改动超过 240 行已截断，点右上角图标看完整文件') }}</div>
       </div>
-      <div v-else class="pcv-none">这次写入没有留下行级 diff（可能是新文件或未记录），点右上角看完整文件。</div>
+      <div v-else class="pcv-none">{{ t('这次写入没有留下行级 diff（可能是新文件或未记录），点右上角看完整文件。') }}</div>
     </template>
     <template v-else-if="wsRemoved">
       <div class="pc-none">
         <Icon name="folder" :size="28" />
-        <b>这个对话绑定的工作区已被移除</b>
-        <p>在输入框下方点「工作区」重新绑定一个文件夹，AI 读写过的文件会按轮次列在这里。</p>
-        <button class="pc-btn" @click="openWsSheet(true)">重新绑定</button>
+        <b>{{ t('这个对话绑定的工作区已被移除') }}</b>
+        <p>{{ t('在输入框下方点「工作区」重新绑定一个文件夹，AI 读写过的文件会按轮次列在这里。') }}</p>
+        <button class="pc-btn" @click="openWsSheet(true)">{{ t('重新绑定') }}</button>
       </div>
     </template>
     <template v-else-if="!hasWs">
       <div class="pc-none">
         <Icon name="folder-plus" :size="28" />
-        <b>这个对话没有绑定工作区</b>
-        <p>在输入框下方点「工作区」绑定一个文件夹，AI 读写过的文件会按轮次列在这里。</p>
-        <button class="pc-btn" @click="openWsSheet(true)">绑定工作区</button>
+        <b>{{ t('这个对话没有绑定工作区') }}</b>
+        <p>{{ t('在输入框下方点「工作区」绑定一个文件夹，AI 读写过的文件会按轮次列在这里。') }}</p>
+        <button class="pc-btn" @click="openWsSheet(true)">{{ t('绑定工作区') }}</button>
       </div>
     </template>
     <template v-else-if="!changes.length">
       <div class="pc-none">
         <Icon name="diff" :size="28" />
-        <b>还没有文件变更</b>
-        <p>让 AI 读取或修改 <b class="ws">{{ ws?.name }}</b> 里的文件后，这里会列出每个文件的读 / 写记录。</p>
-        <button class="pc-btn ghost" @click="goFiles">浏览工作区文件</button>
+        <b>{{ t('还没有文件变更') }}</b>
+        <p>{{ t('让 AI 读取或修改') }} <b class="ws">{{ ws?.name }}</b> {{ t('里的文件后，这里会列出每个文件的读 / 写记录。') }}</p>
+        <button class="pc-btn ghost" @click="goFiles">{{ t('浏览工作区文件') }}</button>
       </div>
     </template>
     <template v-else>
       <div class="pc-sum">
         <Icon name="folder" :size="14" class="pc-wsico" />
         <b class="pc-wsname" :title="ws?.path">{{ ws?.name }}</b>
-        <span class="pc-n">{{ changes.length }} 个文件<template v-if="written"> · {{ written }} 个被修改</template></span>
-        <span v-if="totals.a || totals.r" class="pc-total" title="累计改动行数"><i v-if="totals.a" class="d-add">+{{ totals.a }}</i><i v-if="totals.r" class="d-rem">-{{ totals.r }}</i></span>
+        <span class="pc-n">{{ written ? t('{n} 个文件 · {m} 个被修改', { n: String(changes.length), m: String(written) }) : t('{n} 个文件', { n: String(changes.length) }) }}</span>
+        <span v-if="totals.a || totals.r" class="pc-total" :title="t('累计改动行数')"><i v-if="totals.a" class="d-add">+{{ totals.a }}</i><i v-if="totals.r" class="d-rem">-{{ totals.r }}</i></span>
         <div class="pc-mode">
-          <button :class="{ on: viewMode === 'list' }" title="列表" @click="viewMode = 'list'">
+          <button :class="{ on: viewMode === 'list' }" :title="t('列表')" @click="viewMode = 'list'">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01" /></svg>
           </button>
-          <button :class="{ on: viewMode === 'tree' }" title="树形" @click="viewMode = 'tree'">
+          <button :class="{ on: viewMode === 'tree' }" :title="t('树形')" @click="viewMode = 'tree'">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4v13a2 2 0 0 0 2 2h13" /><path d="M4 9h4M8 15h6" /></svg>
           </button>
         </div>
       </div>
       <div v-if="viewMode === 'list'" class="pc-list">
         <button v-for="c in changes" :key="c.path" class="pc-row" @click="open(c)">
-          <span class="badge" :class="c.written ? 'm' : 'r'" :title="c.written ? '被修改' : '被读取'">{{ c.written ? 'M' : 'R' }}</span>
+          <span class="badge" :class="c.written ? 'm' : 'r'" :title="c.written ? t('被修改') : t('被读取')">{{ c.written ? 'M' : 'R' }}</span>
           <span class="path" :title="c.path">{{ c.path }}</span>
           <span class="meta">{{ c.touches > 1 ? `×${c.touches}` : '' }}</span>
         </button>
@@ -248,13 +302,13 @@ const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
             <span class="path">{{ row.node.name }}</span>
           </button>
           <button v-else class="pc-row" :style="{ paddingLeft: 8 + row.depth * 14 + 'px' }" @click="open(row.node.file)">
-            <span class="badge" :class="row.node.file.written ? 'm' : 'r'" :title="row.node.file.written ? '被修改' : '被读取'">{{ row.node.file.written ? 'M' : 'R' }}</span>
+            <span class="badge" :class="row.node.file.written ? 'm' : 'r'" :title="row.node.file.written ? t('被修改') : t('被读取')">{{ row.node.file.written ? 'M' : 'R' }}</span>
             <span class="path" :title="row.node.path">{{ row.node.name }}</span>
             <span class="meta">{{ row.node.file.touches > 1 ? `×${row.node.file.touches}` : '' }}</span>
           </button>
         </template>
       </div>
-      <p class="pc-tip">写入前都经过确认卡批准；点文件可在阅读器里查看当前内容。</p>
+      <p class="pc-tip">{{ t('写入前都经过确认卡批准；点文件可在阅读器里查看当前内容。') }}</p>
     </template>
   </div>
 </template>
@@ -289,7 +343,7 @@ const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: var(--font-mono);
+  font-family: var(--font-ui);
   font-size: 12px;
   color: var(--txt);
 }
@@ -331,9 +385,34 @@ const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
   font-size: 11.5px;
   line-height: 1.6;
 }
+.dl-wrap { position: relative; }
+.dl-anno-btn {
+  flex: none; width: 16px; height: 16px; margin-left: auto;
+  border: 1px solid var(--line); border-radius: 4px; background: var(--surface);
+  color: var(--txt-faint); font-size: 11px; line-height: 1; cursor: pointer; opacity: 0;
+}
+.dl-wrap:hover .dl-anno-btn, .dl-anno-btn.on { opacity: 1; }
+.dl-anno-btn:hover, .dl-anno-btn.on { color: var(--accent); border-color: var(--accent); }
+.dl-anno {
+  display: flex; gap: 6px; padding: 5px 10px 7px 34px; background: rgba(var(--accent-rgb), 0.06);
+}
+.dl-anno input {
+  flex: 1; min-width: 0; padding: 4px 7px; border: 1px solid var(--line); border-radius: 5px;
+  background: var(--surface); color: var(--txt); font-family: var(--font-sans); font-size: 11.5px; outline: none;
+}
+.dl-anno input:focus { border-color: var(--accent); }
+.dl-anno button {
+  flex: none; padding: 0 8px; border: 1px solid var(--accent); border-radius: 5px;
+  background: rgba(var(--accent-rgb), 0.12); color: var(--accent-text); font-family: var(--font-sans); font-size: 10.5px; cursor: pointer;
+}
+.dl-anno button:disabled { opacity: 0.45; cursor: default; }
+.pcv-lines .dl-no {
+  position: absolute; left: 4px; top: 0; width: 30px; text-align: right;
+  color: var(--txt-faint); opacity: 0.55; user-select: none; font-size: 10px; line-height: 1.6;
+}
 .pcv-lines .dl {
   display: flex;
-  padding: 0 10px;
+  padding: 0 10px 0 40px;
   white-space: pre;
 }
 .pcv-lines .dl-sign {
@@ -513,7 +592,7 @@ const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
 .path {
   flex: 1;
   min-width: 0;
-  font-family: var(--font-mono);
+  font-family: var(--font-ui);
   font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;

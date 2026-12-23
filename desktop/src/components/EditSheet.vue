@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
 import { ref, watch } from 'vue'
 import { ui, toast } from '../lib/state'
 import { editAndResend } from '../lib/chat'
+import UiSheet from './ui/UiSheet.vue'
 
 const text = ref('')
 const ta = ref<HTMLTextAreaElement | null>(null)
@@ -33,39 +35,30 @@ function close() {
 }
 
 function submit() {
-  const t = text.value.trim()
-  if (!t) {
-    toast('内容不能为空')
+  const txt = text.value.trim()
+  if (!txt) {
+    toast(t('内容不能为空'))
     return
   }
   const i = ui.editIndex
   const imgs = ui.editImages?.length ? ui.editImages : undefined
   close()
-  editAndResend(i, t, imgs)
+  editAndResend(i, txt, imgs)
 }
 </script>
 
 <template>
-  <div id="editSheet" class="sheet" :class="{ open: ui.editIndex >= 0 }" :inert="ui.editIndex < 0">
-    <div class="sheet-head">
-      <button class="icon-btn" aria-label="关闭" @click="close">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
-      </button>
-      <h2>编辑消息</h2>
-      <button class="save" @click="submit">重新发送</button>
-    </div>
-    <div class="sheet-body">
-            <textarea ref="ta" v-model="text" rows="3" @input="autoResize"></textarea>
-    </div>
-  </div>
+  <UiSheet id="editSheet" :open="ui.editIndex >= 0" :title="t('编辑消息')" :draggable="false" @close="close">
+    <template #head-right>
+      <button class="save" @click="submit">{{ t('重新发送') }}</button>
+    </template>
+    <textarea ref="ta" v-model="text" rows="3" @input="autoResize"></textarea>
+  </UiSheet>
 </template>
 
 <style scoped>
 #editSheet {
-  z-index: 54;
-}
-.sheet-body {
-  padding: 16px 18px calc(22px + var(--safe-b));
+  z-index: var(--z-edit);
 }
 .hint {
   font-size: 12.5px;

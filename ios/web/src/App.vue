@@ -5,7 +5,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { state, live, ui, loadStore, saveStore, newConv, activeConv, isTouch, syncToServer, toast } from './lib/state'
 import { loadConfig, closeAll, saveToken, openWsSheet, startPairHeartbeat } from './lib/api'
 
-import { sendMessage, scrollToBottom, updateJumpLatest } from './lib/chat'
+import { resumeStoredTasks, sendMessage, scrollToBottom, updateJumpLatest } from './lib/chat'
 
 import { ensureTtsCtx } from './lib/tts'
 
@@ -16,6 +16,7 @@ import TopBar from './components/TopBar.vue'
 import EmptyState from './components/EmptyState.vue'
 
 import MessageRow from './components/MessageRow.vue'
+import { MESSAGE_WINDOW_CAP, windowMessages, createMessageKeys } from './lib/messageWindow'
 
 import Composer from './components/Composer.vue'
 
@@ -66,6 +67,17 @@ const conv = computed(() => activeConv())
 
 const messages = computed(() => conv.value?.messages || [])
 
+/* 长会话窗口化：与桌面端同一套算法，DOM 里最多挂 60 条；realIndex 保留原数组下标 */
+const windowExpanded = ref(0)
+const windowStart = computed(() => windowMessages(messages.value, windowExpanded.value).start)
+const visibleMessages = computed(() => messages.value.slice(windowStart.value))
+const hasEarlier = computed(() => windowStart.value > 0)
+const msgKey = createMessageKeys<object>()
+const realIndex = (i: number) => windowStart.value + i
+function loadEarlier() {
+  windowExpanded.value += MESSAGE_WINDOW_CAP
+}
+
 const hasMessages = computed(() => messages.value.length > 0)
 
 /* 流式中的临时消息只挂在发起它的那个会话上，切到别的会话不显示 */
@@ -108,11 +120,26 @@ async function submitToken() {
 
 
 
+let lastScrollTop = 0
+
 function onScroll(e: Event) {
 
   const sc = e.target as HTMLElement
 
-  ui.stick = sc.scrollHeight - sc.scrollTop - sc.clientHeight < 90
+  const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight
+
+  const delta = sc.scrollTop - lastScrollTop
+
+  lastScrollTop = sc.scrollTop
+
+  // WorkBuddy 式：上滚就停住（正文继续后台输出），只有滚到最底（≤16px）才恢复跟随
+  if (delta < -12) {
+    ui.stick = false
+    ui.lastUserScrollAt = Date.now()
+  } else if (gap <= 16 && delta > 0) {
+    ui.stick = true
+    ui.lastUserScrollAt = 0
+  }
 
   ui.topbarScrolled = sc.scrollTop > 4
 
@@ -201,6 +228,16 @@ function regenerate() {
 
 }
 
+function continueGeneration() {
+  const c = activeConv()
+  if (!c || state.streaming) return
+  const last = c.messages[c.messages.length - 1]
+  if (!last || last.role !== 'assistant' || !last.error) return
+  last.error = undefined
+  saveStore()
+  void sendMessage('', { resume: true, continue: true, convId: c.id })
+}
+
 
 
 /** 第 i 条（助手）消息的分支信息：数量/当前指针/预览文本；没有分支返回 null（不显示切换器） */
@@ -260,34 +297,22 @@ function switchBranch(userIdx: number, idx: number) {
 /* 切后台断流后自动续跑 */
 
 function tryResumeStream() {
-
-  const info = state.resumeTask
-
-  if (!info || !info.taskId || state.streaming) return
-
-  if (document.visibilityState === 'hidden') return
-
-  state.resumeTask = null
-
-  if (info.convId !== state.activeId) return
-
-  setTimeout(() => sendMessage('', { resume: true, taskId: info.taskId }), 200)
-
+  void resumeStoredTasks()
 }
 
 
 
 /* AI 写文件确认卡：批准了服务端才真正落盘（人在环） */
 
-function approveConfirm() {
+function approveConfirm(session = false) {
 
   const c = state.pendingConfirm
 
   if (!c) return
 
-  void answerConfirm(c.id, true)
+  void answerConfirm(c.id, true, session)
 
-  if (live.active) live.note = c.cmd ? '已批准，正在执行命令…' : '已批准，正在写入文件…'
+  if (live.active) live.note = session ? '本次会话同类操作已放行…' : c.cmd ? '已批准，正在执行命令…' : '已批准，正在写入文件…'
 
 }
 
@@ -297,7 +322,14 @@ function denyConfirm() {
 
   if (!c) return
 
+  const why = window.prompt('为什么拒绝？填了会把原因发给 AI，让它按反馈调整方案（留空就是单纯拒绝）') || ''
+
   void answerConfirm(c.id, false)
+
+  if (why.trim()) {
+    const scope = c.cmd ? `命令「${c.cmd}」` : `对「${c.path || c.ws || '文件'}」的写入`
+    state.prefill = { text: `我拒绝了${scope}。原因：${why.trim()}。请按这个反馈调整方案。`, seq: Date.now() }
+  }
 
 }
 
@@ -553,6 +585,8 @@ onMounted(async () => {
 
   if (!state.convs.length) newConv()
 
+  void resumeStoredTasks()
+
   nextTick(() => scrollToBottom(true))
 
 
@@ -706,11 +740,13 @@ onUnmounted(() => {
 
     <div id="messages">
 
+      <button v-if="hasEarlier" class="load-earlier" @click="loadEarlier">加载更早的消息</button>
+
       <MessageRow
 
-        v-for="(m, i) in messages"
+        v-for="(m, i) in visibleMessages"
 
-        :key="i"
+        :key="msgKey(m)"
 
         :role="m.role"
 
@@ -747,23 +783,28 @@ onUnmounted(() => {
 
         :elapsed="m.elapsed"
 
-        :actions="m.role === 'assistant' && !!m.content"
+        :actions="m.role === 'assistant' && !!m.content && !m.error"
 
-        :index="i"
+        :index="realIndex(i)"
 
-        :branch-count="branchInfo(i)?.count || 0"
+        :branch-count="branchInfo(realIndex(i))?.count || 0"
 
-        :branch-active="branchInfo(i)?.active ?? -1"
+        :branch-active="branchInfo(realIndex(i))?.active ?? -1"
 
-        :branch-previews="branchInfo(i)?.previews || []"
+        :branch-previews="branchInfo(realIndex(i))?.previews || []"
 
-        :can-regen="m.role === 'assistant' && i === messages.length - 1 && !state.streaming"
+        :can-regen="m.role === 'assistant' && realIndex(i) === messages.length - 1 && !state.streaming"
+
+        :can-retry="m.role === 'assistant' && !!m.error && realIndex(i) === messages.length - 1 && !state.streaming"
+
+        :can-continue="m.role === 'assistant' && !!m.error && !!m.content && realIndex(i) === messages.length - 1 && !state.streaming"
 
         @regenerate="regenerate"
+          @continue="continueGeneration"
           @rewind="rewind"
           @fork="forkConv"
 
-        @switch-branch="switchBranch(i - 1, $event)"
+        @switch-branch="switchBranch(realIndex(i) - 1, $event)"
 
         @edit="onEdit"
 
@@ -959,7 +1000,9 @@ onUnmounted(() => {
 
         <button class="cf-deny" @click="denyConfirm">拒绝</button>
 
-        <button class="cf-ok" @click="approveConfirm">{{ state.pendingConfirm.cmd ? '批准执行' : '批准写入' }}</button>
+        <button class="cf-always" title="本次会话同类操作不再询问" @click="approveConfirm(true)">本次都允许</button>
+
+        <button class="cf-ok" @click="approveConfirm()">{{ state.pendingConfirm.cmd ? '批准执行' : '批准写入' }}</button>
 
       </div>
 
@@ -1359,6 +1402,16 @@ onUnmounted(() => {
 
 }
 
+.cf-always {
+
+  background: rgba(var(--accent-rgb), 0.12);
+
+  border: 1px solid rgba(var(--accent-rgb), 0.4);
+
+  color: var(--accent-text);
+
+}
+
 .cf-ok {
 
   background: var(--accent);
@@ -1544,6 +1597,20 @@ onUnmounted(() => {
   border-color: var(--accent);
 
 }
+
+.load-earlier {
+  display: block;
+  margin: 0 auto 14px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: transparent;
+  color: var(--txt-dim);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.load-earlier:active { background: rgba(var(--w-rgb), .08); }
 
 </style>
 

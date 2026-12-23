@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { codeView, state } from '../lib/state'
 import { closeCodeViewer, openCodeViewer, wsTreeChildren, type WsTreeEntry } from '../lib/api'
@@ -136,7 +137,7 @@ onUnmounted(() => {
 })
 
 const lang = computed(() => langOf(codeView.name || codeView.path))
-const langLabel = computed(() => (lang.value === 'txt' ? '纯文本' : lang.value.toUpperCase()))
+const langLabel = computed(() => (lang.value === 'txt' ? t('纯文本') : lang.value.toUpperCase()))
 const MAX_LINES = 4000
 const allLines = computed(() => (codeView.text ? highlightLines(codeView.text, lang.value) : []))
 const lines = computed(() => (allLines.value.length > MAX_LINES ? allLines.value.slice(0, MAX_LINES) : allLines.value))
@@ -233,7 +234,7 @@ watch(
 
 const fmtSize = computed(() => {
   const s = codeView.text.length
-  return s > 10240 ? (s / 1024).toFixed(1) + ' KB' : s + ' 字'
+  return s > 10240 ? (s / 1024).toFixed(1) + ' KB' : t('{n} 字', { n: String(s) })
 })
 
 /* 面包屑：工作区 › 目录 › 文件 */
@@ -244,7 +245,7 @@ const crumbDim = computed(() => {
   const head = wsLabel.value ? wsLabel.value + ' › ' : ''
   return (head + parts.join(' › ') + (parts.length ? ' › ' : '')).slice(-60)
 })
-const crumbCur = computed(() => codeView.name || '未选择文件')
+const crumbCur = computed(() => codeView.name || t('未选择文件'))
 
 /* 文件类型色点（Seti 图标风） */
 const EXT_COLOR: Record<string, string> = {
@@ -265,14 +266,14 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
   <div v-if="codeView.open" class="cv-root">
     <!-- 标题栏（含刘海安全区，按钮 40×40） -->
     <div class="cv-top">
-      <button class="cv-btn" aria-label="文件树" @click="toggleTree">
+      <button class="cv-btn" :aria-label="t('文件树')" @click="toggleTree">
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h10" /></svg>
       </button>
       <div class="cv-crumb">
         <span v-if="crumbDim" class="cv-crumb-dim">{{ crumbDim }}</span>
         <span class="cv-crumb-cur">{{ crumbCur }}</span>
       </div>
-      <button class="cv-btn" aria-label="关闭" @click="closeCodeViewer">
+      <button class="cv-btn" :aria-label="t('关闭')" @click="closeCodeViewer">
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
       </button>
     </div>
@@ -289,25 +290,25 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
     <!-- 文件内查找栏（Ctrl+F） -->
     <div v-if="findOpen" class="cv-find" @keydown.esc.prevent.stop="closeFind">
       <svg class="cv-fi" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7" /><path d="M20 20l-4-4" /></svg>
-      <input ref="findInput" v-model="findQ" type="text" placeholder="在本文件中查找…" autocomplete="off" spellcheck="false"
+      <input ref="findInput" v-model="findQ" type="text" :placeholder="t('在本文件中查找…')" autocomplete="off" spellcheck="false"
         @keydown.enter.prevent="jumpHit(findCur + (findHits.length ? 1 : 0))"
         @keydown.shift.enter.prevent="jumpHit(findCur - 1)" />
       <span class="cv-fc" :class="{ none: findQ && !findHits.length }">
         {{ findHits.length ? `${findCur + 1}/${findHits.length}` : findQ ? '0/0' : '' }}
       </span>
-      <button class="cv-fb" :class="{ on: findCase }" title="区分大小写" @click="findCase = !findCase">Aa</button>
-      <button class="cv-fb" title="上一个（Shift+Enter）" :disabled="!findHits.length" @click="jumpHit(findCur - 1)">↑</button>
-      <button class="cv-fb" title="下一个（Enter）" :disabled="!findHits.length" @click="jumpHit(findCur + 1)">↓</button>
-      <button class="cv-fb" title="关闭（Esc）" @click="closeFind">✕</button>
+      <button class="cv-fb" :class="{ on: findCase }" :title="t('区分大小写')" @click="findCase = !findCase">Aa</button>
+      <button class="cv-fb" :title="t('上一个（Shift+Enter）')" :disabled="!findHits.length" @click="jumpHit(findCur - 1)">↑</button>
+      <button class="cv-fb" :title="t('下一个（Enter）')" :disabled="!findHits.length" @click="jumpHit(findCur + 1)">↓</button>
+      <button class="cv-fb" :title="t('关闭（Esc）')" @click="closeFind">✕</button>
     </div>
 
     <div class="cv-main">
       <!-- 资源管理器侧栏（#181818） -->
       <div class="cv-tree" :class="{ open: codeView.tree }">
-        <div class="cv-tree-head">资源管理器</div>
-        <div class="cv-tree-ws">{{ wsLabel || '工作区文件' }}</div>
+        <div class="cv-tree-head">{{ t('资源管理器') }}</div>
+        <div class="cv-tree-ws">{{ wsLabel || t('工作区文件') }}</div>
         <div class="cv-tree-list">
-          <div v-if="treeLoading" class="cv-tree-note">读取文件树…</div>
+          <div v-if="treeLoading" class="cv-tree-note">{{ t('读取文件树…') }}</div>
           <div v-else-if="treeErr" class="cv-tree-note err">{{ treeErr }}</div>
           <button
             v-for="n in visible"
@@ -323,23 +324,23 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
             <span v-if="!n.dir && n.size != null && n.size < 102400" class="cv-nsize">{{ n.size < 1024 ? n.size + 'B' : (n.size / 1024).toFixed(0) + 'K' }}</span>
           </button>
         </div>
-        <div class="cv-tree-foot">共 {{ flat.length }} 项 · 只读</div>
+        <div class="cv-tree-foot">{{ t('共 {n} 项 · 只读', { n: String(flat.length) }) }}</div>
       </div>
       <div v-if="codeView.tree" class="cv-tree-mask" @click="codeView.tree = false"></div>
 
       <!-- 编辑区 -->
       <div ref="scroller" class="cv-scroll" @scroll.passive="onScroll">
-        <div v-if="codeView.loading" class="cv-note">读取文件…</div>
+        <div v-if="codeView.loading" class="cv-note">{{ t('读取文件…') }}</div>
         <div v-else-if="codeView.error" class="cv-note err">{{ codeView.error }}</div>
         <div v-else-if="!codeView.path" class="cv-welcome">
           <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /><path d="M9 13h6M9 17h4" /></svg>
-          <b>打开一个文件开始阅读</b>
-          <button class="cv-welcome-btn" @click="codeView.tree = true">打开资源管理器</button>
-          <p>只读预览 · 改代码直接在对话里让 AI 改<br />（写盘前会弹确认卡）</p>
+          <b>{{ t('打开一个文件开始阅读') }}</b>
+          <button class="cv-welcome-btn" @click="codeView.tree = true">{{ t('打开资源管理器') }}</button>
+          <p>{{ t('只读预览 · 改代码直接在对话里让 AI 改') }}<br />{{ t('（写盘前会弹确认卡）') }}</p>
         </div>
         <template v-else>
-          <div v-if="lineCut" class="cv-notice">文件较长，仅显示前 {{ MAX_LINES }} 行</div>
-          <div v-else-if="codeView.truncated" class="cv-notice">文件过大，只加载了前 300 KB</div>
+          <div v-if="lineCut" class="cv-notice">{{ t('文件较长，仅显示前 {n} 行', { n: String(MAX_LINES) }) }}</div>
+          <div v-else-if="codeView.truncated" class="cv-notice">{{ t('文件过大，只加载了前 300 KB') }}</div>
           <div class="cv-virtual" :style="{ height: lines.length * LINE_H + 'px' }">
             <div v-for="(_, i) in slice" :key="start + i" class="cv-line" :style="{ top: padTop + i * LINE_H + 'px' }">
               <span class="cv-ln">{{ start + i + 1 }}</span>
@@ -352,8 +353,8 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
 
     <!-- 状态栏 -->
     <div class="cv-status">
-      <span class="cv-status-ro">只读</span>
-      <span v-if="codeView.path" class="cv-status-info">{{ langLabel }} · {{ lineTotal }} 行 · {{ fmtSize }}</span>
+      <span class="cv-status-ro">{{ t('只读') }}</span>
+      <span v-if="codeView.path" class="cv-status-info">{{ langLabel }} · {{ t('{n} 行', { n: String(lineTotal) }) }} · {{ fmtSize }}</span>
     </div>
   </div>
 </template>
@@ -363,12 +364,12 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
 .cv-root {
   position: fixed;
   inset: 0;
-  z-index: 90;
+  z-index: var(--z-code);
   background: #1f1f1f;
   color: #cccccc;
   display: flex;
   flex-direction: column;
-  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, Menlo, monospace;
+  font-family: var(--font-mono);
 }
 /* 标题栏：padding-top 带上刘海安全区（与应用顶栏同一变量），按钮 40×40 好点 */
 .cv-top {
@@ -478,7 +479,7 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
   background: #181818;
   border-right: 1px solid #2b2b2b;
   transform: translateX(-103%);
-  transition: transform 0.22s cubic-bezier(0.3, 0.8, 0.3, 1);
+  transition: transform 0.22s var(--ease-out);
   display: flex;
   flex-direction: column;
 }
@@ -715,7 +716,7 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
   position: absolute;
   top: calc(52px + var(--safe-t));
   right: 18px;
-  z-index: 95;
+  z-index: var(--z-code);
   display: flex;
   align-items: center;
   gap: 3px;

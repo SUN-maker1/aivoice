@@ -1,12 +1,18 @@
 import { createApp } from 'vue'
 import 'katex/dist/katex.min.css'
+import '@fontsource-variable/inter' // 内置 Inter Variable：Windows 上没有 Inter 时不再静默回退 Arial（Codex 同款观感）
 import './style.css'
 import './styles/shell.css' // 桌面壳层（三栏布局）：必须排在 style.css 之后覆盖手机版骨架
+import './styles/motion.css' // 动效令牌（曲线 / 时长 / 按压缩放）：组件与业务样式统一引用
 import './lib/boot' // 必须先于 App/state 执行：扫码带来的 ?token= 要在 state 读 localStorage 之前写入
 import App from './App.vue'
+import SkydiveWindow from './components/SkydiveWindow.vue'
+import CuMarkWindow from './components/CuMarkWindow.vue'
 import { state, ui, toast } from './lib/state'
 import { initUpdaterBridge } from './lib/updater'
 import { startEvents } from './lib/events'
+import { initCuMarkBridge } from './lib/cuMarkBus'
+import { t } from './lib/i18n'
 
 // Electron 壳里挂 html.electron 标记：CSS 据此做无边框标题栏的顶部让位与拖拽条
 if ((window as any).aivoiceShell) document.documentElement.classList.add('electron')
@@ -33,19 +39,34 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 // 首屏骨架只负责 JS 到达前那几百毫秒，挂载前撤掉，免得和真实界面并存
 document.getElementById('sk')?.remove()
 
-createApp(App).mount('#app')
+const isSkydiveWindow = new URLSearchParams(location.search).get('skydive') === '1'
+const isCuMarkWindow = new URLSearchParams(location.search).get('cumark') === '1'
 
-// 自动更新桥：Electron 壳里生效（源码模式/浏览器静默跳过）
-initUpdaterBridge()
+if (isCuMarkWindow) {
+  document.documentElement.classList.add('cumark-window')
+  document.title = 'Skydive Mark'
+  createApp(CuMarkWindow).mount('#app')
+} else if (isSkydiveWindow) {
+  document.documentElement.classList.add('skydive-window')
+  document.title = 'Skydive'
+  createApp(SkydiveWindow).mount('#app')
+} else {
+  createApp(App).mount('#app')
 
-// 跨设备实时事件：手机/电脑任一端变更，秒级拉取同步（断线自动重连）
-startEvents()
+  // 自动更新桥：Electron 壳里生效（源码模式/浏览器静默跳过）
+  initUpdaterBridge()
+
+  // 跨设备实时事件：手机/电脑任一端变更，秒级拉取同步（断线自动重连）
+  startEvents()
+  // 把 CU 落点坐标转发给全屏透明标注层（Skydive 式屏幕圈选）
+  initCuMarkBridge()
+}
 
 // 界面轻量更新完成后的重载标记：进来先告诉用户
 const uiUpdated = sessionStorage.getItem('aivoice.ui-updated')
 if (uiUpdated) {
   sessionStorage.removeItem('aivoice.ui-updated')
-  toast(`界面已更新到 v${uiUpdated} ✨`, 4200)
+  toast(t('界面已更新到 v{version} ✨', { version: uiUpdated }), 4200)
 }
 
 // 代码块「复制」按钮：事件委托，渲染器只负责注入按钮
@@ -67,8 +88,8 @@ document.addEventListener('click', (e) => {
   navigator.clipboard
     .writeText(text)
     .then(() => {
-      btn.textContent = '已复制'
-      window.setTimeout(() => (btn.textContent = '复制'), 1200)
+      btn.textContent = t('已复制')
+      window.setTimeout(() => (btn.textContent = t('复制')), 1200)
     })
     .catch(() => {})
 })

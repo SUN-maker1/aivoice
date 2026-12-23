@@ -1,0 +1,250 @@
+/* =====================================================================
+   动效令牌：曲线与时长全站只有这一处来源。
+   组件 / 业务样式一律引用这里的变量，不再各自写死 cubic-bezier 和毫秒数；
+   以后想整体调手感（更脆 / 更绵）只改这一个文件。
+   时长阶梯：--dur-1 微反馈（按下、变色） · --dur-2 常规（hover、小位移） ·
+            --dur-3 入退场（弹层、胶囊展开） · --dur-4 大面板 / 页面级
+   ===================================================================== */
+:root {
+  /* 曲线 */
+  --ease-press: cubic-bezier(0.2, 0.8, 0.2, 1); /* 按下：零延迟跟手 */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1); /* 入场：快起慢收，滑到位 */
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1); /* 中距离位移 / 状态互换 */
+  --ease-exit: cubic-bezier(0.4, 0, 1, 1); /* 退场：加速离开，不拖尾 */
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1); /* 回弹：轻微过冲，松手 / 弹出时用 */
+
+  /* 时长 */
+  --dur-1: 120ms;
+  --dur-2: 200ms;
+  --dur-3: 320ms;
+  --dur-4: 480ms;
+
+  /* 按压缩放 */
+  --press-pill: 0.96;
+  --press-icon: 0.92;
+}
+
+/* =====================================================================
+   流式光标：正文正在往外吐时，挂在最后一段文字末尾的呼吸光标。
+   用伪元素实现，不动渲染出的 HTML：优先挂在最后一个块级子元素里，
+   纯文本块（没有子元素）就挂在块自身上。
+   ===================================================================== */
+/* 用户要求去掉正文末尾的闪烁蓝条：正文一停它会造成"还没输出完"的错觉，
+   并在消息替换时产生额外重排。保留类但不渲染任何伪元素。 */
+.ui-stream-tail > :last-child::after,
+.ui-stream-tail:not(:has(> *))::after {
+  content: none;
+  display: none;
+}
+@keyframes ui-caret {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.15;
+  }
+}
+
+/* =====================================================================
+   通用进退场类（弹层 / 菜单 / 对话框共用）：
+   进场走弹簧带一点过冲，退场加速收掉不拖尾。组件只写结构，动效全走这里。
+   - ui-pop：从锚点那一侧滑出（--ui-pop-y 决定方向，UiPopover 定位时写入）
+   - ui-modal：居中对话框，从下方 10px 浮起
+   - ui-fade：纯透明度（背板 / 遮罩）
+   ===================================================================== */
+.ui-pop-enter-active {
+  transition:
+    opacity var(--dur-1) linear,
+    transform var(--dur-2) var(--ease-spring);
+}
+.ui-pop-leave-active {
+  transition:
+    opacity var(--dur-1) linear,
+    transform var(--dur-1) var(--ease-exit);
+}
+.ui-pop-enter-from,
+.ui-pop-leave-to {
+  opacity: 0;
+  transform: translateY(var(--ui-pop-y, 6px)) scale(0.96);
+}
+.ui-modal-enter-active {
+  transition:
+    opacity var(--dur-2) linear,
+    transform var(--dur-3) var(--ease-spring);
+}
+.ui-modal-leave-active {
+  transition:
+    opacity var(--dur-1) linear,
+    transform var(--dur-1) var(--ease-exit);
+}
+.ui-modal-enter-from,
+.ui-modal-leave-to {
+  opacity: 0;
+  transform: translateY(10px) scale(0.96);
+}
+.ui-fade-enter-active,
+.ui-fade-leave-active {
+  transition: opacity var(--dur-1) linear;
+}
+.ui-fade-enter-from,
+.ui-fade-leave-to {
+  opacity: 0;
+}
+/* toast 栈：新的一条从下方弹起；旧的一条淡出后，剩下的整体滑上去 */
+.ui-toast-enter-active {
+  transition:
+    opacity var(--dur-2) linear,
+    transform var(--dur-3) var(--ease-spring);
+}
+.ui-toast-leave-active {
+  transition:
+    opacity var(--dur-1) linear,
+    transform var(--dur-1) var(--ease-exit);
+}
+.ui-toast-enter-from,
+.ui-toast-leave-to {
+  opacity: 0;
+  transform: translateY(12px) scale(0.94);
+}
+.ui-toast-move {
+  transition: transform var(--dur-3) var(--ease-out);
+}
+
+/* =====================================================================
+   View Transitions：共享元素补间（group）走入场曲线，整页淡入淡出（root）走常规档，
+   页面级过渡不拖。带 view-transition-name 的元素会在新旧状态之间自动补间。
+   ===================================================================== */
+::view-transition-group(*) {
+  animation-duration: var(--dur-3);
+  animation-timing-function: var(--ease-out);
+}
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: var(--dur-2);
+}
+
+/* =====================================================================
+   主题切换：旧主题原地不动，新主题从点击位置圆形扩散盖上去（withThemeTransition 加 vt-theme 类）
+   ===================================================================== */
+html.vt-theme::view-transition-old(root) {
+  animation: none;
+}
+html.vt-theme::view-transition-new(root) {
+  animation: ui-theme-reveal var(--dur-4) var(--ease-in-out) both;
+}
+@keyframes ui-theme-reveal {
+  from {
+    clip-path: circle(0 at var(--vt-x, 50%) var(--vt-y, 50%));
+  }
+  to {
+    clip-path: circle(150vmax at var(--vt-x, 50%) var(--vt-y, 50%));
+  }
+}
+
+/* =====================================================================
+   会话切换：消息区轻量淡入。切换时消息整批换 key 会瞬间替换，
+   这里只做一次短促淡入，不重挂载、不打断流式输出。
+   ===================================================================== */
+#messages.conv-fade {
+  animation: conv-fade-in var(--dur-2) var(--ease-out) both;
+}
+@keyframes conv-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #messages.conv-fade { animation: none; }
+}
+
+/* =====================================================================
+   右面板开合：从右侧滑入/滑出 + 淡入淡出。退场元素滑出后才卸载让位，
+   宽度归位被滑出动作掩盖，不会看到中栏突然跳动。
+   ===================================================================== */
+.rp-panel-enter-active {
+  transition:
+    transform var(--dur-3) var(--ease-out),
+    opacity var(--dur-2) var(--ease-out);
+}
+.rp-panel-leave-active {
+  transition:
+    transform var(--dur-2) var(--ease-exit),
+    opacity var(--dur-1) linear;
+}
+.rp-panel-enter-from,
+.rp-panel-leave-to {
+  transform: translateX(24px);
+  opacity: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .rp-panel-enter-active,
+  .rp-panel-leave-active {
+    transition: none;
+  }
+}
+
+/* =====================================================================
+   面板 / 侧栏宽度过渡：只在按钮触发的宽度变化（放大预览、双击复位、退出放大）
+   时由 shell.ts 短暂挂 .layout-anim，拖拽调宽全程不挂——保证拖拽 1:1 跟手，
+   按钮触发则顺滑展开。中栏是 flex 被动项，会随两侧连续变化自然跟随。
+   ===================================================================== */
+html.layout-anim .rp,
+html.layout-anim .sb {
+  transition: flex-basis var(--dur-3) var(--ease-out);
+}
+@media (prefers-reduced-motion: reduce) {
+  html.layout-anim .rp,
+  html.layout-anim .sb {
+    transition: none;
+  }
+}
+
+/* =====================================================================
+   错误抖动：出错提示 / 校验失败的输入框左右甩一下
+   ===================================================================== */
+@keyframes ui-shake {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+  20% {
+    transform: translateX(-5px);
+  }
+  40% {
+    transform: translateX(4px);
+  }
+  60% {
+    transform: translateX(-3px);
+  }
+  80% {
+    transform: translateX(2px);
+  }
+}
+.ui-shake {
+  animation: ui-shake var(--dur-4) var(--ease-in-out);
+}
+
+/* =====================================================================
+   中心列整页进场（手机连接 / 插件中心）：这两页是 v-if 直接挂载，原本
+   点一下就“啪”地出现、毫无过渡。改成挂载即从下方轻轻上浮 + 淡入，
+   走全站统一曲线与时长令牌。只做纵向位移不缩放——两页铺满容器，
+   缩放会露出边缘背景。退场保持干脆，不引入 out-in 的等待延迟。
+   ===================================================================== */
+.page-swap-in {
+  animation: page-swap-in var(--dur-3) var(--ease-out) both;
+}
+@keyframes page-swap-in {
+  from {
+    opacity: 0;
+    transform: translateY(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .page-swap-in {
+    animation: none;
+  }
+}

@@ -1,0 +1,258 @@
+/********************************************************************************************************
+ * @file    AAA_emi.c
+ *
+ * @brief   This is the source file for TLK KMD SDK
+ *
+ * @author  KMD GROUP
+ * @date    06,2020
+ *
+ * @par     Copyright (c) 2020, Telink Semiconductor (Shanghai) Co., Ltd. ("TELINK")
+ *
+ *          Licensed under the Apache License, Version 2.0 (the "License");
+ *          you may not use this file except in compliance with the License.
+ *          You may obtain a copy of the License at
+ *
+ *              http://www.apache.org/licenses/LICENSE-2.0
+ *
+ *          Unless required by applicable law or agreed to in writing, software
+ *          distributed under the License is distributed on an "AS IS" BASIS,
+ *          WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ *          See the License for the specific language governing permissions and
+ *          limitations under the License.
+ *
+ *******************************************************************************************************/
+
+#include "AAA_project_config.h"
+
+#if APP_FLASH_LOCK_ENABLE
+#include "../../../chip/B87/drivers/flash/flash_type.h"
+_attribute_ram_code_sec_ void flash_lock_init(void);
+_attribute_ram_code_sec_ void flash_unlock_init(void);
+#endif
+extern void user_init();
+extern void main_loop (void);
+
+void user_set_cap_freoft(u8 cap_frqoft)
+{
+	analog_write(0x8A, (analog_read(0x8A) & 0xc0)|(cap_frqoft & 0x3f));
+
+}
+
+
+/**
+ * @brief       This function .generate rand
+ * @param[in]   data	- output data
+ * @param[in]   len	- data len
+ * @return      
+ * @note        
+ */
+void generateRandomNum(int len, unsigned char *data)
+{
+	int i;
+	unsigned int randNums = 0;
+    /* if len is odd */
+	for (i=0; i<len; i++ ) {
+		if( (i & 3) == 0 ){
+			randNums = rand();//generate random
+		}
+
+		data[i] = randNums & 0xff;//set to data
+		randNums >>=8;
+	}
+}
+
+/**
+ * @brief		This function serves to handle the interrupt of MCU
+ * @param[in] 	none
+ * @return 		none
+ */
+_attribute_ram_code_sec_ void irq_handler(void)
+{
+	u32 src = reg_irq_src;
+	if(src & FLD_IRQ_TMR1_EN)
+	{
+		irq_host_timer1();
+		reg_tmr_sta = FLD_TMR_STA_TMR1;//write 1 to clear
+	}
+
+	unsigned short rf_irq_src = rf_irq_src_get();//get irq src
+   	if (rf_irq_src)//has irq
+	{
+       	if (rf_irq_src & FLD_RF_IRQ_TX)//irq tx
+		{
+			PIN_DEBUG_RF_TX_LEVEL(0);//debug
+			rf_tx_irq_handle();//tx irq handle
+			rf_irq_clr_src(FLD_RF_IRQ_TX);//clr irq tx flag
+		}
+
+		if (rf_irq_src & FLD_RF_IRQ_RX)//irq rx 
+		{
+			PIN_DEBUG_RF_RX_IRQ_TOGGLE;//debug
+			rf_rx_irq_handle();//irq rx proc
+			rf_irq_clr_src(FLD_RF_IRQ_RX);//clr rx irq src
+		}
+    }
+}
+
+
+/**
+ * @brief       This function init dongle led init
+ * @return      
+ * @note        
+ */
+void dongle_led_btn_init()
+{
+#if USER_DEBUG//usb debug en
+	gpio_set_output_en(D1_LED_PIN,1);//led 1 output en
+	gpio_set_output_en(D2_LED_PIN,1);//led 2 output en
+	gpio_set_output_en(D3_LED_PIN,1);//led 3 output en
+	gpio_set_output_en(D4_LED_PIN,1);//led 4 output en
+	gpio_set_output_en(D5_LED_PIN,1);//led 5 output en
+	
+	gpio_write(D1_LED_PIN, 1);//led 1 on
+	gpio_write(D2_LED_PIN, 1);//led 2 on
+	gpio_write(D3_LED_PIN, 1);//led 3 on
+	gpio_write(D4_LED_PIN, 1);//led 4 on
+	gpio_write(D5_LED_PIN, 1);//led 5 on
+	gpio_set_output_en(RF_CHAN_CHANGE_PIN,1);
+
+	gpio_set_input_en(BNT_1_PIN, 1);//btn 1 pin en
+	gpio_set_input_en(BNT_2_PIN, 1);//btn 2 pin en
+	gpio_setup_up_down_resistor(BNT_1_PIN, PM_PIN_PULLUP_10K);//10k pullup
+	gpio_setup_up_down_resistor(BNT_2_PIN, PM_PIN_PULLUP_10K);//10k pullup
+#endif
+}
+/**
+ * @brief		This is main function
+ * @param[in]	none
+ * @return      none
+ */
+int main (void)   //must on ramcode
+{
+	blc_pm_select_internal_32k_crystal();
+	cpu_wakeup_init(LDO_MODE, INTERNAL_CAP_XTAL24M);
+
+    //Note: This function must be called, otherwise an abnormal situation may occur.
+    //Called immediately after cpu_wakeup_init, set in other positions, some calibration values may not take effect.
+    user_read_flash_value_calib();
+
+	int deepRetWakeUp = pm_is_MCU_deepRetentionWakeup();  //MCU deep retention wakeUp
+	gpio_init(!deepRetWakeUp);
+
+	dongle_led_btn_init();
+
+	clock_init(SYS_CLK);//init clck
+
+#if (APP_FLASH_LOCK_ENABLE)//flash lock en
+	flash_lock_init();//flash lock
+#endif
+	random_generator_init();//must
+
+   	custom_init();//init cumstom cfg
+
+	//user_set_cap_freoft(0x4d);// set the interanl cap value
+
+	user_init();//usr init
+
+    printf("dongle_init\r\n");//usb debug
+
+	while (1) {
+		main_loop ();//main loop
+	}
+
+	return 0;
+}
+
+
+#if (APP_FLASH_LOCK_ENABLE)
+
+_attribute_data_retention_ unsigned int mid;
+
+/**
+ * @brief       This function init flash lock
+ * @return      
+ * @note        
+ */
+_attribute_ram_code_sec_ void flash_lock_init(void)
+{
+	printf("flash_lock_init\r\n");//flash lock init debug
+	mid = flash_read_mid();
+
+	printf("mid flash:%x\r\n",mid);//debug mid
+
+	switch(mid)
+	{
+	case 0x1160c8:
+        if (0 == (flash_read_status_mid1160c8() & FLASH_WRITE_STATUS_BP_MID1160C8))
+            flash_lock_mid1160c8(FLASH_LOCK_LOW_64K_MID1160C8);//1160c8 lcok
+		break;
+	case 0x1360c8:
+        if (0 ==  (flash_read_status_mid1360c8() & FLASH_WRITE_STATUS_BP_MID1360C8));
+            flash_lock_mid1360c8(FLASH_LOCK_LOW_256K_MID1360C8);//1360c8 lcok
+		break;
+	case 0x1460c8:
+        if (0 == (flash_read_status_mid1460c8() & FLASH_WRITE_STATUS_BP_MID1460C8))
+            flash_lock_mid1460c8(FLASH_LOCK_LOW_768K_MID1460C8);//1460c8 lcok
+		break;
+	case 0x11325e:
+        if (0 == (flash_read_status_mid11325e() & FLASH_WRITE_STATUS_BP_MID11325E))
+            flash_lock_mid11325e(FLASH_LOCK_LOW_64K_MID11325E);//11325e lcok
+		break;
+	case 0x13325e:
+        if (0 == (flash_read_status_mid13325e() & FLASH_WRITE_STATUS_BP_MID13325E))
+            flash_lock_mid13325e(FLASH_LOCK_LOW_256K_MID13325E);//13325e lcok
+		break;
+	case 0x14325e:
+        if (0 == (flash_read_status_mid14325e() & FLASH_WRITE_STATUS_BP_MID14325E))
+            flash_lock_mid14325e(FLASH_LOCK_LOW_768K_MID14325E);//14325e lcok
+		break;
+	default:
+		break;
+
+	}
+}
+
+
+
+
+/**
+ * @brief       This function init flash unlock
+ * @return      
+ * @note        
+ */
+_attribute_ram_code_sec_ void flash_unlock_init(void)
+{
+
+	switch(mid)
+	{
+	case 0x1160c8:
+        if (0 != (flash_read_status_mid1160c8() & FLASH_WRITE_STATUS_BP_MID1160C8))
+            flash_unlock_mid1160c8();//1160c8 unlcok
+		break;
+	case 0x1360c8:
+        if (0 !=  (flash_read_status_mid1360c8() & FLASH_WRITE_STATUS_BP_MID1360C8));
+            flash_unlock_mid1360c8();//1360c8 unlcok
+		break;
+	case 0x1460c8:
+        if (0 != (flash_read_status_mid1460c8() & FLASH_WRITE_STATUS_BP_MID1460C8))
+            flash_unlock_mid1460c8();//1460c8 unlcok
+		break;
+	case 0x11325e:
+        if (0 != (flash_read_status_mid11325e() & FLASH_WRITE_STATUS_BP_MID11325E))
+            flash_unlock_mid11325e();//11325e unlcok
+		break;
+	case 0x13325e:
+        if (0 != (flash_read_status_mid13325e() & FLASH_WRITE_STATUS_BP_MID13325E))
+            flash_unlock_mid13325e();//13325e unlcok
+		break;
+	case 0x14325e:
+        if (0 != (flash_read_status_mid14325e() & FLASH_WRITE_STATUS_BP_MID14325E))
+            flash_unlock_mid14325e();//14325e unlcok
+		break;
+	default:
+		break;
+	}
+}
+
+#endif
+

@@ -9,21 +9,38 @@ import {
 } from '../lib/api'
 import ExtSheet from './ExtSheet.vue'
 import MemoryPanel from './MemoryPanel.vue'
+import UiSheet from './ui/UiSheet.vue'
+import UiSwitch from './ui/UiSwitch.vue'
+import UiSegmented from './ui/UiSegmented.vue'
+import UiSlider from './ui/UiSlider.vue'
+import UiChip from './ui/UiChip.vue'
+import UiField from './ui/UiField.vue'
+import UiInput from './ui/UiInput.vue'
+import UiTextarea from './ui/UiTextarea.vue'
+import UiSelect from './ui/UiSelect.vue'
+import UiTicker from './ui/UiTicker.vue'
 import { enablePush, disablePush, pushReady } from '../lib/push'
 import { stopSpeaking } from '../lib/tts'
-import { SOUND_STYLES, soundStyle, setSoundStyle, soundVol, setSoundVol, playDoneSound, type SoundStyle } from '../lib/sound'
+import { SOUND_STYLES, soundStyle, setSoundStyle, soundVol, setSoundVol, playDoneSound, uiSound, uiSoundOn, setUiSoundOn, type SoundStyle } from '../lib/sound'
+
+import { withThemeTransition } from '../lib/motion'
 import { upd } from '../lib/updater'
+import { lang, setLang, t, type Lang } from '../lib/i18n'
+import { localizeServerMessage } from '../lib/serverText'
 
 const form = reactive({
-  vision_model: '',
+  cu_free_mode: false,
+  cu_custom_instructions: '',
   system_prompt: '',
   temperature: 0.7,
   max_tokens: 0,
   coding_model: '',
   perm_mode: "default",
+  sandbox_mode: "best_effort",
   asr_model: '',
   tts_model: '',
   tts_voice: 'alloy',
+  process_style: 'flat',
 })
 
 const saving = ref(false)
@@ -33,16 +50,16 @@ const saving = ref(false)
 type SettingsTab = 'assistant' | 'billing' | 'push' | 'mcp' | 'ext' | 'memory' | 'general' | 'version'
 const tab = ref<SettingsTab>('assistant')
 /* 页面式设置：左侧分组导航（Zed 风格），navQ 做标题过滤 */
-const NAV: { title: string; items: { id: SettingsTab; label: string }[] }[] = [
-  { title: '基础设置', items: [{ id: 'assistant', label: '助手与模型' }, { id: 'general', label: '通用与外观' }] },
-  { title: '通知与扩展', items: [{ id: 'push', label: '通知推送' }, { id: 'mcp', label: 'MCP 扩展' }, { id: 'ext', label: '钩子与命令' }, { id: 'memory', label: '分层记忆' }] },
-  { title: '数据与系统', items: [{ id: 'billing', label: '费用统计' }, { id: 'version', label: '版本更新' }] },
-]
+const NAV = computed<{ title: string; items: { id: SettingsTab; label: string }[] }[]>(() => [
+  { title: t('基础'), items: [{ id: 'assistant', label: t('助手与模型') }, { id: 'general', label: t('通用与外观') }] },
+  { title: t('扩展'), items: [{ id: 'mcp', label: t('MCP 扩展') }, { id: 'ext', label: t('钩子与命令') }, { id: 'memory', label: t('分层记忆') }] },
+  { title: t('系统'), items: [{ id: 'push', label: t('通知推送') }, { id: 'billing', label: t('费用统计') }, { id: 'version', label: t('版本更新') }] },
+])
 const navQ = ref('')
 function navHit(label: string) {
   return !navQ.value.trim() || label.toLowerCase().includes(navQ.value.trim().toLowerCase())
 }
-const activeLabel = computed(() => NAV.flatMap((g) => g.items).find((i) => i.id === tab.value)?.label || '')
+const activeLabel = computed(() => NAV.value.flatMap((g) => g.items).find((i) => i.id === tab.value)?.label || '')
 
 /* ---- 工具调用自检：验证「当前模型能不能真的调工具」 ---- */
 const diagBusy = ref(false)
@@ -52,7 +69,7 @@ async function runDiag() {
   if (diagBusy.value) return
   diagBusy.value = true
   diagOk.value = null
-  diagText.value = '正在让模型调用一次测试工具…'
+  diagText.value = t('正在让模型调用一次测试工具…')
   try {
     const res = await fetch(withToken('/api/diag/tools'), {
       method: 'POST',
@@ -62,16 +79,54 @@ async function runDiag() {
     const j = await res.json()
     if (j.ok) {
       diagOk.value = true
-      diagText.value = `通过：${j.model} 能正常发起工具调用（${j.ms}ms）。改代码能力正常。`
+      diagText.value = t('通过：{model} 能正常发起工具调用（{ms}ms）。改代码能力正常。', { model: String(j.model), ms: String(j.ms) })
     } else {
       diagOk.value = false
-      diagText.value = `${j.error || '检测失败'}${j.detail ? '：' + String(j.detail).slice(0, 160) : ''}`
+      diagText.value = `${j.error || t('检测失败')}${j.detail ? t('：{detail}', { detail: String(j.detail).slice(0, 160) }) : ''}`
     }
   } catch (e: any) {
     diagOk.value = false
-    diagText.value = '检测请求失败：' + (e?.message || '')
+    diagText.value = t('检测请求失败：') + (e?.message || '')
   } finally {
     diagBusy.value = false
+  }
+}
+
+/* ---- 模型测速：冷首字 / 缓存命中后首字 / TPS / 缓存命中率 ---- */
+const speedBusy = ref(false)
+const speedOk = ref<null | boolean>(null)
+const speedText = ref('')
+const speedDetail = ref('')
+async function runSpeed() {
+  if (speedBusy.value) return
+  speedBusy.value = true
+  speedOk.value = null
+  speedDetail.value = ''
+  speedText.value = t('正在测速：发两次小请求，测冷启动首字、输出速度与提示缓存命中…')
+  try {
+    const res = await fetch(withToken('/api/speedtest'), {
+      method: 'POST',
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ model: state.cfg.model || '' }),
+    })
+    const j = await res.json()
+    if (j.ok) {
+      speedOk.value = true
+      const ttft = j.ttft_ms != null ? fmtMs(j.ttft_ms) : '—'
+      const warm = j.warm_ttft_ms != null ? fmtMs(j.warm_ttft_ms) : '—'
+      const tps = (j.decode_tps ?? j.tps) != null ? `${j.decode_tps ?? j.tps} tok/s` : '—'
+      const hit = j.cache_hit_pct != null ? `${Number(j.cache_hit_pct).toFixed(0)}%` : t('上游未返回缓存字段')
+      speedText.value = t('{model}：首字 {ttft}（缓存命中后 {warm}） · 生成速度 {tps} · 缓存命中 {hit}', { model: String(j.model), ttft, warm, tps, hit })
+      speedDetail.value = t('输入 {p} tokens（命中 {c}），输出 {o} tokens，端到端 {tps} tok/s，总耗时 {total}{warm}', { p: String(j.prompt_tokens || 0), c: String(j.cached_tokens || 0), o: String(j.completion_tokens || 0), tps: String(j.tps ?? '—'), total: fmtMs(j.total_ms || 0), warm: j.warm_ok === false ? t('；第二次请求失败：{err}', { err: j.warm_error || '' }) : '' })
+    } else {
+      speedOk.value = false
+      speedText.value = `${j.error || t('测速失败')}${j.detail ? t('：{detail}', { detail: String(j.detail).slice(0, 160) }) : ''}`
+    }
+  } catch (e: any) {
+    speedOk.value = false
+    speedText.value = t('测速请求失败：') + (e?.message || '')
+  } finally {
+    speedBusy.value = false
   }
 }
 
@@ -82,14 +137,14 @@ const verLatest = ref('')
 const verNote = ref('')
 const fmtSpeed = (b: number) => (b >= 1048576 ? `${(b / 1048576).toFixed(1)} MB/s` : `${Math.round(b / 1024)} KB/s`)
 const verStatusLine = computed(() => {
-  if (verBusy.value) return '正在检查更新…'
-  if (upd.status === 'installing') return '正在退出并安装更新，完成后会自动重新打开…'
-  if (verNote.value.startsWith('检查失败') || verNote.value.startsWith('检查超时')) return verNote.value
+  if (verBusy.value) return t('正在检查更新…')
+  if (upd.status === 'installing') return t('正在退出并安装更新，完成后会自动重新打开…')
+  if (verNote.value.startsWith(t('检查失败')) || verNote.value.startsWith(t('检查超时'))) return verNote.value
   if (upd.status === 'downloading' && upd.stage) return `${upd.stage}… ${upd.percent}%`
-  if (upd.status === 'available') return `发现完整更新 v${upd.version}：点「完整更新」下载`
+  if (upd.status === 'available') return t('发现完整更新 v{version}：点「完整更新」下载', { version: String(upd.version || '') })
   if (upd.status === 'downloading')
-    return `完整更新包下载中… ${upd.percent}%${upd.speed ? ` · ${fmtSpeed(upd.speed)}` : ''}`
-  if (upd.status === 'ready') return `完整更新已就绪：点「重启并安装」`
+    return t('完整更新包下载中… {percent}%{speed}', { percent: String(upd.percent), speed: upd.speed ? ` · ${fmtSpeed(upd.speed)}` : '' })
+  if (upd.status === 'ready') return t('完整更新已就绪：点「重启并安装」')
   return verNote.value
 })
 function verNewer(next: string) {
@@ -104,40 +159,42 @@ function verNewer(next: string) {
 async function checkNow() {
   const api = (window as any).aivoiceShell
   if (!api?.checkUpdate) {
-    verNote.value = '网页 / 源码模式没有自动更新，仅安装版生效'
+    verNote.value = t('网页 / 源码模式没有自动更新，仅安装版生效')
     return
   }
   verBusy.value = true
-  verNote.value = '正在检查更新…'
+  verNote.value = t('正在检查更新…')
   try {
     const [r] = await Promise.all([
       Promise.race([
         // force=true：主进程丢弃启动时的缓存快照，真的去请求一次更新源
         api.checkUpdate(true),
-        new Promise((resolve) => setTimeout(() => resolve({ error: '检查超时（15 秒无响应）' }), 15000)),
+        new Promise((resolve) => setTimeout(() => resolve({ error: t('检查超时（15 秒无响应）') }), 15000)),
       ]),
     ])
     if (!r || r.error) {
       verLatest.value = ''
-      const reason = (r && r.error) || '网络不可达'
-      verNote.value = `检查失败：${reason}`
+      const reason = (r && r.error) || t('网络不可达')
+      verNote.value = t('检查失败：{reason}', { reason: String(reason) })
     } else if (verNewer(r.version)) {
       verLatest.value = r.version
       verNote.value = ''
       // 关键：手动检查也必须把状态机推进到 available，否则「完整更新」按钮不出现，
       // 用户看到的就是「点了检查更新没反应」。
       upd.version = r.version
+      upd.notes = r.notes || ''
+      upd.date = r.date || ''
       if (upd.status !== 'downloading' && upd.status !== 'ready') upd.status = 'available'
     } else {
       verLatest.value = r.version
-      verNote.value = '已是最新版本 ✓'
+      verNote.value = t('已是最新版本 ✓')
       if (upd.status === 'available' && upd.version !== r.version) {
         upd.status = 'idle'
         upd.version = ''
       }
     }
   } catch {
-    verNote.value = '检查失败'
+    verNote.value = t('检查失败')
   } finally {
     verBusy.value = false
   }
@@ -148,17 +205,17 @@ async function downloadNow() {
   // 立即切到下载态：隐藏「重启并安装」，防止下载中误点安装（旧包引用已作废）
   upd.status = 'downloading'
   upd.percent = 0
-  upd.stage = '正在连接更新源'
-  const r = await api.downloadUpdate().catch(() => ({ ok: false, error: '下载失败' }))
+  upd.stage = t('正在连接更新源')
+  const r = await api.downloadUpdate().catch(() => ({ ok: false, error: t('下载失败') }))
   if (r && r.ok === false) {
     // 全部下载源都失败：退回「可下载」状态，按钮重新出现
     upd.status = 'available'
-    toast('下载失败：' + (r.error || '网络问题'), 4200)
+    toast(t('下载失败：') + (r.error || t('网络问题')), 4200)
   }
 }
 function installNow() {
   // 先给用户明确反馈，再发 IPC；主进程也会延迟 1.2 秒退出，保证这条提示看得见。
-  toast('正在退出并安装更新，完成后会自动重新打开…', 5000)
+  toast(t('正在退出并安装更新，完成后会自动重新打开…'), 5000)
   setTimeout(() => {
     ;(window as any).aivoiceShell?.installUpdate?.()
   }, 400)
@@ -178,15 +235,19 @@ onMounted(async () => {
 
 function fill() {
   const c = state.cfg
-  form.vision_model = c.vision_model || ''
+  form.cu_free_mode = (c as any).cu_free_mode === true
+  form.cu_custom_instructions = String((c as any).cu_custom_instructions || '')
   form.system_prompt = c.system_prompt || ''
   form.temperature = c.temperature ?? 0.7
   form.max_tokens = c.max_tokens ?? 0
   form.coding_model = ((c as any).routing || {}).coding_model || ''
   form.perm_mode = String((c as any).perm_mode || "default")
+  form.sandbox_mode = String((c as any).sandbox_mode || "best_effort")
   form.asr_model = c.asr_model || ''
   form.tts_model = c.tts_model || ''
   form.tts_voice = c.tts_voice || 'alloy'
+  // 只保留平铺一种：老配置里的 hidden/grouped/collapsed 一律按 flat 打开，保存后写回 flat
+  form.process_style = 'flat'
 }
 
 
@@ -212,6 +273,18 @@ watch(
   },
 )
 
+// Custom instructions 自动保存（600ms 防抖；内容与 state.cfg 一致时跳过防循环）
+let ciAutoTimer: ReturnType<typeof setTimeout> | null = null
+watch(() => form.cu_custom_instructions, (val) => {
+  if (!ui.settings) return
+  if (String(val || '').trim() === String((state.cfg as any)?.cu_custom_instructions || '').trim()) return
+  if (ciAutoTimer) clearTimeout(ciAutoTimer)
+  ciAutoTimer = setTimeout(() => {
+    ciAutoTimer = null
+    postConfig({ cu_custom_instructions: String(val || '').slice(0, 4000) }).catch(() => {})
+  }, 600)
+})
+
 // 切到「费用」页签时才去拉数据（要请求运营商接口，不必每次开设置都查一遍）
 watch(tab, (t) => {
   if (t === 'billing' && ui.settings) refreshBilling()
@@ -228,9 +301,18 @@ function toggleSound() {
   localStorage.setItem('aivoice.sound', state.soundOn ? '1' : '0')
 }
 
-function toggleMascot() {
-  state.mascotOn = !state.mascotOn
-  localStorage.setItem('aivoice.mascot', state.mascotOn ? '1' : '0')
+/* ---- 语音实验项（原在「+」工具菜单，挪进设置统一管） ---- */
+function toggleRealtime() {
+  state.realtimeMode = !state.realtimeMode
+  localStorage.setItem('aivoice.rt', state.realtimeMode ? '1' : '0')
+}
+function toggleStreamAsr() {
+  state.streamAsr = !state.streamAsr
+  localStorage.setItem('aivoice.sasr', state.streamAsr ? '1' : '0')
+}
+function cycleVoiceLen() {
+  state.voiceLen = state.voiceLen === 'detail' ? 'short' : 'detail'
+  localStorage.setItem('aivoice.voicelen', state.voiceLen)
 }
 
 /* ---- 完成音效风格与音量（点风格名试听） ---- */
@@ -241,30 +323,40 @@ function pickSoundStyle(s: { id: SoundStyle; name: string }) {
   setSoundStyle(s.id)
   if (state.soundOn) playDoneSound(s.id) // 试听
 }
-function onSndVol() {
-  setSoundVol(sndVol.value / 100)
+function onSndVol(v: number) {
+  sndVol.value = v
+  setSoundVol(v / 100)
 }
 
-async function save() {
-  saving.value = true
+/** 界面微音效开关：存 localStorage，打开时试听一声 */
+const uiSoundEnabled = ref(uiSoundOn())
+watch(uiSoundEnabled, (on) => {
+  setUiSoundOn(on)
+  if (on) uiSound('pop')
+})
+
+async function save() {  saving.value = true
   try {
     const { ok, error } = await postConfig({
-      vision_model: form.vision_model.trim(),
+      cu_free_mode: form.cu_free_mode,
+      cu_custom_instructions: form.cu_custom_instructions,
       system_prompt: form.system_prompt,
       temperature: Number(form.temperature),
       max_tokens: Number(form.max_tokens || 0),
       routing: { coding_model: form.coding_model.trim() },
       perm_mode: form.perm_mode || "default",
+      sandbox_mode: form.sandbox_mode || "best_effort",
       asr_model: form.asr_model.trim(),
       tts_model: form.tts_model.trim(),
       tts_voice: form.tts_voice,
       tts_enabled: state.speakOn,
+      process_style: form.process_style,
     })
-    if (ok) toast('已保存')
-    else toast('保存失败：' + (error || '').slice(0, 80), 3600)
+    if (ok) toast(t('已保存'))
+    else toast(t('保存失败：') + (error || '').slice(0, 80), 3600)
     closeSettings()
   } catch (e: any) {
-    toast('保存失败：' + e.message)
+    toast(t('保存失败：') + e.message)
   } finally {
     saving.value = false
   }
@@ -274,15 +366,15 @@ async function save() {
 /* ---------------- 访问口令 ---------------- */
 /* ---------------- 访问口令 ---------------- */
 function copyToken() {
-  const t = state.cfg.access_token || ''
-  if (!t) {
-    toast('口令还没生成，保存设置后重试')
+  const tk = state.cfg.access_token || ''
+  if (!tk) {
+    toast(t('口令还没生成，保存设置后重试'))
     return
   }
   navigator.clipboard
-    .writeText(t)
-    .then(() => toast('已复制口令'))
-    .catch(() => toast('复制失败，请手动选择文本'))
+    .writeText(tk)
+    .then(() => toast(t('已复制口令')))
+    .catch(() => toast(t('复制失败，请手动选择文本')))
 }
 
 /* ---------------- 配置迁移（换电脑用） ---------------- */
@@ -299,9 +391,9 @@ async function exportConfig() {
     a.download = 'aivoice-config-' + new Date().toISOString().slice(0, 10) + '.json'
     a.click()
     window.setTimeout(() => URL.revokeObjectURL(url), 3000)
-    toast('已导出配置文件（内含密钥，请妥善保管）')
+    toast(t('已导出配置文件（内含密钥，请妥善保管）'))
   } catch (e: any) {
-    toast('导出失败：' + e.message)
+    toast(t('导出失败：') + e.message)
   }
 }
 
@@ -324,9 +416,9 @@ async function onImportFile(ev: Event) {
     if (j.config) state.cfg = j.config
     fill()
     loadProviders()
-    toast('配置已导入，密钥和模型都恢复了')
+    toast(t('配置已导入，密钥和模型都恢复了'))
   } catch (e: any) {
-    toast('导入失败：' + e.message)
+    toast(t('导入失败：') + e.message)
   }
 }
 
@@ -351,14 +443,16 @@ const mcpForm = reactive({
   headers: '',
 })
 const toolTest = reactive({ server: '', tool: '', desc: '', args: '', running: false, result: '', failed: false })
+// 带网址的占位符要从脚本传：模板里组件属性值含 // 时，vue-tsc 生成的类型检查代码会被当成注释而报错
+const MCP_URL_PH = 'https://…/mcp'
 let mcpPollTimer: ReturnType<typeof setTimeout> | null = null
 let mcpPollLeft = 20
 let confirmTimer: ReturnType<typeof setTimeout> | null = null
 
-const argsExample = '参数：JSON 数组 ["-y","包名","路径"]，或直接写一行'
+const argsExample = computed(() => t('参数：JSON 数组 ["-y","包名","路径"]，或直接写一行'))
 const jsonExample =
   '{\n  "mcpServers": {\n    "memory": {\n      "command": "npx",\n      "args": ["-y", "@modelcontextprotocol/server-memory"]\n    }\n  }\n}'
-const toolArgsExample = '参数 JSON，如 {"path": "笔记.txt"}；没有参数就留空'
+const toolArgsExample = computed(() => t('参数 JSON，如 {"path": "笔记.txt"}；没有参数就留空'))
 
 async function refreshMcp() {
   mcpServers.value = await loadMcp()
@@ -376,11 +470,11 @@ async function loadPresets() {
 }
 
 function mcpStatusText(s: McpServer) {
-  if (!s.enabled) return '已停用'
-  if (s.status === 'running') return '运行中'
-  if (s.status === 'starting' || s.connecting) return '连接中…'
-  if (s.status === 'error') return '启动失败'
-  return '未启动'
+  if (!s.enabled) return t('已停用')
+  if (s.status === 'running') return t('运行中')
+  if (s.status === 'starting' || s.connecting) return t('连接中…')
+  if (s.status === 'error') return t('启动失败')
+  return t('未启动')
 }
 
 function hasServer(name: string) {
@@ -388,13 +482,13 @@ function hasServer(name: string) {
 }
 
 function mcpLog(s: McpServer) {
-  return [...(s.log || []), ...(s.stderr || [])].join('\n') || '（暂无日志）'
+  return [...(s.log || []), ...(s.stderr || [])].join('\n') || t('（暂无日志）')
 }
 
 /** 把「结果」翻译成一句人话：连上了 / 保存了但没连上 */
 function reportSaved(j: { ok: boolean; error: string; replaced: boolean; tools: string[] }, name: string) {
-  if (j.ok) toast(`${j.replaced ? '已更新' : '已接入'} ${name}（${j.tools.length} 个工具）`)
-  else toast(`已保存 ${name}，但没连上：${j.error || '未知原因'}`, 5600)
+  if (j.ok) toast(`${j.replaced ? t('已更新') : t('已接入')} ${name}${t('（{n} 个工具）', { n: String(j.tools.length) })}`)
+  else toast(`${t('已保存 {name}，但没连上：{err}', { name, err: j.error || t('未知原因') })}`, 5600)
 }
 
 async function addPreset(p: McpPreset) {
@@ -414,7 +508,7 @@ async function addPreset(p: McpPreset) {
       mcpForm.args = (p.args || []).join(' ')
       mcpForm.env = p.needs_key + '='
     }
-    toast('参数已填好，补上你自己的 Key 再点「添加并连接」', 4200)
+    toast(t('参数已填好，补上你自己的 Key 再点「添加并连接」'), 4200)
     return
   }
   mcpSavingName.value = p.name
@@ -422,7 +516,7 @@ async function addPreset(p: McpPreset) {
     const j = await saveMcpServer({ name: p.name, command: p.command, args: p.args || [], env: p.env })
     reportSaved(j, p.name)
   } catch (e: any) {
-    toast(e.message || '添加失败', 4200)
+    toast(e.message || t('添加失败'), 4200)
   } finally {
     mcpSavingName.value = ''
     mcpPollLeft = 20
@@ -465,7 +559,7 @@ function parseLines(text: string, sep: '=' | ':') {
     const line = raw.trim()
     if (!line) continue
     const i = line.indexOf(sep)
-    if (i <= 0) throw new Error(`有一行看不懂：${line.slice(0, 40)}（格式是 名字${sep}值）`)
+    if (i <= 0) throw new Error(t('有一行看不懂：{line}（格式是 名字{sep}值）', { line: line.slice(0, 40), sep }))
     const k = line.slice(0, i).trim()
     if (k) out[k] = line.slice(i + 1).trim()
   }
@@ -475,7 +569,7 @@ function parseLines(text: string, sep: '=' | ':') {
 async function submitMcp() {
   const name = mcpForm.name.trim()
   if (!/^[A-Za-z0-9_-]{1,32}$/.test(name)) {
-    toast('名称只能用字母、数字、- 和 _（1-32 位）')
+    toast(t('名称只能用字母、数字、- 和 _（1-32 位）'))
     return
   }
   mcpSavingName.value = name
@@ -493,7 +587,7 @@ async function submitMcp() {
     reportSaved(j, name)
     if (j.ok) resetMcpForm()
   } catch (e: any) {
-    toast(e.message || '保存失败', 4200)
+    toast(e.message || t('保存失败'), 4200)
   } finally {
     mcpSavingName.value = ''
     mcpPollLeft = 20
@@ -503,7 +597,7 @@ async function submitMcp() {
 
 async function importMcp() {
   if (!mcpJson.value.trim()) {
-    toast('先粘贴一段 MCP 配置 JSON')
+    toast(t('先粘贴一段 MCP 配置 JSON'))
     return
   }
   mcpImporting.value = true
@@ -512,12 +606,12 @@ async function importMcp() {
     const ok = j.results.filter((r) => r.ok)
     const bad = j.results.filter((r) => !r.ok)
     if (ok.length) {
-      toast(`已接入：${ok.map((r) => `${r.name}（${r.tools} 个工具）`).join('、')}`, 4200)
+      toast(t('已接入：{list}', { list: ok.map((r) => t('{name}（{n} 个工具）', { name: r.name, n: String(r.tools) })).join(t('、')) }), 4200)
       mcpJson.value = ''
     }
-    if (bad.length) toast(bad.map((r) => `${r.name}：${r.error || '没连上'}`).join('；'), 6500)
+    if (bad.length) toast(bad.map((r) => t('{name}：{err}', { name: r.name, err: r.error || t('没连上') })).join(t('；')), 6500)
   } catch (e: any) {
-    toast(e.message || '导入失败', 5600)
+    toast(e.message || t('导入失败'), 5600)
   } finally {
     mcpImporting.value = false
     mcpPollLeft = 20
@@ -536,7 +630,7 @@ async function ensureMcpMarket() {
     const r = await loadMarket()
     mcpMkt.items = r.mcp || []
   } catch (e: any) {
-    mcpMkt.err = e.message || '市场暂时不可用'
+    mcpMkt.err = e.message || t('市场暂时不可用')
   } finally {
     mcpMkt.loading = false
   }
@@ -548,10 +642,10 @@ async function installMcpMkt(e: MarketMcpEntry) {
     const j = await importMcpServers(JSON.stringify(e.config))
     const ok = j.results.filter((r) => r.ok)
     const bad = j.results.filter((r) => !r.ok)
-    if (ok.length) toast(`已接入：${ok.map((r) => `${r.name}（${r.tools} 个工具）`).join('、')}`, 4200)
-    if (bad.length) toast(bad.map((r) => `${r.name}：${r.error || '没连上'}`).join('；'), 6500)
+    if (ok.length) toast(t('已接入：{list}', { list: ok.map((r) => t('{name}（{n} 个工具）', { name: r.name, n: String(r.tools) })).join(t('、')) }), 4200)
+    if (bad.length) toast(bad.map((r) => t('{name}：{err}', { name: r.name, err: r.error || t('没连上') })).join(t('；')), 6500)
   } catch (err: any) {
-    toast(err.message || '安装失败', 5600)
+    toast(err.message || t('安装失败'), 5600)
   } finally {
     mcpImporting.value = false
     mcpPollLeft = 20
@@ -561,7 +655,7 @@ async function installMcpMkt(e: MarketMcpEntry) {
 
 async function importMcpUrl() {
   if (!mcpUrl.value.trim()) {
-    toast('先填配置文件的链接')
+    toast(t('先填配置文件的链接'))
     return
   }
   mcpImporting.value = true
@@ -570,12 +664,12 @@ async function importMcpUrl() {
     const ok = j.results.filter((r) => r.ok)
     const bad = j.results.filter((r) => !r.ok)
     if (ok.length) {
-      toast(`已接入：${ok.map((r) => `${r.name}（${r.tools} 个工具）`).join('、')}`, 4200)
+      toast(t('已接入：{list}', { list: ok.map((r) => t('{name}（{n} 个工具）', { name: r.name, n: String(r.tools) })).join(t('、')) }), 4200)
       mcpUrl.value = ''
     }
-    if (bad.length) toast(bad.map((r) => `${r.name}：${r.error || '没连上'}`).join('；'), 6500)
+    if (bad.length) toast(bad.map((r) => t('{name}：{err}', { name: r.name, err: r.error || t('没连上') })).join(t('；')), 6500)
   } catch (e: any) {
-    toast(e.message || '导入失败', 5600)
+    toast(e.message || t('导入失败'), 5600)
   } finally {
     mcpImporting.value = false
     mcpPollLeft = 20
@@ -590,24 +684,24 @@ watch(mcpAddMode, (m) => {
 async function toggleMcp(s: McpServer) {
   try {
     const j = await toggleMcpServer(s.name)
-    if (j.enabled && j.error) toast(`已启用，但没连上：${j.error}`, 5600)
-    else if (j.ok) toast(j.enabled ? `${s.name} 已启用` : `${s.name} 已停用`)
-    else toast(j.error || '操作失败')
+    if (j.enabled && j.error) toast(t('已启用，但没连上：{err}', { err: String(j.error) }), 5600)
+    else if (j.ok) toast(j.enabled ? t('{name} 已启用', { name: s.name }) : t('{name} 已停用', { name: s.name }))
+    else toast(j.error || t('操作失败'))
   } catch (e: any) {
-    toast(e.message || '操作失败')
+    toast(e.message || t('操作失败'))
   }
   mcpPollLeft = 20
   await refreshMcp()
 }
 
 async function reconnectMcp(s: McpServer) {
-  toast(`正在重连 ${s.name}…`)
+  toast(t('正在重连 {name}…', { name: s.name }))
   try {
     const j = await reconnectMcpServer(s.name)
-    if (j.ok) toast(`已重连，${j.tools.length} 个工具`)
-    else toast(`重连失败：${j.error || '未知原因'}`, 5600)
+    if (j.ok) toast(t('已重连，{n} 个工具', { n: String(j.tools.length) }))
+    else toast(t('重连失败：{err}', { err: j.error || t('未知原因') }), 5600)
   } catch (e: any) {
-    toast(e.message || '重连失败', 4200)
+    toast(e.message || t('重连失败'), 4200)
   }
   mcpPollLeft = 20
   await refreshMcp()
@@ -625,22 +719,22 @@ async function delMcp(s: McpServer) {
   confirmDel.value = ''
   try {
     await delMcpServer(name)
-    toast('已删除 ' + name)
+    toast(t('已删除 ') + name)
   } catch (e: any) {
-    toast(e.message || '删除失败')
+    toast(e.message || t('删除失败'))
   }
   if (mcpForm.editing === name) resetMcpForm()
   await refreshMcp()
 }
 
-function openToolTest(s: McpServer, t: { name: string; description: string }) {
-  if (toolTest.server === s.name && toolTest.tool === t.name) {
+function openToolTest(s: McpServer, tl: { name: string; description: string }) {
+  if (toolTest.server === s.name && toolTest.tool === tl.name) {
     toolTest.server = ''
     return
   }
   toolTest.server = s.name
-  toolTest.tool = t.name
-  toolTest.desc = t.description
+  toolTest.tool = tl.name
+  toolTest.desc = tl.description
   toolTest.args = ''
   toolTest.result = ''
   toolTest.failed = false
@@ -651,10 +745,10 @@ async function runToolTest() {
   try {
     const j = await callMcpTool(toolTest.server, toolTest.tool, toolTest.args.trim())
     toolTest.failed = !j.ok
-    toolTest.result = j.text || (j.images?.length ? `（返回 ${j.images.length} 张图片）` : '（执行完成，没有文本返回）')
+    toolTest.result = j.text || (j.images?.length ? t('（返回 {n} 张图片）', { n: String(j.images.length) }) : t('（执行完成，没有文本返回）'))
   } catch (e: any) {
     toolTest.failed = true
-    toolTest.result = e.message || '调用失败'
+    toolTest.result = e.message || t('调用失败')
   } finally {
     toolTest.running = false
   }
@@ -689,10 +783,20 @@ function fmtYuan(c?: number | null) {
   const v = Number(c || 0)
   return v >= 1 ? v.toFixed(2) : v >= 0.01 ? v.toFixed(3) : v.toFixed(4)
 }
+function fmtMs(ms?: number | null) {
+  const v = Number(ms || 0)
+  if (!v) return '—'
+  return v >= 1000 ? (v / 1000).toFixed(1) + 's' : Math.round(v) + 'ms'
+}
+function fmtClock(ts?: number | null) {
+  const d = new Date(Number(ts || 0) * 1000)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
 function balanceMain(r: BalanceRow) {
   if (r.kind === 'balance') return '¥' + Number(r.balance || 0).toFixed(2)
-  if (r.kind === 'usage') return '已用 $' + Number(r.used || 0).toFixed(2)
-  return r.kind === 'error' ? '查询失败' : '无法查询'
+  if (r.kind === 'usage') return t('已用 $') + Number(r.used || 0).toFixed(2)
+  return r.kind === 'error' ? t('查询失败') : t('无法查询')
 }
 
 /** 最近 14 天每天的估算费用（没数据的日子补 0），用来画小柱状图 */
@@ -805,15 +909,15 @@ async function savePrice(p: PriceRow) {
   const pin = Number(d?.in)
   const pout = Number(d?.out)
   if (!d || d.in === '' || d.out === '' || !(pin >= 0) || !(pout >= 0)) {
-    toast('输入和输出单价要填数字（元 / 百万 tokens）', 3600)
+    toast(t('输入和输出单价要填数字（元 / 百万 tokens）'), 3600)
     return
   }
   priceBusy.value = p.model
   try {
     replacePriceRow(await setPrice(p.model, { in: pin, cached_in: d.cached_in === '' ? pin : Number(d.cached_in), out: pout }))
-    toast('已保存 ' + p.model + ' 的单价')
+    toast(t('已保存 ') + p.model + t(' 的单价'))
   } catch (e: any) {
-    toast(e.message || '保存失败', 3600)
+    toast(e.message || t('保存失败'), 3600)
   } finally {
     priceBusy.value = ''
   }
@@ -824,9 +928,9 @@ async function clearPriceRow(p: PriceRow) {
   try {
     const row = await clearPrice(p.model)
     replacePriceRow(row)
-    toast(row.in == null ? '已清除，这个模型暂不计价' : '已清除自填价，回到内置官方价')
+    toast(row.in == null ? t('已清除，这个模型暂不计价') : t('已清除自填价，回到内置官方价'))
   } catch (e: any) {
-    toast(e.message || '操作失败', 3600)
+    toast(e.message || t('操作失败'), 3600)
   } finally {
     priceBusy.value = ''
   }
@@ -837,21 +941,21 @@ async function pullPrices(pid: string, name: string) {
   try {
     const j = await refreshPrices(pid)
     if (j.ok) {
-      toast(`已从 ${j.system || name} 拉取 ${j.updated?.length || 0} 个模型的单价`)
+      toast(t('已从 {src} 拉取 {n} 个模型的单价', { src: String(j.system || name), n: String(j.updated?.length || 0) }))
       priceRows.value = await loadPrices()
       syncPriceDraft()
     } else {
-      toast(j.error || '这家没有公开价目接口', 5600)
+      toast(j.error || t('这家没有公开价目接口'), 5600)
     }
   } catch (e: any) {
-    toast(e.message || '拉取失败', 5600)
+    toast(e.message || t('拉取失败'), 5600)
   } finally {
     priceBusy.value = ''
   }
 }
 
 /* ---------------- 自动化任务 ---------------- */
-const weekDays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+const weekDays = computed(() => [t('周一'), t('周二'), t('周三'), t('周四'), t('周五'), t('周六'), t('周日')])
 const jobs = ref<any[]>([])
 const adding = ref(false)
 const jobForm = reactive({ title: '', time: '08:30', repeat: 'daily', weekdays: [] as number[], ai: false })
@@ -868,7 +972,7 @@ async function loadJobs() {
 
 async function addJob() {
   if (!jobForm.title.trim()) {
-    toast('先填写任务内容')
+    toast(t('先填写任务内容'))
     return
   }
   adding.value = true
@@ -880,14 +984,14 @@ async function addJob() {
     })
     const j = await res.json()
     if (!j.ok) {
-      toast(j.error || '添加失败')
+      toast(j.error || t('添加失败'))
       return
     }
     jobs.value = j.jobs || []
     jobForm.title = ''
-    toast('任务已添加')
+    toast(t('任务已添加'))
   } catch (e: any) {
-    toast('添加失败：' + e.message)
+    toast(t('添加失败：') + e.message)
   } finally {
     adding.value = false
   }
@@ -899,12 +1003,12 @@ async function delJob(id: string) {
     const j = await res.json()
     if (j?.ok) {
       jobs.value = j.jobs || []
-      toast('已删除')
+      toast(t('已删除'))
     } else {
-      toast(j?.error || '删除失败')
+      toast(j?.error || t('删除失败'))
     }
   } catch {
-    toast('删除失败')
+    toast(t('删除失败'))
   }
 }
 
@@ -915,12 +1019,12 @@ async function toggleJob(j: any) {
     if (r?.ok) {
       const i = jobs.value.findIndex((x) => x.id === j.id)
       if (i >= 0) jobs.value[i] = { ...jobs.value[i], enabled: r.job.enabled, next_run: r.job.enabled ? jobs.value[i].next_run : '' }
-      toast(r.job.enabled ? '任务已恢复' : '任务已暂停')
+      toast(r.job.enabled ? t('任务已恢复') : t('任务已暂停'))
     } else {
-      toast(r?.error || '操作失败')
+      toast(r?.error || t('操作失败'))
     }
   } catch {
-    toast('操作失败')
+    toast(t('操作失败'))
   }
 }
 
@@ -946,7 +1050,7 @@ async function togglePush() {
       const r = await disablePush()
       if (r.ok) {
         pushEnabled.value = false
-        toast('通知已关闭')
+        toast(t('通知已关闭'))
       } else {
         toast(r.error, 3600)
       }
@@ -954,7 +1058,7 @@ async function togglePush() {
       const r = await enablePush()
       if (r.ok) {
         pushEnabled.value = true
-        toast('通知已开启，iPhone 收得到')
+        toast(t('通知已开启，iPhone 收得到'))
       } else {
         toast(r.error, 4200)
       }
@@ -969,10 +1073,10 @@ async function testPush() {
   try {
     const res = await fetch(withToken('/api/push_test'), { headers: apiHeaders() })
     const j = await res.json()
-    if (j.ok) toast('已发送，看 iPhone 通知')
-    else toast('推送失败：' + (j.error || ''), 4200)
+    if (j.ok) toast(t('已发送，看 iPhone 通知'))
+    else toast(t('推送失败：') + (j.error || ''), 4200)
   } catch (e: any) {
-    toast('测试失败：' + e.message)
+    toast(t('测试失败：') + e.message)
   } finally {
     pushTesting.value = false
   }
@@ -985,21 +1089,56 @@ function toggleWeekday(w: number) {
 }
 
 function repeatLabel(j: any) {
-  if (j.repeat === 'daily') return '每天'
-  if (j.repeat === 'weekly') return '每周 ' + (j.weekdays || []).map((w: number) => weekDays[w - 1]).join(' ')
-  return '仅一次'
+  if (j.repeat === 'daily') return t('每天')
+  if (j.repeat === 'weekly') return t('每周 ') + (j.weekdays || []).map((w: number) => weekDays.value[w - 1]).join(' ')
+  return t('仅一次')
 }
 
+/** 切主题：新主题从点击位置圆形扩散盖上去 */
+function onThemePick(mode: ThemeMode) {
+  withThemeTransition(() => setTheme(mode))
+}
+
+/* ---- 分段控件的选项（UiSegmented 用） ---- */
+const THEME_OPTS = computed<{ value: ThemeMode; label: string }[]>(() => [
+  { value: 'system', label: t('跟随系统') },
+  { value: 'light', label: t('浅色') },
+  { value: 'dark', label: t('深色') },
+])
+// 界面语言选项的标签始终用该语言自身书写（Language / 中文），切换时不随界面翻译
+const LANG_OPTS: { value: Lang; label: string }[] = [
+  { value: 'zh', label: '中文' },
+  { value: 'en', label: 'English' },
+]
+const USAGE_OPTS = computed<{ value: 'bars' | 'cal'; label: string }[]>(() => [
+  { value: 'bars', label: t('柱状图') },
+  { value: 'cal', label: t('日历') },
+])
+const MCP_ADD_OPTS = computed<{ value: 'preset' | 'market' | 'json' | 'manual'; label: string }[]>(() => [
+  { value: 'preset', label: t('推荐') },
+  { value: 'market', label: t('市场') },
+  { value: 'json', label: t('粘贴 JSON') },
+  { value: 'manual', label: t('手动填写') },
+])
+const MCP_KIND_OPTS = computed<{ value: 'stdio' | 'http'; label: string }[]>(() => [
+  { value: 'stdio', label: t('本机程序') },
+  { value: 'http', label: t('远程网址') },
+])
+const REPEAT_OPTS = computed(() => [
+  { value: 'daily', label: t('每天') },
+  { value: 'weekly', label: t('每周') },
+  { value: 'once', label: t('仅一次') },
+])
 </script>
 
 <template>
-  <div id="settingsSheet" class="sheet page" :class="{ open: ui.settings }" :inert="!ui.settings">
+  <UiSheet id="settingsSheet" :open="ui.settings" class="page" bare :aria-label="t('设置')" @close="closeSettings">
   <aside class="set-nav">
     <button class="back-btn" @click="closeSettings">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7" /></svg>
-      返回工作区
+      {{ t('返回工作区') }}
     </button>
-    <div class="nav-search"><input v-model="navQ" type="text" placeholder="搜索设置" /></div>
+    <div class="nav-search"><UiInput v-model="navQ" :placeholder="t('搜索设置')" /></div>
     <div class="nav-groups">
       <template v-for="g in NAV" :key="g.title">
         <div class="nav-group-title">{{ g.title }}</div>
@@ -1011,176 +1150,193 @@ function repeatLabel(j: any) {
   <div class="set-main">
     <div class="set-main-head">
       <h2>{{ activeLabel }}</h2>
-      <button v-show="tab === 'assistant'" class="save" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存' }}</button>
+      <button v-show="tab === 'assistant'" class="save" :disabled="saving" @click="save">{{ saving ? t('保存中…') : t('保存') }}</button>
     </div>
 
     <div class="sheet-body">
 
       <div v-show="tab === 'general'">
-      <div class="section-title">外观</div>
-      <div class="field">
-        <label>主题</label>
-        <div class="seg">
-          <button
-            v-for="o in ([['system', '跟随系统'], ['light', '浅色'], ['dark', '深色']] as [ThemeMode, string][])"
-            :key="o[0]"
-            :class="{ on: theme.mode === o[0] }"
-            @click="setTheme(o[0])"
-          >{{ o[1] }}</button>
-        </div>
-      </div>
+      <div class="section-title">{{ t('外观') }}</div>
+      <UiField :label="t('主题')">
+        <UiSegmented :model-value="theme.mode" :options="THEME_OPTS" @update:model-value="onThemePick" />
+      </UiField>
+      <UiField :label="t('settings.language')">
+        <UiSegmented :model-value="lang" :options="LANG_OPTS" @update:model-value="setLang" />
+      </UiField>
       </div>
 
       <div v-show="tab === 'assistant'">
       <div class="section-title with-ops">
-        <span>模型与运营商</span>
-        <button class="mini-btn" @click="openModelSheet">打开管理</button>
+        <span>{{ t('模型与运营商') }}</span>
+        <button class="mini-btn" @click="openModelSheet('list')">{{ t('打开管理') }}</button>
       </div>
-      <div class="field">
-        <label>工具调用自检</label>
+      <UiField :label="t('工具调用自检')">
         <div class="diag-row">
           <button class="mini-btn" :disabled="diagBusy" @click="runDiag">
-            {{ diagBusy ? '检测中…' : '测试当前模型' }}
+            {{ diagBusy ? t('检测中…') : t('测试当前模型') }}
           </button>
-          <span class="diag-hint">改代码的前提：模型能发起 function calling</span>
+          <span class="diag-hint">{{ t('改代码的前提：模型能发起 function calling') }}</span>
         </div>
         <div v-if="diagText" class="diag-line" :class="diagOk === true ? 'ok' : diagOk === false ? 'bad' : ''">{{ diagText }}</div>
-      </div>
-      <div class="section-title">回答风格</div>
-      <div class="field">
-        <label>系统提示词</label>
-        <textarea v-model="form.system_prompt" placeholder="你是一个简洁、友好的语音助手…"></textarea>
-      </div>
-      <div class="field">
-        <label>温度 <span style="color: var(--txt)">{{ Number(form.temperature).toFixed(1) }}</span></label>
-        <div class="range-row">
-          <input v-model.number="form.temperature" type="range" min="0" max="2" step="0.1" />
+      </UiField>
+      <UiField :label="t('模型速度测试')">
+        <div class="diag-row">
+          <button class="mini-btn" :disabled="speedBusy" @click="runSpeed">
+            {{ speedBusy ? t('测速中…') : t('测当前模型速度') }}
+          </button>
+          <span class="diag-hint">{{ t('冷首字 / 生成速度 / 提示缓存命中') }}</span>
         </div>
-      </div>
-      <div class="field">
-        <label>最大输出 tokens</label>
-        <input v-model.number="form.max_tokens" type="text" placeholder="0" inputmode="numeric" />
-      </div>
-      <div class="section-title">权限模式</div>
-      <div class="field">
-        <label>工具执行权限</label>
-        <select v-model="form.perm_mode">
-          <option value="default">默认（按工作区权限确认）</option>
-          <option value="plan">计划模式（只读，先出方案）</option>
-          <option value="auto">自动（安全操作放行）</option>
-          <option value="bypass">完全放行（谨慎）</option>
-        </select>
-        <div class="hint">plan=只能读文件不能改；auto=新建文件自动放行；bypass=全部不确认。也可以让模型用 ws_plan 控制。</div>
-      </div>
-      <div class="section-title">模型路由</div>
-      <div class="field">
-        <label>编码模型（工作区会话自动切换）</label>
-        <input v-model="form.coding_model" type="text" placeholder="留空 = 跟随当前选择的模型" autocapitalize="off" autocorrect="off" spellcheck="false" />
-        <div class="hint">绑定工作区的对话自动改用这个模型并拉满思考强度，如 kimi-k2.7-code；留空则始终用当前选择的模型</div>
-      </div>
-      <div class="section-title">看图</div>
-      <div class="field">
-        <label>视觉模型（发图片时自动切换）</label>
-        <input v-model="form.vision_model" type="text" placeholder="step-1o-turbo-vision" autocapitalize="off" autocorrect="off" spellcheck="false" />
-      </div>
-      <div class="section-title">语音</div>
-      <div class="field">
-        <label>语音识别模型（/audio/transcriptions）</label>
-        <input v-model="form.asr_model" type="text" placeholder="whisper-1" autocapitalize="off" autocorrect="off" spellcheck="false" />
-      </div>
-      <div class="field">
-        <label>语音合成模型（/audio/speech）</label>
-        <input v-model="form.tts_model" type="text" placeholder="tts-1" autocapitalize="off" autocorrect="off" spellcheck="false" />
-      </div>
-      <div class="field">
-        <label>音色 ID</label>
-        <input v-model="form.tts_voice" type="text" list="voiceList" placeholder="qingchunshaonv" autocapitalize="off" autocorrect="off" spellcheck="false" />
+        <div v-if="speedText" class="diag-line" :class="speedOk === true ? 'ok' : speedOk === false ? 'bad' : ''">{{ speedText }}</div>
+        <div v-if="speedDetail" class="hint">{{ speedDetail }}</div>
+      </UiField>
+      <div class="section-title">{{ t('回答风格') }}</div>
+      <UiField :label="t('系统提示词')">
+        <UiTextarea v-model="form.system_prompt" :placeholder="t('你是一个简洁、友好的语音助手…')" />
+      </UiField>
+      <UiField>
+        <template #label>{{ t('温度') }} <span style="color: var(--txt)">{{ Number(form.temperature).toFixed(1) }}</span></template>
+        <div class="range-row">
+          <UiSlider v-model="form.temperature" :min="0" :max="2" :step="0.1" :label="t('温度')" />
+        </div>
+      </UiField>
+      <UiField :label="t('最大输出 tokens')">
+        <UiInput v-model.number="form.max_tokens" placeholder="0" inputmode="numeric" />
+      </UiField>
+      <div class="section-title">{{ t('权限模式') }}</div>
+      <UiField :label="t('工具执行权限')">
+        <UiSelect v-model="form.perm_mode">
+          <option value="default">{{ t('每次询问（Ask）') }}</option>
+          <option value="plan">{{ t('计划模式（只读，先出方案）') }}</option>
+          <option value="auto">{{ t('按需询问（Ask when needed）') }}</option>
+          <option value="bypass">{{ t('从不询问（Never ask，危险命令也不拦）') }}</option>
+        </UiSelect>
+      </UiField>
+      <UiField :label="t('命令沙箱')">
+        <UiSelect v-model="form.sandbox_mode">
+          <option value="off">{{ t('关闭（旧行为）') }}</option>
+          <option value="best_effort">{{ t('进程级加固（推荐）') }}</option>
+          <option value="strict">{{ t('严格 OS 隔离（无工具则拒绝执行）') }}</option>
+        </UiSelect>
+      </UiField>
+      <div class="section-title">{{ t('模型路由') }}</div>
+      <UiField :label="t('编码模型（工作区会话自动切换）')">
+        <UiInput v-model="form.coding_model" :placeholder="t('留空 = 跟随当前选择的模型')" autocapitalize="off" autocorrect="off" spellcheck="false" />
+      </UiField>
+      <UiField :label="t('纯模型模式（无模板）')">
+        <UiSwitch v-model="form.cu_free_mode" />
+        <div class="hint">{{ t('对齐 freefall / Skydive：关闭本地登录/验证码检测模板与操控纪律提示，「是否等待、何时交还人类」全由模型看画面自主决策；确认卡与人工接管等安全护栏保留。') }}</div>
+      </UiField>
+      <UiField :label="t('自定义习惯指令（Custom instructions）')">
+        <textarea v-model="form.cu_custom_instructions" rows="3" maxlength="4000" style="width:100%;min-height:84px;padding:8px 10px;border-radius:8px;font-size:13px;line-height:1.5;resize:vertical;font-family:inherit" :placeholder="t('例如：发邮件优先用 Foxmail；导出文件默认存到 D:\\导出。留空即关闭。')" />
+        <div class="hint">{{ t('由你亲手填写，修改后自动保存，每次桌面操控固定注入并优先于默认做法；软件不会在后台自动学习或生成经验卡。') }}</div>
+      </UiField>
+      <div class="section-title">{{ t('语音') }}</div>
+      <UiField :label="t('语音识别模型（/audio/transcriptions）')">
+        <UiInput v-model="form.asr_model" placeholder="whisper-1" autocapitalize="off" autocorrect="off" spellcheck="false" />
+      </UiField>
+      <UiField :label="t('语音合成模型（/audio/speech）')">
+        <UiInput v-model="form.tts_model" placeholder="tts-1" autocapitalize="off" autocorrect="off" spellcheck="false" />
+      </UiField>
+      <UiField :label="t('音色 ID')">
+        <UiInput v-model="form.tts_voice" list="voiceList" placeholder="qingchunshaonv" autocapitalize="off" autocorrect="off" spellcheck="false" />
         <datalist id="voiceList">
-          <option value="qingchunshaonv">清纯少女（阶跃）</option>
-          <option value="elegantgentle-female">气质温婉（阶跃）</option>
-          <option value="linjiajiejie">邻家姐姐（阶跃）</option>
-          <option value="jilingshaonv">机灵少女（阶跃）</option>
-          <option value="wenrounansheng">温柔男声（阶跃）</option>
-          <option value="cixingnansheng">磁性男声（阶跃）</option>
-          <option value="zhengpaiqingnian">正派青年（阶跃）</option>
+          <option value="qingchunshaonv">{{ t('清纯少女（阶跃）') }}</option>
+          <option value="elegantgentle-female">{{ t('气质温婉（阶跃）') }}</option>
+          <option value="linjiajiejie">{{ t('邻家姐姐（阶跃）') }}</option>
+          <option value="jilingshaonv">{{ t('机灵少女（阶跃）') }}</option>
+          <option value="wenrounansheng">{{ t('温柔男声（阶跃）') }}</option>
+          <option value="cixingnansheng">{{ t('磁性男声（阶跃）') }}</option>
+          <option value="zhengpaiqingnian">{{ t('正派青年（阶跃）') }}</option>
           <option value="alloy">alloy（OpenAI）</option>
           <option value="nova">nova（OpenAI）</option>
           <option value="shimmer">shimmer（OpenAI）</option>
           <option value="echo">echo（OpenAI）</option>
         </datalist>
-      </div>
-      <div class="field">
+      </UiField>
+      <UiField>
         <div class="switch-row">
-          <span>语音模式自动播报</span>
-          <div class="switch" :class="{ on: state.speakOn }" @click="toggleTts"><i></i></div>
+          <span>{{ t('语音模式自动播报') }}</span>
+          <UiSwitch :model-value="state.speakOn" @update:model-value="toggleTts" />
         </div>
-      </div>
-      <div class="field">
+      </UiField>
+      <UiField>
         <div class="switch-row">
-          <span>免提连续对话</span>
-          <div class="switch" :class="{ on: state.handsFree }" @click="state.handsFree = !state.handsFree"><i></i></div>
+          <span>{{ t('免提连续对话') }}</span>
+          <UiSwitch v-model="state.handsFree" />
         </div>
-      </div>
-      <div class="field">
+      </UiField>
+      <UiField>
         <div class="switch-row">
-          <span>回答完成音效</span>
-          <div class="switch" :class="{ on: state.soundOn }" @click="toggleSound"><i></i></div>
+          <span>{{ t('实时语音（全双工，可打断）') }}</span>
+          <UiSwitch :model-value="state.realtimeMode" @update:model-value="toggleRealtime" />
         </div>
-        <div class="set-row">
-          <span>吉祥物浮球</span>
-          <div class="switch" :class="{ on: state.mascotOn }" @click="toggleMascot"><i></i></div>
+      </UiField>
+      <UiField>
+        <div class="switch-row">
+          <span>{{ t('流式识别（按住说话实时出字）') }}</span>
+          <UiSwitch :model-value="state.streamAsr" @update:model-value="toggleStreamAsr" />
+        </div>
+      </UiField>
+      <UiField>
+        <div class="switch-row">
+          <span>{{ t('语音回答详细（约400字，关=简短120字）') }}</span>
+          <UiSwitch :model-value="state.voiceLen === 'detail'" @update:model-value="cycleVoiceLen" />
+        </div>
+      </UiField>
+      <UiField>
+        <div class="switch-row">
+          <span>{{ t('界面微音效（弹层、开关、复制、提示）') }}</span>
+          <UiSwitch v-model="uiSoundEnabled" />
+        </div>
+      </UiField>
+      <UiField>
+        <div class="switch-row">
+          <span>{{ t('回答完成音效') }}</span>
+          <UiSwitch :model-value="state.soundOn" @update:model-value="toggleSound" />
         </div>
         <template v-if="state.soundOn">
           <div class="snd-styles">
-            <button
-              v-for="s in SOUND_STYLES"
-              :key="s.id"
-              :class="{ on: sndStyle === s.id }"
-              @click="pickSoundStyle(s)"
-            >
+            <UiChip v-for="s in SOUND_STYLES" :key="s.id" block :active="sndStyle === s.id" @click="pickSoundStyle(s)">
               {{ s.name }}
-            </button>
+            </UiChip>
           </div>
           <div class="snd-vol">
-            <span class="snd-vol-label">音量</span>
-            <input type="range" min="5" max="100" :value="sndVol" @input="onSndVol" />
-            <span class="snd-vol-num">{{ sndVol }}%</span>
+            <span class="snd-vol-label">{{ t('音量') }}</span>
+            <UiSlider :model-value="sndVol" :min="5" :max="100" :label="t('音量')" @update:model-value="onSndVol" />
+            <span class="snd-vol-num"><UiTicker :value="sndVol" />%</span>
           </div>
         </template>
-      </div>
+      </UiField>
       </div>
 
       <div v-show="tab === 'billing'">
       <div class="section-title with-ops">
-        <span>账户余额</span>
-        <button class="mini-btn" :disabled="balanceLoading" @click="refreshBalance">{{ balanceLoading ? '查询中…' : '刷新' }}</button>
+        <span>{{ t('账户余额') }}</span>
+        <button class="mini-btn" :disabled="balanceLoading" @click="refreshBalance">{{ balanceLoading ? t('查询中…') : t('刷新') }}</button>
       </div>
-      <div class="field">
+      <UiField>
         <div v-for="r in balanceRows" :key="r.provider_id" class="bill-row">
           <div class="bill-line">
             <span class="bill-name">{{ r.name }}</span>
-            <b class="bill-val" :class="{ warn: r.kind === 'balance' && Number(r.balance) < 5, dim: r.kind === 'none' || r.kind === 'error' }">{{ balanceMain(r) }}</b>
+            <b class="bill-val" :class="{ warn: r.kind === 'balance' && Number(r.balance) < 5, dim: r.kind === 'none' || r.kind === 'error' }"><UiTicker :value="balanceMain(r)" /></b>
           </div>
           <div v-if="r.detail || r.text" class="hint">{{ r.detail || r.text }}</div>
         </div>
-        <div v-if="!balanceRows.length" class="hint">{{ balanceLoading ? '正在向运营商查询…' : '还没有配置运营商' }}</div>
-      </div>
+        <div v-if="!balanceRows.length" class="hint">{{ balanceLoading ? t('正在向运营商查询…') : t('还没有配置运营商') }}</div>
+      </UiField>
 
       <div class="section-title with-ops">
-        <span>用量统计</span>
-        <div class="seg" style="padding: 3px; gap: 2px; width: 150px">
-          <button :class="{ on: usageView === 'bars' }" style="height: 28px; font-size: 12.5px" @click="usageView = 'bars'">柱状图</button>
-          <button :class="{ on: usageView === 'cal' }" style="height: 28px; font-size: 12.5px" @click="usageView = 'cal'">日历</button>
-        </div>
+        <span>{{ t('用量统计') }}</span>
+        <UiSegmented v-model="usageView" :options="USAGE_OPTS" size="sm" style="width: 150px" />
       </div>
-      <div class="field">
+      <UiField>
         <div v-if="billing" class="usage-card">
-          <div class="usage-big"><small>估算费用</small><b>¥{{ fmtYuan(billing.total.cost) }}</b></div>
+          <div class="usage-big"><small>{{ t('估算费用') }}</small><b>¥{{ fmtYuan(billing.total.cost) }}</b></div>
           <div class="usage-grid">
-            <div><b>{{ billing.total.requests }}</b><small>次请求</small></div>
-            <div><b>{{ fmtTok(billing.total.prompt) }}</b><small>输入 tokens</small></div>
-            <div><b>{{ fmtTok(billing.total.completion) }}</b><small>输出 tokens</small></div>
-            <div><b>{{ fmtTok(billing.total.cached) }}</b><small>缓存命中</small></div>
+            <div><b>{{ billing.total.requests }}</b><small>{{ t('次请求') }}</small></div>
+            <div><b>{{ fmtTok(billing.total.prompt) }}</b><small>{{ t('输入 tokens') }}</small></div>
+            <div><b>{{ fmtTok(billing.total.completion) }}</b><small>{{ t('输出 tokens') }}</small></div>
+            <div><b>{{ fmtTok(billing.total.cached) }}</b><small>{{ t('缓存命中') }}</small></div>
           </div>
           <template v-if="usageView === 'bars'">
           <div class="bars">
@@ -1193,16 +1349,16 @@ function repeatLabel(j: any) {
               :title="`${d.day}：¥${fmtYuan(d.cost)} · ${fmtTok(d.tokens)} tokens`"
             ></div>
           </div>
-          <div class="bar-axis"><span>{{ last14[0]?.day.slice(5) }}</span><span>今天</span></div>
+          <div class="bar-axis"><span>{{ last14[0]?.day.slice(5) }}</span><span>{{ t('今天') }}</span></div>
           </template>
           <template v-else>
           <div class="cal" :class="{ loading: calLoading }">
             <div class="cal-head">
               <button class="mini-btn" @click="calShift(-1)">‹</button>
-              <b>{{ cal.y }} 年 {{ cal.m }} 月</b>
+              <b>{{ t('{y} 年 {m} 月', { y: String(cal.y), m: String(cal.m) }) }}</b>
               <button class="mini-btn" :disabled="calAtLatest" @click="calShift(1)">›</button>
             </div>
-            <div class="cal-week"><span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span></div>
+            <div class="cal-week"><span>{{ t('一') }}</span><span>{{ t('二') }}</span><span>{{ t('三') }}</span><span>{{ t('四') }}</span><span>{{ t('五') }}</span><span>{{ t('六') }}</span><span>{{ t('日') }}</span></div>
             <div class="cal-grid">
               <span v-for="n in calCells.blank" :key="'b' + n"></span>
               <div
@@ -1210,40 +1366,58 @@ function repeatLabel(j: any) {
                 :key="cellData.day"
                 class="cal-cell"
                 :class="'lv' + cellData.lv"
-                :title="`${cal.y}-${String(cal.m).padStart(2, '0')}-${String(cellData.day).padStart(2, '0')}：${fmtTok(cellData.tokens)} tokens · ¥${fmtYuan(cellData.cost)} · ${cellData.requests} 次`"
+                :title="t('{date}：{tok} tokens · ¥{cost} · {n} 次', { date: `${cal.y}-${String(cal.m).padStart(2, '0')}-${String(cellData.day).padStart(2, '0')}`, tok: fmtTok(cellData.tokens), cost: fmtYuan(cellData.cost), n: String(cellData.requests) })"
               >
                 <b>{{ cellData.day }}</b>
                 <small v-if="cellData.tokens">{{ fmtTok(cellData.tokens) }}</small>
               </div>
             </div>
             <div class="cal-foot">
-              <span>颜色越深 = 当天 tokens 越多</span>
-              <span v-if="calUsage">本月 {{ fmtTok(calUsage.total.prompt + calUsage.total.completion) }} tokens · ¥{{ fmtYuan(calUsage.total.cost) }}</span>
-              <span v-else>读取中…</span>
+              <span>{{ t('颜色越深 = 当天 tokens 越多') }}</span>
+              <span v-if="calUsage">{{ t('本月 {tok} tokens · ¥{cost}', { tok: fmtTok(calUsage.total.prompt + calUsage.total.completion), cost: fmtYuan(calUsage.total.cost) }) }}</span>
+              <span v-else>{{ t('读取中…') }}</span>
             </div>
           </div>
           </template>
 
-          <div v-if="billing.total.unpriced" class="hint">有 {{ billing.total.unpriced }} 次请求用的模型还没有单价，没算进费用。到下面的单价表里补上即可。</div>
+          <div v-if="billing.total.unpriced" class="hint">{{ t('有 {n} 次请求用的模型还没有单价，没算进费用。到下面的单价表里补上即可。', { n: String(billing.total.unpriced) }) }}</div>
+          <div v-if="billing.total.avg_ttft_ms || billing.total.avg_tps" class="hint">
+            {{ t('平均首字 {ttft} · 平均速度 {tps} tok/s', { ttft: fmtMs(billing.total.avg_ttft_ms), tps: String(billing.total.avg_tps || 0) }) }}<template v-if="billing.total.retries"> · {{ t('重试 {n} 次', { n: String(billing.total.retries) }) }}</template><template v-if="billing.total.failovers"> · {{ t('降级切换 {n} 次', { n: String(billing.total.failovers) }) }}</template>
+          </div>
+          <div v-if="billing.tasks && billing.tasks.turns" class="hint">
+            {{ t('任务效率：{turns} 次任务 · 平均 {avg} 轮（中位 {med} / p90 {p90} / 最长 {max}）· ≥10 轮的 {ge10} 次吃掉 {pct}% 输入 token', { turns: String(billing.tasks.turns), avg: String(billing.tasks.avg_rounds), med: String(billing.tasks.median_rounds), p90: String(billing.tasks.p90_rounds), max: String(billing.tasks.max_rounds), ge10: String(billing.tasks.rounds_ge_10), pct: String(billing.tasks.long_turn_prompt_pct) }) }}
+          </div>
         </div>
-        <div v-else class="hint">还没有用量记录。从现在起每次回答结束，都会按运营商返回的 token 数估算费用。</div>
-      </div>
-      <div v-if="billing && billing.by_model.length" class="field">
-        <label>按模型</label>
+        <div v-else class="hint">{{ t('还没有用量记录。从现在起每次回答结束，都会按运营商返回的 token 数估算费用。') }}</div>
+      </UiField>
+      <UiField v-if="billing && billing.recent && billing.recent.length" :label="t('最近请求（耗时）')">
+        <div v-for="r in billing.recent" :key="r.ts + r.model + (r.conv_id || '')" class="bill-row">
+          <div class="bill-line">
+            <span class="bill-name">{{ r.model }}<small v-if="r.kind && r.kind !== 'chat'" class="hint"> · {{ r.kind }}</small></span>
+            <b class="bill-val" :class="{ warn: r.status && r.status !== 'ok' }">
+              <template v-if="r.status && r.status !== 'ok'">{{ r.status }} · </template>{{ t('首字 {ttft}', { ttft: fmtMs(r.ttft_ms) }) }} · {{ r.tps ? r.tps + ' tok/s' : '—' }}
+            </b>
+          </div>
+          <div class="hint">
+            {{ t('{time} · {rounds} 轮 · 入 {inp} / 出 {out} · 缓存 {cached}', { time: fmtClock(r.ts), rounds: String(r.rounds || 1), inp: fmtTok(r.prompt), out: fmtTok(r.completion), cached: r.cached_pct != null ? r.cached_pct + '%' : '—' }) }}<template v-if="r.retries"> · {{ t('重试 {n}', { n: String(r.retries) }) }}{{ r.retry_reasons ? ' (' + r.retry_reasons + ')' : '' }}</template><template v-if="r.failovers"> · {{ t('切换 {n}', { n: String(r.failovers) }) }}</template>
+          </div>
+        </div>
+      </UiField>
+      <UiField v-if="billing && billing.by_model.length" :label="t('按模型')">
         <div v-for="m in billing.by_model" :key="m.model + '@' + m.provider" class="bill-row">
           <div class="bill-line">
             <span class="bill-name">{{ m.model }}</span>
-            <b class="bill-val" :class="{ dim: !m.priced }">{{ m.priced ? '¥' + fmtYuan(m.cost) : '未计价' }}</b>
+            <b class="bill-val" :class="{ dim: !m.priced }">{{ m.priced ? '¥' + fmtYuan(m.cost) : t('未计价') }}</b>
           </div>
-          <div class="hint">{{ m.provider || '未知运营商' }} · {{ m.requests }} 次 · 输入 {{ fmtTok(m.prompt) }} / 输出 {{ fmtTok(m.completion) }}</div>
+          <div class="hint">{{ m.provider || t('未知运营商') }} · {{ t('{n} 次 · 输入 {inp} / 输出 {out}', { n: String(m.requests), inp: fmtTok(m.prompt), out: fmtTok(m.completion) }) }}</div>
         </div>
-      </div>
+      </UiField>
 
       <div class="section-title with-ops">
-        <span>模型单价 <small class="sec-note">元 / 百万 tokens</small></span>
-        <button class="mini-btn" @click="showAllPrices = !showAllPrices">{{ showAllPrices ? '只看常用的' : '显示全部' }}</button>
+        <span>{{ t('模型单价') }} <small class="sec-note">{{ t('元 / 百万 tokens') }}</small></span>
+        <button class="mini-btn" @click="showAllPrices = !showAllPrices">{{ showAllPrices ? t('只看常用的') : t('显示全部') }}</button>
       </div>
-      <div class="field">
+      <UiField>
         <div class="row" style="flex-wrap: wrap; gap: 6px">
           <button
             v-for="p in providerList"
@@ -1251,11 +1425,11 @@ function repeatLabel(j: any) {
             class="mini-btn"
             :disabled="priceBusy === 'pull:' + p.id"
             @click="pullPrices(p.id, p.name || '')"
-          >{{ priceBusy === 'pull:' + p.id ? '拉取中…' : '拉取 ' + (p.name || '站点') + ' 价目' }}</button>
+          >{{ priceBusy === 'pull:' + p.id ? t('拉取中…') : t('拉取 {name} 价目', { name: p.name || t('站点') }) }}</button>
         </div>
-      </div>
-      <div class="field">
-        <input v-model="priceFilter" type="text" placeholder="搜模型名，如 step-5" autocapitalize="off" spellcheck="false" />
+      </UiField>
+      <UiField>
+        <UiInput v-model="priceFilter" :placeholder="t('搜模型名，如 step-5')" autocapitalize="off" spellcheck="false" />
         <div class="price-list">
           <template v-for="p in priceShown" :key="p.model">
             <div v-if="priceDraft[p.model]" class="price-row">
@@ -1264,155 +1438,148 @@ function repeatLabel(j: any) {
                 <span class="price-src">{{ p.source }}</span>
               </div>
               <div class="price-inputs">
-                <span>输入<input v-model="priceDraft[p.model].in" type="text" inputmode="decimal" placeholder="—" /></span>
-                <span>缓存命中<input v-model="priceDraft[p.model].cached_in" type="text" inputmode="decimal" placeholder="同输入" /></span>
-                <span>输出<input v-model="priceDraft[p.model].out" type="text" inputmode="decimal" placeholder="—" /></span>
-                <button class="mini-btn" :disabled="priceBusy === p.model" @click="savePrice(p)">保存</button>
-                <button v-if="p.in != null && p.source !== '阶跃官方价目（2026-11-26）'" class="mini-btn" @click="clearPriceRow(p)">清除</button>
+                <span>{{ t('输入') }}<UiInput v-model="priceDraft[p.model].in" inputmode="decimal" placeholder="—" /></span>
+                <span>{{ t('缓存命中') }}<UiInput v-model="priceDraft[p.model].cached_in" inputmode="decimal" :placeholder="t('同输入')" /></span>
+                <span>{{ t('输出') }}<UiInput v-model="priceDraft[p.model].out" inputmode="decimal" placeholder="—" /></span>
+                <button class="mini-btn" :disabled="priceBusy === p.model" @click="savePrice(p)">{{ t('保存') }}</button>
+                <button v-if="p.in != null && p.source !== '阶跃官方价目（2026-11-26）'" class="mini-btn" @click="clearPriceRow(p)">{{ t('清除') }}</button>
               </div>
             </div>
           </template>
-          <div v-if="!priceShown.length" class="hint">没有匹配的模型。</div>
+          <div v-if="!priceShown.length" class="hint">{{ t('没有匹配的模型。') }}</div>
         </div>
-      </div>
+      </UiField>
       </div>
 
       <div v-show="tab === 'mcp'">
-      <div class="section-title">已接入的 MCP 服务器</div>
-      <div class="field">
-        <div v-if="!mcpServers.length" class="hint">还没有接入。</div>
+      <div class="section-title">{{ t('已接入的 MCP 服务器') }}</div>
+      <UiField>
+        <div v-if="!mcpServers.length" class="hint">{{ t('还没有接入。') }}</div>
         <div v-for="s in mcpServers" :key="s.name" class="mcp-card" :class="{ off: !s.enabled }">
           <div class="mcp-head">
             <i class="mcp-dot" :class="s.enabled ? (s.status === 'running' ? 'on' : s.status === 'error' ? 'bad' : 'wait') : 'off'"></i>
             <b>{{ s.name }}</b>
-            <span class="mcp-tag">{{ s.transport === 'http' ? '远程' : '本机' }}</span>
-            <span class="mcp-state">{{ mcpStatusText(s) }}<template v-if="s.tools.length"> · {{ s.tools.length }} 个工具</template></span>
-            <div class="switch" :class="{ on: s.enabled }" @click="toggleMcp(s)"><i></i></div>
+            <span class="mcp-tag">{{ s.transport === 'http' ? t('远程') : t('本机') }}</span>
+            <span class="mcp-state">{{ mcpStatusText(s) }}<template v-if="s.tools.length"> · {{ t('{n} 个工具', { n: String(s.tools.length) }) }}</template></span>
+            <UiSwitch :model-value="s.enabled" @update:model-value="toggleMcp(s)" />
           </div>
           <div class="mcp-desc">{{ s.transport === 'http' ? s.url : s.desc }}</div>
-          <div v-if="s.error" class="hint mcp-err">{{ s.error }}</div>
+          <div v-if="s.error" class="hint mcp-err">{{ localizeServerMessage(s.error) }}</div>
           <div v-if="s.tools.length" class="mcp-tools">
             <button
-              v-for="t in s.tools"
-              :key="t.name"
+              v-for="tl in s.tools"
+              :key="tl.name"
               class="mcp-chip"
-              :class="{ on: toolTest.server === s.name && toolTest.tool === t.name, dim: s.status !== 'running' }"
+              :class="{ on: toolTest.server === s.name && toolTest.tool === tl.name, dim: s.status !== 'running' }"
               :disabled="s.status !== 'running'"
-              @click="openToolTest(s, t)"
-            >{{ t.name }}</button>
+              @click="openToolTest(s, tl)"
+            >{{ tl.name }}</button>
           </div>
           <div v-if="toolTest.server === s.name" class="mcp-test">
-            <div class="hint"><b>{{ toolTest.tool }}</b> · {{ toolTest.desc || '（这个工具没有说明）' }}</div>
-            <textarea v-model="toolTest.args" rows="3" :placeholder="toolArgsExample" autocapitalize="off" spellcheck="false"></textarea>
+            <div class="hint"><b>{{ toolTest.tool }}</b> · {{ toolTest.desc || t('（这个工具没有说明）') }}</div>
+            <UiTextarea v-model="toolTest.args" rows="3" :placeholder="toolArgsExample" autocapitalize="off" spellcheck="false" />
             <div class="row">
-              <button class="mini-btn" :disabled="toolTest.running" @click="runToolTest">{{ toolTest.running ? '执行中…' : '运行' }}</button>
+              <button class="mini-btn" :disabled="toolTest.running" @click="runToolTest">{{ toolTest.running ? t('执行中…') : t('运行') }}</button>
             </div>
             <pre v-if="toolTest.result" class="mcp-result" :class="{ err: toolTest.failed }">{{ toolTest.result }}</pre>
           </div>
           <div class="mcp-ops">
-            <button class="mini-btn" @click="editMcp(s)">{{ mcpForm.editing === s.name ? '编辑中' : '编辑' }}</button>
-            <button class="mini-btn" :disabled="!s.enabled || s.connecting" @click="reconnectMcp(s)">重连</button>
-            <button class="mini-btn" @click="openLogs[s.name] = !openLogs[s.name]">日志</button>
-            <button class="mini-btn danger" @click="delMcp(s)">{{ confirmDel === s.name ? '确认删除' : '删除' }}</button>
+            <button class="mini-btn" @click="editMcp(s)">{{ mcpForm.editing === s.name ? t('编辑中') : t('编辑') }}</button>
+            <button class="mini-btn" :disabled="!s.enabled || s.connecting" @click="reconnectMcp(s)">{{ t('重连') }}</button>
+            <button class="mini-btn" @click="openLogs[s.name] = !openLogs[s.name]">{{ t('日志') }}</button>
+            <button class="mini-btn danger" @click="delMcp(s)">{{ confirmDel === s.name ? t('确认删除') : t('删除') }}</button>
           </div>
           <pre v-if="openLogs[s.name]" class="mcp-log">{{ mcpLog(s) }}</pre>
         </div>
-      </div>
+      </UiField>
 
-      <div class="section-title">添加服务器</div>
-      <div class="field">
-        <div class="seg">
-          <button :class="{ on: mcpAddMode === 'preset' }" @click="mcpAddMode = 'preset'">推荐</button>
-          <button :class="{ on: mcpAddMode === 'market' }" @click="mcpAddMode = 'market'">市场</button>
-          <button :class="{ on: mcpAddMode === 'json' }" @click="mcpAddMode = 'json'">粘贴 JSON</button>
-          <button :class="{ on: mcpAddMode === 'manual' }" @click="startManual()">手动填写</button>
-        </div>
-      </div>
+      <div class="section-title">{{ t('添加服务器') }}</div>
+      <UiField>
+        <UiSegmented
+          :model-value="mcpAddMode"
+          :options="MCP_ADD_OPTS"
+          @update:model-value="$event === 'manual' ? startManual() : (mcpAddMode = $event)"
+        />
+      </UiField>
 
-      <div v-if="mcpAddMode === 'preset'" class="field">
+      <UiField v-if="mcpAddMode === 'preset'">
         <div v-for="p in mcpPresets" :key="p.id" class="preset-row">
           <div class="preset-txt">
             <b>{{ p.title }}</b>
             <small>{{ p.desc }}</small>
-            <small v-if="p.needs_key" class="preset-key">需要你自己的 Key</small>
+            <small v-if="p.needs_key" class="preset-key">{{ t('需要你自己的 Key') }}</small>
           </div>
           <button class="mini-btn" :disabled="hasServer(p.name) || mcpSavingName === p.name" @click="addPreset(p)">
-            {{ hasServer(p.name) ? '已接入' : mcpSavingName === p.name ? '连接中…' : p.needs_key ? '去填写' : '添加' }}
+            {{ hasServer(p.name) ? t('已接入') : mcpSavingName === p.name ? t('连接中…') : p.needs_key ? t('去填写') : t('添加') }}
           </button>
         </div>
-      </div>
+      </UiField>
 
-      <div v-if="mcpAddMode === 'market'" class="field">
-        <div v-if="mcpMkt.loading" class="hint">读取市场…</div>
+      <UiField v-if="mcpAddMode === 'market'">
+        <div v-if="mcpMkt.loading" class="hint">{{ t('读取市场…') }}</div>
         <div v-else-if="mcpMkt.err" class="hint">
           {{ mcpMkt.err }}
-          <button class="mini-btn" @click="mcpMkt.items = []; ensureMcpMarket()">重试</button>
+          <button class="mini-btn" @click="mcpMkt.items = []; ensureMcpMarket()">{{ t('重试') }}</button>
         </div>
-        <div v-else-if="!mcpMkt.items.length" class="hint">市场还没有上架服务器。</div>
+        <div v-else-if="!mcpMkt.items.length" class="hint">{{ t('市场还没有上架服务器。') }}</div>
         <div v-for="e in mcpMkt.items" :key="e.title" class="preset-row">
           <div class="preset-txt">
-            <b>{{ e.title }}</b>
-            <small>{{ e.desc }}</small>
+            <b>{{ t(e.title) }}</b>
+            <small>{{ t(e.desc || '') }}</small>
           </div>
           <button class="mini-btn" :disabled="mcpImporting" @click="installMcpMkt(e)">
-            {{ mcpImporting ? '连接中…' : '安装' }}
+            {{ mcpImporting ? t('连接中…') : t('安装') }}
           </button>
         </div>
-      </div>
+      </UiField>
 
-      <div v-if="mcpAddMode === 'json'" class="field stack">
-        <label>粘贴 MCP 配置</label>
-        <textarea v-model="mcpJson" rows="7" :placeholder="jsonExample" autocapitalize="off" spellcheck="false"></textarea>
+      <UiField v-if="mcpAddMode === 'json'" class="stack" :label="t('粘贴 MCP 配置')">
+        <UiTextarea v-model="mcpJson" rows="7" :placeholder="jsonExample" autocapitalize="off" spellcheck="false" />
         <div class="row">
-          <button class="mini-btn" :disabled="mcpImporting" @click="importMcp">{{ mcpImporting ? '连接中…' : '导入并连接' }}</button>
+          <button class="mini-btn" :disabled="mcpImporting" @click="importMcp">{{ mcpImporting ? t('连接中…') : t('导入并连接') }}</button>
         </div>
         <div class="row" style="align-items: center; gap: 8px">
-          <input v-model="mcpUrl" type="text" placeholder="或贴配置文件的链接（GitHub / Gitee 的 JSON 地址）" autocapitalize="off" spellcheck="false" style="flex: 1; min-width: 0" />
-          <button class="mini-btn" :disabled="mcpImporting" @click="importMcpUrl">{{ mcpImporting ? '连接中…' : '链接导入' }}</button>
+          <UiInput v-model="mcpUrl" :placeholder="t('或贴配置文件的链接（GitHub / Gitee 的 JSON 地址）')" autocapitalize="off" spellcheck="false" style="flex: 1; min-width: 0" />
+          <button class="mini-btn" :disabled="mcpImporting" @click="importMcpUrl">{{ mcpImporting ? t('连接中…') : t('链接导入') }}</button>
         </div>
-      </div>
+      </UiField>
 
-      <div v-if="mcpAddMode === 'manual'" class="field stack">
-        <label>{{ mcpForm.editing ? '编辑 ' + mcpForm.editing : '手动填写' }}</label>
-        <div class="seg">
-          <button :class="{ on: mcpForm.kind === 'stdio' }" @click="mcpForm.kind = 'stdio'">本机程序</button>
-          <button :class="{ on: mcpForm.kind === 'http' }" @click="mcpForm.kind = 'http'">远程网址</button>
-        </div>
-        <input v-model="mcpForm.name" type="text" placeholder="名称（字母/数字/-/_），如 files" :disabled="!!mcpForm.editing" autocapitalize="off" spellcheck="false" />
+      <UiField v-if="mcpAddMode === 'manual'" class="stack" :label="mcpForm.editing ? t('编辑 ') + mcpForm.editing : t('手动填写')">
+        <UiSegmented v-model="mcpForm.kind" :options="MCP_KIND_OPTS" />
+        <UiInput v-model="mcpForm.name" :placeholder="t('名称（字母/数字/-/_），如 files')" :disabled="!!mcpForm.editing" autocapitalize="off" spellcheck="false" />
         <template v-if="mcpForm.kind === 'stdio'">
-          <input v-model="mcpForm.command" type="text" placeholder="启动命令，如 npx、node、uvx 或完整路径" autocapitalize="off" spellcheck="false" />
-          <textarea v-model="mcpForm.args" class="short" rows="2" :placeholder="argsExample" autocapitalize="off" spellcheck="false"></textarea>
-          <textarea v-model="mcpForm.env" class="short" rows="2" placeholder="环境变量（可选），每行一个：KEY=值" autocapitalize="off" spellcheck="false"></textarea>
+          <UiInput v-model="mcpForm.command" :placeholder="t('启动命令，如 npx、node、uvx 或完整路径')" autocapitalize="off" spellcheck="false" />
+          <UiTextarea v-model="mcpForm.args" class="short" rows="2" :placeholder="argsExample" autocapitalize="off" spellcheck="false" />
+          <UiTextarea v-model="mcpForm.env" class="short" rows="2" :placeholder="t('环境变量（可选），每行一个：KEY=值')" autocapitalize="off" spellcheck="false" />
         </template>
         <template v-else>
-          <input v-model="mcpForm.url" type="text" placeholder="https://…/mcp" autocapitalize="off" spellcheck="false" />
-          <textarea v-model="mcpForm.headers" class="short" rows="2" placeholder="请求头（可选），每行一个：Authorization: Bearer 令牌" autocapitalize="off" spellcheck="false"></textarea>
+          <UiInput v-model="mcpForm.url" :placeholder="MCP_URL_PH" autocapitalize="off" spellcheck="false" />
+          <UiTextarea v-model="mcpForm.headers" class="short" rows="2" :placeholder="t('请求头（可选），每行一个：Authorization: Bearer 令牌')" autocapitalize="off" spellcheck="false" />
         </template>
         <div class="row">
-          <button class="mini-btn" :disabled="!!mcpSavingName" @click="submitMcp">{{ mcpSavingName ? '连接中…' : mcpForm.editing ? '保存修改' : '添加并连接' }}</button>
-          <button v-if="mcpForm.editing" class="mini-btn" @click="resetMcpForm">取消</button>
+          <button class="mini-btn" :disabled="!!mcpSavingName" @click="submitMcp">{{ mcpSavingName ? t('连接中…') : mcpForm.editing ? t('保存修改') : t('添加并连接') }}</button>
+          <button v-if="mcpForm.editing" class="mini-btn" @click="resetMcpForm">{{ t('取消') }}</button>
         </div>
-      </div>
+      </UiField>
       </div>
 
       <div v-show="tab === 'general'">
-      <div class="section-title">访问口令</div>
-      <div class="field">
-        <label>本服务访问口令</label>
+      <div class="section-title">{{ t('访问口令') }}</div>
+      <UiField :label="t('本服务访问口令')">
         <div class="row">
-          <input :value="state.cfg.access_token || ''" readonly />
-          <button class="mini-btn" @click="copyToken">复制</button>
+          <UiInput :model-value="state.cfg.access_token || ''" readonly />
+          <button class="mini-btn" @click="copyToken">{{ t('复制') }}</button>
         </div>
-      </div>
+      </UiField>
 
-      <div class="section-title">配置迁移（换电脑用）</div>
-      <div class="field">
+      <div class="section-title">{{ t('配置迁移（换电脑用）') }}</div>
+      <UiField>
         <div class="row">
-          <button class="mini-btn" @click="exportConfig">导出配置</button>
-          <button class="mini-btn" @click="importInput?.click()">导入配置</button>
+          <button class="mini-btn" @click="exportConfig">{{ t('导出配置') }}</button>
+          <button class="mini-btn" @click="importInput?.click()">{{ t('导入配置') }}</button>
           <input ref="importInput" type="file" accept=".json,application/json" style="display: none" @change="onImportFile" />
         </div>
-      </div>
+      </UiField>
 
       </div>
 
@@ -1421,75 +1588,67 @@ function repeatLabel(j: any) {
       <div v-show="tab === 'ext'"><ExtSheet /></div>
 
       <div v-show="tab === 'push'">
-      <div class="section-title">iPhone 通知推送</div>
-      <div class="field">
+      <div class="section-title">{{ t('iPhone 通知推送') }}</div>
+      <UiField>
         <div class="switch-row">
-          <span>{{ pushEnabled ? '通知已开启（本设备）' : pushSupported ? '开启通知' : '需先添加到主屏幕' }}{{ state.cfg.push_count ? ` · 共 ${state.cfg.push_count} 台设备` : '' }}</span>
-          <div class="switch" :class="{ on: pushEnabled }" @click="togglePush"><i></i></div>
+          <span>{{ pushEnabled ? t('通知已开启（本设备）') : pushSupported ? t('开启通知') : t('需先添加到主屏幕') }}{{ state.cfg.push_count ? t(' · 共 {n} 台设备', { n: String(state.cfg.push_count) }) : '' }}</span>
+          <UiSwitch :model-value="pushEnabled" @update:model-value="togglePush" />
         </div>
         <div class="row" style="margin-top: 8px">
-          <button class="mini-btn" :disabled="pushTesting || !pushEnabled" @click="testPush">发送测试通知</button>
+          <button class="mini-btn" :disabled="pushTesting || !pushEnabled" @click="testPush">{{ t('发送测试通知') }}</button>
         </div>
-      </div>
+      </UiField>
 
-      <div class="section-title">自动化任务</div>
-      <div class="field">
-        <label>新建任务</label>
-        <input v-model="jobForm.title" type="text" placeholder="内容：如 喝水 / 总结今日科技新闻" />
+      <div class="section-title">{{ t('自动化任务') }}</div>
+      <UiField :label="t('新建任务')">
+        <UiInput v-model="jobForm.title" :placeholder="t('内容：如 喝水 / 总结今日科技新闻')" />
         <div class="row">
-          <input v-model="jobForm.time" type="time" />
-          <button class="mini-btn" :disabled="adding" @click="addJob">添加</button>
+          <UiInput v-model="jobForm.time" type="time" />
+          <button class="mini-btn" :disabled="adding" @click="addJob">{{ t('添加') }}</button>
         </div>
-        <div class="seg">
-          <button :class="{ on: jobForm.repeat === 'daily' }" @click="jobForm.repeat = 'daily'">每天</button>
-          <button :class="{ on: jobForm.repeat === 'weekly' }" @click="jobForm.repeat = 'weekly'">每周</button>
-          <button :class="{ on: jobForm.repeat === 'once' }" @click="jobForm.repeat = 'once'">仅一次</button>
-        </div>
+        <UiSegmented v-model="jobForm.repeat" :options="REPEAT_OPTS" />
         <div v-if="jobForm.repeat === 'weekly'" class="week-chips">
           <button v-for="(d, i) in weekDays" :key="d" :class="{ on: jobForm.weekdays.includes(i + 1) }" @click="toggleWeekday(i + 1)">{{ d }}</button>
         </div>
         <div class="switch-row">
-          <span>AI 播报（到点让 AI 围绕内容生成一段播报再推）</span>
-          <div class="switch" :class="{ on: jobForm.ai }" @click="jobForm.ai = !jobForm.ai"><i></i></div>
+          <span>{{ t('AI 播报（到点让 AI 围绕内容生成一段播报再推）') }}</span>
+          <UiSwitch v-model="jobForm.ai" />
         </div>
-      </div>
-      <div v-if="jobs.length" class="field">
-        <label>已有任务（{{ jobs.length }}）</label>
+      </UiField>
+      <UiField v-if="jobs.length" :label="t('已有任务（{n}）', { n: String(jobs.length) })">
         <div v-for="j in jobs" :key="j.id" class="job-row">
           <span class="job-txt">
             {{ j.title }} · {{ j.time }} · {{ repeatLabel(j) }}
-            <small v-if="j.enabled !== false && j.next_run" class="job-next">下次 {{ j.next_run }}</small>
-            <small v-else class="job-next">已暂停</small>
+            <small v-if="j.enabled !== false && j.next_run" class="job-next">{{ t('下次 {time}', { time: j.next_run }) }}</small>
+            <small v-else class="job-next">{{ t('已暂停') }}</small>
           </span>
           <span class="job-ops">
-            <button class="mini-btn" @click="toggleJob(j)">{{ j.enabled === false ? '继续' : '暂停' }}</button>
-            <button class="mini-btn" @click="delJob(j.id)">删除</button>
+            <button class="mini-btn" @click="toggleJob(j)">{{ j.enabled === false ? t('继续') : t('暂停') }}</button>
+            <button class="mini-btn" @click="delJob(j.id)">{{ t('删除') }}</button>
           </span>
         </div>
-      </div>
-      <div v-else class="field">
-        <div class="hint">还没有任务。</div>
-      </div>
+      </UiField>
+      <UiField v-else />
       </div>
 
       <div v-show="tab === 'version'">
-      <div class="section-title">版本更新</div>
-      <div class="field ver-card">
-        <div class="ver-row"><span>当前版本</span><b>{{ appVer ? 'v' + appVer : '—' }}</b></div>
-        <div class="ver-row"><span>最新版本</span><b>{{ verLatest ? 'v' + verLatest : '—' }}</b></div>
+      <div class="section-title">{{ t('版本更新') }}</div>
+      <UiField class="ver-card">
+        <div class="ver-row"><span>{{ t('当前版本') }}</span><b>{{ appVer ? 'v' + appVer : '—' }}</b></div>
+        <div class="ver-row"><span>{{ t('最新版本') }}</span><b>{{ verLatest ? 'v' + verLatest : '—' }}</b></div>
         <div class="ver-status">{{ verStatusLine }}</div>
         <div class="ver-bar" v-if="upd.status === 'downloading'"><i :style="{ width: upd.percent + '%' }"></i></div>
         <div class="row">
-          <button class="ver-btn" :disabled="verBusy" @click="checkNow">{{ verBusy ? '检查中…' : '检查更新' }}</button>
-          <button v-if="upd.status === 'available'" class="ver-btn" @click="downloadNow">完整更新 v{{ upd.version }}</button>
-          <button v-if="upd.status === 'ready'" class="ver-btn primary" @click="installNow">重启并安装 v{{ upd.version }}</button>
-          <button class="ver-btn" @click="openReleases">打开下载页</button>
+          <button class="ver-btn" :disabled="verBusy" @click="checkNow">{{ verBusy ? t('检查中…') : t('检查更新') }}</button>
+          <button v-if="upd.status === 'available'" class="ver-btn" @click="downloadNow">{{ t('完整更新 v{version}', { version: String(upd.version) }) }}</button>
+          <button v-if="upd.status === 'ready'" class="ver-btn primary" @click="installNow">{{ t('重启并安装 v{version}', { version: String(upd.version) }) }}</button>
+          <button class="ver-btn" @click="openReleases">{{ t('打开下载页') }}</button>
         </div>
-      </div>
+      </UiField>
       </div>
     </div>
   </div>
-  </div>
+  </UiSheet>
 </template>
 
 <style scoped>
@@ -1519,7 +1678,7 @@ function repeatLabel(j: any) {
 .ver-btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
 .ver-btn:disabled { opacity: 0.6; cursor: default; }
 .ver-bar { height: 8px; max-width: 540px; background: var(--line); border-radius: 6px; overflow: hidden; margin: 4px 0 10px; }
-.ver-bar i { display: block; height: 100%; background: var(--accent); transition: width 0.3s; }
+.ver-bar i { display: block; height: 100%; background: var(--accent); transition: width var(--dur-3) var(--ease-out); }
 
 .tab-bar {
   display: flex;
@@ -1594,32 +1753,6 @@ function repeatLabel(j: any) {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.seg {
-  display: flex;
-  gap: 4px;
-  padding: 4px;
-  border-radius: 12px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-}
-.seg button {
-  flex: 1;
-  min-width: 0;
-  height: 34px;
-  border-radius: 9px;
-  font-size: 13.5px;
-  color: var(--txt-dim);
-  transition: background 0.18s, color 0.18s;
-}
-.seg button.on {
-  background: var(--accent);
-  color: #fff;
-  font-weight: 600;
-}
-.seg button:active {
-  transform: scale(0.97);
-}
-
 /* ---- 6 个页签：窄屏可横向滑动，不挤压文字 ---- */
 .mini-btn {
   height: 30px;
@@ -2109,22 +2242,6 @@ function repeatLabel(j: any) {
   gap: 6px;
   margin-top: 10px;
 }
-.snd-styles button {
-  flex: 1;
-  height: 30px;
-  border-radius: 9px;
-  font-size: 12px;
-  color: var(--txt-dim);
-  border: 1px solid var(--line);
-  background: var(--surface);
-  transition: background 0.15s, color 0.15s;
-}
-.snd-styles button.on {
-  background: var(--accent);
-  color: #fff;
-  border-color: var(--accent);
-  font-weight: 600;
-}
 .snd-vol {
   display: flex;
   align-items: center;
@@ -2134,10 +2251,6 @@ function repeatLabel(j: any) {
 .snd-vol-label {
   font-size: 12px;
   color: var(--txt-dim);
-}
-.snd-vol input[type='range'] {
-  flex: 1;
-  accent-color: var(--accent);
 }
 .snd-vol-num {
   flex: none;

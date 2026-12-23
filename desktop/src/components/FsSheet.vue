@@ -1,12 +1,18 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
 import { computed, reactive, ref, watch } from 'vue'
 import { ui, toast } from '../lib/state'
 import { closeFsSheet, loadFileShares, addFileShare, delFileShare, loadServerInfo, withToken, type FileShare } from '../lib/api'
-import { useSheetDrag } from '../lib/sheetDrag'
+import UiSheet from './ui/UiSheet.vue'
+import UiField from './ui/UiField.vue'
+import UiInput from './ui/UiInput.vue'
+import { copyText } from '../lib/clipboard'
 
 const shares = ref<FileShare[]>([])
 const loading = ref(false)
 const addForm = reactive({ path: '', note: '' })
+// 带网址的占位符要从脚本传：模板里组件属性值含 // 时，vue-tsc 生成的类型检查代码会被当成注释而报错
+const PUBLIC_URL_PH = computed(() => t('公网地址，如 https://xxx.nyat.app:26381'))
 const adding = ref(false)
 const confirmDel = ref('')
 let confirmTimer: ReturnType<typeof setTimeout> | null = null
@@ -54,23 +60,18 @@ watch(
   },
 )
 
-function sheetEl() {
-  return document.getElementById('fsSheet')
-}
-const { down: onHeadDown } = useSheetDrag(sheetEl, closeFsSheet)
-
 /* ---------------- 开放文件夹 ---------------- */
 async function addShare() {
   const p = addForm.path.trim()
   if (!p) {
-    toast('先填文件夹的完整路径')
+    toast(t('先填文件夹的完整路径'))
     return
   }
   adding.value = true
   try {
     const j = await addFileShare({ path: p, note: addForm.note.trim() })
     if (j.ok) {
-      toast('已开放，点「二维码」给手机扫')
+      toast(t('已开放，点「二维码」给手机扫'))
       addForm.path = ''
       addForm.note = ''
       qrShare.value = shares.value.find((x) => x.id === j.id) || null
@@ -78,10 +79,10 @@ async function addShare() {
       const created = shares.value.find((x) => x.id === j.id)
       if (created) qrShare.value = created
     } else {
-      toast(j.error || '添加失败', 4600)
+      toast(j.error || t('添加失败'), 4600)
     }
   } catch (e: any) {
-    toast(e.message || '添加失败', 4600)
+    toast(e.message || t('添加失败'), 4600)
   } finally {
     adding.value = false
   }
@@ -98,9 +99,9 @@ async function del(share: FileShare) {
   try {
     await delFileShare(share.id)
     if (qrShare.value?.id === share.id) qrShare.value = null
-    toast('已关闭该文件夹的访问')
+    toast(t('已关闭该文件夹的访问'))
   } catch (e: any) {
-    toast(e.message || '删除失败')
+    toast(e.message || t('删除失败'))
   }
   refresh()
 }
@@ -112,11 +113,11 @@ function showQr(s: FileShare) {
 /** 二维码里的链接：局域网 → 公网（隧道）→ 当前页面地址 */
 const baseList = computed(() => {
   const out: { key: string; label: string; url: string }[] = []
-  for (const u of info.value?.lan || []) out.push({ key: 'lan:' + u, label: '局域网', url: u })
+  for (const u of info.value?.lan || []) out.push({ key: 'lan:' + u, label: t('局域网'), url: u })
   const pu = publicUrl.value.trim().replace(/\/+$/, '')
-  if (pu && /^https?:\/\//i.test(pu)) out.push({ key: 'pub:' + pu, label: '公网', url: pu })
+  if (pu && /^https?:\/\//i.test(pu)) out.push({ key: 'pub:' + pu, label: t('公网'), url: pu })
   if (!location.host.startsWith('127.') && !location.host.startsWith('localhost') && !/^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(location.hostname)) {
-    out.push({ key: 'origin', label: '当前页面', url: location.origin })
+    out.push({ key: 'origin', label: t('当前页面'), url: location.origin })
   }
   return out
 })
@@ -131,18 +132,18 @@ const qrSrc = computed(() => (qrUrl.value ? withToken('/api/qr?text=' + encodeUR
 
 function savePublicUrl() {
   localStorage.setItem('aivoice.publicUrl', publicUrl.value.trim())
-  toast(publicUrl.value.trim() ? '公网地址已记住' : '公网地址已清空')
+  toast(publicUrl.value.trim() ? t('公网地址已记住') : t('公网地址已清空'))
 }
 
 async function copyUrl() {
   if (!qrUrl.value) return
   try {
-    await navigator.clipboard.writeText(qrUrl.value)
+    await copyText(qrUrl.value)
     copied.value = true
     setTimeout(() => (copied.value = false), 1500)
-    toast('链接已复制')
+    toast(t('链接已复制'))
   } catch {
-    toast('复制失败，请手动长按选择')
+    toast(t('复制失败，请手动长按选择'))
   }
 }
 
@@ -162,7 +163,7 @@ async function startCamera() {
     await ensureLib()
     stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } })
   } catch (e: any) {
-    toast('相机打不开（' + (e?.message || e) + '）。可用「从相册识别」，或直接用系统相机扫码后打开链接。', 5200)
+    toast(t('相机打不开（{err}）。可用「从相册识别」，或直接用系统相机扫码后打开链接。', { err: String(e?.message || e) }), 5200)
     return
   }
   scanning.value = true
@@ -229,26 +230,26 @@ async function scanImage(ev: Event) {
     URL.revokeObjectURL(url)
     if (code && code.data) onDecoded(code.data)
     else {
-      toast('这张图里没认出二维码（离远一点拍会更清晰）', 4200)
+      toast(t('这张图里没认出二维码（离远一点拍会更清晰）'), 4200)
     }
   } catch (e: any) {
-    toast('识别失败：' + (e?.message || e), 4200)
+    toast(t('识别失败：') + (e?.message || e), 4200)
   }
 }
 
 function onDecoded(text: string) {
   stopScan()
   navigator.vibrate?.(12)
-  const t = text.trim()
-  if (/^https?:\/\//i.test(t)) {
-    toast('已识别，正在打开…')
+  const txt = text.trim()
+  if (/^https?:\/\//i.test(txt)) {
+    toast(t('已识别，正在打开…'))
     setTimeout(() => {
-      location.href = t
+      location.href = txt
     }, 500)
-  } else if (/^[0-9a-f]{12}$/.test(t)) {
-    location.href = '/f/' + t
+  } else if (/^[0-9a-f]{12}$/.test(txt)) {
+    location.href = '/f/' + txt
   } else {
-    toast('识别到：' + t.slice(0, 40), 4600)
+    toast(t('识别到：') + txt.slice(0, 40), 4600)
   }
 }
 
@@ -264,72 +265,62 @@ function stopScan() {
 </script>
 
 <template>
-  <div id="fsSheet" class="sheet" :class="{ open: ui.fsSheet }" :inert="!ui.fsSheet">
-    <div class="sheet-head" @pointerdown="onHeadDown">
-      <button class="icon-btn" aria-label="关闭" @click="closeFsSheet">
-        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
-      </button>
-      <h2>文件访问</h2>
-      <span style="width: 40px"></span>
-    </div>
-
-    <div class="sheet-body">
-      <div class="section-title">扫一扫（手机上用）</div>
-      <div class="field">
+  <UiSheet id="fsSheet" :open="ui.fsSheet" :title="t('文件访问')" @close="closeFsSheet">
+      <div class="section-title">{{ t('扫一扫（手机上用）') }}</div>
+      <UiField>
         <div class="row">
-          <button class="mini-btn" @click="startCamera">打开相机扫描</button>
-          <button class="mini-btn" @click="imageInput?.click()">从相册识别</button>
+          <button class="mini-btn" @click="startCamera">{{ t('打开相机扫描') }}</button>
+          <button class="mini-btn" @click="imageInput?.click()">{{ t('从相册识别') }}</button>
           <input ref="imageInput" type="file" accept="image/*" style="display: none" @change="scanImage" />
         </div>
-              </div>
+      </UiField>
 
-      <div class="section-title">开放文件夹（电脑上操作）</div>
-      <div class="field">
+      <div class="section-title">{{ t('开放文件夹（电脑上操作）') }}</div>
+      <UiField>
         <div v-for="s in shares" :key="s.id" class="fs-row" :class="{ off: !s.exists }">
           <div class="fs-line">
             <span class="fs-path" :title="s.path">{{ s.note || folderName(s.path) }}</span>
-            <span class="fs-date">{{ s.date }}{{ s.exists ? '' : '（文件夹已不在）' }}</span>
+            <span class="fs-date">{{ s.date }}{{ s.exists ? '' : t('（文件夹已不在）') }}</span>
           </div>
           <div class="fs-sub">{{ s.path }}</div>
           <div class="fs-ops">
-            <button class="mini-btn" @click="showQr(s)">{{ qrShare?.id === s.id ? '收起' : '二维码' }}</button>
-            <button class="mini-btn" :disabled="!s.exists" @click="openShare(s)">打开</button>
-            <button class="mini-btn danger" @click="del(s)">{{ confirmDel === s.id ? '确认关闭' : '关闭' }}</button>
+            <button class="mini-btn" @click="showQr(s)">{{ qrShare?.id === s.id ? t('收起') : t('二维码') }}</button>
+            <button class="mini-btn" :disabled="!s.exists" @click="openShare(s)">{{ t('打开') }}</button>
+            <button class="mini-btn danger" @click="del(s)">{{ confirmDel === s.id ? t('确认关闭') : t('关闭') }}</button>
           </div>
           <div v-if="qrShare?.id === s.id" class="fs-qr">
             <div v-if="baseList.length" class="fs-bases">
               <button v-for="b in baseList" :key="b.key" :class="{ on: activeBase?.key === b.key }" @click="baseKey = b.key">{{ b.label }}</button>
             </div>
             <div v-if="activeBase?.key === 'pub'" class="row" style="margin-top: 8px">
-              <input v-model="publicUrl" type="text" placeholder="公网地址，如 https://xxx.nyat.app:26381" autocapitalize="off" spellcheck="false" @change="savePublicUrl" />
-              <button class="mini-btn" @click="savePublicUrl">记住</button>
+              <UiInput v-model="publicUrl" :placeholder="PUBLIC_URL_PH" autocapitalize="off" spellcheck="false" @change="savePublicUrl" />
+              <button class="mini-btn" @click="savePublicUrl">{{ t('记住') }}</button>
             </div>
-            <img v-if="qrSrc" class="fs-img" :src="qrSrc" alt="二维码" />
+            <img v-if="qrSrc" class="fs-img" :src="qrSrc" :alt="t('二维码')" />
             <div class="fs-url">{{ qrUrl }}</div>
             <div class="row">
-              <button class="mini-btn" @click="copyUrl">{{ copied ? '已复制' : '复制链接' }}</button>
+              <button class="mini-btn" @click="copyUrl">{{ copied ? t('已复制') : t('复制链接') }}</button>
             </div>
-                      </div>
-        </div>
-        <div v-if="!shares.length && !loading" class="hint">还没有开放的文件夹。</div>
-        <div class="stack">
-          <input v-model="addForm.path" type="text" placeholder="文件夹完整路径，如 C:\Users\你\Desktop\资料" autocapitalize="off" spellcheck="false" />
-          <input v-model="addForm.note" type="text" placeholder="备注（可选），如：给手机看的资料" autocapitalize="off" spellcheck="false" />
-          <div class="row">
-            <button class="mini-btn" :disabled="adding" @click="addShare">{{ adding ? '添加中…' : '开放并生成二维码' }}</button>
           </div>
         </div>
-        <div class="hint">安全提示：只开放具体的文件夹（整盘根目录会被拒绝）；二维码被别人扫到也能访问，用完点「关闭」。</div>
-      </div>
-    </div>
-  </div>
+        <div v-if="!shares.length && !loading" class="hint">{{ t('还没有开放的文件夹。') }}</div>
+        <div class="stack">
+          <UiInput v-model="addForm.path" :placeholder="t('文件夹完整路径，如 C:\\Users\\你\\Desktop\\资料')" autocapitalize="off" spellcheck="false" />
+          <UiInput v-model="addForm.note" :placeholder="t('备注（可选），如：给手机看的资料')" autocapitalize="off" spellcheck="false" />
+          <div class="row">
+            <button class="mini-btn" :disabled="adding" @click="addShare">{{ adding ? t('添加中…') : t('开放并生成二维码') }}</button>
+          </div>
+        </div>
+        <div class="hint">{{ t('安全提示：只开放具体的文件夹（整盘根目录会被拒绝）；二维码被别人扫到也能访问，用完点「关闭」。') }}</div>
+      </UiField>
+  </UiSheet>
 
   <Teleport to="body">
     <div v-if="scanning" class="cam-overlay">
       <video ref="videoRef" playsinline muted autoplay></video>
       <div class="cam-frame"></div>
-      <div class="cam-tip">对准电脑屏幕上的二维码</div>
-      <button class="cam-close" @click="stopScan">停止</button>
+      <div class="cam-tip">{{ t('对准电脑屏幕上的二维码') }}</div>
+      <button class="cam-close" @click="stopScan">{{ t('停止') }}</button>
     </div>
   </Teleport>
 </template>
@@ -445,7 +436,7 @@ function stopScan() {
 .cam-overlay {
   position: fixed;
   inset: 0;
-  z-index: 400;
+  z-index: calc(var(--z-modal) + 180);
   background: #000;
   display: flex;
   align-items: center;

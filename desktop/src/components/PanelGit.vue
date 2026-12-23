@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
 import { computed, onMounted, ref, watch } from 'vue'
 import { activeConv, state, toast } from '../lib/state'
 import {
@@ -6,6 +7,8 @@ import {
   type GitStatus, type GitDiff, type GitLogItem,
 } from '../lib/api'
 import Icon from './Icon.vue'
+import UiPopover from './ui/UiPopover.vue'
+import UiIconButton from './ui/UiIconButton.vue'
 
 /** 右面板「源代码管理」页：真 git status / diff / 暂存 / 提交 / 分支，用户自己掌控版本。 */
 
@@ -22,6 +25,7 @@ const committing = ref(false)
 const branches = ref<string[]>([])
 const currentBranch = ref('')
 const branchMenu = ref(false)
+const branchBtn = ref<HTMLElement | null>(null)
 const newBranch = ref('')
 const logItems = ref<GitLogItem[]>([])
 const showLog = ref(false)
@@ -66,7 +70,7 @@ async function withBusy(p: string, fn: () => Promise<{ ok: boolean; error?: stri
   const s = new Set(busyPaths.value); s.add(p); busyPaths.value = s
   try {
     const r = await fn()
-    if (!r.ok) toast(r.error || '操作失败')
+    if (!r.ok) toast(r.error || t('操作失败'))
     else await refresh()
   } finally {
     const s2 = new Set(busyPaths.value); s2.delete(p); busyPaths.value = s2
@@ -78,7 +82,7 @@ function unstage(p: string) { return withBusy(p, () => gitUnstage(wsId.value, [p
 function stageAll() { return withBusy('*', () => gitStage(wsId.value, [], true)) }
 
 function discard(p: string) {
-  if (!window.confirm(`丢弃「${p}」的未暂存改动？此操作不能撤销。`)) return
+  if (!window.confirm(t('丢弃「{p}」的未暂存改动？此操作不能撤销。', { p }))) return
   return withBusy(p, () => gitDiscard(wsId.value, [p]))
 }
 
@@ -99,10 +103,10 @@ async function doCommit() {
   committing.value = true
   try {
     const r = await gitCommit(wsId.value, message.value.trim(), false)
-    if (!r.ok) { toast(r.error || '提交失败'); return }
+    if (!r.ok) { toast(r.error || t('提交失败')); return }
     message.value = ''
     view.value = null
-    toast('已提交到本地仓库（未推送远程）')
+    toast(t('已提交到本地仓库（未推送远程）'))
     await refresh()
   } finally {
     committing.value = false
@@ -114,8 +118,8 @@ async function doCheckout(name: string, create = false) {
   const r = await gitCheckout(wsId.value, name.trim(), create)
   branchMenu.value = false
   newBranch.value = ''
-  if (!r.ok) { toast(r.error || '切换分支失败'); return }
-  toast(create ? `已创建并切换到 ${name.trim()}` : `已切换到 ${name.trim()}`)
+  if (!r.ok) { toast(r.error || t('切换分支失败')); return }
+  toast(create ? t('已创建并切换到 {name}', { name: name.trim() }) : t('已切换到 {name}', { name: name.trim() }))
   view.value = null
   await refresh()
 }
@@ -156,49 +160,59 @@ const diffRows = computed<DiffRow[]>(() => {
   <div class="pg">
     <div v-if="!ws" class="pg-empty">
       <Icon name="folder" :size="28" />
-      <p>当前对话还没有绑定工作区</p>
-      <span>绑定一个文件夹后，这里会显示它的 Git 状态</span>
+      <p>{{ t('当前对话还没有绑定工作区') }}</p>
+      <span>{{ t('绑定一个文件夹后，这里会显示它的 Git 状态') }}</span>
     </div>
 
     <template v-else>
       <!-- 提交栏 -->
       <div class="pg-commit">
         <div class="pg-branch-row">
-          <button class="pg-branch" @click="branchMenu = !branchMenu" title="切换 / 新建分支">
+          <button ref="branchBtn" class="pg-branch" @click="branchMenu = !branchMenu" :title="t('切换 / 新建分支')">
             <Icon name="code" :size="13" />
-            <span>{{ currentBranch || '分支' }}</span>
+            <span>{{ currentBranch || t('分支') }}</span>
             <Icon name="collapse" :size="12" />
           </button>
-          <button class="icon-btn" title="刷新" @click="refresh"><Icon name="refresh" :size="14" /></button>
-          <button class="icon-btn" :class="{ on: showLog }" title="提交历史" @click="toggleLog"><Icon name="clock" :size="14" /></button>
+          <UiIconButton :label="t('刷新')" @click="refresh"><Icon name="refresh" :size="14" /></UiIconButton>
+          <UiIconButton :active="showLog" :label="t('提交历史')" @click="toggleLog"><Icon name="clock" :size="14" /></UiIconButton>
         </div>
-        <div v-if="branchMenu" class="pg-branch-menu">
-          <div class="pg-bm-title">本地分支</div>
-          <button v-for="b in branches" :key="b" :class="{ on: b === currentBranch }" @click="doCheckout(b)">
+        <UiPopover
+          :open="branchMenu"
+          :anchor="branchBtn"
+          placement="bottom"
+          align="start"
+          :width="280"
+          :gap="6"
+          :label="t('分支')"
+          :style="{ '--ui-pop-pad': '6px', '--ui-pop-radius': '10px' }"
+          @close="branchMenu = false"
+        >
+          <div class="pg-bm-title">{{ t('本地分支') }}</div>
+          <button v-for="b in branches" :key="b" class="pg-bm-row" :class="{ on: b === currentBranch }" @click="doCheckout(b)">
             <Icon name="check" v-if="b === currentBranch" :size="12" />
             <span v-else class="pg-bm-dot"></span>
             {{ b }}
           </button>
           <div class="pg-bm-new">
-            <input v-model="newBranch" placeholder="新建分支名" @keydown.enter="doCheckout(newBranch, true)" />
-            <button :disabled="!newBranch.trim()" @click="doCheckout(newBranch, true)">创建</button>
+            <input v-model="newBranch" :placeholder="t('新建分支名')" @keydown.enter="doCheckout(newBranch, true)" />
+            <button :disabled="!newBranch.trim()" @click="doCheckout(newBranch, true)">{{ t('创建') }}</button>
           </div>
-        </div>
-        <textarea v-model="message" class="pg-msg" placeholder="提交说明（Ctrl+Enter 提交）"
+        </UiPopover>
+        <textarea v-model="message" class="pg-msg" :placeholder="t('提交说明（Ctrl+Enter 提交）')"
           rows="2" @keydown.ctrl.enter="doCommit"></textarea>
         <div class="pg-actions">
-          <span class="pg-count" v-if="total">{{ total }} 处改动</span>
-          <span class="pg-count" v-else>工作区干净</span>
+          <span class="pg-count" v-if="total">{{ t('{n} 处改动', { n: String(total) }) }}</span>
+          <span class="pg-count" v-else>{{ t('工作区干净') }}</span>
           <button class="pg-btn primary" :disabled="!message.trim() || committing" @click="doCommit">
-            {{ committing ? '提交中…' : '提交' }}
+            {{ committing ? t('提交中…') : t('提交') }}
           </button>
         </div>
       </div>
 
       <!-- 提交历史 -->
       <div v-if="showLog" class="pg-log">
-        <div class="pg-sec-head">最近提交</div>
-        <div v-if="!logItems.length" class="pg-none">还没有提交</div>
+        <div class="pg-sec-head">{{ t('最近提交') }}</div>
+        <div v-if="!logItems.length" class="pg-none">{{ t('还没有提交') }}</div>
         <div v-for="it in logItems" :key="it.hash" class="pg-log-row">
           <code>{{ it.hash }}</code>
           <span class="pg-log-sub">{{ it.subject }}</span>
@@ -209,16 +223,19 @@ const diffRows = computed<DiffRow[]>(() => {
       <!-- diff 视图 -->
       <div v-if="view" class="pg-diff">
         <div class="pg-diff-head">
-          <button class="icon-btn" title="返回列表" @click="view = null"><Icon name="back" :size="14" /></button>
+          <UiIconButton :label="t('返回列表')" @click="view = null"><Icon name="back" :size="14" /></UiIconButton>
           <span class="pg-diff-path" :title="view.path">{{ view.path.split('/').pop() }}</span>
-          <em class="pg-tag" :class="view.staged ? 'staged' : ''">{{ view.staged ? '已暂存' : '未暂存' }}</em>
-          <button class="icon-btn" :title="view.staged ? '取消暂存' : '暂存'" @click="view.staged ? unstage(view.path) : stage(view.path)">
+          <em class="pg-tag" :class="view.staged ? 'staged' : ''">{{ view.staged ? t('已暂存') : t('未暂存') }}</em>
+          <UiIconButton
+            :label="view.staged ? t('取消暂存') : t('暂存')"
+            @click="view.staged ? unstage(view.path) : stage(view.path)"
+          >
             <Icon name="check" :size="14" />
-          </button>
+          </UiIconButton>
         </div>
-        <div v-if="diffLoading" class="pg-none">加载 diff…</div>
+        <div v-if="diffLoading" class="pg-none">{{ t('加载 diff…') }}</div>
         <div v-else-if="view.diff && !view.diff.ok" class="pg-none err">{{ view.diff.error }}</div>
-        <div v-else-if="!view.diff?.text" class="pg-none">没有行级差异（可能是二进制文件或新文件）</div>
+        <div v-else-if="!view.diff?.text" class="pg-none">{{ t('没有行级差异（可能是二进制文件或新文件）') }}</div>
         <div v-else class="pg-diff-lines">
           <div v-for="(r, i) in diffRows" :key="i" class="pg-dl" :class="{ add: r.t === '+', del: r.t === '-', hunk: r.t === '@' }">
             <span class="pg-dl-n">{{ r.old || '' }}</span>
@@ -231,47 +248,47 @@ const diffRows = computed<DiffRow[]>(() => {
 
       <!-- 文件列表 -->
       <div v-else class="pg-scroll">
-        <div v-if="loading && !status" class="pg-none">读取 Git 状态…</div>
+        <div v-if="loading && !status" class="pg-none">{{ t('读取 Git 状态…') }}</div>
         <div v-else-if="status && !status.ok" class="pg-none err">
-          {{ status.error || '不是 git 仓库' }}
-          <p class="pg-hint">在工作区执行 git init 后即可使用源代码管理。</p>
+          {{ status.error || t('不是 git 仓库') }}
+          <p class="pg-hint">{{ t('在工作区执行 git init 后即可使用源代码管理。') }}</p>
         </div>
         <template v-else-if="status">
           <div class="pg-sec-head">
-            <span>已暂存 ({{ groups.staged.length }})</span>
-            <button v-if="groups.staged.length" @click="gitUnstage(groups.staged.map(f => f.path)).then(refresh)">全部取消暂存</button>
+            <span>{{ t('已暂存 ({n})', { n: String(groups.staged.length) }) }}</span>
+            <button v-if="groups.staged.length" @click="gitUnstage(groups.staged.map(f => f.path)).then(refresh)">{{ t('全部取消暂存') }}</button>
           </div>
-          <div v-if="!groups.staged.length" class="pg-none small">无</div>
+          <div v-if="!groups.staged.length" class="pg-none small">{{ t('无') }}</div>
           <div v-for="f in groups.staged" :key="'s' + f.path" class="pg-row">
             <span class="pg-code staged">{{ CODE_LABEL[f.code] || f.code }}</span>
             <button class="pg-path" :title="f.path" @click="openDiff(f.path, true)">{{ f.path }}</button>
             <span class="pg-nums"><i class="a">+{{ f.added }}</i><i class="d">-{{ f.removed }}</i></span>
-            <button class="icon-btn" title="取消暂存" :disabled="isBusy(f.path)" @click="unstage(f.path)"><Icon name="close" :size="13" /></button>
+            <UiIconButton size="sm" :label="t('取消暂存')" :disabled="isBusy(f.path)" @click="unstage(f.path)"><Icon name="close" :size="13" /></UiIconButton>
           </div>
 
           <div class="pg-sec-head">
-            <span>更改 ({{ groups.unstaged.length }})</span>
-            <button v-if="groups.unstaged.length" @click="stageAll">全部暂存</button>
+            <span>{{ t('更改 ({n})', { n: String(groups.unstaged.length) }) }}</span>
+            <button v-if="groups.unstaged.length" @click="stageAll">{{ t('全部暂存') }}</button>
           </div>
-          <div v-if="!groups.unstaged.length" class="pg-none small">无</div>
+          <div v-if="!groups.unstaged.length" class="pg-none small">{{ t('无') }}</div>
           <div v-for="f in groups.unstaged" :key="'u' + f.path" class="pg-row">
             <span class="pg-code">{{ CODE_LABEL[f.code] || f.code }}</span>
             <button class="pg-path" :title="f.path" @click="openDiff(f.path, false)">{{ f.path }}</button>
             <span class="pg-nums"><i class="a">+{{ f.added }}</i><i class="d">-{{ f.removed }}</i></span>
-            <button class="icon-btn" title="暂存" :disabled="isBusy(f.path)" @click="stage(f.path)"><Icon name="plus" :size="13" /></button>
-            <button class="icon-btn" title="丢弃改动" :disabled="isBusy(f.path)" @click="discard(f.path)"><Icon name="trash" :size="13" /></button>
+            <UiIconButton size="sm" :label="t('暂存')" :disabled="isBusy(f.path)" @click="stage(f.path)"><Icon name="plus" :size="13" /></UiIconButton>
+            <UiIconButton size="sm" :label="t('丢弃改动')" :disabled="isBusy(f.path)" @click="discard(f.path)"><Icon name="trash" :size="13" /></UiIconButton>
           </div>
 
           <div class="pg-sec-head">
-            <span>未跟踪 ({{ groups.untracked.length }})</span>
-            <button v-if="groups.untracked.length" @click="gitStage(groups.untracked.map(f => f.path)).then(refresh)">全部暂存</button>
+            <span>{{ t('未跟踪 ({n})', { n: String(groups.untracked.length) }) }}</span>
+            <button v-if="groups.untracked.length" @click="gitStage(groups.untracked.map(f => f.path)).then(refresh)">{{ t('全部暂存') }}</button>
           </div>
-          <div v-if="!groups.untracked.length" class="pg-none small">无</div>
+          <div v-if="!groups.untracked.length" class="pg-none small">{{ t('无') }}</div>
           <div v-for="f in groups.untracked" :key="'n' + f.path" class="pg-row">
             <span class="pg-code untracked">U</span>
             <button class="pg-path" :title="f.path" @click="openDiff(f.path, false)">{{ f.path }}</button>
             <span class="pg-nums"></span>
-            <button class="icon-btn" title="暂存" :disabled="isBusy(f.path)" @click="stage(f.path)"><Icon name="plus" :size="13" /></button>
+            <UiIconButton size="sm" :label="t('暂存')" :disabled="isBusy(f.path)" @click="stage(f.path)"><Icon name="plus" :size="13" /></UiIconButton>
           </div>
         </template>
       </div>
@@ -288,13 +305,11 @@ const diffRows = computed<DiffRow[]>(() => {
 .pg-branch-row { display: flex; align-items: center; gap: 4px; margin-bottom: 8px; }
 .pg-branch { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px; border-radius: 6px; background: rgba(var(--w-rgb), 0.06); color: var(--txt); font-size: 12px; font-weight: 500; }
 .pg-branch:hover { background: rgba(var(--w-rgb), 0.11); }
-.pg-branch-row .icon-btn:first-of-type { margin-left: auto; }
-.icon-btn.on { color: var(--accent); background: rgba(var(--accent-rgb), 0.12); }
-.pg-branch-menu { position: absolute; top: 40px; left: 12px; right: 12px; z-index: 20; padding: 6px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); box-shadow: 0 8px 24px rgba(0,0,0,.3); }
+/* 分支弹层的外壳（定位 / 关闭 / 进退场）交给 UiPopover，这里只管里面的行 */
 .pg-bm-title { padding: 4px 8px 6px; color: var(--txt-dim); font-size: 11px; }
-.pg-branch-menu > button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 8px; border-radius: 6px; color: var(--txt); text-align: left; }
-.pg-branch-menu > button:hover { background: rgba(var(--w-rgb), 0.07); }
-.pg-branch-menu > button.on { color: var(--accent); }
+.pg-bm-row { display: flex; align-items: center; gap: 8px; width: 100%; padding: 7px 8px; border-radius: 6px; color: var(--txt); text-align: left; }
+.pg-bm-row:hover { background: rgba(var(--w-rgb), 0.07); }
+.pg-bm-row.on { color: var(--accent); }
 .pg-bm-dot { width: 12px; }
 .pg-bm-new { display: flex; gap: 6px; padding: 8px 4px 2px; border-top: 1px solid var(--line); margin-top: 4px; }
 .pg-bm-new input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--txt); font-size: 12px; }

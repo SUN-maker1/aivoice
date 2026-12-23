@@ -1,0 +1,48 @@
+################################################################################
+# Automatically-generated file. Do not edit!
+################################################################################
+
+# Add inputs and outputs from these tool invocations to the build variables 
+C_SRCS += \
+C:/Users/GT029604/Desktop/B85m_driver_dongle/demo/vendor/8355_dongle/AAA_app.c \
+C:/Users/GT029604/Desktop/B85m_driver_dongle/demo/vendor/8355_dongle/AAA_emi.c \
+C:/Users/GT029604/Desktop/B85m_driver_dongle/demo/vendor/8355_dongle/AAA_main.c \
+C:/Users/GT029604/Desktop/B85m_driver_dongle/demo/vendor/8355_dongle/AAA_usb_desc.c 
+
+OBJS += \
+./vendor/8355_dongle/AAA_app.o \
+./vendor/8355_dongle/AAA_emi.o \
+./vendor/8355_dongle/AAA_main.o \
+./vendor/8355_dongle/AAA_usb_desc.o 
+
+
+# Each subdirectory must supply rules for building sources it contributes
+vendor/8355_dongle/AAA_app.o: C:/Users/GT029604/Desktop/B85m_driver_dongle/demo/vendor/8355_dongle/AAA_app.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"C:\Users\GT029604\Desktop\B85m_driver_dongle\chip\B87\drivers" -I"C:\Users\GT029604\Desktop\B85m_driver_dongle\demo\vendor\common\B87\calibration" -I"C:\Users\GT029604\Desktop\B85m_driver_dongle\common" -DMCU_CORE_B87=1 -D_PRJ_8355_DONGLE_=1 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+vendor/8355_dongle/AAA_emi.o: C:/Users/GT029604/Desktop/B85m_driver_dongle/demo/vendor/8355_dongle/AAA_emi.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"C:\Users\GT029604\Desktop\B85m_driver_dongle\chip\B87\drivers" -I"C:\Users\GT029604\Desktop\B85m_driver_dongle\demo\vendor\common\B87\calibration" -I"C:\Users\GT029604\Desktop\B85m_driver_dongle\common" -DMCU_CORE_B87=1 -D_PRJ_8355_DONGLE_=1 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+vendor/8355_dongle/AAA_main.o: C:/Users/GT029604/Desktop/B85m_driver_dongle/demo/vendor/8355_dongle/AAA_main.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"C:\Users\GT029604\Desktop\B85m_driver_dongle\chip\B87\drivers" -I"C:\Users\GT029604\Desktop\B85m_driver_dongle\demo\vendor\common\B87\calibration" -I"C:\Users\GT029604\Desktop\B85m_driver_dongle\common" -DMCU_CORE_B87=1 -D_PRJ_8355_DONGLE_=1 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+vendor/8355_dongle/AAA_usb_desc.o: C:/Users/GT029604/Desktop/B85m_driver_dongle/demo/vendor/8355_dongle/AAA_usb_desc.c
+	@echo 'Building file: $<'
+	@echo 'Invoking: TC32 Compiler'
+	tc32-elf-gcc -ffunction-sections -fdata-sections -I"C:\Users\GT029604\Desktop\B85m_driver_dongle\chip\B87\drivers" -I"C:\Users\GT029604\Desktop\B85m_driver_dongle\demo\vendor\common\B87\calibration" -I"C:\Users\GT029604\Desktop\B85m_driver_dongle\common" -DMCU_CORE_B87=1 -D_PRJ_8355_DONGLE_=1 -Wall -O2 -fpack-struct -fshort-enums -finline-small-functions -std=gnu99 -fshort-wchar -fms-extensions -c -o"$@" "$<"
+	@echo 'Finished building: $<'
+	@echo ' '
+
+

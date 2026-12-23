@@ -1,9 +1,16 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
-import { state, toast, startNewChat, activeConv, saveStore } from '../lib/state'
-import { apiHeaders, withToken } from '../lib/api'
+import { t } from '../lib/i18n'
+import { computed, nextTick, onUnmounted, ref } from 'vue'
+import { state, toast, startNewChat, activeConv, saveStore, removeJobsByConv } from '../lib/state'
+import { apiHeaders, withToken, cancelChat } from '../lib/api'
+import { abortStream } from '../lib/chat'
+import { copyText } from '../lib/clipboard'
 import { shell, toggleSidebar, togglePanel } from '../lib/shell'
 import Icon from './Icon.vue'
+import UiMenu from './ui/UiMenu.vue'
+import UiIconButton from './ui/UiIconButton.vue'
+import UiMenuItem from './ui/UiMenuItem.vue'
+import UiMenuSep from './ui/UiMenuSep.vue'
 
 /** 对话区顶栏：WorkBuddy 式极简 —— 标题 + 分享/导出/更多 + 右面板开关。
  *  模型、工作区、权限都在输入卡区域选，不在头部重复。空会话时只留两个开关。 */
@@ -55,7 +62,7 @@ async function shareLink() {
   closeMenu()
   const c = conv.value
   if (!c || !c.messages.length) {
-    toast('当前对话为空')
+    toast(t('当前对话为空'))
     return
   }
   busy.value = true
@@ -74,16 +81,16 @@ async function shareLink() {
     if (j?.ok) {
       const url = location.origin + '/s/' + j.id
       try {
-        await navigator.clipboard.writeText(url)
+        await copyText(url)
       } catch {
         /* 复制失败也把链接展示在 toast 里 */
       }
-      toast('分享链接已复制：' + url, 6000)
+      toast(t('分享链接已复制：') + url, 6000)
     } else {
-      toast(j?.error || '分享失败')
+      toast(j?.error || t('分享失败'))
     }
   } catch (e: any) {
-    toast('分享失败：' + (e.message || ''))
+    toast(t('分享失败：') + (e.message || ''))
   } finally {
     busy.value = false
   }
@@ -95,8 +102,8 @@ function buildTranscript(): string {
   const lines = [`# ${c.title}`, '']
   for (const m of c.messages) {
     if (m.error) continue
-    lines.push(`【${m.role === 'user' ? '我' : 'AI'}】`)
-    lines.push(m.content || (m.images?.length ? '（图片）' : ''))
+    lines.push(`【${m.role === 'user' ? t('我') : 'AI'}】`)
+    lines.push(m.content || (m.images?.length ? t('（图片）') : ''))
     lines.push('')
   }
   return lines.join('\n')
@@ -114,22 +121,22 @@ async function exportText() {
   closeMenu()
   const text = buildTranscript()
   if (!text) {
-    toast('当前对话为空')
+    toast(t('当前对话为空'))
     return
   }
-  download(new Blob([text], { type: 'text/plain;charset=utf-8' }), (conv.value?.title || '对话') + '.md')
-  toast('已导出 Markdown 文件')
+  download(new Blob([text], { type: 'text/plain;charset=utf-8' }), (conv.value?.title || t('对话')) + '.md')
+  toast(t('已导出 Markdown 文件'))
 }
 
 async function exportImage() {
   closeMenu()
   const el = document.querySelector('#messages') as HTMLElement | null
   if (!el) {
-    toast('当前对话为空')
+    toast(t('当前对话为空'))
     return
   }
   busy.value = true
-  toast('正在生成长图…')
+  toast(t('正在生成长图…'))
   try {
     const { default: html2canvas } = await import('html2canvas')
     const canvas = await html2canvas(el, {
@@ -138,11 +145,11 @@ async function exportImage() {
       useCORS: true,
     })
     const blob: Blob | null = await new Promise((resolve) => canvas.toBlob((b) => resolve(b), 'image/png'))
-    if (!blob) throw new Error('生成失败')
-    download(blob, (conv.value?.title || '对话') + '.png')
-    toast('长图已保存')
+    if (!blob) throw new Error(t('生成失败'))
+    download(blob, (conv.value?.title || t('对话')) + '.png')
+    toast(t('长图已保存'))
   } catch (e: any) {
-    if (e?.name !== 'AbortError') toast('长图生成失败：' + (e.message || ''), 3600)
+    if (e?.name !== 'AbortError') toast(t('长图生成失败：') + (e.message || ''), 3600)
   } finally {
     busy.value = false
   }
@@ -154,13 +161,13 @@ function moveFolder() {
   const c = conv.value
   if (!c) return
   const hint = folderNames.value.length
-    ? `移动到文件夹（留空 = 移出文件夹）。已有：${folderNames.value.join('、')}`
-    : '输入文件夹名（留空 = 移出文件夹）'
+    ? t('移动到文件夹（留空 = 移出文件夹）。已有：{names}', { names: folderNames.value.join(', ') })
+    : t('输入文件夹名（留空 = 移出文件夹）')
   const name = window.prompt(hint, c.folder || '')
   if (name === null) return
   c.folder = name.trim().slice(0, 40) || undefined
   saveStore(true)
-  toast(c.folder ? `已移到「${c.folder}」` : '已移出文件夹')
+  toast(c.folder ? t('已移到「{folder}」', { folder: c.folder }) : t('已移出文件夹'))
 }
 
 /* ---------------- 删除（两步确认） ---------------- */
@@ -175,51 +182,44 @@ function doDelete() {
   const id = state.activeId
   if (!id) return
   closeMenu()
+  // 边界：删除 = 用户明确表示「这活儿不用干了」——立刻掐断本地流 + 取消服务端 agent 循环，
+  // 否则对话没了，后台还在空烧 token / 调工具
+  abortStream(id)
+  cancelChat(null, id)
   state.deletedIds.push(id)
   state.convs = state.convs.filter((x) => x.id !== id)
+  removeJobsByConv(id)
   if (state.activeId === id) state.activeId = state.convs[0]?.id || ''
   saveStore(true)
-  toast('已删除对话')
+  toast(t('已删除对话'))
 }
 
 /* ---------------- 下拉菜单（导出 / 更多） ---------------- */
 type Menu = '' | 'export' | 'more'
 const menu = ref<Menu>('')
-const menuStyle = ref<Record<string, string>>({})
+const menuAnchor = ref<HTMLElement | null>(null)
 function toggleMenu(which: Exclude<Menu, ''>, e: MouseEvent) {
   if (menu.value === which) {
     menu.value = ''
     return
   }
-  const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
-  menuStyle.value = { top: r.bottom + 6 + 'px', right: Math.max(8, window.innerWidth - r.right) + 'px' }
+  menuAnchor.value = e.currentTarget as HTMLElement
   confirmDel.value = false
   menu.value = which
 }
 function closeMenu() {
   menu.value = ''
 }
-function onDocDown(e: PointerEvent) {
-  if (!(e.target as HTMLElement | null)?.closest?.('.ch-menu, .ch-menu-btn')) closeMenu()
-}
-onMounted(() => document.addEventListener('pointerdown', onDocDown, true))
-onUnmounted(() => {
-  document.removeEventListener('pointerdown', onDocDown, true)
-  clearTimeout(confirmTimer)
-})
+onUnmounted(() => clearTimeout(confirmTimer))
 </script>
 
 <template>
   <header class="conv-head">
-    <button
-      class="icon-btn"
-      :title="shell.sidebar ? '收起侧栏  Ctrl+B' : '展开侧栏  Ctrl+B'"
-      @click="toggleSidebar"
-    >
+    <UiIconButton :label="shell.sidebar ? t('收起侧栏  Ctrl+B') : t('展开侧栏  Ctrl+B')" @click="toggleSidebar">
       <Icon name="sidebar" :size="17" />
-    </button>
+    </UiIconButton>
 
-    <div v-if="!empty" class="ch-title" :title="`${title}（双击重命名）`" @dblclick="startRename">
+    <div v-if="!empty" class="ch-title" :title="t('{title}（双击重命名）', { title })" @dblclick="startRename">
       <input
         v-if="renaming"
         ref="renameInput"
@@ -231,48 +231,41 @@ onUnmounted(() => {
         @blur="commitRename"
       />
       <template v-else>
-        <span v-if="wsName" class="ch-ws" :title="`工作区：${wsName}`">{{ wsName }}</span>
+        <span v-if="wsName" class="ch-ws" :title="t('工作区：{name}', { name: wsName })">{{ wsName }}</span>
         <span v-if="wsName" class="ch-sep">/</span>
         <span class="ch-t">{{ title }}</span>
-        <button class="ch-edit" title="重命名" @click="startRename"><Icon name="edit" :size="12" /></button>
+        <button class="ch-edit" :title="t('重命名')" @click="startRename"><Icon name="edit" :size="12" /></button>
       </template>
     </div>
 
     <div class="ch-spacer" />
 
     <template v-if="!empty">
-      <button class="icon-btn" title="只读分享链接" :disabled="busy" @click="shareLink"><Icon name="share" :size="17" /></button>
-      <button class="icon-btn ch-menu-btn" title="导出" @click="toggleMenu('export', $event)"><Icon name="download" :size="17" /></button>
-      <button class="icon-btn ch-menu-btn" title="更多" @click="toggleMenu('more', $event)"><Icon name="more" :size="17" /></button>
+      <UiIconButton :label="t('只读分享链接')" :disabled="busy" @click="shareLink"><Icon name="share" :size="17" /></UiIconButton>
+      <UiIconButton :label="t('导出')" @click="toggleMenu('export', $event)"><Icon name="download" :size="17" /></UiIconButton>
+      <UiIconButton :label="t('更多')" @click="toggleMenu('more', $event)"><Icon name="more" :size="17" /></UiIconButton>
       <div class="ch-sep" />
     </template>
 
-    <button
-      class="icon-btn"
-      :class="{ on: shell.panel }"
-      title="文件 / 变更 / 手机  Ctrl+Shift+E"
-      @click="togglePanel()"
-    >
+    <UiIconButton :active="shell.panel" :label="t('文件 / 变更 / 手机  Ctrl+Shift+E')" @click="togglePanel()">
       <Icon name="panel-right" :size="17" />
-    </button>
+    </UiIconButton>
 
-    <Teleport to="body">
-      <div v-if="menu" class="ch-menu" :style="menuStyle" @pointerdown.stop>
-        <template v-if="menu === 'export'">
-          <button :disabled="busy" @click="exportText"><Icon name="file" :size="15" />导出 Markdown</button>
-          <button :disabled="busy" @click="exportImage"><Icon name="image" :size="15" />导出长图（PNG）</button>
-        </template>
-        <template v-else>
-          <button @click="startRename(); closeMenu()"><Icon name="edit" :size="15" />重命名</button>
-          <button @click="moveFolder(); closeMenu()"><Icon name="folder" :size="15" />{{ conv?.folder ? `移动文件夹（当前：${conv.folder}）` : '移动到文件夹…' }}</button>
-          <button @click="onNew(); closeMenu()"><Icon name="plus" :size="15" />新建对话</button>
-          <div class="ch-menu-sep" />
-          <button class="danger" @click="confirmDel ? doDelete() : askDelete()">
-            <Icon name="trash" :size="15" />{{ confirmDel ? '再点一次确认删除' : '删除对话' }}
-          </button>
-        </template>
-      </div>
-    </Teleport>
+    <UiMenu :open="!!menu" :anchor="menuAnchor" align="end" :label="t('对话操作')" @close="closeMenu">
+      <template v-if="menu === 'export'">
+        <UiMenuItem :disabled="busy" @click="exportText"><template #icon><Icon name="file" :size="15" /></template>{{ t('导出 Markdown') }}</UiMenuItem>
+        <UiMenuItem :disabled="busy" @click="exportImage"><template #icon><Icon name="image" :size="15" /></template>{{ t('导出长图（PNG）') }}</UiMenuItem>
+      </template>
+      <template v-else>
+        <UiMenuItem @click="startRename(); closeMenu()"><template #icon><Icon name="edit" :size="15" /></template>{{ t('重命名') }}</UiMenuItem>
+        <UiMenuItem @click="moveFolder(); closeMenu()"><template #icon><Icon name="folder" :size="15" /></template>{{ conv?.folder ? t('移动文件夹（当前：{folder}）', { folder: conv.folder }) : t('移动到文件夹…') }}</UiMenuItem>
+        <UiMenuItem @click="onNew(); closeMenu()"><template #icon><Icon name="plus" :size="15" /></template>{{ t('新建对话') }}</UiMenuItem>
+        <UiMenuSep />
+        <UiMenuItem danger @click="confirmDel ? doDelete() : askDelete()">
+          <template #icon><Icon name="trash" :size="15" /></template>{{ confirmDel ? t('再点一次确认删除') : t('删除对话') }}
+        </UiMenuItem>
+      </template>
+    </UiMenu>
   </header>
 </template>
 
@@ -372,56 +365,5 @@ onUnmounted(() => {
   margin: 0 4px;
 }
 
-/* 下拉菜单（Teleport 到 body） */
-.ch-menu {
-  position: fixed;
-  z-index: 120;
-  min-width: 200px;
-  padding: 5px;
-  border-radius: var(--radius-l);
-  background: var(--surface);
-  border: 1px solid var(--line);
-  box-shadow: var(--shadow-pop);
-  animation: chmenu 0.14s var(--ease) both;
-  transform-origin: top right;
-}
-@keyframes chmenu {
-  from {
-    opacity: 0;
-    transform: translateY(-4px) scale(0.98);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-.ch-menu button {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  width: 100%;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: var(--radius-s);
-  color: var(--txt);
-  font-size: 13px;
-  text-align: left;
-}
-.ch-menu button:hover {
-  background: rgba(var(--w-rgb), 0.08);
-}
-.ch-menu button:disabled {
-  opacity: 0.45;
-}
-.ch-menu button.danger {
-  color: var(--danger);
-}
-.ch-menu button.danger:hover {
-  background: rgba(var(--danger-rgb), 0.1);
-}
-.ch-menu-sep {
-  height: 1px;
-  margin: 4px 6px;
-  background: var(--line);
-}
+/* 下拉菜单的定位 / 外观 / 进退场 / 关闭都交给 UiMenu + UiMenuItem */
 </style>

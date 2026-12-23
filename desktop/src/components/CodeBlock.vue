@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
 import { computed } from 'vue'
 import { highlightLines, langOf } from '../lib/codehl'
 
@@ -15,8 +16,8 @@ const props = withDefaults(
 )
 
 const lang = computed(() => langOf(props.path || ''))
-const langLabel = computed(() => (lang.value === 'txt' ? '纯文本' : lang.value.toUpperCase()))
-const baseName = computed(() => (props.path || '').split('/').pop() || props.path || '预览')
+const langLabel = computed(() => (lang.value === 'txt' ? t('纯文本') : lang.value.toUpperCase()))
+const baseName = computed(() => (props.path || '').split('/').pop() || props.path || t('预览'))
 
 const CAP = props.maxLines
 const all = computed(() => highlightLines(props.text, lang.value))
@@ -39,14 +40,14 @@ const dotColor = computed(() => EXT_COLOR[(baseName.value.split('.').pop() || ''
     <div class="cb-head">
       <span class="cb-dot" :style="{ background: dotColor }"></span>
       <b>{{ baseName }}</b>
-      <span class="cb-meta">{{ langLabel }} · {{ total }} 行</span>
+      <span class="cb-meta">{{ langLabel }} · {{ t('{n} 行', { n: String(total) }) }}</span>
     </div>
     <div class="cb-body">
       <div v-for="(h, i) in rows" :key="i" class="cb-line">
         <span class="cb-ln">{{ i + 1 }}</span>
         <span class="cb-lc" v-html="h || ' '"></span>
       </div>
-      <div v-if="cut" class="cb-cut">…只预览前 {{ rows.length }} 行，完整内容以实际写入为准</div>
+      <div v-if="cut" class="cb-cut">{{ t('…只预览前 {n} 行，完整内容以实际写入为准', { n: String(rows.length) }) }}</div>
     </div>
   </div>
 </template>
@@ -60,7 +61,7 @@ const dotColor = computed(() => EXT_COLOR[(baseName.value.split('.').pop() || ''
   background: #1f1f1f;
   overflow: hidden;
   color: #cccccc;
-  font-family: 'Cascadia Code', 'JetBrains Mono', Consolas, Menlo, monospace;
+  font-family: var(--font-mono);
 }
 .cb-head {
   display: flex;
@@ -86,7 +87,7 @@ const dotColor = computed(() => EXT_COLOR[(baseName.value.split('.').pop() || ''
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: 'Cascadia Code', Consolas, Menlo, monospace;
+  font-family: var(--font-mono);
 }
 .cb-meta {
   flex: 1;

@@ -1,0 +1,48 @@
+{
+  "name": "aivoice-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AI语音助手 · TS 后端（对齐 ios/ Python 服务，Kimi Code 式进程内形态）",
+  "scripts": {
+    "dev": "tsx src/cli.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx test-store.mjs && tsx test-lib.mjs && tsx test-lib2.mjs && tsx test-lib3.mjs && tsx test-lib4.mjs && tsx test-lib5.mjs && tsx test-toolchain.mjs && tsx test-context.mjs && tsx test-compaction.mjs && tsx test-syntax.mjs && tsx test-lazytools.mjs && tsx test-tools.mjs && tsx test-search-tools.mjs && tsx test-routes.mjs && tsx test-permmode.mjs && tsx test-e2e.mjs && tsx test-e2e-full.mjs && tsx test-concurrency.mjs && tsx test-streamguard.mjs && tsx test-longtask.mjs && tsx test-sandbox.mjs && tsx test-tool-images.mjs && tsx test-memory-pipeline.mjs && tsx test-imagegen.mjs && tsx test-batch-tools.mjs && tsx test-checkpoints.mjs && tsx test-vision-routing.mjs && tsx test-stream-disconnect.mjs && tsx test-context-budget.mjs && tsx test-browser-bridge.mjs && tsx test-skills.mjs && tsx test-stress.mjs && tsx test-binary.mjs && tsx test-telemetry.mjs && tsx test-usage-cache.mjs && tsx test-workmemory.mjs && tsx test-workmemory-e2e.mjs && tsx test-cache-prefix.mjs && tsx test-mcp-detail.mjs && tsx test-eval-contract.mjs && tsx test-sse-contract.mjs && tsx test-route-contract.mjs && tsx test-think-route.mjs && tsx test-cu-vfs-fence.mjs && tsx test-cu-realtime.mjs && tsx test-cu-chat-rt.mjs && tsx test-cu-dual-loop.mjs && tsx test-computer-use.mjs",
+    "bench:cu": "tsx eval/cu-bench.mjs",
+    "build": "esbuild src/index.ts --bundle --platform=node --format=cjs --target=node20 --outfile=dist/server.cjs --external:better-sqlite3 --external:@napi-rs/canvas && esbuild src/cli.ts --bundle --platform=node --format=cjs --target=node20 --outfile=dist/cli.cjs --external:better-sqlite3 --external:@napi-rs/canvas",
+    "build:cli": "esbuild src/cli.ts --bundle --platform=node --format=cjs --target=node20 --outfile=dist/cli.cjs --external:better-sqlite3 --external:@napi-rs/canvas",
+    "eval": "tsx eval/run.mjs",
+    "eval:baseline": "tsx eval/baseline.mjs",
+    "eval:gate": "tsx eval/gate.mjs"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.19.0",
+    "@hono/node-ws": "^1.1.2",
+    "@modelcontextprotocol/sdk": "^1.20.0",
+    "@napi-rs/canvas": "^1.2.1",
+    "better-sqlite3": "^13.2.0",
+    "diff": "^9.0.0",
+    "hono": "^4.9.0",
+    "mammoth": "^1.11.0",
+    "qrcode": "^1.5.4",
+    "unpdf": "^1.3.2",
+    "word-extractor": "^1.0.4",
+    "ws": "^8.18.3",
+    "xlsx": "^0.18.5"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/diff": "^7.0.2",
+    "@types/node": "^24.0.0",
+    "@types/qrcode": "^1.5.5",
+    "@types/ws": "^8.18.1",
+    "esbuild": "^0.24.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  },
+  "allowScripts": {
+    "esbuild@0.24.2": true,
+    "esbuild@0.28.2": true,
+    "better-sqlite3@13.2.0": true
+  }
+}

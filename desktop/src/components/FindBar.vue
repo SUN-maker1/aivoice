@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
 import { nextTick, ref, watch } from 'vue'
 import { state, ui } from '../lib/state'
 import Icon from './Icon.vue'
@@ -118,7 +119,7 @@ function close() {
         ref="inp"
         v-model="q"
         type="text"
-        placeholder="在本对话中查找…"
+        :placeholder="t('在本对话中查找…')"
         autocomplete="off"
         spellcheck="false"
         @keydown.enter.prevent="jump(cur + (hits.length ? 1 : 0))"
@@ -127,14 +128,14 @@ function close() {
       <span class="fb-count" :class="{ none: q.trim() && !hits.length }">
         {{ hits.length ? `${cur + 1}/${hits.length}` : q.trim() ? '0/0' : '' }}
       </span>
-      <button class="fb-btn" :class="{ on: caseSensitive }" title="区分大小写" @click="caseSensitive = !caseSensitive">Aa</button>
-      <button class="fb-btn" title="上一个（Shift+Enter）" :disabled="!hits.length" @click="jump(cur - 1)">
+      <button class="fb-btn" :class="{ on: caseSensitive }" :title="t('区分大小写')" @click="caseSensitive = !caseSensitive">Aa</button>
+      <button class="fb-btn" :title="t('上一个（Shift+Enter）')" :disabled="!hits.length" @click="jump(cur - 1)">
         <Icon name="chevron-up" :size="14" />
       </button>
-      <button class="fb-btn" title="下一个（Enter）" :disabled="!hits.length" @click="jump(cur + 1)">
+      <button class="fb-btn" :title="t('下一个（Enter）')" :disabled="!hits.length" @click="jump(cur + 1)">
         <Icon name="chevron-down" :size="14" />
       </button>
-      <button class="fb-btn" title="关闭（Esc）" @click="close"><Icon name="close" :size="14" /></button>
+      <button class="fb-btn" :title="t('关闭（Esc）')" @click="close"><Icon name="close" :size="14" /></button>
     </div>
   </Transition>
 </template>
@@ -144,7 +145,7 @@ function close() {
   position: absolute;
   top: 8px;
   right: 16px;
-  z-index: 70;
+  z-index: var(--z-find);
   display: flex;
   align-items: center;
   gap: 4px;

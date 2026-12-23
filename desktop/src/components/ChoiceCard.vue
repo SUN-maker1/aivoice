@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { state, toast, activeConv } from '../lib/state'
 import { answerChoice } from '../lib/api'
+import { t } from '../lib/i18n'
 import Icon from './Icon.vue'
 
 /**
@@ -38,7 +39,7 @@ async function submit(optionId = picked.value, customText = '') {
   const c = data.value
   if (!c || busy.value) return
   if (!optionId && !customText.trim()) {
-    toast('先选一个方案，或者直接写下你的想法')
+    toast(t('先选一个方案，或者直接写下你的想法'))
     return
   }
   busy.value = true
@@ -49,7 +50,7 @@ async function submit(optionId = picked.value, customText = '') {
 async function submitCustom() {
   const v = custom.value.trim()
   if (!v) {
-    toast('写点你的想法再发')
+    toast(t('写点你的想法再发'))
     return
   }
   await submit('', v)
@@ -67,6 +68,14 @@ function cancel() {
   state.pendingChoice = null
   void answerChoice(c.id, '', '')
 }
+
+/** Esc 逐层退出：只应答自己这张卡 */
+function onDecline(e: Event) {
+  const id = (e as CustomEvent).detail?.id
+  if (data.value && id === data.value.id) cancel()
+}
+onMounted(() => window.addEventListener('aivoice-decline-choice', onDecline))
+onUnmounted(() => window.removeEventListener('aivoice-decline-choice', onDecline))
 </script>
 
 <template>
@@ -84,26 +93,26 @@ function cancel() {
             <div class="ch-title">{{ data.question }}</div>
             <div v-if="data.context" class="ch-ctx">{{ data.context }}</div>
           </div>
-          <button class="ch-x" title="取消选择" aria-label="取消选择" @click="cancel">
+          <button class="ch-x" :title="t('取消选择')" :aria-label="t('取消选择')" @click="cancel">
             <Icon name="close" :size="13" />
           </button>
         </div>
 
-        <div class="ch-hint">选一个方案继续，也可以自己写</div>
+        <div class="ch-hint">{{ t('选一个方案继续，也可以自己写') }}</div>
         <div class="ch-options">
           <button
             v-for="(o, i) in data.options"
             :key="o.id"
             class="ch-opt"
             :class="{ on: picked === o.id }"
-            :title="`单击选中 · 双击直接采用方案 ${i + 1}`"
+            :title="t('单击选中 · 双击直接采用方案 {n}', { n: String(i + 1) })"
             @click="picked = o.id"
             @dblclick="submit(o.id)"
           >
             <span class="ch-key">{{ i + 1 }}</span>
             <span class="ch-body">
               <span class="ch-opt-title">
-                {{ o.title }}<em v-if="o.recommended" class="ch-rec">推荐</em>
+                {{ o.title }}<em v-if="o.recommended" class="ch-rec">{{ t('推荐') }}</em>
               </span>
               <span v-if="o.detail" class="ch-opt-detail">{{ o.detail }}</span>
             </span>
@@ -121,7 +130,7 @@ function cancel() {
               v-if="!customOpen"
               class="ch-custom-trigger"
               readonly
-              placeholder="都不合适？点这里写你自己的想法…"
+              :placeholder="t('都不合适？点这里写你自己的想法…')"
               @click="openCustom"
             />
             <textarea
@@ -130,17 +139,17 @@ function cancel() {
               v-model="custom"
               class="ch-custom-input"
               rows="2"
-              placeholder="描述你想要的方案…（Ctrl+Enter 发送）"
+              :placeholder="t('描述你想要的方案…（Ctrl+Enter 发送）')"
               @keydown.ctrl.enter.prevent="submitCustom"
             />
           </template>
-          <span v-else class="ch-custom-off">请选择一个方案</span>
+          <span v-else class="ch-custom-off">{{ t('请选择一个方案') }}</span>
           <button
             class="ch-send"
             :disabled="busy || (!picked && !custom.trim())"
             @click="custom.trim() ? submitCustom() : submit()"
           >
-            {{ busy ? '已发送' : '继续' }}
+            {{ busy ? t('已发送') : t('继续') }}
           </button>
         </div>
       </div>
@@ -150,7 +159,8 @@ function cancel() {
 
 <style scoped>
 .choice-wrap {
-  max-width: 800px;
+  /* 与输入卡同宽、同一中心线（变量定义在 #composer，继承至此） */
+  max-width: var(--composer-w, 800px);
   margin: 0 auto 8px;
   padding: 0 4px;
 }
@@ -235,44 +245,52 @@ function cancel() {
 .ch-options {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
 }
+/* 每个选项都清晰可见：明确的边框 + 亮文字，不再只有选中项「活着」 */
 .ch-opt {
   width: 100%;
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 8px 9px;
-  border-radius: 9px;
-  border: 1px solid var(--line);
-  background: rgba(var(--accent-rgb), 0.025);
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
   text-align: left;
-  transition: border-color 0.15s, background 0.15s;
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
 }
 .ch-opt:hover {
-  border-color: rgba(var(--accent-rgb), 0.35);
-  background: rgba(var(--accent-rgb), 0.06);
+  border-color: rgba(var(--accent-rgb), 0.45);
+  background: rgba(var(--accent-rgb), 0.07);
 }
 .ch-opt.on {
-  border-color: rgba(var(--accent-rgb), 0.65);
-  background: rgba(var(--accent-rgb), 0.09);
+  border-color: var(--accent);
+  background: rgba(var(--accent-rgb), 0.13);
+  box-shadow: 0 0 0 1px var(--accent), 0 4px 14px -6px rgba(var(--accent-rgb), 0.55);
 }
 .ch-key {
   flex: none;
-  width: 19px;
-  height: 19px;
+  width: 20px;
+  height: 20px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   border-radius: 6px;
   font-size: 10.5px;
   font-weight: 700;
-  color: var(--txt-faint);
-  background: rgba(var(--accent-rgb), 0.08);
+  color: var(--txt-dim);
+  background: rgba(var(--w-rgb), 0.1);
+  border: 1px solid var(--line);
+}
+.ch-opt:hover .ch-key {
+  color: var(--txt);
+  border-color: rgba(var(--accent-rgb), 0.4);
 }
 .ch-opt.on .ch-key {
-  color: var(--accent-text);
-  background: rgba(var(--accent-rgb), 0.16);
+  color: #fff;
+  background: linear-gradient(100deg, #6c7bff, #9a6cff);
+  border-color: transparent;
 }
 .ch-body {
   flex: 1;

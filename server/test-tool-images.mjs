@@ -1,0 +1,82 @@
+import { createServer } from 'node:http'
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { startServer } from './src/index.ts'
+import { SessionStore } from './src/store.ts'
+
+let pass = 0, fail = 0
+const check = (label, cond, detail = '') => {
+  if (cond) { pass++; console.log(`  [PASS] ${label}`) }
+  else { fail++; console.log(`  [FAIL] ${label}` + (detail ? ` -- ${detail}` : '')) }
+}
+
+const root = mkdtempSync(join(tmpdir(), 'aivoice-tool-images-'))
+const token = 'toolimagetoken'
+const pixel = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLpwAAAAABJRU5ErkJggg=='
+let upstreamCalls = 0
+let secondMessages = null
+let firstHadToolSpec = false
+
+const sse = (res, obj) => res.write(`data: ${JSON.stringify(obj)}\n\n`)
+const upstream = createServer(async (req, res) => {
+  if (req.url !== '/v1/chat/completions') {
+    res.writeHead(404).end()
+    return
+  }
+  let raw = ''
+  for await (const chunk of req) raw += chunk
+  const payload = JSON.parse(raw)
+  upstreamCalls++
+  res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+  if (upstreamCalls === 1) {
+    firstHadToolSpec = payload.tools?.some((t) => t.function?.name === 'ws_read_media') === true
+    sse(res, { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_img', type: 'function', function: { name: 'ws_read_media', arguments: '' } }] } }] })
+    sse(res, { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '{"path":"pixel.png"}' } }] } }] })
+    sse(res, { choices: [{ delta: {}, finish_reason: 'tool_calls' }] })
+  } else {
+    secondMessages = payload.messages
+    sse(res, { choices: [{ delta: { content: '图片是红色像素' }, finish_reason: 'stop' }] })
+  }
+  res.end('data: [DONE]\n\n')
+})
+
+async function main() {
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+  const upstreamPort = upstream.address().port
+  writeFileSync(join(root, 'pixel.png'), Buffer.from(pixel, 'base64'))
+  writeFileSync(join(root, 'config.json'), JSON.stringify({
+    access_token: token,
+    model: 'gpt-4o',
+    active: { provider: 'fake', model: 'gpt-4o' },
+    providers: [{ id: 'fake', name: 'fake', base_url: `http://127.0.0.1:${upstreamPort}/v1`, api_key: 'test-key', models: ['gpt-4o'], model_meta: {} }],
+    perm_mode: 'full', skills: [], commands: [], hooks: [], mcp_servers: [], jobs: [], push_subscriptions: [], memory_notes: [],
+  }))
+  const sessions = new SessionStore(root)
+  sessions.open().prepare('INSERT OR REPLACE INTO workspaces(id,path,name,perm) VALUES(?,?,?,?)').run('wsimg', root, '图片测试', 'full')
+  sessions.close?.()
+  const srv = await startServer({ port: 0, dataDir: root, host: '127.0.0.1' })
+
+  console.log('\n== 工具图片全链路 ==')
+  const res = await fetch(`http://127.0.0.1:${srv.port}/api/chat/start`, {
+    method: 'POST',
+    headers: { 'X-Access-Token': token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ conv_id: 'toolimgconv', ws_id: 'wsimg', tools: true, messages: [{ role: 'user', content: '看看工作区的 pixel.png' }] }),
+  })
+  const text = await res.text()
+  const imageMsg = secondMessages?.find((m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((p) => p.type === 'image_url'))
+  const imageUrl = imageMsg?.content.find((p) => p.type === 'image_url')?.image_url?.url || ''
+  const toolMsg = secondMessages?.find((m) => m.role === 'tool' && m.tool_call_id === 'call_img')
+  check('首轮下发 ws_read_media 工具', firstHadToolSpec)
+  check('工具读图后进入第二轮模型调用', upstreamCalls === 2, String(upstreamCalls))
+  check('第二轮包含对应工具文字结果', /pixel\.png/.test(toolMsg?.content || ''), String(toolMsg?.content || ''))
+  check('第二轮包含真实图片视觉输入', imageUrl.startsWith('data:image/png;base64,'), imageUrl.slice(0, 60))
+  check('模型最终回答经 SSE 返回', res.status === 200 && text.includes('图片是红色像素'), text.slice(-500))
+
+  await srv.close()
+  await new Promise((resolve) => upstream.close(resolve))
+  console.log(`\n=== 结果：${pass} 通过 / ${fail} 失败 ===`)
+  setTimeout(() => { try { rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch {}; process.exit(fail ? 1 : 0) }, 200)
+}
+
+main().catch((e) => { console.error(e); process.exit(2) })

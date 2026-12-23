@@ -1,13 +1,17 @@
 {
   "name": "aivoice-shell",
-  "version": "1.2.42",
-  "description": "SCODE · Electron 壳（拉起 PyInstaller 后端 + 桌面窗口）",
+  "version": "1.2.50",
+  "description": "SCODE · Electron 壳（进程内 TS 后端 + 桌面窗口）",
   "main": "main.cjs",
   "author": "GT029604",
   "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder"
+  },
   "dependencies": {},
   "devDependencies": {
-    "electron": "^33.2.0",
+    "electron": "^35.7.5",
     "electron-builder": "^25.1.8"
   }
 }

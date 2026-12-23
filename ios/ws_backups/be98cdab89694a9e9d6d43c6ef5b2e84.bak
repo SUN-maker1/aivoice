@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#050510">
+  <meta name="description" content="kimitanchishe：霓虹技能贪吃蛇。冲刺、相位、脉冲、时间裂隙，挑战五大赛区与机械巨蛇。">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23050d16'/%3E%3Cpath d='M14 44h12V32h12V20h12' fill='none' stroke='%2339f6e8' stroke-width='8' stroke-linejoin='round'/%3E%3Ccircle cx='50' cy='20' r='6' fill='%23ad58ff'/%3E%3C/svg%3E">
+  <title>kimitanchishe // 霓虹贪吃蛇</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="ambient" aria-hidden="true"><i></i><i></i><i></i></div>
+  <div class="scanlines" aria-hidden="true"></div>
+  <div id="app">
+    <header class="topbar">
+      <button class="brand" data-action="home" aria-label="返回主菜单">
+        <span class="brand-mark"><i></i><i></i><i></i><i></i></span>
+        <span><b>kimitanchishe</b><small>NEON SERPENT PROTOCOL</small></span>
+      </button>
+      <div class="top-actions">
+        <span class="online-dot">SYSTEM ONLINE</span>
+        <button class="icon-button" data-action="help" title="操作与图鉴">?</button>
+        <button class="icon-button" id="soundButton" data-action="sound" title="声音开关">♫</button>
+        <button class="icon-button" data-action="fullscreen" title="全屏">⛶</button>
+      </div>
+    </header>
+
+    <main>
+      <section id="menuScreen" class="screen menu-screen">
+        <div class="hero-grid">
+          <div class="hero-copy">
+            <div class="eyebrow"><span>SEASON 01</span> NEON UPRISING</div>
+            <h1><span>KIMITAN</span><strong>CHISHE</strong></h1>
+            <div class="latin-title">k i m i t a n c h i s h e</div>
+            <p class="hero-description">不是循规蹈矩的贪吃蛇。穿越霓虹矩阵，<br>用技能撕开包围，让你的光轨成为武器。</p>
+            <div class="feature-pills"><span>4 种主动技能</span><span>5 大霓虹赛区</span><span>动态 BOSS</span></div>
+          </div>
+          <div class="hero-art" aria-hidden="true">
+            <div class="orbit orbit-one"></div><div class="orbit orbit-two"></div>
+            <div class="hero-snake">
+              <i style="--i:0"></i><i style="--i:1"></i><i style="--i:2"></i><i style="--i:3"></i><i style="--i:4"></i><i style="--i:5"></i><i style="--i:6"></i><i style="--i:7"></i><i style="--i:8"></i><i style="--i:9"></i><i style="--i:10"></i>
+              <b></b>
+            </div>
+            <div class="art-label label-a">SYNC RATE <b>100%</b></div>
+            <div class="art-label label-b">CORE // STABLE</div>
+            <div class="art-cross">+</div>
+          </div>
+        </div>
+
+        <section class="launch-panel">
+          <div class="section-heading"><div><span class="section-index">01</span><h2>选择接入协议</h2></div><small>SELECT YOUR PROTOCOL</small></div>
+          <div class="mode-grid">
+            <button class="mode-card selected" data-mode="odyssey">
+              <span class="mode-number">01 / CAMPAIGN</span><span class="mode-icon">◇</span>
+              <strong>霓虹远征</strong><em>ODYSSEY</em>
+              <p>穿越 5 个赛区，收集数据、选择强化，击败每个赛区的机械巨蛇。</p>
+              <span class="mode-meta"><i>关卡 + BOSS</i><b>推荐</b></span>
+            </button>
+            <button class="mode-card" data-mode="endless">
+              <span class="mode-number">02 / ENDLESS</span><span class="mode-icon">∞</span>
+              <strong>无尽深潜</strong><em>DEEP DIVE</em>
+              <p>难度无限攀升，随机矩阵异变，每 3 层遭遇一次强化 BOSS。</p>
+              <span class="mode-meta"><i>生存 + 排行</i><b>高压</b></span>
+            </button>
+            <button class="mode-card" data-mode="zen">
+              <span class="mode-number">03 / TIME ATTACK</span><span class="mode-icon">⌁</span>
+              <strong>量子禅境</strong><em>ZEN FLOW</em>
+              <p>150 秒纯净竞分，无敌人、穿墙重生，用连击与技能编织完美路线。</p>
+              <span class="mode-meta"><i>限时 + 连击</i><b>流畅</b></span>
+            </button>
+          </div>
+          <div class="launch-row">
+            <div class="difficulty-select" role="group" aria-label="难度">
+              <span>威胁等级</span>
+              <button data-difficulty="story">漫游</button><button class="active" data-difficulty="arcade">街机</button><button data-difficulty="nightmare">梦魇</button>
+            </div>
+            <button id="launchButton" class="primary-button" data-action="launch"><span>启动连接</span><small>INITIALIZE RUN</small><b>↗</b></button>
+          </div>
+        </section>
+
+        <div class="menu-bottom">
+          <section class="profile-panel">
+            <div class="section-heading compact"><div><span class="section-index">02</span><h2>驾驶员档案</h2></div><button class="text-button" data-action="garage">进入霓虹车库 ↗</button></div>
+            <div class="profile-stats">
+              <div><span>最高同步分</span><strong id="menuBest">000000</strong></div>
+              <div><span>数据碎片</span><strong class="amber" id="menuCredits">0</strong></div>
+              <div><span>完成远征</span><strong id="menuWins">0</strong></div>
+              <div><span>累计击破</span><strong id="menuKills">0</strong></div>
+            </div>
+          </section>
+          <section class="quick-controls">
+            <span class="mini-title">QUICK LINK</span>
+            <div><kbd>WASD</kbd><span>转向</span><kbd>SPACE</kbd><span>冲刺</span><kbd>Q</kbd><span>相位</span></div>
+            <button class="text-button" data-action="help">完整操作与敌人图鉴 →</button>
+          </section>
+        </div>
+        <footer class="menu-footer"><span>BUILD 1.0.0 // LOCAL NEURAL LINK</span><span>进度自动保存在本机 · 无需联网</span></footer>
+      </section>
+      <section id="gameScreen" class="screen game-screen hidden">
+        <div class="game-topline">
+          <div><span class="live-chip">LIVE</span><span id="runModeLabel">霓虹远征</span><b id="zoneLabel">01 // 电流花园</b></div>
+          <div class="score-block"><span>SCORE</span><strong id="scoreValue">000000</strong><small>BEST <b id="bestValue">000000</b></small></div>
+          <div class="game-top-actions"><span id="timerValue">00:00</span><button class="icon-button" data-action="pause" title="暂停 (P / ESC)">Ⅱ</button></div>
+        </div>
+        <div class="mission-strip"><span id="objectiveIcon">◈</span><div><small>当前目标 // OBJECTIVE</small><strong id="objectiveText">收集能量核心</strong></div><div class="objective-progress"><i id="objectiveBar"></i></div><b id="objectiveCount">0 / 12</b></div>
+        <div class="play-layout">
+          <aside class="combat-rail left-rail">
+            <div class="rail-heading">NEURAL STATUS <i></i></div>
+            <div class="meter-group"><div><span>光轨长度</span><b id="lengthValue">6</b></div><div class="segmented-bar" id="lengthBar"></div></div>
+            <div class="meter-group energy-meter"><div><span>技能能量</span><b><i id="energyValue">100</i> / 100</b></div><div class="meter"><i id="energyBar"></i></div></div>
+            <div class="combo-box" id="comboBox"><small>CHAIN REACTION</small><div><strong id="comboValue">×1</strong><span>连击倍率</span></div><div class="meter"><i id="comboBar"></i></div></div>
+            <div class="stat-mini-grid"><div><span>数据</span><b id="runCreditsValue">0</b></div><div><span>击破</span><b id="killsValue">0</b></div><div><span>强化</span><b id="upgradesValue">0</b></div><div><span>核心</span><b id="coresValue">0</b></div></div>
+            <div class="active-effects" id="activeEffects"><span class="empty-effects">暂无增益效果</span></div>
+            <div class="danger-legend"><span><i class="cyan-dot"></i> 能量核心</span><span><i class="pink-dot"></i> 敌对信号</span><span><i class="amber-dot"></i> 稀有道具</span></div>
+          </aside>
+
+          <div class="arena-column">
+            <div class="arena-frame" id="arenaFrame">
+              <canvas id="gameCanvas" width="1120" height="700" aria-label="kimitanchishe 游戏画布"></canvas>
+              <div class="corner tl"></div><div class="corner tr"></div><div class="corner bl"></div><div class="corner br"></div>
+              <div id="bossHud" class="boss-hud hidden"><div><span>WARNING // APEX SIGNAL</span><strong id="bossName">机械巨蛇</strong><b id="bossHpText">100%</b></div><div class="boss-meter"><i id="bossHpBar"></i></div></div>
+              <div id="waveBanner" class="wave-banner hidden"><small id="waveEyebrow">SECTOR 01</small><strong id="waveTitle">电流花园</strong><span id="waveSubtitle">连接已建立</span></div>
+              <div id="eventFeed" class="event-feed"></div>
+              <div class="canvas-hint"><span id="speedLabel">VELOCITY 1.0</span><span id="fpsLabel">60 FPS</span></div>
+            </div>
+            <div class="mobile-mission"><span id="mobileObjective">目标</span><b id="mobileEnergy">100 EN</b></div>
+            <div class="touch-controls">
+              <div class="dpad"><button data-input="up" aria-label="上">▲</button><button data-input="left" aria-label="左">◀</button><button data-input="down" aria-label="下">▼</button><button data-input="right" aria-label="右">▶</button></div>
+              <div class="touch-skills"><button data-input="phase"><b>Q</b><span>相位</span></button><button data-input="dash"><b>⚡</b><span>冲刺</span></button><button data-input="pulse"><b>E</b><span>脉冲</span></button><button data-input="slow"><b>R</b><span>时滞</span></button></div>
+            </div>
+          </div>
+
+          <aside class="combat-rail right-rail">
+            <div class="rail-heading">ACTIVE PROTOCOLS <i></i></div>
+            <div class="skill-list">
+              <button class="skill-button" data-input="dash"><kbd>SPACE</kbd><span class="skill-symbol dash-symbol">»</span><span><strong>超频冲刺</strong><small>加速 · 撞碎敌人</small></span><i class="cooldown"></i><b class="skill-state">25 EN</b></button>
+              <button class="skill-button" data-input="phase"><kbd>Q</kbd><span class="skill-symbol phase-symbol">◇</span><span><strong>幽灵相位</strong><small>无敌 · 穿越自身</small></span><i class="cooldown"></i><b class="skill-state">35 EN</b></button>
+              <button class="skill-button" data-input="pulse"><kbd>E</kbd><span class="skill-symbol pulse-symbol">◎</span><span><strong>震荡脉冲</strong><small>清弹幕 · 伤害敌人</small></span><i class="cooldown"></i><b class="skill-state">45 EN</b></button>
+              <button class="skill-button" data-input="slow"><kbd>R</kbd><span class="skill-symbol slow-symbol">◴</span><span><strong>时间裂隙</strong><small>减速全场 · 持续 5 秒</small></span><i class="cooldown"></i><b class="skill-state">60 EN</b></button>
+            </div>
+            <div class="control-reference"><p><kbd>WASD</kbd> / <kbd>↑↓←→</kbd> 转向</p><p><kbd>SHIFT</kbd> 刹车并精准转向</p><p><kbd>P</kbd> / <kbd>ESC</kbd> 暂停连接</p><p class="mouse-hint">也可点击画布目标位置导航 · 滑动屏幕转向</p></div>
+            <div class="audio-visualizer" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><span>NEON AUDIO</span></div>
+          </aside>
+        </div>
+        <div class="game-footer"><span><i></i> NEURAL LINK STABLE</span><span>拾取不同颜色的核心，触发不同的战术效果</span><button class="text-button" data-action="help">操作图鉴 [H]</button></div>
+      </section>
+    </main>
+  </div>
+  <div id="modalOverlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle"><div id="modalContent" class="modal"></div></div>
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+  <script src="data.js"></script>
+  <script src="game.js"></script>
+  <script src="ui.js"></script>
+  <!-- AI 托管：默认不启动，访问 index.html?autoplay=1 时自动接管；也可在控制台调 __EVOLVER_AUTOPLAY__.start() -->
+  <script src="evolver/autoplay.browser.js?v=7"></script>
+  <button id="aiAutoplayBtn" title="让进化出的策略接管当前对局">AI 托管</button>
+  <script>
+    (function () {
+      var b = document.getElementById('aiAutoplayBtn');
+      if (!b) return;
+      b.style.cssText = 'position:fixed;left:14px;bottom:14px;z-index:99999;padding:8px 14px;border-radius:999px;'
+        + 'border:1px solid #2ee6c8;background:rgba(6,20,26,.9);color:#7ef0c8;font:13px/1.2 ui-monospace,Consolas,monospace;'
+        + 'cursor:pointer;box-shadow:0 6px 22px rgba(0,0,0,.35)';
+      b.addEventListener('click', function () {
+        if (window.__EVOLVER_AUTOPLAY__) {
+          window.__EVOLVER_AUTOPLAY__.start();
+          b.textContent = 'AI 托管中';
+          b.disabled = true;
+          b.style.opacity = '0.6';
+          b.style.cursor = 'default';
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

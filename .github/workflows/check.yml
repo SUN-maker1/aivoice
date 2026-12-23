@@ -1,0 +1,59 @@
+name: 三端检查
+
+# push / PR 时做静态检查，防止发版带回退。
+# 不做打包（打包由 release.ps1 在本地完成，需要签名令牌等私有资源）。
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Node 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: |
+            desktop/package-lock.json
+            server/package-lock.json
+
+      # ---------- 桌面前端：vue-tsc 类型检查 + vite 构建 ----------
+      - name: 安装 desktop 依赖
+        working-directory: desktop
+        run: npm ci
+      - name: 桌面端组件测试
+        working-directory: desktop
+        run: npm test
+      - name: 桌面端类型检查 + 构建
+        working-directory: desktop
+        run: npm run build
+
+      # ---------- TS 后端：tsc 类型检查 ----------
+      - name: 安装 server 依赖
+        working-directory: server
+        run: npm ci
+      - name: TS 后端类型检查
+        working-directory: server
+        run: npm run typecheck
+
+      - name: TS 后端单元测试
+        working-directory: server
+        run: npm test
+      - name: TS 后端构建
+        working-directory: server
+        run: npm run build
+
+      # ---------- 手机端前端：vue-tsc 类型检查 + vite 构建 ----------
+      - name: 安装手机端依赖
+        working-directory: ios/web
+        run: npm ci
+      - name: 手机端组件测试
+        working-directory: ios/web
+        run: npm test
+      - name: 手机端类型检查 + 构建
+        working-directory: ios/web
+        run: npm run build

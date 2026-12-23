@@ -1,4 +1,5 @@
 import { state, ui, toast, type Source } from './state'
+import { t } from './i18n'
 import { apiHeaders } from './api'
 
 const tts = {
@@ -152,20 +153,20 @@ function requestTts(text: string): Promise<Blob | null> {
 
 export function speak(text: string) {
   if (!state.speakOn) {
-    toast('自动播报已关闭')
+    toast(t('自动播报已关闭'))
     return
   }
-  const t = (text || '').trim()
-  if (!t) return
-  tts.queue.push(t)
+  const txt = (text || '').trim()
+  if (!txt) return
+  tts.queue.push(txt)
   pumpTts()
 }
 
 export function enqueueSpeechChunk(text: string) {
   if (!state.speakOn) return
-  const t = (text || '').trim()
-  if (!t) return
-  tts.queue.push(t)
+  const txt = (text || '').trim()
+  if (!txt) return
+  tts.queue.push(txt)
   pumpTts()
 }
 
@@ -230,11 +231,11 @@ async function pumpTts() {
       ok = await playBlob(blob)
       if (!ok && !tts.warned) {
         tts.warned = true
-        toast('语音播放失败（解码或播放被拦截）')
+        toast(t('语音播放失败（解码或播放被拦截）'))
       }
     } else if (!tts.warned) {
       tts.warned = true
-      toast('云端语音失败：' + ((tts.lastError && tts.lastError.message) || '无返回'))
+      toast(t('云端语音失败：') + ((tts.lastError && tts.lastError.message) || t('无返回')))
     }
 
     if (myToken !== tts.token) break

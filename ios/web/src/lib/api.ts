@@ -117,6 +117,9 @@ export async function selectModel(providerId: string, model: string) {
     state.openGroups.add(providerId)
     closeModelSheet()
     toast('已切换到 ' + model)
+    const provs = state.providers.length ? state.providers : ((state.cfg.providers as Provider[]) || [])
+    const meta = provs.find((p) => p.id === providerId)?.model_meta?.[model]
+    if (meta?.ctx_source !== 'manual' && meta?.ctx_source !== 'upstream') void refreshProvider(providerId, true)
     return true
   } catch (e: any) {
     toast('切换失败：' + e.message)
@@ -716,12 +719,12 @@ export async function openCodeViewer(wsid: string, path: string, withTree = fals
 }
 
 /** 回应 AI 的写文件确认卡：ok=true 才真正落盘 */
-export async function answerConfirm(id: string, ok: boolean) {
+export async function answerConfirm(id: string, ok: boolean, session = false) {
   try {
     await jsonFetch('/api/tool_confirm', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ id, ok }),
+      body: JSON.stringify({ id, ok, session }),
     })
   } catch {
     /* 服务端 300s 超时同样按拒绝处理 */
@@ -1107,6 +1110,12 @@ export interface UsageTotal {
   cached: number
   cost: number
   unpriced: number
+  avg_ttft_ms?: number
+  avg_tps?: number
+  retries?: number
+  failovers?: number
+  ok?: number
+  errors?: number
 }
 export interface UsageByModel {
   model: string
@@ -1116,6 +1125,8 @@ export interface UsageByModel {
   completion: number
   cost: number
   priced: boolean
+  avg_ttft_ms?: number
+  avg_tps?: number
 }
 export interface UsageByDay {
   day: string
@@ -1123,11 +1134,33 @@ export interface UsageByDay {
   tokens: number
   cost: number
 }
+export interface UsageRecentRow {
+  ts: number
+  provider: string
+  model: string
+  prompt: number
+  completion: number
+  cached: number
+  cost: number | null
+  rounds?: number
+  kind?: string
+  ttft_ms?: number
+  ttft_avg_ms?: number
+  gen_ms?: number
+  tps?: number
+  retries?: number
+  retry_reasons?: string
+  failovers?: number
+  status?: string
+  cached_pct?: number | null
+  conv_id?: string
+}
 export interface BillingUsage {
   days: number
   total: UsageTotal
   by_model: UsageByModel[]
   by_day: UsageByDay[]
+  recent?: UsageRecentRow[]
 }
 export interface PriceRow {
   model: string
@@ -1388,4 +1421,23 @@ export function validateMcpApi(entry: McpEntry) {
 }
 export function setMcpScopeApi(name: string, scope: 'user' | 'project', wsId: string) {
   return postJson<{ ok: boolean; error?: string }>(`/api/mcp/servers/${encodeURIComponent(name)}/scope`, { scope, ws_id: wsId })
+}
+
+/** /init：扫描工程生成 AGENTS.md 草稿 */
+export async function initGuide(wsId: string, force = false): Promise<{ ok: boolean; path?: string; content?: string; written?: boolean; exists?: boolean; error?: string }> {
+  try {
+    return await postJson<any>('/api/ws/' + encodeURIComponent(wsId) + '/init-guide', { force })
+  } catch (e: any) {
+    return { ok: false, error: e?.message || '生成失败' }
+  }
+}
+
+/** 全局权限模式（与桌面端共用的四档循环） */
+export async function setPermMode(mode: string): Promise<boolean> {
+  try {
+    const r = await postJson<{ ok: boolean; error?: string }>('/api/perm-mode', { mode })
+    return r.ok !== false
+  } catch {
+    return false
+  }
 }

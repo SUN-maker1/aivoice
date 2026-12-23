@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { toast } from '../lib/state'
 import {
@@ -20,6 +21,8 @@ import { dropWatched } from '../lib/pairwatch'
 import { closeRemotePage } from '../lib/shell'
 import { dayLabel, timeLabel } from '../lib/time'
 import Icon from './Icon.vue'
+import UiSwitch from './ui/UiSwitch.vue'
+import { copyText } from '../lib/clipboard'
 
 /**
  * 中心视图「远程控制」整页（AutoClaw 式）：侧栏点「手机连接」进入，再点返回对话。
@@ -62,15 +65,15 @@ const joinLeft = computed(() =>
 )
 const joinLeftText = computed(() => {
   const s = joinLeft.value
-  return s > 0 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} 后过期` : '已过期'
+  return s > 0 ? t('{m}:{s} 后过期', { m: String(Math.floor(s / 60)), s: String(s % 60).padStart(2, '0') }) : t('已过期')
 })
 /** 配对码四位分组显示（5137 8562） */
 const codeGrouped = computed(() => (join.value?.code || '').replace(/(\d{4})(?=\d)/g, '$1 '))
 const statusText = computed(() => {
   if (reqs.value.length) return ''
-  if (!join.value) return '正在获取配对码…'
-  if (joinLeft.value <= 0) return '配对码已过期，正在重新生成…'
-  return '等待扫码'
+  if (!join.value) return t('正在获取配对码…')
+  if (joinLeft.value <= 0) return t('配对码已过期，正在重新生成…')
+  return t('等待扫码')
 })
 
 let lastCodeTry = 0
@@ -101,11 +104,11 @@ async function allow(r: PairReq) {
   const ok = await approvePairReq(r.req_id)
   dropWatched(r.req_id)
   if (ok) {
-    toast('已信任 ' + r.name + '，它现在可以直接连接', 3000)
+    toast(t('已信任 {name}，它现在可以直接连接', { name: r.name }), 3000)
     void refreshDevices()
     void refreshReqs()
   } else {
-    toast('操作失败，可能已超时', 3200)
+    toast(t('操作失败，可能已超时'), 3200)
     void refreshReqs()
   }
 }
@@ -120,7 +123,7 @@ async function togglePairing() {
   const next = !pairingEnabled.value
   if (await setPairingEnabled(next)) {
     pairingEnabled.value = next
-    toast(next ? '已允许新手机配对' : '已关闭配对：扫码会提示不可用')
+    toast(next ? t('已允许新手机配对') : t('已关闭配对：扫码会提示不可用'))
   }
 }
 
@@ -143,16 +146,16 @@ async function saveRename(d: TrustedDevice) {
     return
   }
   if (await renameTrustedDevice(d.id, name)) {
-    toast('已改名为「' + name + '」')
+    toast(t('已改名为「{name}」', { name }))
     cancelRename()
     void refreshDevices()
   } else {
-    toast('改名失败，请重试', 3000)
+    toast(t('改名失败，请重试'), 3000)
   }
 }
 
 function lastUsedText(d: TrustedDevice) {
-  if (!d.last) return '还没连过'
+  if (!d.last) return t('还没连过')
   return `${dayLabel(d.last)} ${timeLabel(d.last)}`
 }
 
@@ -167,7 +170,7 @@ async function revokeDevice(d: TrustedDevice) {
   if (revokeTimer) clearTimeout(revokeTimer)
   revokingId.value = ''
   if (await revokeTrustedDevice(d.id)) {
-    toast('已移除 ' + d.name + '，它的令牌已失效')
+    toast(t('已移除 {name}，它的令牌已失效', { name: d.name }))
     void refreshDevices()
   }
 }
@@ -175,12 +178,12 @@ async function revokeDevice(d: TrustedDevice) {
 async function copyUrl() {
   if (!pairUrl.value) return
   try {
-    await navigator.clipboard.writeText(pairUrl.value)
+    await copyText(pairUrl.value)
     copied.value = true
     setTimeout(() => (copied.value = false), 1500)
-    toast('链接已复制')
+    toast(t('链接已复制'))
   } catch {
-    toast('复制失败，请手动选择')
+    toast(t('复制失败，请手动选择'))
   }
 }
 
@@ -212,31 +215,31 @@ onUnmounted(() => {
   <div class="rp-wrap">
     <div class="rp-body">
       <header class="rp-head">
-        <button class="rp-back" title="返回对话" @click="closeRemotePage">
+        <button class="rp-back" :title="t('返回对话')" @click="closeRemotePage">
           <Icon name="chevron-right" :size="16" />
         </button>
         <div class="rp-head-txt">
-          <h1>远程控制</h1>
-          <p class="rp-lead">在手机上查看进度、发消息、处理审批。手机相机扫码连接，不用装 App。</p>
+          <h1>{{ t('远程控制') }}</h1>
+          <p class="rp-lead">{{ t('在手机上查看进度、发消息、处理审批。手机相机扫码连接，不用装 App。') }}</p>
         </div>
       </header>
 
       <!-- 扫码配对 -->
       <section class="rp-card">
         <div class="rp-pair-main">
-          <img v-if="qrSrc" class="rp-qr" :src="qrSrc" alt="配对二维码" />
+          <img v-if="qrSrc" class="rp-qr" :src="qrSrc" :alt="t('配对二维码')" />
           <div class="rp-pair-side">
-            <div class="rp-stitle">用手机扫码连接</div>
+            <div class="rp-stitle">{{ t('用手机扫码连接') }}</div>
             <p class="rp-shint">
-              手机相机扫一下，网页直接打开，不用装 App。新手机第一次连接，需要在这台电脑上点「允许」。
+              {{ t('手机相机扫一下，网页直接打开，不用装 App。新手机第一次连接，需要在这台电脑上点「允许」。') }}
             </p>
             <div v-if="join" class="rp-code-row">
               <span class="rp-code">{{ codeGrouped }}</span>
               <span class="rp-exp" :class="{ stale: joinLeft <= 0 }">{{ joinLeftText }}</span>
             </div>
             <div class="rp-acts">
-              <button class="rp-mini" @click="generateCode(true)"><Icon name="refresh" :size="13" /> 重新生成</button>
-              <button class="rp-mini" @click="copyUrl"><Icon name="copy" :size="13" /> {{ copied ? '已复制' : '复制链接' }}</button>
+              <button class="rp-mini" @click="generateCode(true)"><Icon name="refresh" :size="13" /> {{ t('重新生成') }}</button>
+              <button class="rp-mini" @click="copyUrl"><Icon name="copy" :size="13" /> {{ copied ? t('已复制') : t('复制链接') }}</button>
             </div>
             <div v-if="statusText" class="rp-status">{{ statusText }}</div>
           </div>
@@ -245,16 +248,16 @@ onUnmounted(() => {
 
       <!-- 待确认请求：核对配对码后决定是否信任 -->
       <section v-if="reqs.length" class="rp-card warn">
-        <div class="rp-sec-t">待确认的连接请求</div>
+        <div class="rp-sec-t">{{ t('待确认的连接请求') }}</div>
         <div v-for="r in reqs" :key="r.req_id" class="rp-req">
           <div class="rq-main">
             <div class="rq-name">{{ r.name }} <span class="rq-pf">{{ r.platform }}</span></div>
-            <div class="rq-hint">核对手机屏幕上显示的配对码，一致再点「信任」</div>
+            <div class="rq-hint">{{ t('核对手机屏幕上显示的配对码，一致再点「信任」') }}</div>
           </div>
           <div class="rq-confirm">{{ r.confirm }}</div>
           <div class="rq-acts">
-            <button class="rp-mini allow" @click="allow(r)">信任</button>
-            <button class="rp-mini" @click="deny(r)">拒绝</button>
+            <button class="rp-mini allow" @click="allow(r)">{{ t('信任') }}</button>
+            <button class="rp-mini" @click="deny(r)">{{ t('拒绝') }}</button>
           </div>
         </div>
       </section>
@@ -263,25 +266,23 @@ onUnmounted(() => {
       <section class="rp-card">
         <div class="rp-switchrow">
           <div class="sw-txt">
-            <div class="sw-t">允许手机远程控制</div>
-            <div class="sw-s">关闭后新手机无法配对，已连接的设备不受影响</div>
+            <div class="sw-t">{{ t('允许手机远程控制') }}</div>
+            <div class="sw-s">{{ t('关闭后新手机无法配对，已连接的设备不受影响') }}</div>
           </div>
-          <button class="rp-switch" :class="{ on: pairingEnabled }" @click="togglePairing">
-            <span class="knob"></span>
-          </button>
+          <UiSwitch :model-value="pairingEnabled" @update:model-value="togglePairing" />
         </div>
       </section>
 
       <!-- 已连接的手机 -->
       <section class="rp-card">
-        <div class="rp-sec-t">已连接的手机</div>
+        <div class="rp-sec-t">{{ t('已连接的手机') }}</div>
         <div v-if="devices.length" class="rp-devs">
           <div v-for="d in devices" :key="d.id" class="rp-dev">
             <Icon class="dev-ico" name="phone" :size="16" />
             <div class="dv-main">
               <div v-if="editingId !== d.id" class="dv-name">
                 <span class="n">{{ d.name }}</span>
-                <button class="dv-act" title="改名" @click="startRename(d)"><Icon name="edit" :size="13" /></button>
+                <button class="dv-act" :title="t('改名')" @click="startRename(d)"><Icon name="edit" :size="13" /></button>
               </div>
               <div v-else class="dv-edit">
                 <input
@@ -290,20 +291,20 @@ onUnmounted(() => {
                   @keydown.enter="saveRename(d)"
                   @keydown.esc="cancelRename"
                 />
-                <button class="dv-act ok" title="保存" @click="saveRename(d)"><Icon name="check" :size="13" /></button>
-                <button class="dv-act" title="取消" @click="cancelRename"><Icon name="close" :size="13" /></button>
+                <button class="dv-act ok" :title="t('保存')" @click="saveRename(d)"><Icon name="check" :size="13" /></button>
+                <button class="dv-act" :title="t('取消')" @click="cancelRename"><Icon name="close" :size="13" /></button>
               </div>
               <div class="dv-meta">
                 <span class="dot" :class="{ on: d.online }"></span>
-                最近使用 {{ lastUsedText(d) }}
+                {{ t('最近使用 {time}', { time: lastUsedText(d) }) }}
               </div>
             </div>
             <button class="rp-mini danger" @click="revokeDevice(d)">
-              {{ revokingId === d.id ? '确认移除？' : '移除' }}
+              {{ revokingId === d.id ? t('确认移除？') : t('移除') }}
             </button>
           </div>
         </div>
-        <div v-else class="rp-empty">还没有已连接的手机。手机扫码并在这台电脑上点「信任」后会出现在这里。</div>
+        <div v-else class="rp-empty">{{ t('还没有已连接的手机。手机扫码并在这台电脑上点「信任」后会出现在这里。') }}</div>
       </section>
     </div>
   </div>
@@ -537,35 +538,6 @@ onUnmounted(() => {
   color: var(--txt-faint);
   margin-top: 3px;
 }
-.rp-switch {
-  flex: none;
-  width: 42px;
-  height: 24px;
-  border-radius: 12px;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
-  position: relative;
-  padding: 0;
-}
-.rp-switch .knob {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--txt-faint);
-  transition: all 0.18s ease;
-}
-.rp-switch.on {
-  background: var(--accent);
-  border-color: transparent;
-}
-.rp-switch.on .knob {
-  left: 20px;
-  background: #fff;
-}
-
 /* 已连接设备 */
 .rp-devs {
   display: flex;

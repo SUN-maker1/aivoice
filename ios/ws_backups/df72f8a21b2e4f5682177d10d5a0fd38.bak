@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>陈默 · 全栈工程师</title>
+<meta name="description" content="陈默的个人主页 —— 系统方向的全栈工程师，做基础设施、安全工具与自动化。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Noto+Sans+SC:wght@300;400;500;700&display=swap" rel="stylesheet">
+</head>
+<body>
+
+<!-- 鼠标跟随光晕 -->
+<div class="glow" id="glow" aria-hidden="true"></div>
+
+<!-- 顶部导航 -->
+<header class="nav" id="nav">
+  <a href="#top" class="nav__logo">
+    <span class="nav__prompt">&gt;_</span>
+    <span>chen.mo</span>
+  </a>
+  <nav class="nav__links" aria-label="主导航">
+    <a href="#about" data-nav="about">关于</a>
+    <a href="#work" data-nav="work">项目</a>
+    <a href="#stack" data-nav="stack">技能</a>
+    <a href="#contact" data-nav="contact">联系</a>
+  </nav>
+</header>
+
+<main id="top">
+
+  <!-- 首屏 -->
+  <section class="hero" id="hero">
+    <div class="hero__grid" aria-hidden="true"></div>
+    <div class="hero__inner">
+      <p class="hero__eyebrow reveal">// 现在可接新项目</p>
+      <h1 class="hero__title reveal">
+        写下代码，<br>
+        让系统自己去跑。
+      </h1>
+      <p class="hero__desc reveal">
+        我是<b>陈默</b>，一名偏底层的全栈工程师。过去几年在写内核模块、安全工具和
+        自动化流水线 —— 习惯把重复劳动交给机器，把判断留给⼈。
+      </p>
+      <div class="hero__actions reveal">
+        <a href="#work" class="btn btn--primary">看项目</a>
+        <a href="#contact" class="btn btn--ghost">聊聊合作</a>
+      </div>
+      <ul class="hero__meta reveal">
+        <li><span class="dot"></span>杭州 · UTC+8</li>
+        <li><span class="dot"></span>7 年经验</li>
+        <li><span class="dot"></span>开源贡献 300+ commits</li>
+      </ul>
+    </div>
+    <div class="hero__scroll" aria-hidden="true">
+      <span></span>
+    </div>
+  </section>
+
+  <!-- 关于 -->
+  <section class="section" id="about">
+    <div class="section__head reveal">
+      <span class="section__num">01</span>
+      <h2>关于我</h2>
+    </div>
+    <div class="about">
+      <div class="about__text reveal">
+        <p>
+          从大学时给 Linux 写第一行驱动开始，我就一直在和「系统怎么运作」这件事打交道。
+          做过嵌入式固件、做过漏洞分析、也做过从零搭起来的 C2 与日志平台。
+        </p>
+        <p>
+          现在关注三件事：<b>可观测性</b>、<b>自动化</b>、以及让工具真正被⼈用得顺手。
+          我不太喜欢只会跑的脚本，更喜欢能被别人接手三年还看得懂的系统。
+        </p>
+        <p>
+          工作之外跑越野、拼乐高、收集各种奇怪的终端配色方案。
+        </p>
+      </div>
+      <aside class="about__card reveal">
+        <div class="avatar" aria-hidden="true">
+          <span>CM</span>
+        </div>
+        <dl class="facts">
+          <div><dt>当前状态</dt><dd>自由职业</dd></div>
+          <div><dt>擅长方向</dt><dd>系统 / 安全 / 自动化</dd></div>
+          <div><dt>常用语言</dt><dd>C, Rust, Go, TypeScript</dd></div>
+          <div><dt>可用时间</dt><dd>每周 3 天</dd></div>
+        </dl>
+      </aside>
+    </div>
+  </section>
+
+  <!-- 项目 -->
+  <section class="section" id="work">
+    <div class="section__head reveal">
+      <span class="section__num">02</span>
+      <h2>精选项目</h2>
+    </div>
+    <div class="cards">
+
+      <article class="card reveal">
+        <div class="card__top">
+          <span class="card__tag">Rust</span>
+          <span class="card__year">2025</span>
+        </div>
+        <h3 class="card__title">tracelet</h3>
+        <p class="card__desc">
+          轻量级进程级可观测性代理。单二进制部署，采集 syscall、文件访问和网络连接，
+          开销控制在 2% 以内。
+        </p>
+        <ul class="card__meta">
+          <li>1.2k ★</li>
+          <li>MIT</li>
+          <li>Linux / macOS</li>
+        </ul>
+      </article>
+
+      <article class="card reveal">
+        <div class="card__top">
+          <span class="card__tag">Go</span>
+          <span class="card__year">2024</span>
+        </div>
+        <h3 class="card__title">pipeline-forge</h3>
+        <p class="card__desc">
+          用 YAML 描述构建流水线的编排器，支持断点续跑与依赖缓存。给一家 40 人团队
+          把发布耗时从 26 分钟压到 4 分钟。
+        </p>
+        <ul class="card__meta">
+          <li>私有</li>
+          <li>每月 3k 次执行</li>
+        </ul>
+      </article>
+
+      <article class="card reveal">
+        <div class="card__top">
+          <span class="card__tag">TypeScript</span>
+          <span class="card__year">2024</span>
+        </div>
+        <h3 class="card__title">loglite</h3>
+        <p class="card__desc">
+          浏览器里就能打开的大日志查看器。虚拟滚动 + 流式解析，1GB 日志文件秒开，
+          支持结构化查询语法。
+        </p>
+        <ul class="card__meta">
+          <li>开源</li>
+          <li>零后端</li>
+        </ul>
+      </article>
+
+      <article class="card reveal">
+        <div class="card__top">
+          <span class="card__tag">C</span>
+          <span class="card__year">2023</span>
+        </div>
+        <h3 class="card__title">modbus-shim</h3>
+        <p class="card__desc">
+          为老旧工业设备写的协议转换层，把 Modbus RTU 桥接成 MQTT。跑在 ARM 单板上，
+          已在 200+ 台产线设备上稳定运行。
+        </p>
+        <ul class="card__meta">
+          <li>嵌入式</li>
+          <li>生产环境</li>
+        </ul>
+      </article>
+
+    </div>
+  </section>
+
+  <!-- 技能 -->
+  <section class="section" id="stack">
+    <div class="section__head reveal">
+      <span class="section__num">03</span>
+      <h2>技术栈</h2>
+    </div>
+    <div class="stack">
+      <div class="stack__group reveal">
+        <h4>语言</h4>
+        <div class="chips">
+          <span class="chip">C</span><span class="chip">Rust</span><span class="chip">Go</span>
+          <span class="chip">TypeScript</span><span class="chip">Python</span><span class="chip">Bash</span>
+        </div>
+      </div>
+      <div class="stack__group reveal">
+        <h4>基础设施</h4>
+        <div class="chips">
+          <span class="chip">Linux 内核</span><span class="chip">Docker</span><span class="chip">Kubernetes</span>
+          <span class="chip">Nginx</span><span class="chip">PostgreSQL</span><span class="chip">Redis</span>
+        </div>
+      </div>
+      <div class="stack__group reveal">
+        <h4>工具与领域</h4>
+        <div class="chips">
+          <span class="chip">eBPF</span><span class="chip">Ghidra</span><span class="chip">Git</span>
+          <span class="chip">CI/CD</span><span class="chip">可观测性</span><span class="chip">协议逆向</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 联系 -->
+  <section class="section section--contact" id="contact">
+    <div class="contact reveal">
+      <h2 class="contact__title">有想法？<br>我们聊聊。</h2>
+      <p class="contact__desc">
+        接系统工具、自动化平台、安全评估相关的项目。发封邮件，我通常一天内回。
+      </p>
+      <a class="btn btn--primary btn--lg" href="mailto:hello@example.com">hello@example.com</a>
+      <div class="contact__links">
+        <a href="#" aria-label="GitHub">GitHub</a>
+        <span>·</span>
+        <a href="#" aria-label="博客">博客</a>
+        <span>·</span>
+        <a href="#" aria-label="Twitter">X / Twitter</a>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer class="footer">
+  <p>© <span id="year"></span> 陈默 · 用原生 HTML 手写，没有框架。</p>
+</footer>
+
+</body>
+</html>

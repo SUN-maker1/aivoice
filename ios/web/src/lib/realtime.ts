@@ -7,7 +7,7 @@
  * - 打断：上游 server_vad 检测到用户开口（speech_started）→ 清空播放队列
  * - 会话配置（session.update）由客户端构造：instructions/音色都从设置里取
  */
-import { state, ui, toast } from './state'
+import { state, ui, toast, saveStore } from './state'
 
 const WORKLET_CODE =
   'class PCMCapture extends AudioWorkletProcessor{process(inputs){const ch=inputs[0]&&inputs[0][0];if(ch)this.port.postMessage(ch.slice(0));return true}}registerProcessor(\'pcm-capture\',PCMCapture)'
@@ -28,6 +28,8 @@ const st = {
   userTurns: [] as string[],
   assistantTurns: [] as string[],
   assistantBuf: '',
+  userItemIndex: new Map<string, number>(),
+  assistantItemIndex: new Map<string, number>(),
   levelTimer: null as ReturnType<typeof setInterval> | null,
 }
 
@@ -113,6 +115,34 @@ function playPcm(pcm: Int16Array) {
   }
 }
 
+function transcriptItem(role: 'user' | 'assistant', itemId: string, delta: string, done = false) {
+  const convId = ui.voiceConvId
+  const conv = convId && state.convs.find((c) => c.id === convId)
+  if (!conv || !delta) return
+  const indexes = role === 'user' ? st.userItemIndex : st.assistantItemIndex
+  const key = itemId || `${role}-${indexes.size}`
+  let index = indexes.get(key)
+  if (index === undefined) {
+    index = conv.messages.length
+    indexes.set(key, index)
+    conv.messages.push({ role, content: '', ts: Date.now() })
+    if (conv.title === '新对话') conv.title = delta.slice(0, 18) + (delta.length > 18 ? '…' : '')
+  }
+  const message = conv.messages[index]
+  if (!message || message.role !== role) return
+  message.content = done ? delta : message.content + delta
+  conv.ts = Date.now()
+  saveStore()
+}
+
+export function flushRealtimeTranscript() {
+  saveStore()
+}
+
+export function setRealtimeMuted(muted: boolean) {
+  st.stream?.getAudioTracks().forEach((track) => { track.enabled = !muted })
+}
+
 function handleEvent(msg: Record<string, any>) {
   const type = String(msg.type || '')
   switch (type) {
@@ -136,20 +166,28 @@ function handleEvent(msg: Record<string, any>) {
       playPcm(pcm)
       break
     }
-    case 'response.audio_transcript.delta':
-      st.assistantBuf += String(msg.delta || '')
+    case 'response.audio_transcript.delta': {
+      const delta = String(msg.delta || '')
+      st.assistantBuf += delta
+      transcriptItem('assistant', String(msg.item_id || ''), delta)
       ui.voiceDim = false
       ui.voiceText = st.assistantBuf.length > 180 ? '…' + st.assistantBuf.slice(-180) : st.assistantBuf
       break
+    }
     case 'response.audio_transcript.done':
       if (msg.transcript) {
         st.assistantTurns.push(String(msg.transcript))
+        transcriptItem('assistant', String(msg.item_id || ''), String(msg.transcript), true)
       }
       st.assistantBuf = ''
+      break
+    case 'conversation.item.input_audio_transcription.delta':
+      transcriptItem('user', String(msg.item_id || ''), String(msg.delta || ''))
       break
     case 'conversation.item.input_audio_transcription.completed':
       if (msg.transcript) {
         st.userTurns.push(String(msg.transcript))
+        transcriptItem('user', String(msg.item_id || ''), String(msg.transcript), true)
         ui.voiceDim = false
         ui.voiceText = String(msg.transcript)
       }
@@ -328,6 +366,8 @@ export async function startRealtime() {
   st.userTurns = []
   st.assistantTurns = []
   st.assistantBuf = ''
+  st.userItemIndex.clear()
+  st.assistantItemIndex.clear()
   st.buf = []
   st.bufLen = 0
   ui.phase = 'listening'

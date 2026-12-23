@@ -6,12 +6,14 @@ import {
   toast,
   sendQueue,
   saveStore,
+  pushUndoSnapshot,
   activeConv,
   newConv,
   hooks,
   reduceMotion,
   type Msg,
   type Conv,
+  type ResumeTask,
   type Source,
   type Usage,
 } from './state'
@@ -21,6 +23,7 @@ import { openSettings, apiHeaders, withToken } from './api'
 import { playDoneSound } from './sound'
 import { shrinkDataUrl } from './images'
 import { activeModelMeta, modelMeta } from './models'
+import { retractTrailingCommentary } from './toolText'
 
 export function splitSentences(buf: string, force: boolean) {
   const parts: string[] = []
@@ -109,10 +112,70 @@ export interface SendOpts {
   /** 文件附件（已解析为文本） */
   files?: { name: string; chars: number; truncated?: boolean; text: string }[]
   resume?: boolean
+  continue?: boolean
+  convId?: string
   taskId?: string
   then?: () => void
   /** 编辑重发：把第 index 条用户消息改成 content，丢弃它之后的所有消息 */
   editIndex?: number
+}
+
+function upsertResumeTask(conv: Conv, taskId: string, cursor = 0) {
+  if (!taskId) return null
+  if (!conv.resumeTasks) conv.resumeTasks = []
+  let task = conv.resumeTasks.find((item) => item.taskId === taskId)
+  if (!task) {
+    task = { taskId, cursor: 0, startedAt: Date.now(), status: 'pending' }
+    conv.resumeTasks.push(task)
+  }
+  task.cursor = Math.max(task.cursor || 0, cursor || 0)
+  task.status = 'pending'
+  saveStore(true)
+  return task
+}
+
+function updateResumeTaskCursor(conv: Conv, taskId: string | null, cursor: number) {
+  if (!taskId || !Number.isFinite(cursor)) return
+  const task = conv.resumeTasks?.find((item) => item.taskId === taskId)
+  if (task) task.cursor = Math.max(task.cursor || 0, cursor)
+}
+
+function removeResumeTask(conv: Conv, taskId: string | null) {
+  if (!taskId || !conv.resumeTasks?.length) return
+  const next = conv.resumeTasks.filter((item) => item.taskId !== taskId)
+  if (next.length === conv.resumeTasks.length) return
+  conv.resumeTasks = next
+  saveStore(true)
+}
+
+function expireResumeTask(conv: Conv, taskId: string | null) {
+  if (!taskId) return
+  const task: ResumeTask | undefined = conv.resumeTasks?.find((item) => item.taskId === taskId)
+  if (!task || task.status === 'expired') return
+  task.status = 'expired'
+  saveStore(true)
+}
+
+export async function resumeStoredTasks(convId = '') {
+  if (!state.cfg.has_key && !state.cfg.api_key) return
+  if (state.streaming || document.hidden || (typeof navigator !== 'undefined' && !navigator.onLine)) return
+  const attempted = new Set<string>()
+  while (!state.streaming && !document.hidden && (typeof navigator === 'undefined' || navigator.onLine)) {
+    let target: { conv: Conv; task: ResumeTask } | null = null
+    for (const conv of state.convs) {
+      if (convId && conv.id !== convId) continue
+      const task = conv.resumeTasks?.find(
+        (item) => !attempted.has(item.taskId) && (item.status === 'pending' || (!!convId && item.status === 'expired')),
+      )
+      if (task) {
+        target = { conv, task }
+        break
+      }
+    }
+    if (!target) break
+    attempted.add(target.task.taskId)
+    await sendMessage('', { resume: true, convId: target.conv.id, taskId: target.task.taskId })
+  }
 }
 
 /** 编辑一条已发送的用户消息并重新生成（对齐 ChatGPT 的 Edit Message），旧回答存为分支 */
@@ -210,7 +273,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   if (!resuming && ((!content && !images.length && !files.length) || state.streaming)) return
   if (resuming && state.streaming) return
   // 输入框引用的技能：插件引用不当技能注入，仅技能引用随消息落库展示
-  const skillRef = state.pendingSkill?.kind === 'plugin' ? '' : (state.pendingSkill?.name || '')
+  const skillRef = opts.taskId ? '' : state.pendingSkill?.kind === 'plugin' ? '' : (state.pendingSkill?.name || '')
 
 
   if (!state.cfg.has_key && !state.cfg.api_key) {
@@ -219,14 +282,17 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     return
   }
 
-  let conv = activeConv()
+  let conv = opts.convId ? state.convs.find((item) => item.id === opts.convId) : activeConv()
+  if (!conv && opts.convId) return
   if (!conv) conv = newConv()
 
   stopSpeaking()
 
   const wantServerTts = !!(ui.voiceOpen && state.speakOn && state.cfg.tts_model)
-  const usedModel = state.nextModel
-  state.nextModel = null // 临时模型只用于这一条
+  const usedModel = opts.taskId ? null : state.nextModel
+  live.requestedModel = usedModel?.model || String(state.cfg.active?.model || state.cfg.model || '')
+  live.runtimeModel = null
+  if (!opts.taskId) state.nextModel = null // 临时模型只用于这一条
 
   // 生图直通：下一条消息直接走 /api/images，不走对话模型
   if (state.imageGen && !resuming && content) {
@@ -244,6 +310,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       conv.messages.pop()
     }
   } else {
+    pushUndoSnapshot(conv.id)
     const um: Msg = { role: 'user', content, ts: Date.now() }
     if (images.length) um.images = images
     if (files.length) um.files = files
@@ -254,6 +321,10 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       conv.title = t.slice(0, 18) + (t.length > 18 ? '…' : '')
     }
   }
+  const lastMsg = conv.messages[conv.messages.length - 1]
+  const continuationTarget: Msg | null =
+    resuming && lastMsg?.role === 'assistant' && (opts.continue || !!opts.taskId) ? lastMsg : null
+  if (continuationTarget?.error) continuationTarget.error = undefined
   saveStore()
   ui.stick = true
   // 用户消息刚插进列表就先贴一次底：等首字往往要 1s+，这段时间里
@@ -261,7 +332,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   nextTick(() => scrollToBottom(true))
 
   live.active = true
-  live.text = ''
+  live.text = continuationTarget?.content || ''
   live.reasoning = ''
   live.sources = null
   live.usage = null
@@ -280,13 +351,17 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   // ★ 清空上一轮的可视化卡片：否则新问题刚发出去，live 行会立刻把上一次的图渲染出来，
   //   看起来像「没过模型就弹图」。每个问题必须从零开始。
   live.widgets = null
-  // 带图消息：先记一条「已查看 N 张图像」，让模型真的看过图这件事在操作流水里看得见
-  if (!resuming && images.length) {
+  // 带图消息的「查看图像」行不再发送瞬间就记：等模型真正开始输出（首个思考/正文 token）再补，
+  // 否则用户刚点发送就弹出「正在查看 1 张图像」，看着像没思考就先看图。见下方 markImageViewed。
+  let imageActPushed = false
+  const markImageViewed = () => {
+    if (imageActPushed || resuming || !images.length) return
+    imageActPushed = true
     live.activity.push({
       kind: '图像',
       label: `已查看 ${images.length} 张图像`,
       ok: true,
-      ts: Date.now() - 1,
+      ts: Date.now(),
       tl: 0,
     })
   }
@@ -317,7 +392,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   const ctrl = new AbortController()
   state.abort = ctrl
 
-  let full = ''
+  let full = opts.taskId ? '' : continuationTarget?.content || ''
   let shown = ''
   let reasoningFull = ''
   let speakBuf = ''
@@ -328,11 +403,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   let usageInfo: Usage | null = null
   let raf: number | null = null
   let drainResolve: (() => void) | null = null
-  /* 思考链优先：reasoning 还在输出时，正文 delta 先攒着不显示，
-     等思考静默 1.5s（或流结束）再一次性放出——否则正文从思考链中间蹦出来，阅读节奏全乱 */
+  /* heldText 仅作兜底缓冲（正文已随到随出直进 full）；lastReasoningAt 用于思考段计时 */
   let heldText = ''
   let lastReasoningAt = 0
-  let contentStarted = false
   /* 正文一旦开始显示，后续再来的工具 running 事件只记进 activity 时间线，
      不再把 live 行切回「正在修改/执行命令」——否则正文都出来了又弹回操作状态 */
   let bodyRevealed = false
@@ -421,12 +494,28 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     })
   }
 
+  /** 中断/报错落盘：即使正文还没吐出来，也保留已执行的工具轨迹，供下一轮「1 / 继续」断点续跑 */
+  const fillInterrupted = (am: Msg, errMsg: string | undefined, how: 'stopped' | 'error'): Msg => {
+    am.interrupted = how
+    if (errMsg) am.error = errMsg
+    if (sources) am.sources = sources
+    if (toolImages && toolImages.length) am.images = toolImages
+    if (wsFiles && wsFiles.length) am.wsFiles = wsFiles
+    if (reasoningFull.trim()) {
+      am.reasoning = reasoningFull
+      if (live.reasoningDur != null) am.reasoningDur = live.reasoningDur
+    }
+    if (live.todo && live.todo.length) am.todo = live.todo.map((x) => ({ ...x }))
+    if (live.activity.length) am.activity = live.activity.map((x) => ({ ...x }))
+    return am
+  }
+
   try {
     // 插件中心「引用到对话」：随本条消息把技能名带给服务端（服务端直接注入技能全文），用后即清
     // 插件引用只是输入框标识，不当技能去服务端注入（插件名不是技能名）
-    state.pendingSkill = null
+    if (!opts.taskId) state.pendingSkill = null
     const payload = {
-      search: state.searchMode,
+      search: 'auto',
       voice: !!ui.voiceOpen,
       tts: wantServerTts,
       // 工具常开：这是 agent 和聊天机器人的分界线，不再提供关闭入口
@@ -437,6 +526,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       voice_len: state.voiceLen,
       skill: skillRef || undefined,
       model: usedModel?.model || undefined,
+      agent_models: Object.keys(state.agentModels).length ? state.agentModels : undefined,
       thinking: usedModel
         ? modelMeta(usedModel.provider, usedModel.model).thinking
         : activeModelMeta().thinking,
@@ -465,7 +555,10 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     // 续传走 GET，正常发送走 POST（建任务 + 收流合在一个请求里，少一次往返）
     if (opts.taskId) state.activeTask = opts.taskId
     const res = opts.taskId
-      ? await fetch(withToken(`/api/chat/stream/${opts.taskId}?from=0`), { signal: ctrl.signal })
+      ? await fetch(withToken(`/api/chat/stream/${opts.taskId}?from=0&conv_id=${encodeURIComponent(conv.id)}`), {
+          headers: { 'X-Conv-Id': conv.id },
+          signal: ctrl.signal,
+        })
       : await fetch(withToken('/api/chat/start'), {
           method: 'POST',
           headers: apiHeaders({ 'Content-Type': 'application/json' }),
@@ -480,6 +573,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       } catch {
         /* ignore */
       }
+      if (opts.taskId && (res.status === 404 || res.status === 410)) expireResumeTask(conv, opts.taskId)
       throw new Error(msg)
     }
 
@@ -503,6 +597,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           const data = line.slice(5).trim()
           if (!data) continue
           if (data === '[DONE]') {
+            removeResumeTask(conv, state.activeTask)
             finished = true
             break
           }
@@ -514,21 +609,34 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             continue
           }
 
-          if (obj.error) {
+          if (Number.isFinite(Number(obj.i))) updateResumeTaskCursor(conv, state.activeTask, Number(obj.i) + 1)
+          if (obj.error && !obj.status) {
+            removeResumeTask(conv, state.activeTask)
             errored = obj.error + (obj.detail ? '\n' + obj.detail : '')
             finished = true
             break
           }
           if (obj.task_id) {
-            // 首个事件就带 task_id：断线后可以凭它续传
             state.activeTask = obj.task_id
+            upsertResumeTask(conv, obj.task_id)
             continue
           }
+          // 本轮实际调用的模型（含 failover 后的更新），模型胶囊据此实时显示
+          if (obj.runtime_model && typeof obj.runtime_model === 'object') {
+            live.runtimeModel = obj.runtime_model as typeof live.runtimeModel
+          }
           if (obj.done) {
+            removeResumeTask(conv, state.activeTask)
+            finished = true
+            break
+          }
+          if (obj.status === 'stopped') {
+            removeResumeTask(conv, state.activeTask)
             finished = true
             break
           }
           if (obj.reasoning) {
+            markImageViewed()
             reasoningFull += obj.reasoning
             live.reasoning = reasoningFull
             lastReasoningAt = Date.now()
@@ -584,7 +692,15 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           }
           if (obj.status === 'failover') {
             live.thinking = false
-            live.note = `主模型无响应，已切换到 ${obj.model || '备用模型'}`
+            const req = String(obj.requested || live.requestedModel || '')
+            const frm = String(obj.from_model || '')
+            const to = String(obj.model || '备用模型')
+            const cause = obj.reason === 'quota' ? '额度/余额不足' : '无响应或报错'
+            const routed = !!frm && frm !== req
+            live.note = routed
+              ? `工作区编码模型「${frm}」${cause}，已自动降级到「${to}」（你选的「${req}」本身没问题）`
+              : `${req ? `「${req}」` : '首选模型'}${cause}，已自动降级到「${to}」`
+            toast(live.note, 4200)
             scrollToBottom(false)
             continue
           }
@@ -598,23 +714,23 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           if (obj.status === 'tools_unsupported') {
             // 上游不认 tools：服务端会自动改走「文本工具协议」，能力不丢，只是通道变了
             live.thinking = false
-            live.note = `当前接口不支持原生工具调用，已自动切换文本协议（工具照常可用）`
+            live.note = `带工具调用的请求被上游拒绝，本轮已改走文本协议（工具照常可用）`
             toast(
-              '这个模型/接口不认原生 tools，已自动切到文本工具协议：读文件、改代码、跑命令仍然可用，' +
-                '只是调用方式换成文本标记。如果后续发现不稳定，到「设置 → 模型与运营商」换一个支持 function calling 的模型。',
-              8000,
+              '本轮：带 tools 字段的请求被上游拒绝，已自动改走文本工具协议（读写文件、跑命令仍可用，稳定性略降）。' +
+                '不等于这个模型永久不支持，下轮还会再试原生通道。' +
+                '编译这类多步任务建议换支持 function calling 的模型（设置 → 模型与运营商）。',
+              6500,
             )
             scrollToBottom(false)
             continue
           }
-          if (obj.status === 'nudge') {
-            // 模型只给了方案没动手，服务端已要求它直接执行；
+          if (obj.status === 'nudge' || obj.status === 'plan_nudge') {
+            // 模型只给了方案没动手（或计划模式没交计划），服务端已要求它纠正；
             // reset：清掉已流出的半成品文字，等下重生成的完整答案干净替换（不与旧文本拼接）
             if (obj.reset) {
               full = ''
               heldText = ''
               speakBuf = ''
-              contentStarted = false
               resetPending = true
             }
             live.thinking = false
@@ -630,7 +746,6 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               full = ''
               heldText = ''
               speakBuf = ''
-              contentStarted = false
               resetPending = true
             }
             if (trimmed) {
@@ -642,7 +757,6 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               shown = ''
               live.text = ''
               resetPending = false
-              contentStarted = true
             }
             live.thinking = false
             live.note = '检测到重复输出，已截断重试…'
@@ -654,6 +768,17 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             // 同一工具 + 同样参数连续重复：服务端已拦截，提示模型换路子
             live.thinking = false
             live.note = '同一个操作反复无效，已让它换个做法…'
+            paint()
+            continue
+          }
+          if (obj.status === 'cu_dual_s2_start') {
+            live.thinking = false
+            live.note = '正在核对执行结果与下一步…'
+            paint()
+            continue
+          }
+          if (obj.status === 'cu_dual_s2_done') {
+            live.note = ''
             paint()
             continue
           }
@@ -684,7 +809,6 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               full = ''
               heldText = ''
               speakBuf = ''
-              contentStarted = false
               resetPending = true
             }
             live.thinking = false
@@ -725,6 +849,108 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             scrollToBottom(false)
             continue
           }
+          if (obj.status === 'injected') {
+            live.note = '已收到补充指令，模型稍后就会看到'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.progress) {
+            const pg = obj.progress
+            const title = String(pg.title || '').trim()
+            const msg = String(pg.message || '').trim()
+            live.activity.push({
+              kind: '进展', label: title ? `进展 · ${title}` : '进展',
+              out: msg, ok: true, ts: Number(pg.ts) || Date.now(),
+            })
+            live.note = title || '进展已更新'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'commentary') {
+            const txt = String(obj.text || '')
+            const rf = retractTrailingCommentary(full, txt)
+            let removed = rf.removed
+            if (rf.removed) full = rf.text
+            else {
+              const rh = retractTrailingCommentary(heldText, txt)
+              if (rh.removed) { heldText = rh.text; removed = true }
+            }
+            if (removed) {
+              if (shown.length > full.length) shown = full
+              live.text = shown
+              const cap = full.length
+              for (const a of live.activity) if (typeof a.tl === 'number' && a.tl > cap) a.tl = cap
+              for (const s of live.thinkSegs) if (typeof s.tl === 'number' && s.tl > cap) s.tl = cap
+            }
+            if (txt.trim()) live.thinkSegs.push({ sec: 1, at: Date.now(), text: txt.trim(), tl: full.length, commentary: true })
+            continue
+          }
+          if (obj.status === 'bg_waiting') {
+            live.bashRunning = true
+            live.note = '后台任务运行中 · 结果出来后自动继续'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'bg_resumed') {
+            live.bashRunning = false
+            live.note = obj.timeout ? '后台任务仍在运行，已继续回答' : '后台任务已结束，正在继续回答'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'retry_5xx') {
+            live.thinking = true
+            live.note = `上游服务暂时异常（HTTP ${obj.http_status || 500}），正在自动重试…`
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'resumed_after_restart') {
+            live.thinking = true
+            live.note = '应用已重启，正在从上次断点继续任务…'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'stream_stalled') {
+            live.thinking = true
+            live.note = `上游响应中断（${obj.idle_sec || 60}s 无新数据），正在自动重试或切换备用模型…`
+            scrollToBottom(false)
+            continue
+          }
+          // 与桌面端保持同一套状态口径：服务端自动重试/降级时，界面不能静默。
+          if (obj.status === 'first_token_timeout') {
+            live.thinking = true
+            live.note = '上游首字超时，正在重试或切换备用模型…'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'stream_disconnected') {
+            live.thinking = true
+            live.note = '连接中断，正在自动重试…'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'cache_param_stripped') {
+            live.thinking = true
+            live.note = '中转站不认缓存参数，已去掉后重试…'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'completion_gate') {
+            live.thinking = false
+            live.note = '正在核对验证结果…'
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'round_usage') {
+            const tr = Number(obj.tool_rounds) || 0
+            if (tr > 0) live.note = `已进行 ${tr} 轮工具调用…`
+            continue
+          }
+          if (obj.status === 'empty_reply_retry') {
+            live.thinking = true
+            live.note = '思考占满输出额度未产出正文，已自动降低思考档续答…'
+            scrollToBottom(false)
+            continue
+          }
           if (obj.status === 'retry_temp') {
             live.thinking = false
             live.note = '接口不接受当前采样参数，已自动调整并重试…'
@@ -750,10 +976,13 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
 
           // AI 给出多个方案让用户拍板：服务端挂起等应答，界面在输入窗上方弹卡
           if (obj.choice && typeof obj.choice === 'object') {
-            state.pendingChoice = { ...obj.choice, convId: obj.choice.conv_id || conv.id }
-            live.thinking = false
-            live.note = '等你选一个方案，再继续做…'
-            scrollToBottom(false)
+            // 防御：真卡必带 id + options；答案回执之类的畸形 payload 不该弹卡（与桌面端同步改）
+            if (obj.choice.id && Array.isArray(obj.choice.options)) {
+              state.pendingChoice = { ...obj.choice, convId: obj.choice.conv_id || conv.id }
+              live.thinking = false
+              live.note = '等你选一个方案，再继续做…'
+              scrollToBottom(false)
+            }
             continue
           }
 
@@ -761,6 +990,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           if (obj.usage && typeof obj.usage === 'object') {
             usageInfo = obj.usage as Usage
             live.usage = usageInfo
+            if (usageInfo.verify === 'failed') live.note = '验证未通过（退出码非 0），可发「继续修」让 AI 接着处理'
             continue
           }
 
@@ -834,8 +1064,23 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             } else {
               live.runningTool = null
               live.prep = null
+              // 与桌面端一致：工具链自动发现（找到 N 个工具/挂 PATH）是内部准备动作，
+              // 不进用户可见的时间线，只保留在服务端日志里。
+              const sum0 = String(t.summary || t.label || t.name)
+              const label0 = String(t.label || '')
+              const skipRow =
+                t.name === 'ws_browser' ||
+                t.name === 'ws_preview' ||
+                t.name === 'ws_toolchain' ||
+                // quiet（服务端标记）：模型能自行恢复的内部小失败，过程不吵用户（与桌面端一致）
+                (t as any).quiet === true ||
+                /^工具链/.test(label0) ||
+                /^工具链[：:· ›]/.test(sum0) ||
+                /计划模式禁止|没有待批计划|已退出计划模式|计划为空|已读过 \d+ 次，跳过|^已覆盖：|^未变化：/.test(sum0) ||
+                // 护栏短路（重复读/重复命令/重叠行段/重复调用）：内部节流动作，不进对话时间线
+                /已跳过|已短路|重复行段|重复命令|重复调用|重复读|重复只读/.test(sum0)
               // 活动历史：完成的每次工具调用追加一行（不覆盖），渲染成 ✓ 列表
-              live.activity.push({
+              if (!skipRow) live.activity.push({
                 kind: actKind(t.name, t.label || t.name),
                 label: t.summary || t.label || t.name,
                 ts: Date.now(),
@@ -844,11 +1089,16 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                 exit: t.name === 'ws_run_command' ? t.exit : undefined,
                 added: t.diff && typeof t.diff.added === 'number' ? t.diff.added : undefined,
                 removed: t.diff && typeof t.diff.removed === 'number' ? t.diff.removed : undefined,
+                detail: t.detail ?? null,
                 ok: t.ok !== false,
                 tl: full.length,
               })
-              if (t.name === 'generate_image' && Array.isArray(t.images) && t.images.length) {
-                toolImages = t.images
+              if ((t.name === 'generate_image' || t.name === 'cu_desktop') && Array.isArray(t.images) && t.images.length) {
+                toolImages = t.name === 'cu_desktop'
+                  ? await Promise.all(t.images.map(async (u: string) => {
+                      try { return await shrinkDataUrl(u, 1440, 0.85) } catch { return u }
+                    }))
+                  : t.images
               }
               // 工作区文件工具：记下读/写过的文件，回答结束后展示成可点条目（点开进代码阅读器）
               if (t.label && t.label.startsWith('工作区 › ')) {
@@ -862,10 +1112,13 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                   if (m[1] !== '读取' && t.diff && typeof t.diff.added === 'number') {
                     const f2 = wsFiles.find((f) => f.path === m[2])
                     if (f2) {
-                      f2.added = t.diff.added
-                      f2.removed = t.diff.removed || 0
-                      // 行级 diff（红绿视图数据），后端 ws_write_file 随工具事件下发
-                      if (Array.isArray(t.diff.lines) && t.diff.lines.length) {
+                      const changed = (t.diff.added || 0) > 0 || (t.diff.removed || 0) > 0
+                      // 与桌面端一致：后续空写入不许把已经展示过的红绿改动退回成 +0 -0
+                      if (changed || (!f2.added && !f2.removed)) {
+                        f2.added = t.diff.added
+                        f2.removed = t.diff.removed || 0
+                      }
+                      if (Array.isArray(t.diff.lines) && t.diff.lines.length && (changed || !f2.diff?.length)) {
                         f2.diff = t.diff.lines
                         f2.diffTruncated = !!t.diff.truncated
                       }
@@ -894,19 +1147,16 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
 
           const piece = obj.delta || ''
           if (!piece) continue
+          markImageViewed()
 
-          // 思考链优先：只在「正文还没开始」时拦截——思考静默 1.5s 后正文起步，
-          // 之后一律即时放出。否则会卡住攒一大段再一口气 dump（部分模型的
-          // reasoning 是间歇出现的，旧逻辑会把正文拦到思考彻底结束）
-          if (!contentStarted && reasoningFull && Date.now() - lastReasoningAt < 1500) {
-            heldText += piece
-            continue
-          }
+          // WorkBuddy 式正文随到随出：服务端逐 token 推 delta，正文一到就进 full，
+          // 由打字机平滑器按积压量逐帧摊平，不再等整条流结束才一次性砸出一大堆。
+          // 正文先出后若 reasoning/content 交替到达，bodyRevealed 让后续 reasoning 静默累积、
+          // 不再把界面切回「正在思考」，阅读节奏不被打断。
           if (heldText) {
             full += heldText
             heldText = ''
           }
-          contentStarted = true
           full += piece
           paint()
         }
@@ -939,8 +1189,12 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     live.note = ''
     live.runningTool = null
     live.prep = null
-    if (full.trim()) {
-      const am: Msg = { role: 'assistant', content: full, ts: Date.now(), elapsed: Date.now() - t0 }
+    if (full.trim() || errored) {
+      const am: Msg = continuationTarget || { role: 'assistant', content: full, ts: Date.now(), elapsed: Date.now() - t0 }
+      am.content = full || continuationTarget?.content || ''
+      am.error = errored || undefined
+      if (errored) fillInterrupted(am, errored, 'error')
+      am.elapsed = Date.now() - t0
       if (sources) am.sources = sources
       if (toolImages && toolImages.length) am.images = toolImages
       if (wsFiles && wsFiles.length) am.wsFiles = wsFiles
@@ -953,43 +1207,54 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       if (live.activity.length) am.activity = live.activity.map((x) => ({ ...x }))
       if (live.thinkSegs.length) am.thinkSegs = live.thinkSegs.map((x) => ({ ...x }))
       if (usageInfo) am.usage = usageInfo
-      conv.messages.push(am)
-      registerBranch(conv, am)
-      // 卡片已落库到消息，live 行不再持有：下一轮从零开始，不会重放上一轮的图
+      if (!continuationTarget) {
+        conv.messages.push(am)
+        registerBranch(conv, am)
+      }
       live.widgets = null
-    }
-    if (errored) {
-      conv.messages.push({ role: 'assistant', content: '', error: errored, ts: Date.now() })
     }
     // 回答顺利完成 → 一声气泡音（手动停止/报错的不响）
     if (full.trim() && !errored && state.soundOn) playDoneSound()
     state.activeTask = null
   } catch (err: any) {
+    // 正文全程攒着（正文最后输出），异常中断时先并入 full，避免各错误分支丢掉已生成内容
+    if (heldText) {
+      full += heldText
+      heldText = ''
+    }
     const netBroken = /load failed|failed to fetch|network|networkerror/i.test(err?.message || '') || err?.name === 'TypeError'
     if (netBroken) {
-      // 切后台/断网：服务端仍在生成，记住 taskId，回前台直接补发
-      state.resumeTask = { convId: conv.id, taskId: state.activeTask || '' }
-      live.note = '连接中断，正在后台继续生成，回到前台会自动接上…'
-      live.thinking = false
-      errored = null
+      if (state.activeTask) {
+        // 服务端任务还在：保留恢复任务，不把半截回答落库，接回时从服务端完整重放。
+        saveStore(true)
+        live.note = '连接中断，任务已保存；回到前台会自动接上。'
+        live.thinking = false
+        errored = null
+      } else {
+        const msg = '连接中断，尚未收到任务编号；已保留生成内容，请重试。'
+        const am: Msg = continuationTarget || { role: 'assistant', content: full, error: msg, ts: Date.now() }
+        am.content = full || continuationTarget?.content || ''
+        fillInterrupted(am, msg, 'error')
+        if (!continuationTarget) conv.messages.push(am)
+        live.text = am.content
+        live.note = ''
+        live.error = msg
+        saveStore(true)
+      }
     } else if (err?.name === 'AbortError') {
+      removeResumeTask(conv, state.activeTask)
       if (heldText) {
         full += heldText
         heldText = ''
       }
-      if (full.trim()) {
-        const am: Msg = { role: 'assistant', content: full, ts: Date.now(), elapsed: Date.now() - t0 }
-        if (sources) am.sources = sources
-        if (toolImages && toolImages.length) am.images = toolImages
-        if (wsFiles && wsFiles.length) am.wsFiles = wsFiles
-        if (reasoningFull.trim()) {
-          am.reasoning = reasoningFull
-          if (live.reasoningDur != null) am.reasoningDur = live.reasoningDur
+      if (full.trim() || live.activity.length) {
+        const am: Msg = continuationTarget || { role: 'assistant', content: full, ts: Date.now(), elapsed: Date.now() - t0 }
+        am.content = full
+        fillInterrupted(am, undefined, 'stopped')
+        if (!continuationTarget) {
+          conv.messages.push(am)
+          registerBranch(conv, am)
         }
-        if (live.todo && live.todo.length) am.todo = live.todo.map((x) => ({ ...x }))
-        if (live.activity.length) am.activity = live.activity.map((x) => ({ ...x }))
-        conv.messages.push(am)
-        registerBranch(conv, am)
       }
       live.text = full
       live.note = ''
@@ -999,12 +1264,15 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       state.activeTask = null
     } else {
       const msg = err?.message || String(err)
-      live.text = full
+      live.text = full || continuationTarget?.content || ''
       live.note = ''
       live.runningTool = null
       live.prep = null
       live.error = msg
-      conv.messages.push({ role: 'assistant', content: full, error: msg, sources: sources || undefined, wsFiles: wsFiles || undefined, ts: Date.now() })
+      const am: Msg = continuationTarget || { role: 'assistant', content: full, error: msg, ts: Date.now() }
+      am.content = full || continuationTarget?.content || ''
+      fillInterrupted(am, msg, 'error')
+      if (!continuationTarget) conv.messages.push(am)
     }
   } finally {
     if (raf !== null) cancelAnimationFrame(raf)
@@ -1019,6 +1287,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     drainResolve = null
     state.streaming = false
     state.streamingConvId = ''
+    state.activeTask = null
     state.abort = null
     conv.ts = Date.now()
     saveStore(true)
@@ -1044,7 +1313,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     opts.then?.()
 
     // 排队队列：当前回答结束（且没有断线续传挂着）就自动发出下一条
-    if (!state.resumeTask && sendQueue.length && !state.streaming) {
+    if (!conv.resumeTasks?.some((task) => task.status === 'pending') && sendQueue.length && !state.streaming) {
       const q = sendQueue.shift()!
       setTimeout(() => {
         void sendMessage(q.text, { images: q.images, files: q.files })
@@ -1072,16 +1341,27 @@ const RUN_LABEL: Record<string, string> = {
   web_search: '正在联网搜索',
   read_url: '正在读取网页',
   generate_image: '正在生成图片',
+  cu_desktop: '正在操控电脑',
   todo_write: '正在更新清单',
   manage_reminders: '正在处理提醒',
 }
 
+// 只读查询类工具：统一归「查阅」，连续调用才能合并成一行（Kimi 式折叠）。
+// 新加的通用工具（天气/时间/计算/翻译/行情/IP/Whois…）与只读工作区工具都要在这里登记，
+// 漏登记会被归成「执行」→ 不参与合并 → 时间线逐条刷屏。
+const READ_KINDS = new Set([
+  'web_search', 'agent_search', 'deep_research', 'read_url', 'search_knowledge',
+  'ws_read_file', 'ws_list_dir', 'ws_grep', 'ws_glob',
+  'ws_symbols', 'ws_find', 'ws_definition', 'ws_references', 'ws_diagnostics',
+  'ws_usage', 'ws_tool_search', 'ws_task_list', 'ws_recall', 'ws_sheet_query', 'ws_pdf_page',
+  'weather', 'current_time', 'calculator', 'unit_convert', 'translate', 'ip_lookup', 'whois', 'market',
+])
 function actKind(name: string, label: string): string {
   const n = name || ''
-  if (n === 'web_search' || n === 'read_url' || n === 'search_knowledge' || n === 'ws_read_file' || n === 'ws_list_dir' || n === 'ws_grep' || n === 'ws_glob') return '查阅'
+  if (READ_KINDS.has(n)) return '查阅'
   if (n === 'ws_run_command' || n === 'ws_task_output') return '命令'
   if (n === 'ws_write_file' || n === 'ws_edit_file') return '修改'
-  if (n === 'generate_image') return '生成'
+  if (n === 'generate_image' || n === 'qrcode') return '生成'
   if (n === 'todo_write') return '清单'
   if (n.startsWith('mcp__')) return 'MCP'
   void label

@@ -1,22 +1,23 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { state } from '../lib/state'
-import { loadProviders, selectModel } from '../lib/api'
+import { t } from '../lib/i18n'
+import { computed, nextTick, ref, watch } from 'vue'
+import { state, toast } from '../lib/state'
+import { loadProviders, selectModel, openModelSheet, updateProviderModels } from '../lib/api'
 import { modelMeta, modelTier } from '../lib/models'
-import ThinkSlider from './ThinkSlider.vue'
 import Icon from './Icon.vue'
+import UiPopover from './ui/UiPopover.vue'
 
 /**
- * 模型选择弹层：**贴着输入栏的模型胶囊向上弹出**（Kimi Code 式），
+ * 模型选择弹层：**贴着输入栏的模型胶囊弹出**（Kimi Code 式），
  * 不再是浮在窗口中央/左侧的独立面板。
- *   顶部搜索 → 中间运营商分组 + 模型行（可滚动）→ 底部思考强度滑条（固定）
- * 位置由 anchor（模型胶囊元素）算出：右边缘对齐、底边贴在胶囊上方。
+ *   顶部搜索 → 运营商分组 + 模型行（可滚动）→ 底部「添加运营商」
+ * 只干「选模型」一件事；思考强度在模型胶囊的档位小标上单独弹小层（Codex 式），
+ * 模型再多也不会把滑条顶没。方向自动：上方放不下/下方更宽就翻到下方（lib/popover.ts）。
  */
-const props = defineProps<{ anchor?: HTMLElement | null }>()
+const props = defineProps<{ open?: boolean; anchor?: HTMLElement | null }>()
 const emit = defineEmits<{ (e: 'close'): void }>()
 
 const current = computed(() => state.cfg.model || '')
-const currentTier = computed(() => modelTier(current.value))
 const q = ref('')
 const searchEl = ref<HTMLInputElement | null>(null)
 
@@ -29,7 +30,7 @@ const groups = computed(() => {
     }))
     .filter((g) => g.models.length)
   // 兜底：运营商/模型列表还没加载出来时，至少把当前模型摆出来
-  if (!gs.length && current.value) gs.push({ prov: null as any, label: '当前模型', models: [current.value] })
+  if (!gs.length && current.value) gs.push({ prov: null as any, label: t('当前模型'), models: [current.value] })
   return gs
 })
 
@@ -49,7 +50,8 @@ const hits = computed(() => {
 const tagsOf = (prov: any, m: string) => {
   const meta = modelMeta(prov?.id || '', m)
   const tags: string[] = []
-  if (Array.isArray(meta.caps) && meta.caps.includes('vision')) tags.push('视觉')
+  if (Array.isArray(meta.caps) && meta.caps.includes('vision')) tags.push(t('看图'))
+  if (Array.isArray(meta.caps) && meta.caps.includes('reasoning')) tags.push(t('推理'))
   return tags
 }
 
@@ -76,51 +78,65 @@ function toggleGroup(i: number) {
   else openGroups.value.add(i)
 }
 
-/* ---------------- 定位：贴在胶囊上方，右边缘对齐 ---------------- */
-const popStyle = ref<Record<string, string>>({})
-const POP_W = 360
-
-function place() {
-  const vw = window.innerWidth
-  const vh = window.innerHeight
-  const w = Math.min(POP_W, vw - 24)
-  let left = (vw - w) / 2
-  let bottom = 120
-  let maxH = Math.min(520, vh - 160)
-  const el = props.anchor
-  if (el) {
-    const r = el.getBoundingClientRect()
-    left = Math.min(Math.max(12, r.right - w), vw - w - 12)
-    bottom = Math.max(12, vh - r.top + 10)
-    // 上方留 56px（标题栏 + 一点呼吸），再高就内部滚动
-    maxH = Math.min(520, Math.max(240, r.top - 56))
+/* ---------------- 基于已有运营商加模型：只填模型 ID，复用已有 base_url / api_key ---------------- */
+const addBoxFor = ref<string | null>(null)
+const addModelName = ref('')
+const addingModel = ref(false)
+function toggleAddBox(id: string) {
+  if (addBoxFor.value === id) {
+    addBoxFor.value = null
+    return
   }
-  popStyle.value = {
-    left: left + 'px',
-    width: w + 'px',
-    bottom: bottom + 'px',
-    maxHeight: maxH + 'px',
+  addBoxFor.value = id
+  addModelName.value = ''
+  nextTick(() => addInputEl.value?.focus())
+}
+const addInputEl = ref<HTMLInputElement | null>(null)
+async function submitAddModel(prov: any) {
+  const name = addModelName.value.trim()
+  if (!name) {
+    toast(t('请输入模型 ID'))
+    return
+  }
+  if ((prov.models || []).includes(name)) {
+    toast(t('这个模型已经在列表里'))
+    return
+  }
+  if (addingModel.value) return
+  addingModel.value = true
+  try {
+    await updateProviderModels(prov.id, [...(prov.models || []), name])
+    toast(t('已添加') + ' ' + name)
+    addModelName.value = ''
+    addBoxFor.value = null
+    // 刷新后新模型出现在分组里；保持该组展开
+    await loadProviders()
+    const gi = groups.value.findIndex((g) => g.prov?.id === prov.id)
+    if (gi >= 0) openGroups.value.add(gi)
+  } catch (e: any) {
+    toast(e?.message || t('添加失败'))
+  } finally {
+    addingModel.value = false
   }
 }
 
-/* ---------------- 打开 / 关闭 ---------------- */
-onMounted(() => {
-  if (!state.providers.length) void loadProviders()
-  place()
-  window.addEventListener('resize', place)
-  window.addEventListener('keydown', onKey)
-  nextTick(() => searchEl.value?.focus())
-})
-onUnmounted(() => {
-  window.removeEventListener('resize', place)
-  window.removeEventListener('keydown', onKey)
-})
-function onKey(e: KeyboardEvent) {
-  if (e.key === 'Escape') {
-    e.preventDefault()
-    emit('close')
-  }
+/** 从浮层直达「添加运营商」表单：关掉浮层，打开模型面板并进表单页（复用现有表单） */
+function addProvider() {
+  close()
+  openModelSheet('add')
 }
+
+/* ---------------- 打开 / 关闭：定位、进退场、Esc、点外面全交给 UiPopover ---------------- */
+watch(
+  () => props.open,
+  (v) => {
+    if (!v) return
+    // 每次打开都重拉：模型元数据（窗口/vision caps）可能刚被上游刷新过，
+    // providers 已有内容时跳过加载会让视觉标注/窗口显示停留在旧值
+    void loadProviders()
+    nextTick(() => searchEl.value?.focus())
+  },
+)
 
 const picking = ref(false)
 async function pick(prov: any, m: string) {
@@ -128,8 +144,9 @@ async function pick(prov: any, m: string) {
   if (!prov) return
   picking.value = true
   try {
-    await selectModel(prov.id, m)
-    if (window.innerWidth < 720) emit('close')
+    const ok = await selectModel(prov.id, m)
+    // 选中即关弹层（桌面端也一样）：留着只会挡住输入栏，没有别的用处
+    if (ok !== false) close()
   } finally {
     picking.value = false
   }
@@ -141,14 +158,24 @@ function close() {
 </script>
 
 <template>
-  <Teleport to="body">
-    <div class="mp-backdrop" @click="close"></div>
-    <div class="mp-pop" :style="popStyle" role="dialog" aria-label="选择模型">
+  <UiPopover
+    :open="!!open"
+    :anchor="anchor"
+    align="end"
+    :width="460"
+    :max-height="620"
+    :top-reserve="46"
+    :scroll="false"
+    z="calc(var(--z-code) + 1)"
+    :style="{ '--ui-pop-radius': '16px', '--ui-pop-bg': 'var(--sheet)' }"
+    :label="t('选择模型')"
+    @close="close"
+  >
       <div class="mp-head">
         <div class="mp-search">
           <Icon name="search" :size="14" />
-          <input ref="searchEl" v-model="q" placeholder="搜索模型…" spellcheck="false" autocomplete="off" />
-          <button v-if="q" class="mp-clear" aria-label="清空" @click="q = ''"><Icon name="close" :size="12" /></button>
+          <input ref="searchEl" v-model="q" :placeholder="t('搜索模型…')" spellcheck="false" autocomplete="off" />
+          <button v-if="q" class="mp-clear" :aria-label="t('清空')" @click="q = ''"><Icon name="close" :size="12" /></button>
         </div>
       </div>
 
@@ -163,22 +190,41 @@ function close() {
             @click="pick(h.prov, h.model)"
           >
             <span class="mp-name">{{ h.model }}</span>
-            <span v-if="modelTier(h.model) === 'lite'" class="mp-tier">轻量</span>
+            <span v-if="modelTier(h.model) === 'lite'" class="mp-tier">{{ t('轻量') }}</span>
+            <span v-for="tg in tagsOf(h.prov, h.model)" :key="tg" class="mp-tag">{{ tg }}</span>
             <span class="mp-prov-tag">{{ h.label }}</span>
             <svg v-if="h.model === current" class="mp-check" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
           </button>
-          <div v-if="!hits.length" class="mp-empty">没有匹配「{{ q }}」的模型</div>
+          <div v-if="!hits.length" class="mp-empty">{{ t('没有匹配') }}「{{ q }}」{{ t('的模型') }}</div>
         </template>
 
         <!-- 常态：运营商分组 -->
         <template v-else>
-          <div v-if="!groups.length" class="mp-empty">还没有配置模型<br />到「设置 → 模型接口」添加</div>
+          <div v-if="!groups.length" class="mp-empty">{{ t('还没有配置模型') }}<br />{{ t('到「设置 → 模型接口」添加') }}</div>
           <div v-for="(g, gi) in groups" :key="g.prov?.id || g.label" class="mp-group">
             <button class="mp-prov" :aria-expanded="openGroups.has(gi)" @click="toggleGroup(gi)">
               <svg class="mp-chev" :class="{ open: openGroups.has(gi) }" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6" /></svg>
               <span class="mp-prov-name">{{ g.label }}</span>
               <span class="mp-prov-n">{{ g.models.length }}</span>
             </button>
+            <template v-if="openGroups.has(gi) && g.prov">
+              <div class="mp-add-row">
+                <button class="mp-add-btn" @click="toggleAddBox(g.prov.id)">＋ {{ t('添加模型') }}</button>
+              </div>
+              <div v-if="addBoxFor === g.prov.id" class="mp-add-box">
+                <input
+                  ref="addInputEl"
+                  v-model="addModelName"
+                  type="text"
+                  :placeholder="t('输入完整模型 ID')"
+                  spellcheck="false"
+                  autocomplete="off"
+                  :disabled="addingModel"
+                  @keydown.enter.prevent="submitAddModel(g.prov)"
+                />
+                <button type="button" :disabled="addingModel" @click="submitAddModel(g.prov)">{{ addingModel ? t('添加中…') : t('添加') }}</button>
+              </div>
+            </template>
             <template v-if="openGroups.has(gi)">
               <button
                 v-for="m in g.models"
@@ -188,8 +234,8 @@ function close() {
                 @click="pick(g.prov, m)"
               >
                 <span class="mp-name">{{ m }}</span>
-                <span v-if="modelTier(m) === 'lite'" class="mp-tier">轻量</span>
-                <span v-for="t in tagsOf(g.prov, m)" :key="t" class="mp-tag">{{ t }}</span>
+                <span v-if="modelTier(m) === 'lite'" class="mp-tier">{{ t('轻量') }}</span>
+                <span v-for="tg in tagsOf(g.prov, m)" :key="tg" class="mp-tag">{{ tg }}</span>
                 <svg v-if="m === current" class="mp-check" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
               </button>
             </template>
@@ -198,45 +244,19 @@ function close() {
       </div>
 
       <div class="mp-foot">
-        <div v-if="currentTier === 'lite'" class="mp-tip">
-          轻量模型：聊天够用，复杂改码 / 多步工具调用容易不稳，建议换 Pro 档
-        </div>
-        <ThinkSlider />
+        <button type="button" class="mp-add-provider" @click="addProvider">
+          <span>＋</span>{{ t('添加运营商') }}
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6" /></svg>
+        </button>
+        <!-- 思考强度已拆到模型胶囊的档位小标上（点击弹出独立小滑层，Codex 式）：
+             这个弹层只干「选模型」一件事，模型再多也不会把滑条顶没 -->
       </div>
-    </div>
-  </Teleport>
+  </UiPopover>
 </template>
 
 <style scoped>
-.mp-backdrop {
-  position: fixed;
-  inset: 0;
-  z-index: 90;
-}
-/* 贴胶囊向上弹出的面板：高度由定位逻辑算，内部列表滚动、底部滑条固定 */
-.mp-pop {
-  position: fixed;
-  z-index: 91;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background: var(--sheet);
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  box-shadow: var(--shadow-pop);
-  animation: mp-in 0.16s var(--ease) both;
-  transform-origin: bottom right;
-}
-@keyframes mp-in {
-  from {
-    opacity: 0;
-    transform: translateY(8px) scale(0.985);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
+/* 弹层的定位 / 外观 / 进退场由 UiPopover 统一负责（圆角与底色用 style 变量传）；
+   这里只管内部：列表自己滚、底部思考滑条固定 */
 .mp-head {
   flex: none;
   padding: 8px 8px 4px;
@@ -245,9 +265,9 @@ function close() {
   display: flex;
   align-items: center;
   gap: 6px;
-  height: 32px;
-  padding: 0 8px;
-  border-radius: 9px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 10px;
   background: rgba(var(--w-rgb), 0.06);
   color: var(--txt-faint);
 }
@@ -280,9 +300,12 @@ function close() {
 }
 .mp-list {
   flex: 1 1 auto;
+  /* min-height 必须给 0：输入框在窗口底部时，弹层上方空间可能只有 ~350px，
+     列表带着 220px 最小高度会把 footer（添加运营商/思考强度滑条）顶出可视区被裁掉——
+     flex 收缩优先保 footer，列表变矮自己滚 */
   min-height: 0;
   overflow-y: auto;
-  padding: 2px 6px 6px;
+  padding: 2px 8px 8px;
   scrollbar-width: thin;
   scrollbar-color: rgba(var(--w-rgb), 0.16) transparent;
 }
@@ -299,6 +322,51 @@ function close() {
   flex: none;
   border-top: 1px solid var(--line);
   padding: 8px 8px 8px;
+  /* 与弹层同底色：长列表滚动时内容绝不从 footer 底下透出来 */
+  background: var(--sheet);
+}
+/* footer 自己带分隔线了，滑条内部那条去掉，避免双横线；内边距与 footer 对齐 */
+.mp-foot :deep(.ts-root) {
+  border-top: 0;
+  padding: 4px 8px 6px;
+}
+.mp-add-provider {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 30px;
+  margin-bottom: 6px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: 1px dashed var(--line);
+  background: transparent;
+  color: var(--txt-dim);
+  font-size: 12px;
+  cursor: pointer;
+}
+.mp-add-provider span {
+  font-size: 14px;
+  color: var(--accent-bright);
+}
+.mp-add-provider svg {
+  margin-left: auto;
+  opacity: 0.6;
+}
+.mp-add-provider:hover {
+  border-color: var(--accent);
+  color: var(--txt);
+  background: rgba(var(--accent-rgb), 0.07);
+}
+/* 打包 EXE 里点击后按钮保持 :focus，Chromium 默认焦点环是一个实蓝框（用户报「界面很奇怪」）：
+   关掉默认环，焦点态用与 hover 一致的弱高亮表达 */
+.mp-add-provider:focus {
+  outline: none;
+}
+.mp-add-provider:focus-visible {
+  border-color: var(--accent);
+  background: rgba(var(--accent-rgb), 0.07);
+  color: var(--txt);
 }
 
 /* 一级：运营商组头 */
@@ -348,16 +416,68 @@ function close() {
 .mp-group {
   margin-bottom: 2px;
 }
+/* 基于已有运营商加模型：组头下方的小入口 + 内联输入框 */
+.mp-add-row {
+  padding: 0 10px 4px 30px;
+}
+.mp-add-btn {
+  border: 0;
+  background: transparent;
+  padding: 3px 0;
+  font-size: 11.5px;
+  color: var(--accent-bright);
+  cursor: pointer;
+}
+.mp-add-btn:hover {
+  text-decoration: underline;
+}
+.mp-add-box {
+  display: flex;
+  gap: 6px;
+  padding: 4px 10px 6px 30px;
+}
+.mp-add-box input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line);
+  background: rgba(var(--w-rgb), 0.06);
+  color: var(--txt);
+  font-size: 12px;
+  font-family: inherit;
+  outline: none;
+}
+.mp-add-box input:focus {
+  border-color: var(--accent);
+}
+.mp-add-box button {
+  flex: none;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 0;
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+.mp-add-box button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
 /* 二级：模型行 */
 .mp-row {
   display: flex;
   align-items: center;
   gap: 8px;
   width: 100%;
+  min-height: 36px;
   padding: 8px 10px 8px 30px;
   border-radius: 9px;
   text-align: left;
-  font-size: 13px;
+  font-size: 13.5px;
   color: var(--txt-dim);
 }
 .mp-row.flat {

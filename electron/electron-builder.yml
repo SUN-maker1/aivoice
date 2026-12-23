@@ -10,8 +10,30 @@ files:
   - updater.cjs
   - release-config.json
 extraResources:
-  - from: backend-bundle
-    to: backend
+  - from: ../server/dist/server.cjs
+    to: server.cjs
+  - from: ../server/node_modules/better-sqlite3
+    to: node_modules/better-sqlite3
+    filter:
+      - '**/*'
+      - '!**/*.map'
+  # 扫描 PDF 页面渲染：N-API canvas 主包 + Windows 预编译二进制（非 Python）
+  - from: ../server/node_modules/@napi-rs/canvas
+    to: node_modules/@napi-rs/canvas
+    filter:
+      - '**/*'
+      - '!**/*.map'
+  - from: ../server/node_modules/@napi-rs/canvas-win32-x64-msvc
+    to: node_modules/@napi-rs/canvas-win32-x64-msvc
+    filter:
+      - '**/*'
+      - '!**/*.map'
+  - from: ../desktop/dist
+    to: desktop-dist
+  - from: ../ios/web/dist
+    to: web-dist
+  - from: ../ios/market
+    to: market
 asar: true
 compression: maximum
 # Electron 默认打包 55 种语言（41MB），实际只用中英文。

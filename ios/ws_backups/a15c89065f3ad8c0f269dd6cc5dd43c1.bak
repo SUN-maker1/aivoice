@@ -1,0 +1,275 @@
+
+      <!-- ===== 鹈鹕 + 自行车 ===== -->
+      <g id="rig" transform="translate(400,0)">
+        <ellipse id="shadow" cx="0" cy="334" rx="118" ry="12" fill="#000" opacity=".18"/>
+
+        <g id="rider">
+          <!-- ---------- 后轮 ---------- -->
+          <g id="wheelBack" transform="translate(-78,296)">
+            <circle r="46" fill="none" stroke="#1b2226" stroke-width="8"/>
+            <circle r="39" fill="none" stroke="#9fb3bd" stroke-width="2"/>
+            <g class="spokes" stroke="#cfdde3" stroke-width="2.5">
+              <line x1="-39" y1="0" x2="39" y2="0"/><line x1="0" y1="-39" x2="0" y2="39"/>
+              <line x1="-27.5" y1="-27.5" x2="27.5" y2="27.5"/>
+              <line x1="-27.5" y1="27.5" x2="27.5" y2="-27.5"/>
+            </g>
+            <circle r="6" fill="#38464e"/>
+          </g>
+
+          <!-- ---------- 前轮 ---------- -->
+          <g id="wheelFront" transform="translate(84,296)">
+            <circle r="46" fill="none" stroke="#1b2226" stroke-width="8"/>
+            <circle r="39" fill="none" stroke="#9fb3bd" stroke-width="2"/>
+            <g class="spokes" stroke="#cfdde3" stroke-width="2.5">
+              <line x1="-39" y1="0" x2="39" y2="0"/><line x1="0" y1="-39" x2="0" y2="39"/>
+              <line x1="-27.5" y1="-27.5" x2="27.5" y2="-27.5"/>
+              <line x1="-27.5" y1="27.5" x2="27.5" y2="27.5"/>
+            </g>
+            <circle r="6" fill="#38464e"/>
+          </g>
+
+          <!-- ---------- 车架 ---------- -->
+          <g stroke="#d9433a" stroke-width="8" stroke-linecap="round" fill="none">
+            <line x1="-78" y1="296" x2="-16" y2="228"/>   <!-- 后上叉 -->
+            <line x1="-78" y1="296" x2="-8"  y2="296"/>   <!-- 下叉 -->
+            <line x1="-16" y1="228" x2="58"  y2="228"/>   <!-- 上管 -->
+            <line x1="-8"  y1="296" x2="58"  y2="228"/>   <!-- 斜管 -->
+            <line x1="58"  y1="212" x2="84"  y2="296"/>   <!-- 前叉 -->
+          </g>
+          <!-- 车座 -->
+          <path d="M-34 224 L-2 224 Q-4 234 -20 234 Q-32 234 -34 224 Z" fill="#22282c"/>
+          <!-- 车把 -->
+          <path d="M58 212 Q66 198 82 196" stroke="#22282c" stroke-width="7" fill="none" stroke-linecap="round"/>
+          <circle cx="84" cy="196" r="5" fill="#22282c"/>
+          <!-- 曲柄 + 牙盘 -->
+          <g id="crank" transform="translate(-8,296)">
+            <circle r="13" fill="#4d5a63" stroke="#22282c" stroke-width="3"/>
+            <g id="pedals">
+              <line x1="0" y1="0" x2="26" y2="0" stroke="#22282c" stroke-width="5" stroke-linecap="round"/>
+              <rect id="pedalA" x="22" y="-5" width="16" height="9" rx="3" fill="#22282c"/>
+              <line x1="0" y1="0" x2="-26" y2="0" stroke="#22282c" stroke-width="5" stroke-linecap="round"/>
+              <rect id="pedalB" x="-38" y="-5" width="16" height="9" rx="3" fill="#22282c"/>
+            </g>
+          </g>
+          <!-- 挡泥板 + 后货架 -->
+          <path d="M-124 292 A46 46 0 0 1 -32 292" fill="none" stroke="#8c9aa3" stroke-width="5"/>
+          <path d="M-120 250 L-46 250" stroke="#8c9aa3" stroke-width="5" stroke-linecap="round"/>
+
+          <!-- ---------- 鹈鹕身体 ---------- -->
+          <g id="body">
+            <!-- 腿（蹬踏） -->
+            <g id="legs" stroke="#eb9a3c" stroke-width="7" fill="none" stroke-linecap="round">
+              <path id="legFar" d="M-14 212 L-2 252 L-2 292"/>
+              <path id="legNear" d="M-14 212 L18 252 L18 292"/>
+            </g>
+
+            <!-- 尾羽 -->
+            <path d="M-58 196 Q-96 186 -104 210 Q-84 214 -62 214 Z" fill="url(#feather)"/>
+
+            <!-- 躯干 -->
+            <ellipse cx="-8" cy="184" rx="58" ry="46" fill="url(#feather)" stroke="#9fb3bd" stroke-width="2"/>
+            <path d="M-46 200 Q-8 226 34 196" fill="none" stroke="#b9cbd6" stroke-width="2"/>
+
+            <!-- 翅膀（扇动） -->
+            <g id="wing" transform="translate(-6,176)">
+              <path d="M0 0 Q-34 -6 -66 18 Q-40 34 -12 30 Q6 26 0 0 Z"
+                    fill="#eef5f9" stroke="#9fb3bd" stroke-width="2.5"/>
+              <g stroke="#a9bcc7" stroke-width="2" fill="none">
+                <path d="M-14 24 Q-30 16 -44 12"/><path d="M-18 14 Q-34 6 -50 4"/>
+              </g>
+            </g>
+
+            <!-- 脖子 -->
+            <path d="M28 158 Q52 128 44 96" fill="none" stroke="url(#feather)"
+                  stroke-width="26" stroke-linecap="round"/>
+            <path d="M28 158 Q52 128 44 96" fill="none" stroke="#b9cbd6"
+                  stroke-width="2" stroke-linecap="round" opacity=".7"/>
+
+            <!-- 头 + 大嘴 -->
+            <g id="head" transform="translate(44,92)">
+              <circle r="21" fill="url(#feather)" stroke="#9fb3bd" stroke-width="2"/>
+              <!-- 冠羽 -->
+              <path d="M-4 -19 Q6 -30 14 -20 Q6 -16 -2 -14 Z" fill="#f3d9a8"/>
+              <!-- 上喙 -->
+              <path d="M8 -6 Q54 -12 74 4 Q46 8 10 8 Z" fill="#f0a63f" stroke="#c9822c" stroke-width="2"/>
+              <!-- 喉囊 -->
+              <path id="throat" d="M10 8 Q40 40 70 8 Q46 12 10 8 Z" fill="url(#pouch)" stroke="#c9822c" stroke-width="2"/>
+              <!-- 眼睛 -->
+              <circle cx="4" cy="-6" r="6" fill="#fff"/>
+              <g id="eye">
+                <circle id="pupil" cx="6" cy="-6" r="3.2" fill="#16222b"/>
+              </g>
+              <path d="M-2 -14 Q4 -18 11 -14" stroke="#8d9ea8" stroke-width="2" fill="none"/>
+            </g>
+          </g>
+        </g>
+      </g>
+
+      <!-- 速度线 -->
+      <g id="streaks" stroke="#ffffff" stroke-linecap="round" opacity=".55"></g>
+    </svg>
+  </div>
+
+<script>
+(() => {
+  const svg = document.getElementById('scene');
+  const NS  = 'http://www.w3.org/2000/svg';
+  const W   = 800;
+
+  /* ---------- 生成树木 / 石子 / 速度线 ---------- */
+  const trees = document.getElementById('trees');
+  const treeData = [];
+  for (let i = 0; i < 6; i++) {
+    const g = document.createElementNS(NS, 'g');
+    const h = 54 + (i % 3) * 16;
+    g.innerHTML =
+      `<rect x="-4" y="${-h}" width="8" height="${h}" rx="3" fill="#7a5a3c"/>` +
+      `<circle cx="0" cy="${-h - 16}" r="${20 + (i % 2) * 6}" fill="#5f9c72"/>` +
+      `<circle cx="-13" cy="${-h - 4}" r="14" fill="#6fae80"/>` +
+      `<circle cx="14"  cy="${-h - 6}" r="13" fill="#548c66"/>`;
+    trees.appendChild(g);
+    treeData.push({ el: g, x: i * 150 + 40 });
+  }
+
+  const pebbles = document.getElementById('pebbles');
+  const pebData = [];
+  for (let i = 0; i < 14; i++) {
+    const c = document.createElementNS(NS, 'circle');
+    const y = 348 + (i % 4) * 16;
+    c.setAttribute('r', 1.8 + (i % 3));
+    c.setAttribute('cy', y);
+    c.setAttribute('fill', 'rgba(255,255,255,.16)');
+    pebbles.appendChild(c);
+    pebData.push({ el: c, x: i * 61 + 12 });
+  }
+
+  const streaks = document.getElementById('streaks');
+  const streakData = [];
+  for (let i = 0; i < 7; i++) {
+    const l = document.createElementNS(NS, 'line');
+    l.setAttribute('stroke-width', 2 + (i % 3));
+    streaks.appendChild(l);
+    streakData.push({ el: l, x: 120 + i * 90, y: 200 + (i % 4) * 28, len: 40 + (i % 3) * 26 });
+  }
+
+  /* ---------- 状态 ---------- */
+  let t = 0, running = true, speed = 1, dir = 1;
+  const GROUND = 342, R = 46;
+
+  const $ = id => document.getElementById(id);
+  const wheelB = $('wheelBack'), wheelF = $('wheelFront'), crank = $('crank');
+  const rig = $('rig'), rider = $('rider'), head = $('head'), wing = $('wing');
+  const legNear = $('legNear'), legFar = $('legFar'), throat = $('throat'), pupil = $('pupil');
+  const roadDash = $('roadDash'), clouds = $('clouds'), hills = $('hills');
+  const kmh = $('kmh');
+
+  /* ---------- 动画 ---------- */
+  function frame(dt) {
+    t += dt * speed;
+    const v = 210 * speed * dir;            // px/s，路面滚动速度
+    const wheelAngle = (t * v / R) * 180 / Math.PI;   // 度
+    const cadence = t * 2.1 * dir;                     // 曲柄角速度 rad/s
+    const crankAngle = cadence * t * 0 + (t * 2.1 * dir) * 180 / Math.PI;
+
+    wheelB.setAttribute('transform', `translate(-78,296) rotate(${wheelAngle})`);
+    wheelF.setAttribute('transform', `translate(84,296) rotate(${wheelAngle})`);
+    crank.setAttribute('transform', `translate(-8,296) rotate(${crankAngle})`);
+
+    /* 蹬腿：脚踏沿半径 26 的圆运动 */
+    const a = t * 2.1 * dir;
+    const px = 26 * Math.cos(a), py = 26 * Math.sin(a);
+    const hip = { x: -14, y: 212 };
+    const ankle = ik(hip, { x: -8 + px, y: 296 + py });
+    legNear.setAttribute('d', `M${hip.x} ${hip.y} L${ankle.x.toFixed(1)} ${ankle.y.toFixed(1)} L${(-8 + px).toFixed(1)} ${(296 + py).toFixed(1)}`);
+
+    const b = a + Math.PI;
+    const px2 = 26 * Math.cos(b), py2 = 26 * Math.sin(b);
+    const ankle2 = ik(hip, { x: -8 + px2, y: 296 + py2 });
+    legFar.setAttribute('d', `M${hip.x} ${hip.y} L${ankle2.x.toFixed(1)} ${ankle2.y.toFixed(1)} L${(-8 + px2).toFixed(1)} ${(296 + py2).toFixed(1)}`);
+
+    /* 车身随踏频轻微起伏 + 颠簸 */
+    const bob = 3.2 * Math.sin(a) + 1.2 * Math.sin(t * 9);
+    rider.setAttribute('transform', `translate(0,${bob.toFixed(2)}) rotate(${(1.1 * Math.sin(a * 0.5)).toFixed(2)} 0 300)`);
+
+    /* 翅膀扇动 */
+    const flap = 16 * Math.sin(t * 3.4) + 6 * Math.sin(t * 7.1);
+    wing.setAttribute('transform', `translate(-6,${(176 + bob * 0.6).toFixed(2)}) rotate(${flap.toFixed(2)})`);
+
+    /* 头部点动 + 喉囊呼吸 */
+    const nod = 3.5 * Math.sin(t * 2.2);
+    head.setAttribute('transform', `translate(${(44 + 2 * Math.sin(t * 1.4)).toFixed(2)},${(92 + nod).toFixed(2)}) rotate(${(-nod * 0.8).toFixed(2)})`);
+    const pouch = 1 + 0.16 * Math.sin(t * 2.2 + 0.9) * speed;
+    throat.setAttribute('transform', `translate(0,8) scale(1,${pouch.toFixed(3)}) translate(0,-8)`);
+
+    /* 眼睛：眨眼 */
+    const blink = (t % 3.4) > 3.15 ? 0.25 : 1;
+    pupil.setAttribute('transform', `translate(6,-6) scale(1,${blink}) translate(-6,6)`);
+
+    /* 视差滚动 */
+    hills.setAttribute('transform', `translate(${(-t * v * 0.12 % W).toFixed(2)},0)`);
+    clouds.setAttribute('transform', `translate(${(-t * v * 0.28 % W).toFixed(2)},0)`);
+    for (const tr of treeData) {
+      tr.x -= v * 1.0 * dt;
+      if (tr.x < -60) tr.x += W + 120;
+      tr.el.setAttribute('transform', `translate(${tr.x.toFixed(1)},${GROUND})`);
+    }
+    for (const p of pebData) {
+      p.x -= v * dt;
+      if (p.x < -6) p.x += W + 12;
+      p.el.setAttribute('cx', p.x.toFixed(1));
+    }
+    roadDash.setAttribute('stroke-dashoffset', (t * v).toFixed(1));
+
+    /* 速度线 */
+    for (const s of streakData) {
+      s.x -= (v * 1.5) * dt;
+      if (s.x < -s.len) s.x = W + 40 + Math.random() * 120;
+      s.el.setAttribute('x1', s.x.toFixed(1)); s.el.setAttribute('x2', (s.x + s.len).toFixed(1));
+      s.el.setAttribute('y1', s.y); s.el.setAttribute('y2', s.y);
+      s.el.setAttribute('opacity', (0.12 + 0.4 * Math.abs(Math.sin(s.x * 0.02))).toFixed(2));
+    }
+
+    kmh.textContent = Math.round(Math.abs(v) * 0.135) + ' km/h';
+  }
+
+  /* 两连杆逆运动学：髋 -> 膝 -> 脚踝 */
+  function ik(hip, foot) {
+    const L1 = 46, L2 = 44;
+    let dx = foot.x - hip.x, dy = foot.y - hip.y;
+    let d = Math.hypot(dx, dy);
+    d = Math.min(d, L1 + L2 - 0.5);
+    if (d < 1) d = 1;
+    const base = Math.atan2(dy, dx);
+    const cosA = (d * d + L1 * L1 - L2 * L2) / (2 * d * L1);
+    const A = Math.acos(Math.max(-1, Math.min(1, cosA)));
+    const kneeAng = base - A;                    // 膝向前弯
+    return { x: hip.x + L1 * Math.cos(kneeAng), y: hip.y + L1 * Math.sin(kneeAng) };
+  }
+
+  /* ---------- 循环 ---------- */
+  let last = performance.now();
+  function loop(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (running && speed > 0) frame(dt);
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  /* ---------- 控件 ---------- */
+  const btn = document.getElementById('toggle');
+  btn.onclick = () => { running = !running; btn.textContent = running ? '暂停' : '播放'; };
+  document.getElementById('speed').oninput = e => { speed = +e.target.value; };
+  document.getElementById('flip').onclick = () => {
+    dir *= -1;
+    rig.setAttribute('transform', dir > 0 ? 'translate(400,0)' : 'translate(400,0) scale(-1,1)');
+  };
+  document.getElementById('save').onclick = () => {
+    const blob = new Blob([`<?xml version="1.0" encoding="UTF-8"?>\n` + svg.outerHTML], { type: 'image/svg+xml' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = 'pelican-bike-frame.svg'; a.click();
+  };
+})();
+</script>
+</body>
+</html>

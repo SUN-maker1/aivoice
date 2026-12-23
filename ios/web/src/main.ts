@@ -43,10 +43,14 @@ if ('serviceWorker' in navigator) {
 document.addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement | null)?.closest?.('.code-copy') as HTMLElement | null
   if (!btn) return
-  const code = btn.closest('.code-block')?.querySelector('pre code') || btn.closest('pre')?.querySelector('code')
-  if (!code) return
+  const block = btn.closest('.code-block')
+  const rows = block?.querySelectorAll('.code-lc')
+  const text = rows?.length
+    ? Array.from(rows, (r) => r.textContent || '').join('\n')
+    : block?.querySelector('.code-body')?.textContent || btn.closest('pre')?.querySelector('code')?.textContent || ''
+  if (!text) return
   navigator.clipboard
-    .writeText(code.textContent || '')
+    .writeText(text)
     .then(() => {
       btn.textContent = '已复制'
       window.setTimeout(() => (btn.textContent = '复制'), 1200)

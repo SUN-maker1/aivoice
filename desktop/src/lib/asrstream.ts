@@ -8,6 +8,7 @@
  * - 服务端：conversation.item.input_audio_transcription.delta / .completed
  */
 import { state, toast } from './state'
+import { t } from './i18n'
 
 const WORKLET_CODE =
   'class PCMCapture extends AudioWorkletProcessor{process(inputs){const ch=inputs[0]&&inputs[0][0];if(ch)this.port.postMessage(ch.slice(0));return true}}registerProcessor(\'pcm-capture\',PCMCapture)'
@@ -27,7 +28,7 @@ export async function startAsrStream(opts: { onDelta: (text: string) => void }):
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 },
     })
   } catch (e: any) {
-    toast('无法使用麦克风：' + (e.name === 'NotAllowedError' ? '请允许麦克风权限' : e.name))
+    toast(t('无法使用麦克风：') + (e.name === 'NotAllowedError' ? t('请允许麦克风权限') : e.name))
     return null
   }
   const proto = location.protocol === 'https:' ? 'wss' : 'ws'
@@ -41,14 +42,14 @@ export async function startAsrStream(opts: { onDelta: (text: string) => void }):
   }
   try {
     await new Promise<void>((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('连接超时')), 8000)
+      const tm = setTimeout(() => reject(new Error(t('连接超时'))), 8000)
       ws.onopen = () => {
-        clearTimeout(t)
+        clearTimeout(tm)
         resolve()
       }
       ws.onerror = () => {
-        clearTimeout(t)
-        reject(new Error('连接失败'))
+        clearTimeout(tm)
+        reject(new Error(t('连接失败')))
       }
     })
   } catch {
@@ -117,7 +118,7 @@ export async function startAsrStream(opts: { onDelta: (text: string) => void }):
       items.set(id, String(d.transcript || items.get(id) || ''))
       opts.onDelta(display())
     } else if (type === 'error') {
-      toast('流式识别：' + String(d.message || d.error?.message || '错误').slice(0, 100), 3200)
+      toast(t('流式识别：') + String(d.message || d.error?.message || t('错误')).slice(0, 100), 3200)
     }
   }
 

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
 import { nextTick, onMounted, ref } from 'vue'
 import { toast } from '../lib/state'
 import {
@@ -6,6 +7,10 @@ import {
   loadCommands, saveCommandApi, toggleCommandApi, deleteCommandApi,
   type Hook, type SlashCommand,
 } from '../lib/api'
+import UiInput from './ui/UiInput.vue'
+import UiTextarea from './ui/UiTextarea.vue'
+import UiSelect from './ui/UiSelect.vue'
+import UiSkeleton from './ui/UiSkeleton.vue'
 
 /** 扩展管理：Hooks（工具前后挂脚本）+ 自定义斜杠命令。嵌在设置页「扩展」分区里。 */
 
@@ -15,8 +20,8 @@ const commands = ref<SlashCommand[]>([])
 const loading = ref(false)
 const hookFormOpen = ref(false)
 const cmdFormOpen = ref(false)
-const hookNameInput = ref<HTMLInputElement | null>(null)
-const cmdNameInput = ref<HTMLInputElement | null>(null)
+const hookNameInput = ref<InstanceType<typeof UiInput> | null>(null)
+const cmdNameInput = ref<InstanceType<typeof UiInput> | null>(null)
 
 const hookForm = ref({ id: '', name: '', event: 'pre_tool' as Hook['event'], matcher: '*', command: '', timeout: 10, enabled: true })
 const cmdForm = ref({ id: '', name: '', desc: '', content: '', enabled: true })
@@ -52,19 +57,19 @@ function closeCmdForm() { cmdFormOpen.value = false }
 
 async function saveHook() {
   const f = hookForm.value
-  if (!f.name.trim() || !f.command.trim()) { toast('名称和命令都要填'); return }
+  if (!f.name.trim() || !f.command.trim()) { toast(t('名称和命令都要填')); return }
   const r = await saveHookApi({ ...f, id: f.id || undefined })
-  if (!r.ok) { toast(r.error || '保存失败'); return }
-  toast('钩子已保存')
+  if (!r.ok) { toast(r.error || t('保存失败')); return }
+  toast(t('钩子已保存'))
   closeHookForm()
   await refresh()
 }
 async function saveCmd() {
   const f = cmdForm.value
-  if (!f.name.trim() || !f.content.trim()) { toast('名称和提示词都要填'); return }
+  if (!f.name.trim() || !f.content.trim()) { toast(t('名称和提示词都要填')); return }
   const r = await saveCommandApi({ ...f, id: f.id || undefined })
-  if (!r.ok) { toast(r.error || '保存失败'); return }
-  toast('命令已保存')
+  if (!r.ok) { toast(r.error || t('保存失败')); return }
+  toast(t('命令已保存'))
   closeCmdForm()
   await refresh()
 }
@@ -74,7 +79,7 @@ async function toggleHook(h: Hook) {
   if (r.ok) await refresh()
 }
 async function delHook(h: Hook) {
-  if (!window.confirm(`删除钩子「${h.name}」？`)) return
+  if (!window.confirm(t('删除钩子「{name}」？', { name: h.name }))) return
   await deleteHookApi(h.id)
   await refresh()
 }
@@ -83,7 +88,7 @@ async function toggleCmd(c: SlashCommand) {
   if (r.ok) await refresh()
 }
 async function delCmd(c: SlashCommand) {
-  if (!window.confirm(`删除命令 /${c.name}？`)) return
+  if (!window.confirm(t('删除命令 /{name}？', { name: c.name }))) return
   await deleteCommandApi(c.id)
   await refresh()
 }
@@ -91,11 +96,11 @@ async function delCmd(c: SlashCommand) {
 
 <template>
   <div class="es">
-    <p class="es-lead">把你自己的脚本和常用提示词接进来，让助手按你的规矩干活。改动即时生效，不用重启。</p>
+    <p class="es-lead">{{ t('把你自己的脚本和常用提示词接进来，让助手按你的规矩干活。改动即时生效，不用重启。') }}</p>
 
     <div class="es-tabs">
-      <button :class="{ on: tab === 'hooks' }" @click="tab = 'hooks'">Hooks 钩子</button>
-      <button :class="{ on: tab === 'commands' }" @click="tab = 'commands'">斜杠命令</button>
+      <button :class="{ on: tab === 'hooks' }" @click="tab = 'hooks'">{{ t('Hooks 钩子') }}</button>
+      <button :class="{ on: tab === 'commands' }" @click="tab = 'commands'">{{ t('斜杠命令') }}</button>
     </div>
 
     <!-- Hooks -->
@@ -103,58 +108,58 @@ async function delCmd(c: SlashCommand) {
       <div class="es-card">
         <div class="es-card-head">
           <div>
-            <div class="es-card-title">工具调用钩子</div>
-            <div class="es-card-sub">在 AI 每次调用工具前 / 后跑你的脚本。pre 钩子返回 <code>{"block":true,"reason":"…"}</code> 可拦下这次调用。</div>
+            <div class="es-card-title">{{ t('工具调用钩子') }}</div>
+            <div class="es-card-sub">{{ t('在 AI 每次调用工具前 / 后跑你的脚本。pre 钩子返回') }} <code>{"block":true,"reason":"…"}</code> {{ t('可拦下这次调用。') }}</div>
           </div>
-          <button class="mini-btn" @click="editHook()">+ 新建钩子</button>
+          <button class="mini-btn" @click="editHook()">{{ t('+ 新建钩子') }}</button>
         </div>
 
         <div v-if="hookFormOpen" class="es-form" @keydown.esc="closeHookForm">
           <div class="es-row">
-            <label>名称</label>
-            <input ref="hookNameInput" v-model="hookForm.name" placeholder="如：写完自动格式化" />
+            <label>{{ t('名称') }}</label>
+            <UiInput ref="hookNameInput" v-model="hookForm.name" :placeholder="t('如：写完自动格式化')" />
           </div>
           <div class="es-row">
-            <label>时机</label>
-            <select v-model="hookForm.event">
-              <option value="pre_tool">调用前（可拦截）</option>
-              <option value="post_tool">调用后（记录 / 副作用）</option>
-            </select>
+            <label>{{ t('时机') }}</label>
+            <UiSelect v-model="hookForm.event" style="padding-right: 28px">
+              <option value="pre_tool">{{ t('调用前（可拦截）') }}</option>
+              <option value="post_tool">{{ t('调用后（记录 / 副作用）') }}</option>
+            </UiSelect>
           </div>
           <div class="es-row">
-            <label>匹配工具</label>
-            <input v-model="hookForm.matcher" placeholder="* 或 ws_write_file,ws_edit_file" />
-            <span class="es-hint">逗号分隔；* 表示全部；支持 mcp__ 前缀</span>
+            <label>{{ t('匹配工具') }}</label>
+            <UiInput v-model="hookForm.matcher" :placeholder="t('* 或 ws_write_file,ws_edit_file')" />
+            <span class="es-hint">{{ t('逗号分隔；* 表示全部；支持 mcp__ 前缀') }}</span>
           </div>
           <div class="es-row">
-            <label>命令</label>
-            <textarea v-model="hookForm.command" rows="3" placeholder='python C:\myhooks\lint.py'></textarea>
-            <span class="es-hint">上下文通过环境变量 AIVOICE_HOOK 传入（JSON）</span>
+            <label>{{ t('命令') }}</label>
+            <UiTextarea v-model="hookForm.command" rows="3" placeholder='python C:\myhooks\lint.py' style="--ui-textarea-min-h: 0" />
+            <span class="es-hint">{{ t('上下文通过环境变量 AIVOICE_HOOK 传入（JSON）') }}</span>
           </div>
           <div class="es-row">
-            <label>超时（秒）</label>
-            <input v-model.number="hookForm.timeout" type="number" min="1" max="60" />
+            <label>{{ t('超时（秒）') }}</label>
+            <UiInput v-model.number="hookForm.timeout" type="number" min="1" max="60" />
           </div>
           <div class="es-form-actions">
-            <button class="mini-btn primary" @click="saveHook">保存</button>
-            <button class="mini-btn" @click="closeHookForm">取消</button>
+            <button class="mini-btn primary" @click="saveHook">{{ t('保存') }}</button>
+            <button class="mini-btn" @click="closeHookForm">{{ t('取消') }}</button>
           </div>
         </div>
 
-        <div v-if="loading" class="es-empty">加载中…</div>
-        <div v-else-if="!hooks.length" class="es-empty">还没有钩子。点「新建钩子」加一个。</div>
+        <div v-if="loading" class="es-empty"><UiSkeleton :lines="3" :widths="[92, 70, 55]" /></div>
+        <div v-else-if="!hooks.length" class="es-empty">{{ t('还没有钩子。点「新建钩子」加一个。') }}</div>
         <div v-for="h in hooks" :key="h.id" class="es-item" :class="{ off: !h.enabled }">
           <div class="es-item-main">
             <div class="es-item-title">
               <span class="es-dot" :class="h.event"></span>
               {{ h.name }}
-              <em>{{ h.event === 'pre_tool' ? '调用前' : '调用后' }}</em>
+              <em>{{ h.event === 'pre_tool' ? t('调用前') : t('调用后') }}</em>
             </div>
-            <div class="es-item-meta">匹配 <code>{{ h.matcher }}</code> · <code class="es-cmd">{{ h.command }}</code></div>
+            <div class="es-item-meta">{{ t('匹配') }} <code>{{ h.matcher }}</code> · <code class="es-cmd">{{ h.command }}</code></div>
           </div>
-          <button class="mini-btn" @click="toggleHook(h)">{{ h.enabled ? '停用' : '启用' }}</button>
-          <button class="mini-btn" @click="editHook(h)">编辑</button>
-          <button class="mini-btn danger" @click="delHook(h)">删除</button>
+          <button class="mini-btn" @click="toggleHook(h)">{{ h.enabled ? t('停用') : t('启用') }}</button>
+          <button class="mini-btn" @click="editHook(h)">{{ t('编辑') }}</button>
+          <button class="mini-btn danger" @click="delHook(h)">{{ t('删除') }}</button>
         </div>
       </div>
     </template>
@@ -164,41 +169,41 @@ async function delCmd(c: SlashCommand) {
       <div class="es-card">
         <div class="es-card-head">
           <div>
-            <div class="es-card-title">自定义命令</div>
-            <div class="es-card-sub">输入 <code>/命令名 参数</code> 展开成一整段提示词。<code>$ARGUMENTS</code> = 全部参数，<code>$1 $2</code> = 第 n 个参数。</div>
+            <div class="es-card-title">{{ t('自定义命令') }}</div>
+            <div class="es-card-sub">{{ t('输入') }} <code>{{ t('/命令名 参数') }}</code> {{ t('展开成一整段提示词。') }}<code>$ARGUMENTS</code> {{ t('= 全部参数，') }}<code>$1 $2</code> {{ t('= 第 n 个参数。') }}</div>
           </div>
-          <button class="mini-btn" @click="editCmd()">+ 新建命令</button>
+          <button class="mini-btn" @click="editCmd()">{{ t('+ 新建命令') }}</button>
         </div>
 
         <div v-if="cmdFormOpen" class="es-form" @keydown.esc="closeCmdForm">
           <div class="es-row">
-            <label>命令名</label>
-            <input ref="cmdNameInput" v-model="cmdForm.name" placeholder="review（输入时带 /）" />
+            <label>{{ t('命令名') }}</label>
+            <UiInput ref="cmdNameInput" v-model="cmdForm.name" :placeholder="t('review（输入时带 /）')" />
           </div>
           <div class="es-row">
-            <label>说明</label>
-            <input v-model="cmdForm.desc" placeholder="一句话说明这个命令干什么" />
+            <label>{{ t('说明') }}</label>
+            <UiInput v-model="cmdForm.desc" :placeholder="t('一句话说明这个命令干什么')" />
           </div>
           <div class="es-row">
-            <label>提示词</label>
-            <textarea v-model="cmdForm.content" rows="6" placeholder="请审查这段代码：$ARGUMENTS&#10;重点检查：错误处理、边界条件、命名。"></textarea>
+            <label>{{ t('提示词') }}</label>
+            <UiTextarea v-model="cmdForm.content" rows="6" :placeholder="t('请审查这段代码：$ARGUMENTS\n重点检查：错误处理、边界条件、命名。')" style="--ui-textarea-min-h: 0" />
           </div>
           <div class="es-form-actions">
-            <button class="mini-btn primary" @click="saveCmd">保存</button>
-            <button class="mini-btn" @click="closeCmdForm">取消</button>
+            <button class="mini-btn primary" @click="saveCmd">{{ t('保存') }}</button>
+            <button class="mini-btn" @click="closeCmdForm">{{ t('取消') }}</button>
           </div>
         </div>
 
-        <div v-if="loading" class="es-empty">加载中…</div>
-        <div v-else-if="!commands.length" class="es-empty">还没有自定义命令。试试建一个 <code>/review</code>。</div>
+        <div v-if="loading" class="es-empty"><UiSkeleton :lines="3" :widths="[92, 70, 55]" /></div>
+        <div v-else-if="!commands.length" class="es-empty">{{ t('还没有自定义命令。试试建一个') }} <code>/review</code>。</div>
         <div v-for="c in commands" :key="c.id" class="es-item" :class="{ off: !c.enabled }">
           <div class="es-item-main">
             <div class="es-item-title"><code class="es-slash">/{{ c.name }}</code> <span>{{ c.desc }}</span></div>
             <div class="es-item-meta es-pre">{{ c.content.slice(0, 160) }}{{ c.content.length > 160 ? '…' : '' }}</div>
           </div>
-          <button class="mini-btn" @click="toggleCmd(c)">{{ c.enabled ? '停用' : '启用' }}</button>
-          <button class="mini-btn" @click="editCmd(c)">编辑</button>
-          <button class="mini-btn danger" @click="delCmd(c)">删除</button>
+          <button class="mini-btn" @click="toggleCmd(c)">{{ c.enabled ? t('停用') : t('启用') }}</button>
+          <button class="mini-btn" @click="editCmd(c)">{{ t('编辑') }}</button>
+          <button class="mini-btn danger" @click="delCmd(c)">{{ t('删除') }}</button>
         </div>
       </div>
     </template>

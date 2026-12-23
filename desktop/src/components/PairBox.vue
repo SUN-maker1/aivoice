@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { t, lang } from '../lib/i18n'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { toast } from '../lib/state'
 import {
@@ -20,9 +21,11 @@ import {
   type TunnelInfo,
 } from '../lib/api'
 import { dropWatched } from '../lib/pairwatch'
+import UiSwitch from './ui/UiSwitch.vue'
+import { copyText } from '../lib/clipboard'
 
 /**
- * 手机连接 / 远程控制面板（PairSheet 与右面板「手机」页共用）。
+ * 手机连接 / 远程控制面板（远程控制整页与右面板「手机」页共用）。
  * 扫码配对 v2：二维码只带一次性加入码（不含口令）→ 手机显示 4 位确认码 →
  * 这里核对后点「允许」签发设备令牌；已信任设备可随时吊销。
  * 公网走 Sakura TCP 隧道 → 本地 8443 HTTPS：TLS 端到端，中转节点看不到内容。
@@ -48,12 +51,12 @@ let devTimer: ReturnType<typeof setInterval> | null = null
 const baseList = computed(() => {
   const out: { key: string; label: string; url: string }[] = []
   const pu = (info.value?.public_url || '').trim().replace(/\/+$/, '')
-  if (pu && /^https?:\/\//i.test(pu)) out.push({ key: 'pub', label: '公网 · 端到端加密', url: pu })
-  for (const u of info.value?.lan_https || []) out.push({ key: 'lanh:' + u, label: '局域网 · 加密', url: u })
-  for (const u of info.value?.lan || []) out.push({ key: 'lan:' + u, label: '局域网', url: u })
+  if (pu && /^https?:\/\//i.test(pu)) out.push({ key: 'pub', label: t('公网 · 端到端加密'), url: pu })
+  for (const u of info.value?.lan_https || []) out.push({ key: 'lanh:' + u, label: t('局域网 · 加密'), url: u })
+  for (const u of info.value?.lan || []) out.push({ key: 'lan:' + u, label: t('局域网'), url: u })
   const local = /^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)/.test(location.hostname)
   if (!local && !location.host.startsWith('127.') && !location.host.startsWith('localhost')) {
-    out.push({ key: 'origin', label: '当前页面', url: location.origin })
+    out.push({ key: 'origin', label: t('当前页面'), url: location.origin })
   }
   return out
 })
@@ -81,13 +84,13 @@ const joinLeft = computed(() =>
 )
 const joinLeftText = computed(() => {
   const s = joinLeft.value
-  return s > 0 ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} 后过期` : '已过期'
+  return s > 0 ? t('{m}:{s} 后过期', { m: String(Math.floor(s / 60)), s: String(s % 60).padStart(2, '0') }) : t('已过期')
 })
 const statusText = computed(() => {
   if (reqs.value.length) return ''
-  if (!join.value) return '正在获取加入码…'
-  if (joinLeft.value <= 0) return '加入码过期，正在重新生成…'
-  return '等待扫码'
+  if (!join.value) return t('正在获取加入码…')
+  if (joinLeft.value <= 0) return t('加入码过期，正在重新生成…')
+  return t('等待扫码')
 })
 
 let lastCodeTry = 0
@@ -121,11 +124,11 @@ async function allow(r: PairReq) {
   const ok = await approvePairReq(r.req_id)
   dropWatched(r.req_id)
   if (ok) {
-    toast('已允许 ' + r.name + ' 连接', 2600)
+    toast(t('已允许 {name} 连接', { name: r.name }), 2600)
     void refreshDevices()
     void refreshReqs()
   } else {
-    toast('操作失败，可能已超时', 3200)
+    toast(t('操作失败，可能已超时'), 3200)
     void refreshReqs()
   }
 }
@@ -140,7 +143,7 @@ async function togglePairing() {
   const next = !pairingEnabled.value
   if (await setPairingEnabled(next)) {
     pairingEnabled.value = next
-    toast(next ? '已允许新手机配对' : '已关闭配对：扫码会提示不可用')
+    toast(next ? t('已允许新手机配对') : t('已关闭配对：扫码会提示不可用'))
   }
 }
 
@@ -153,11 +156,11 @@ async function onToggleTunnel() {
   const next = !tunnel.value.on
   const r = await toggleTunnel(next)
   if (r) {
-    const extra = r.msg && r.msg !== '已启动' && r.msg !== '已停止' ? '：' + r.msg : ''
-    toast((next ? '远程通道已开启' : '远程通道已停止') + extra, 3600)
+    const extra = r.msg && r.msg !== '已启动' && r.msg !== '已停止' ? t('：{msg}', { msg: r.msg }) : ''
+    toast((next ? t('远程通道已开启') : t('远程通道已停止')) + extra, 3600)
     await refreshTunnel()
   } else {
-    toast('操作失败', 3000)
+    toast(t('操作失败'), 3000)
   }
 }
 
@@ -172,7 +175,7 @@ async function revokeDevice(d: TrustedDevice) {
   if (revokeTimer) clearTimeout(revokeTimer)
   revokingId.value = ''
   if (await revokeTrustedDevice(d.id)) {
-    toast('已移除 ' + d.name + '，它的令牌已失效')
+    toast(t('已移除 {name}，它的令牌已失效', { name: d.name }))
     void refreshDevices()
   }
 }
@@ -181,29 +184,29 @@ async function saveTunnel() {
   const url = tunnelUrl.value.trim().replace(/\/+$/, '')
   const r = await saveTunnelUrl(url)
   if (r.ok) {
-    toast(url ? '隧道地址已保存，HTTPS 证书几秒内自动更新' : '隧道地址已清空', 3200)
+    toast(url ? t('隧道地址已保存，HTTPS 证书几秒内自动更新') : t('隧道地址已清空'), 3200)
     await refreshInfo()
     await generateCode()
   } else {
-    toast(r.error || '保存失败', 3600)
+    toast(r.error || t('保存失败'), 3600)
   }
 }
 
 async function copyUrl() {
   if (!pairUrl.value) return
   try {
-    await navigator.clipboard.writeText(pairUrl.value)
+    await copyText(pairUrl.value)
     copied.value = true
     setTimeout(() => (copied.value = false), 1500)
-    toast('链接已复制')
+    toast(t('链接已复制'))
   } catch {
-    toast('复制失败，请手动选择')
+    toast(t('复制失败，请手动选择'))
   }
 }
 
 function addedText(d: TrustedDevice) {
   try {
-    return new Date(d.added * 1000).toLocaleDateString('zh-CN')
+    return new Date(d.added * 1000).toLocaleDateString(lang.value === 'zh' ? 'zh-CN' : 'en-US')
   } catch {
     return ''
   }
@@ -238,9 +241,7 @@ onUnmounted(() => {
 <template>
   <div class="pair-box">
     <p class="pair-lead">
-      用手机「相机 / 微信扫一扫」扫码连接这台电脑。二维码<b>不含访问口令</b>——手机会显示 4 位确认码，
-      你在这台电脑上核对一致再点「允许」，之后随时可以移除这台手机。
-      手机<b>用流量或不在同一 Wi-Fi</b> 时，必须扫「公网 · 端到端加密」的码，局域网码扫了也打不开。
+      {{ t('用手机「相机 / 微信扫一扫」扫码连接这台电脑。二维码') }}<b>{{ t('不含访问口令') }}</b>{{ t('——手机会显示 4 位确认码， 你在这台电脑上核对一致再点「允许」，之后随时可以移除这台手机。 手机') }}<b>{{ t('用流量或不在同一 Wi-Fi') }}</b> {{ t('时，必须扫「公网 · 端到端加密」的码，局域网码扫了也打不开。') }}
     </p>
 
     <div class="pair-card">
@@ -259,20 +260,19 @@ onUnmounted(() => {
         <input
           v-model="tunnelUrl"
           type="text"
-          placeholder="Sakura TCP 隧道地址，如 https://xxx.natfrp.cloud:26381"
+          :placeholder="t('Sakura TCP 隧道地址，如 https://xxx.natfrp.cloud:26381')"
           autocapitalize="off"
           spellcheck="false"
         />
-        <button class="pair-mini" @click="saveTunnel">保存</button>
+        <button class="pair-mini" @click="saveTunnel">{{ t('保存') }}</button>
       </div>
       <div v-if="activeBase?.key === 'pub'" class="pair-note">
-        端到端加密：手机到这台电脑全程 TLS，Sakura 中转节点只转发密文，看不到对话和文件。
-        隧道用 TCP 类型、本地端口 8443。
+        {{ t('端到端加密：手机到这台电脑全程 TLS，Sakura 中转节点只转发密文，看不到对话和文件。 隧道用 TCP 类型、本地端口 8443。') }}
       </div>
 
-      <img v-if="qrSrc" class="pair-qr" :src="qrSrc" alt="配对二维码" />
+      <img v-if="qrSrc" class="pair-qr" :src="qrSrc" :alt="t('配对二维码')" />
       <div v-else class="pair-none">
-        还没有可用地址：局域网扫码需手机与电脑连同一 Wi-Fi；远程请先在 Sakura 面板建 TCP 隧道（本地端口 8443），把地址填到上面的「公网」。
+        {{ t('还没有可用地址：局域网扫码需手机与电脑连同一 Wi-Fi；远程请先在 Sakura 面板建 TCP 隧道（本地端口 8443），把地址填到上面的「公网」。') }}
       </div>
       <div class="pair-url">{{ pairUrl }}</div>
       <div v-if="join" class="pair-codewrap">
@@ -280,34 +280,34 @@ onUnmounted(() => {
         <span class="pair-exp" :class="{ stale: joinLeft <= 0 }">{{ joinLeftText }}</span>
       </div>
       <div class="pair-row">
-        <button class="pair-mini" @click="generateCode(true)">重新生成</button>
-        <button class="pair-mini" @click="copyUrl">{{ copied ? '已复制' : '复制链接' }}</button>
-        <button class="pair-mini" @click="showCert = !showCert">手机装证书</button>
+        <button class="pair-mini" @click="generateCode(true)">{{ t('重新生成') }}</button>
+        <button class="pair-mini" @click="copyUrl">{{ copied ? t('已复制') : t('复制链接') }}</button>
+        <button class="pair-mini" @click="showCert = !showCert">{{ t('手机装证书') }}</button>
       </div>
       <div v-if="statusText" class="pair-status">{{ statusText }}</div>
 
       <div v-if="showCert" class="pair-cert">
-        <img v-if="certQrSrc" class="pair-qr sm" :src="certQrSrc" alt="证书下载二维码" />
+        <img v-if="certQrSrc" class="pair-qr sm" :src="certQrSrc" :alt="t('证书下载二维码')" />
         <ol>
-          <li>手机扫这个码（或直接访问 <b>局域网加密地址/ios.mobileconfig</b>），允许下载描述文件</li>
-          <li>设置 → 通用 → VPN 与设备管理 → 安装「AI语音助手 根证书」</li>
-          <li>设置 → 通用 → 关于本机 → <b>证书信任设置</b> → 打开完全信任开关</li>
+          <li>{{ t('手机扫这个码（或直接访问') }} <b>{{ t('局域网加密地址/ios.mobileconfig') }}</b>{{ t('），允许下载描述文件') }}</li>
+          <li>{{ t('设置 → 通用 → VPN 与设备管理 → 安装「AI语音助手 根证书」') }}</li>
+          <li>{{ t('设置 → 通用 → 关于本机 →') }} <b>{{ t('证书信任设置') }}</b> {{ t('→ 打开完全信任开关') }}</li>
         </ol>
-        <div class="pair-note">装一次即可（换隧道域名不用重装）。安卓：设置里搜「证书」安装 CA 证书，Chrome 信任。</div>
+        <div class="pair-note">{{ t('装一次即可（换隧道域名不用重装）。安卓：设置里搜「证书」安装 CA 证书，Chrome 信任。') }}</div>
       </div>
     </div>
 
     <div v-if="reqs.length" class="pair-card warn">
-      <div class="pair-sec">待确认的连接请求</div>
+      <div class="pair-sec">{{ t('待确认的连接请求') }}</div>
       <div v-for="r in reqs" :key="r.req_id" class="pair-req">
         <div class="rq-main">
           <div class="rq-name">{{ r.name }} <span class="rq-pf">{{ r.platform }}</span></div>
-          <div class="rq-hint">请核对手机屏幕上的确认码</div>
+          <div class="rq-hint">{{ t('请核对手机屏幕上的确认码') }}</div>
         </div>
         <div class="rq-confirm">{{ r.confirm }}</div>
         <div class="rq-acts">
-          <button class="pair-mini allow" @click="allow(r)">允许</button>
-          <button class="pair-mini" @click="deny(r)">拒绝</button>
+          <button class="pair-mini allow" @click="allow(r)">{{ t('允许') }}</button>
+          <button class="pair-mini" @click="deny(r)">{{ t('拒绝') }}</button>
         </div>
       </div>
     </div>
@@ -315,62 +315,56 @@ onUnmounted(() => {
     <div class="pair-card">
       <div class="pair-switchrow">
         <div class="sw-txt">
-          <div class="sw-t">允许新手机配对</div>
-          <div class="sw-s">关闭后扫码会提示「已关闭」，已连上的不受影响</div>
+          <div class="sw-t">{{ t('允许新手机配对') }}</div>
+          <div class="sw-s">{{ t('关闭后扫码会提示「已关闭」，已连上的不受影响') }}</div>
         </div>
-        <button class="pair-switch" :class="{ on: pairingEnabled }" @click="togglePairing">
-          <span class="knob"></span>
-        </button>
+        <UiSwitch :model-value="pairingEnabled" @update:model-value="togglePairing" />
       </div>
 
       <div class="pair-div"></div>
 
       <div class="pair-switchrow">
         <div class="sw-txt">
-          <div class="sw-t">远程通道<span class="ch-dot" :class="{ on: !!tunnel?.running }"></span></div>
-          <div class="sw-s">手机用流量 / 外网访问靠它；只在家用同一 Wi-Fi 可以关掉</div>
+          <div class="sw-t">{{ t('远程通道') }}<span class="ch-dot" :class="{ on: !!tunnel?.running }"></span></div>
+          <div class="sw-s">{{ t('手机用流量 / 外网访问靠它；只在家用同一 Wi-Fi 可以关掉') }}</div>
         </div>
-        <button class="pair-switch" :class="{ on: !!tunnel?.on }" @click="onToggleTunnel">
-          <span class="knob"></span>
-        </button>
+        <UiSwitch :model-value="!!tunnel?.on" @update:model-value="onToggleTunnel" />
       </div>
       <div class="pair-note">
-        {{ tunnel?.running ? 'frpc 运行中：手机随时能从「公网」地址访问这台电脑。' : '已停止：手机暂时无法从公网访问。' }}
-        手机扫码批准后会自动帮你打开。
+        {{ tunnel?.running ? t('frpc 运行中：手机随时能从「公网」地址访问这台电脑。') : t('已停止：手机暂时无法从公网访问。') }}
+        {{ t('手机扫码批准后会自动帮你打开。') }}
       </div>
 
-      <div class="pair-sec">已信任设备</div>
+      <div class="pair-sec">{{ t('已信任设备') }}</div>
       <div v-if="devices.length" class="pair-devs">
         <div v-for="d in devices" :key="d.id" class="pair-dev">
           <span class="dot" :class="{ on: d.online }"></span>
           <div class="dv-main">
-            <div class="n">{{ d.name }} <span class="s">{{ d.online ? '在线' : '离线' }} · {{ addedText(d) }} 添加</span></div>
+            <div class="n">{{ d.name }} <span class="s">{{ d.online ? t('在线') : t('离线') }} · {{ t('{date} 添加', { date: addedText(d) }) }}</span></div>
           </div>
           <button class="pair-mini danger" @click="revokeDevice(d)">
-            {{ revokingId === d.id ? '确认移除？' : '移除' }}
+            {{ revokingId === d.id ? t('确认移除？') : t('移除') }}
           </button>
         </div>
       </div>
-      <div v-else class="pair-empty">还没有已信任的设备。手机扫码并在电脑上点「允许」后会出现在这里。</div>
+      <div v-else class="pair-empty">{{ t('还没有已信任的设备。手机扫码并在电脑上点「允许」后会出现在这里。') }}</div>
     </div>
 
     <div class="pair-guide">
-      <div class="pg-title">装成 APP（推荐）</div>
+      <div class="pg-title">{{ t('装成 APP（推荐）') }}</div>
       <ol>
-        <li>手机扫码，浏览器打开后<b>核对确认码</b>，在这台电脑上点「允许」</li>
-        <li>浏览器菜单选<b>「添加到主屏幕」</b>（iPhone：Safari 分享按钮；安卓：Chrome 菜单 → 安装应用）</li>
-        <li>以后<b>从主屏图标进入</b>：全屏、无地址栏，还支持消息推送</li>
-        <li>关联电脑文件夹：进入 APP 后点<b>「文件 → 扫一扫」</b>，扫这里的码绑定工作区</li>
+        <li>{{ t('手机扫码，浏览器打开后') }}<b>{{ t('核对确认码') }}</b>{{ t('，在这台电脑上点「允许」') }}</li>
+        <li>{{ t('浏览器菜单选') }}<b>{{ t('「添加到主屏幕」') }}</b>{{ t('（iPhone：Safari 分享按钮；安卓：Chrome 菜单 → 安装应用）') }}</li>
+        <li>{{ t('以后') }}<b>{{ t('从主屏图标进入') }}</b>{{ t('：全屏、无地址栏，还支持消息推送') }}</li>
+        <li>{{ t('关联电脑文件夹：进入 APP 后点') }}<b>{{ t('「文件 → 扫一扫」') }}</b>{{ t('，扫这里的码绑定工作区') }}</li>
       </ol>
       <div class="pg-note">
-        iPhone 系统限制：扫二维码永远先落在浏览器，正确姿势是「先进 APP 再扫码关联」；安卓装成 WebAPK 后链接自动进 APP。
-        远程语音输入必须走 HTTPS，所以远程请扫「公网 · 端到端加密」的码。
+        {{ t('iPhone 系统限制：扫二维码永远先落在浏览器，正确姿势是「先进 APP 再扫码关联」；安卓装成 WebAPK 后链接自动进 APP。 远程语音输入必须走 HTTPS，所以远程请扫「公网 · 端到端加密」的码。') }}
       </div>
     </div>
 
     <p class="pair-tip">
-      安全说明：连接地址走 <b>TCP 隧道 + 本地 HTTPS</b>，对话、语音、文件全程端到端加密，中转节点看不到内容；
-      每台手机有独立令牌，泄露了在这台电脑上点「移除」即可，不用换总口令。
+      {{ t('安全说明：连接地址走') }} <b>{{ t('TCP 隧道 + 本地 HTTPS') }}</b>{{ t('，对话、语音、文件全程端到端加密，中转节点看不到内容； 每台手机有独立令牌，泄露了在这台电脑上点「移除」即可，不用换总口令。') }}
     </p>
   </div>
 </template>
@@ -596,34 +590,7 @@ onUnmounted(() => {
   color: var(--txt-faint);
   margin-top: 2px;
 }
-.pair-switch {
-  flex: none;
-  width: 42px;
-  height: 24px;
-  border-radius: 12px;
-  border: 1px solid var(--line);
-  background: var(--surface-2);
-  position: relative;
-  padding: 0;
-}
-.pair-switch .knob {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  background: var(--txt-faint);
-  transition: all 0.18s ease;
-}
-.pair-switch.on {
-  background: var(--accent);
-  border-color: transparent;
-}
-.pair-switch.on .knob {
-  left: 20px;
-  background: #fff;
-}
+/* 开关统一用 UiSwitch */
 .pair-div {
   border-top: 1px dashed var(--line);
   margin: 12px 0;

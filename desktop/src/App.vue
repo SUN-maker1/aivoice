@@ -1,15 +1,17 @@
 <script setup lang="ts">
 
 
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { t } from './lib/i18n'
+import { computed, nextTick, onBeforeUpdate, onMounted, onUnmounted, onUpdated, ref, watch } from 'vue'
 
 
-import { state, ui, codeView, loadStore, saveStore, newConv, startNewChat, activeConv, syncToServer, toast, liveFor } from './lib/state'
+import { state, ui, codeView, loadStore, saveStore, newConv, activeConv, syncToServer, toast, liveFor } from './lib/state'
 
-import { loadConfig, closeAll, saveToken, openWsSheet, startPairHeartbeat, openSettings, answerConfirm } from './lib/api'
+import { loadConfig, closeAll, saveToken, openWsSheet, startPairHeartbeat } from './lib/api'
 
 
-import { sendMessage, scrollToBottom, updateJumpLatest, isProgrammaticScroll } from './lib/chat'
+import { sendMessage, scrollToBottom, updateJumpLatest, isProgrammaticScroll, resumeStoredTasks } from './lib/chat'
+import { loadArtifacts, addArtifact } from './lib/artifacts'
 
 
 import { ensureTtsCtx } from './lib/tts'
@@ -18,13 +20,14 @@ import { ensureTtsCtx } from './lib/tts'
 import { openVoice, beginHold, endHold } from './lib/recorder'
 
 
-import { palette, closePalette, togglePalette, toggleSidebar, togglePanel, shell } from './lib/shell'
+import { palette, shell, togglePanel } from './lib/shell'
+
+import { handleHotkey } from './lib/hotkeys'
+
+import { flipCapture, flipPlay } from './lib/flip'
 
 
 import { startPairWatch } from './lib/pairwatch'
-
-
-import { startMascot, stopMascot } from './lib/mascot'
 
 
 
@@ -34,18 +37,29 @@ import TitleBar from './components/TitleBar.vue'
 
 
 import Sidebar from './components/Sidebar.vue'
+import SkydiveInlineOverlay from './components/SkydiveInlineOverlay.vue'
+import { initSkydiveBridge } from './lib/skydiveBus'
 
 
 import ConvHeader from './components/ConvHeader.vue'
+
+
+
+
+import ConvOutline from './components/ConvOutline.vue'
 
 
 import Welcome from './components/Welcome.vue'
 
 
 import MessageRow from './components/MessageRow.vue'
+import { MESSAGE_WINDOW_CAP, windowMessages, createMessageKeys } from './lib/messageWindow'
+import QueueStack from './components/QueueStack.vue'
 
 
 import Composer from './components/Composer.vue'
+import StatusBar from './components/StatusBar.vue'
+import CheckpointMenu from './components/CheckpointMenu.vue'
 
 import GoalBar from './components/GoalBar.vue'
 
@@ -79,9 +93,6 @@ import FsSheet from './components/FsSheet.vue'
 import WsSheet from './components/WsSheet.vue'
 
 
-import PairSheet from './components/PairSheet.vue'
-
-
 import PluginCenter from './components/PluginCenter.vue'
 
 
@@ -92,18 +103,22 @@ import VoiceOverlay from './components/VoiceOverlay.vue'
 
 
 import ToastHost from './components/ToastHost.vue'
+import UpdateDialog from './components/UpdateDialog.vue'
+
 
 
 import EditSheet from './components/EditSheet.vue'
 
 
-import CodeBlock from './components/CodeBlock.vue'
+import InboxSheet from './components/InboxSheet.vue'
 
 
 import RemotePage from './components/RemotePage.vue'
 
 
 import FindBar from './components/FindBar.vue'
+
+import UiSkeleton from './components/ui/UiSkeleton.vue'
 
 
 
@@ -129,6 +144,63 @@ const conv = computed(() => activeConv())
 
 const messages = computed(() => conv.value?.messages || [])
 
+/** 长会话窗口化：只渲染尾部一段，realIndex 仍是原数组下标，rewind/branch/regenerate 不受影响。
+ *  算法与稳定 key 抽到 lib/messageWindow.ts，桌面的 Vitest 直接覆盖。 */
+const windowExpanded = ref(0)
+const visibleMessages = computed(() => windowMessages(messages.value, windowExpanded.value).items)
+const hasEarlier = computed(() => windowMessages(messages.value, windowExpanded.value).hasEarlier)
+function loadEarlier() {
+  windowExpanded.value += MESSAGE_WINDOW_CAP
+}
+const msgKey = createMessageKeys<object>()
+
+/** 消息落位：只有行的集合变了（加载更早 / 切换分支 / 删消息）才量位置，
+ *  流式输出每来一段文字都会重渲染，量了也是白量。 */
+let flipSig = ''
+let flipPending = false
+/** 切会话时整列内容全换，FLIP 没有意义：一旦有两条会话共用同一批消息对象
+ *  （分支 / 回退会复用），行会从上一段会话的位置滑过来，又是一次「内容压住顶栏」。 */
+let flipSkip = false
+onBeforeUpdate(() => {
+  const sig = visibleMessages.value.map((v) => msgKey(v.m)).join(',')
+  if (flipSkip) {
+    flipSkip = false
+    flipPending = false
+    flipSig = sig
+    return
+  }
+  flipPending = sig !== flipSig
+  flipSig = sig
+  if (flipPending) flipCapture(document.getElementById('messages'))
+})
+onUpdated(() => {
+  if (!flipPending) return
+  flipPending = false
+  flipPlay(document.getElementById('messages'))
+})
+// 切换会话 / 新对话：渲染窗口重置到尾部，并给消息区一个轻量淡入（不重挂载、不打断流式）
+const convFading = ref(false)
+let convFadeTimer = 0
+watch(() => state.activeId, () => {
+  windowExpanded.value = 0
+  flipSkip = true
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+  convFading.value = false
+  nextTick(() => {
+    convFading.value = true
+    if (convFadeTimer) window.clearTimeout(convFadeTimer)
+    convFadeTimer = window.setTimeout(() => { convFading.value = false }, 240)
+  })
+})
+/** 大纲跳转：目标消息若在窗口外，先把渲染窗口扩到能容纳它 */
+function onRevealMsg(e: Event) {
+  const idx = Number((e as CustomEvent).detail?.index || 0)
+  const hidden = messages.value.length - idx
+  if (hidden > MESSAGE_WINDOW_CAP + windowExpanded.value) {
+    windowExpanded.value = Math.max(0, hidden - MESSAGE_WINDOW_CAP + 4)
+  }
+}
+
 
 const hasMessages = computed(() => messages.value.length > 0)
 
@@ -150,23 +222,23 @@ const isEmpty = computed(() => !hasMessages.value && !live.value.active)
 
 const liveHere = computed(() => live.value.active && state.streamingConvIds.includes(state.activeId))
 
+/** 阻塞型浮层（带全窗遮罩的 Sheet / 收件箱 / 代码阅读器 / 面板）开着时，
+ *  把顶栏 + 主内容区设成 inert：鼠标本就点不到（scrim 盖着），补上的是辅助技术口径——
+ *  背景和浮层同时暴露给读屏/Tab 焦点，聚焦会掉进遮罩后面的输入框。
+ *  侧栏刻意不 inert：它在 scrim 之上，开着浮层也能点入口直接切换（互斥中枢设计）。
+ *  确认卡 / 方案卡不算：它们渲染在主内容区内部（Composer 上方），inert 会把「允许/拒绝」一起锁死。
+ *  ui.scrim 由互斥中枢统一结算且不含 skills（中视图插件中心不遮挡主内容）。 */
+const blockingLayer = computed(
+  () => ui.scrim || ui.inbox || codeView.open || palette.open || ui.findOpen || ui.voiceOpen,
+)
 
-/* 确认卡按发起对话严格隔离：streamingConvIds 里可能有多个对话同时流式，
-
-
- * 只用它判断会把 A 的确认卡显示在 B 上。convId 由服务端随 confirm 事件下发。 */
-
-
-const cardHere = computed(() => {
-
-
-  const card = state.pendingConfirm
-
-
-  return !!card && !!state.activeId && card.convId === state.activeId
-
-
+const currentResume = computed(() => {
+  const list = activeConv()?.resumeTasks || []
+  return list.filter((t) => t.status === 'reconnecting' || t.status === 'running').sort((a, b) => b.startedAt - a.startedAt)[0] || null
 })
+
+
+
 
 
 
@@ -184,13 +256,13 @@ const tokenError = ref('')
 async function submitToken() {
 
 
-  const t = tokenInput.value.trim()
+  const tk = tokenInput.value.trim()
 
 
-  if (!t) return
+  if (!tk) return
 
 
-  saveToken(t)
+  saveToken(tk)
 
 
   tokenError.value = ''
@@ -208,7 +280,7 @@ async function submitToken() {
   } else {
 
 
-    tokenError.value = '口令不对，请再试一次'
+    tokenError.value = t('口令不对，请再试一次')
 
 
   }
@@ -268,13 +340,18 @@ function onScroll(e: Event) {
   }
 
 
-  const near = sh - sc.scrollTop - sc.clientHeight < 90
+  const gap = sh - sc.scrollTop - sc.clientHeight
 
 
-  const goingUp = sc.scrollTop < lastScrollTop - 2 && !near
+  // WorkBuddy 式滚动跟随：只要用户上滚就停住、正文继续在后台输出，绝不弹回底部。
+  // 只有用户自己滚到「正在输出的最新部分」（距底 ≤16px）才恢复跟随。
+  // 原来 near 用 90px：上滚不到 90px 仍算 near，内容增长/锚定带来的任意一次向下小抖动
+  // 就把 stick 设回 true，于是「一滚就弹到最新」。
+  const delta = sc.scrollTop - lastScrollTop
 
 
-  // 只有「用户往上滚」才解除跟随并留时间戳；程序钉底产生的滚动事件（向下）绝不误关
+  // 假上滑已由 isProgrammaticScroll + shrink + 12px 阈值三道挡住，不再苛求时间窗
+  const goingUp = delta < -12
 
 
   if (goingUp) {
@@ -286,10 +363,14 @@ function onScroll(e: Event) {
     ui.lastUserScrollAt = Date.now()
 
 
-  } else if (near) {
+  } else if (gap <= 16 && delta > 0) {
 
 
+    // 真正滚到最底部（正在输出处）才恢复跟随
     ui.stick = true
+
+
+    ui.lastUserScrollAt = 0
 
 
   }
@@ -307,25 +388,17 @@ function onScroll(e: Event) {
 function onWheel(e: WheelEvent) {
 
 
-  // 代码块等内层滚动区里的上滑交给内层容器，别误解除主贴底
+  if (e.deltaY >= 0) return
 
 
-  if ((e.target as HTMLElement | null)?.closest?.('.code-body')) return
+  // 滚轮向上 = 用户明确想离开底部：无条件解除外层贴底跟随。
+  // code-body / 思考详情等内层滚动区会自动接管滚动，解除 stick 不干扰它们；
+  // 原来「内层还能滚就 return」会让外层 stick 保持 true，流式输出时整页被
+  // scrollToBottom 反复拽回底部，表现为「在代码块里往上滚也动不了」。
+  ui.stick = false
 
 
-  // 滚轮向上 = 用户明确想离开底部
-
-
-  if (e.deltaY < 0) {
-
-
-    ui.stick = false
-
-
-    ui.lastUserScrollAt = Date.now()
-
-
-  }
+  ui.lastUserScrollAt = Date.now()
 
 
 }
@@ -374,11 +447,11 @@ function forkConv() {
   const c = activeConv()
   if (!c) return
   const id = 'conv_' + Math.random().toString(36).slice(2, 10)
-  const copy = { ...c, id, title: c.title + ' · 分叉', ts: Date.now(), messages: c.messages.map((m) => ({ ...m })) }
+  const copy = { ...c, id, title: c.title + t(' · 分叉'), ts: Date.now(), messages: c.messages.map((m) => ({ ...m })) }
   state.convs.unshift(copy)
   state.activeId = id
   saveStore()
-  toast('已分叉会话：' + copy.title)
+  toast(t('已分叉会话：') + copy.title)
 }
 function rewind(idx: number) {
   const c = activeConv()
@@ -387,7 +460,7 @@ function rewind(idx: number) {
   c.messages.splice(idx + 1)
   saveStore()
   nextTick(() => scrollToBottom(true))
-  toast('已回退到这条消息，可重新提问')
+  toast(t('已回退到这条消息，可重新提问'))
 }
 function regenerate() {
 
@@ -433,12 +506,26 @@ function regenerate() {
 
   saveStore()
 
-
   sendMessage('', { resume: true })
+
+
 
 
 }
 
+
+
+
+function continueGeneration(index: number) {
+  const c = activeConv()
+  if (!c || state.streaming || index !== c.messages.length - 1) return
+  const msg = c.messages[index]
+  if (!msg || msg.role !== 'assistant' || !msg.error) return
+  // 保留已输出内容，清掉错误标记后作为上下文继续生成。
+  msg.error = undefined
+  saveStore()
+  sendMessage('', { resume: true })
+}
 
 
 
@@ -464,10 +551,10 @@ function branchInfo(i: number) {
     previews: um.branches.map((b) => {
 
 
-      const t = (b.content || '').replace(/\s+/g, ' ').trim()
+      const txt = (b.content || '').replace(/\s+/g, ' ').trim()
 
 
-      return t ? t.slice(0, 46) : b.images?.length ? '（图片）' : '（空）'
+      return txt ? txt.slice(0, 46) : b.images?.length ? t('（图片）') : t('（空）')
 
 
     }),
@@ -519,66 +606,14 @@ function switchBranch(userIdx: number, idx: number) {
 
 
 function tryResumeStream() {
-
-
-  const info = state.resumeTask
-
-
-  if (!info || !info.taskId || liveFor(info.convId).streaming) return
-
-
   if (document.visibilityState === 'hidden') return
-
-
-  state.resumeTask = null
-
-
-  if (info.convId !== state.activeId) return
-
-
-  setTimeout(() => sendMessage('', { resume: true, taskId: info.taskId, convId: info.convId }), 200)
-
-
+  void resumeStoredTasks()
 }
 
 
 
 
 
-/* AI 写文件 / 执行命令确认卡 */
-
-
-function approveConfirm() {
-
-
-  const c = state.pendingConfirm
-
-
-  if (!c) return
-
-
-  void answerConfirm(c.id, true)
-
-
-  if (live.value.active) live.value.note = c.cmd ? '已批准，正在执行命令…' : '已批准，正在写入文件…'
-
-
-}
-
-
-function denyConfirm() {
-
-
-  const c = state.pendingConfirm
-
-
-  if (!c) return
-
-
-  void answerConfirm(c.id, false)
-
-
-}
 
 
 
@@ -644,7 +679,7 @@ function anyOverlay() {
   return (
 
 
-    ui.settings || ui.modelSheet || ui.toolSheet || ui.kbSheet || ui.fsSheet || ui.wsSheet || ui.pair ||
+    ui.settings || ui.modelSheet || ui.toolSheet || ui.kbSheet || ui.fsSheet || ui.wsSheet ||
 
 
     ui.editIndex >= 0 || !!state.pendingConfirm || !!state.pendingChoice || codeView.open
@@ -656,25 +691,17 @@ function anyOverlay() {
 }
 
 
-function newChat() {
-
-
-  // 不中止当前生成：别的对话在后台继续跑，新对话可以并行开聊
-
-
-  startNewChat(state.folderFilter)
-
-
-}
-
-
-
-
 
 let spaceHeld = false
 
 
 function onKeydown(e: KeyboardEvent) {
+
+
+  // 组合键全在 lib/hotkeys.ts 的注册表里；这里只剩「按住 Space 说话」这种要配对 keyup 的
+
+
+  if (handleHotkey(e)) return
 
 
   const mod = e.ctrlKey || e.metaKey
@@ -683,151 +710,10 @@ function onKeydown(e: KeyboardEvent) {
   const k = e.key
 
 
-  if (mod && !e.shiftKey && !e.altKey && (k === 'k' || k === 'K')) {
-
-
-    e.preventDefault()
-
-
-    togglePalette()
-
-
-    return
-
-
-  }
-
-
-  if (mod && e.shiftKey && !e.altKey && (k === 'O' || k === 'o')) {
-
-
-    e.preventDefault()
-
-
-    if (!anyOverlay()) newChat()
-
-
-    return
-
-
-  }
-
-
-  if (mod && !e.shiftKey && !e.altKey && (k === 'b' || k === 'B')) {
-
-
-    e.preventDefault()
-
-
-    toggleSidebar()
-
-
-    return
-
-
-  }
-
-
-  if (mod && e.shiftKey && !e.altKey && (k === 'E' || k === 'e')) {
-
-
-    e.preventDefault()
-
-
-    togglePanel()
-
-
-    return
-
-
-  }
-
-
-  if (mod && !e.shiftKey && !e.altKey && (k === 'f' || k === 'F')) {
-
-
-    e.preventDefault()
-
-
-    // 代码阅读器打开时交给它自己的查找栏（通过事件触发），否则搜对话
-
-
-    if (codeView.open) {
-
-
-      window.dispatchEvent(new CustomEvent('aivoice-code-find'))
-
-
-    } else if (shell.page !== 'remote' && !ui.tokenPrompt) {
-
-
-      ui.findOpen = true
-
-
-    }
-
-
-    return
-
-
-  }
-
-
-  if (mod && !e.shiftKey && !e.altKey && k === ',') {
-
-
-    e.preventDefault()
-
-
-    openSettings(false)
-
-
-    return
-
-
-  }
-
-
-  if (k === 'Escape') {
-
-
-    if (palette.open) {
-
-
-      e.preventDefault()
-
-
-      closePalette()
-
-
-      return
-
-
-    }
-
-
-    if (ui.findOpen) {
-
-
-      e.preventDefault()
-
-
-      ui.findOpen = false
-
-
-    }
-
-
-    return
-
-
-  }
-
-
   // 按住 Space 说话（输入框外、无弹层、非实时语音模式）
 
 
-  if (k === ' ' && !mod && !e.shiftKey && !e.altKey && !isTyping(e.target) && !palette.open && !ui.voiceOpen && !anyOverlay() && !state.realtimeMode && shell.page !== 'remote') {
+  if (k === ' ' && !mod && !e.shiftKey && !e.altKey && !isTyping(e.target) && !palette.open && !ui.voiceOpen && !anyOverlay() && !state.realtimeMode && shell.page === 'chat') {
 
 
     e.preventDefault()
@@ -907,8 +793,11 @@ let messagesRO: ResizeObserver | null = null
 
 onMounted(async () => {
 
+  window.addEventListener('aivoice-reveal-msg', onRevealMsg)
+  initSkydiveBridge()
 
   loadStore()
+  loadArtifacts()
 
 
   await loadConfig()
@@ -922,6 +811,8 @@ onMounted(async () => {
 
   if (!state.convs.length) newConv()
 
+  // 刷新或重开应用后，先接回仍有效的后台任务，再恢复普通滚动位置。
+  setTimeout(tryResumeStream, 250)
 
   nextTick(() => scrollToBottom(true))
 
@@ -935,16 +826,13 @@ onMounted(async () => {
   startPairWatch()
 
 
-  startMascot()
-
-
   if (sessionStorage.getItem('aivoice.paired')) {
 
 
     sessionStorage.removeItem('aivoice.paired')
 
 
-    toast('已连接电脑端服务：访问口令已自动同步', 4200)
+    toast(t('已连接电脑端服务：访问口令已自动同步'), 4200)
 
 
   }
@@ -986,12 +874,31 @@ onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('aivoice-compact', () => {
     if (!state.activeId || state.streaming) return
-    sendMessage('压缩当前会话上下文：保留最近 6 轮原文，其余摘要成前情提要，重点保留关键决策、已改文件、验证结果。')
+    sendMessage(t('压缩当前会话上下文：保留最近 6 轮原文，其余摘要成前情提要，重点保留关键决策、已改文件、验证结果。'))
   })
+  window.addEventListener('aivoice-inbox', () => { ui.inbox = true })
   window.addEventListener('aivoice-plan-approved', (e: Event) => {
     const cid = String((e as CustomEvent).detail?.conv_id || "")
     if (!cid || cid !== state.activeId) return
-    setTimeout(() => sendMessage("计划已批准，请按计划开始执行。"), 150)
+    // 把批准的计划归档成产物（Artifacts）：不占正文、点开能看、能基于它继续追问
+    const p = state.plan
+    if (p && p.conv_id === cid) {
+      const lines = (p.steps || []).map((s, i) => `${i + 1}. ${s}`).join('\n')
+      addArtifact({
+        convId: cid,
+        task: state.convs.find((c) => c.id === cid)?.title || t('实施计划'),
+        kind: 'plan',
+        title: p.goal ? p.goal.slice(0, 60) : t('实施计划'),
+        text: t('目标：{goal}\n\n{lines}{risk}', { goal: p.goal || '—', lines, risk: p.risk ? t('\n\n风险：{risk}', { risk: p.risk }) : '' }),
+      })
+    }
+    setTimeout(() => {
+      // 计划卡挂起等待（新一轮）：回合还活着时批准会在同一轮里继续执行，不用补发；
+      // 只有回合已结束（挂起超时等）才走老的「补发一条」兜底
+      if (!state.streamingConvIds.includes(cid)) {
+        sendMessage(t('计划已批准，请按计划开始执行。'))
+      }
+    }, 150)
   })
 
 
@@ -1084,9 +991,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
 
-
-  stopMascot()
-
+  window.removeEventListener('aivoice-reveal-msg', onRevealMsg)
 
   document.removeEventListener('visibilitychange', onVisible)
 
@@ -1142,7 +1047,7 @@ onUnmounted(() => {
 <template>
 
 
-  <TitleBar />
+  <TitleBar :inert="blockingLayer" />
 
 
 
@@ -1152,18 +1057,28 @@ onUnmounted(() => {
 
 
   <Sidebar />
+  <SkydiveInlineOverlay />
 
 
 
 
 
-  <div class="main-col">
+  <div class="main-col" :inert="blockingLayer">
 
 
     <template v-if="shell.page === 'remote'">
 
 
-      <RemotePage />
+      <RemotePage class="page-swap-in" />
+
+
+    </template>
+
+
+    <template v-else-if="shell.page === 'plugins'">
+
+
+      <PluginCenter class="as-fullpage page-swap-in" />
 
 
     </template>
@@ -1181,103 +1096,124 @@ onUnmounted(() => {
     <div class="center" :class="{ 'is-empty': isEmpty }">
 
 
+    <ConvOutline />
+
+    <!-- 空会话时右上角：展开右侧视图（原顶部工具条在空会话隐藏，这里补一个入口） -->
+    <button
+      v-if="isEmpty && !shell.panel"
+      class="empty-panel-toggle"
+      :title="shell.panel ? t('收起右视图  Ctrl+Shift+E') : t('展开右视图  Ctrl+Shift+E')"
+      :aria-label="t('展开右视图')"
+      @click="togglePanel('files')"
+    >
+      <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <rect x="3" y="4" width="18" height="16" rx="2.5" />
+        <path d="M15 4v16" />
+      </svg>
+    </button>
+
     <main id="scroller" @scroll.passive="onScroll">
 
 
       <Welcome v-if="!hasMessages && !liveHere" />
 
 
-      <div id="messages">
+      <div id="messages" :class="{ 'conv-fade': convFading }">
 
+        <!-- 长会话窗口化：更早的消息按需加载，避免一次挂载几百条把界面拖卡 -->
+        <button v-if="hasEarlier" class="load-earlier" @click="loadEarlier">{{ t('加载更早的消息') }}</button>
 
         <MessageRow
 
 
-          v-for="(m, i) in messages"
+          v-for="vm in visibleMessages"
 
 
-          :key="i"
+          :key="msgKey(vm.m)"
+
+          :data-flip="msgKey(vm.m)"
 
 
-          :role="m.role"
+          :role="vm.m.role"
 
 
-          :ts="m.ts"
+          :ts="vm.m.ts"
 
 
-          :content="m.content"
+          :content="vm.m.content"
 
 
-          :images="m.images"
+          :images="vm.m.images"
 
 
-          :files="m.files"
-          :skill="m.skill"
+          :files="vm.m.files"
+          :skill="vm.m.skill"
 
 
-          :sources="m.sources"
+          :sources="vm.m.sources"
 
 
-          :ws-files="m.wsFiles"
+          :ws-files="vm.m.wsFiles"
 
 
-          :error="m.error"
+          :error="vm.m.error"
 
 
-          :reasoning="m.reasoning"
+          :reasoning="vm.m.reasoning"
 
 
-          :think-segs="m.thinkSegs"
+          :think-segs="vm.m.thinkSegs"
 
 
-          :reasoning-dur="m.reasoningDur"
+          :reasoning-dur="vm.m.reasoningDur"
 
 
-          :todo="m.todo"
+          :todo="vm.m.todo"
 
 
-          :activity="m.activity"
+          :activity="vm.m.activity"
 
 
-          :widgets="m.widgets"
+          :widgets="vm.m.widgets"
 
 
-          :usage="m.usage"
+          :usage="vm.m.usage"
 
 
-          :elapsed="m.elapsed"
+          :elapsed="vm.m.elapsed"
 
 
-          :ttft="m.ttft"
+          :ttft="vm.m.ttft"
 
 
-          :tps="m.tps"
+          :tps="vm.m.tps"
 
 
-          :actions="m.role === 'assistant' && !!m.content"
+          :actions="vm.m.role === 'assistant' && !!vm.m.content"
 
 
-          :index="i"
+          :index="vm.realIndex"
 
 
-          :branch-count="branchInfo(i)?.count || 0"
+          :branch-count="branchInfo(vm.realIndex)?.count || 0"
 
 
-          :branch-active="branchInfo(i)?.active ?? -1"
+          :branch-active="branchInfo(vm.realIndex)?.active ?? -1"
 
 
-          :branch-previews="branchInfo(i)?.previews || []"
+          :branch-previews="branchInfo(vm.realIndex)?.previews || []"
 
 
-          :can-regen="m.role === 'assistant' && i === messages.length - 1 && !state.streaming"
+          :can-regen="vm.m.role === 'assistant' && vm.realIndex === messages.length - 1 && !state.streaming"
 
 
           @regenerate="regenerate"
+          @continue="continueGeneration"
           @rewind="rewind"
           @fork="forkConv"
 
 
-          @switch-branch="switchBranch(i - 1, $event)"
+          @switch-branch="switchBranch(vm.realIndex - 1, $event)"
 
 
           @edit="onEdit"
@@ -1351,6 +1287,9 @@ onUnmounted(() => {
 
         />
 
+        <!-- 排队队列：渲染在对话流里、与用户消息同一右侧对齐（Kimi Code 式气泡堆叠） -->
+        <QueueStack />
+
 
       </div>
 
@@ -1363,23 +1302,41 @@ onUnmounted(() => {
 
     <GoalBar :goal="state.goal" @update="state.goal = $event" />
 
-    <PlanCard
-      v-if="state.plan && state.plan.conv_id === state.activeId"
-      :plan="state.plan"
-      @done="state.plan = null"
-      @approved="state.plan && (state.plan.approved = true)"
-    />
 
+    <!-- 工作坞（WorkBuddy/Gemini 式）：所有「进行中」状态贴着输入框上方。
+         自上而下：后台任务胶囊 → 工作状态（请求中/工作中）→ 计划卡/计划进度 → 输入框；
+         有当前进度时，本坞整体在它的上面。 -->
+    <div
+      v-if="liveHere || (state.plan && !state.plan.approved && state.plan.conv_id === state.activeId && (state.plan.goal || state.plan.steps.length))"
+      class="work-dock"
+    >
+      <!-- 「N 项后台 / N 项待恢复」胶囊已移除：后台任务看输入栏的「后台 Bash / 后台 Agent」芯片，
+           待恢复任务看「收件箱」的红点，不再重复占位 -->
+      <div v-if="liveHere && live.planPrep && !state.plan" class="plan-skel" aria-hidden="true">
+        <div class="psk-head">
+          <span class="psk-spark">✦</span>
+          <span class="psk-title">{{ t('实施计划 · 生成中') }}</span>
+          <span class="psk-badge"></span>
+        </div>
+        <UiSkeleton :lines="4" :widths="[90, 70, 80, 55]" />
+        <div class="psk-actions"><i></i><i></i></div>
+      </div>
+      <PlanCard
+        v-if="state.plan && !state.plan.approved && state.plan.conv_id === state.activeId && (state.plan.goal || state.plan.steps.length)"
+        :plan="state.plan"
+        @done="state.plan = null"
+        @approved="state.plan && (state.plan.approved = true)"
+      />
+    </div>
+
+    <div v-if="currentResume && !state.streaming" class="resume-banner">
+      <span>{{ t('上次回答连接中断，任务已保存。') }}</span>
+      <button @click="resumeStoredTasks(state.activeId)">{{ t('继续生成') }}</button>
+    </div>
     <Composer />
+    <StatusBar />
 
-
-
-
-
-    <!-- 中视图面板：不再盖全窗的弹窗，而是占据中间列（「手机连接」页同款体验） -->
-
-
-    <PluginCenter class="as-page" />
+    <!-- 命令面板：占据中间列（插件中心已改为整页，见上方整页分支） -->
 
 
     <CommandPalette class="as-page" />
@@ -1421,13 +1378,13 @@ onUnmounted(() => {
     <div class="token-card">
 
 
-      <h3>请输入访问口令</h3>
+      <h3>{{ t('请输入访问口令') }}</h3>
 
 
       <p>
 
 
-        本服务已开启访问保护。口令在电脑端启动时的控制台里（[鉴权] 访问口令：开头那行），或在「设置 → 通用 → 访问口令」里查看。
+        {{ t('本服务已开启访问保护。口令在电脑端启动时的控制台里（[鉴权] 访问口令：开头那行），或在「设置 → 通用 → 访问口令」里查看。') }}
 
 
       </p>
@@ -1442,7 +1399,7 @@ onUnmounted(() => {
         type="text"
 
 
-        placeholder="访问口令"
+        :placeholder="t('访问口令')"
 
 
         autocapitalize="off"
@@ -1460,7 +1417,7 @@ onUnmounted(() => {
       />
 
 
-      <button :disabled="!tokenInput.trim()" @click="submitToken">进入</button>
+      <button :disabled="!tokenInput.trim()" @click="submitToken">{{ t('进入') }}</button>
 
 
       <div v-if="tokenError" class="token-err">{{ tokenError }}</div>
@@ -1496,9 +1453,6 @@ onUnmounted(() => {
   <WsSheet />
 
 
-  <PairSheet />
-
-
   <CodeViewer />
 
 
@@ -1508,151 +1462,247 @@ onUnmounted(() => {
   <EditSheet />
 
 
+  <InboxSheet />
+
+
   <ToastHost />
 
 
+  <!-- 更新弹窗：发现新版 / 下载中 / 已就绪，统一在这里 -->
+  <UpdateDialog />
 
+  <!-- 连按两次 Esc：代码检查点回滚菜单 -->
+  <CheckpointMenu />
 
 
-  <!-- AI 写文件确认卡：批准前服务端一直挂着等待，写入不会发生 -->
-
-
-  <div v-if="state.pendingConfirm && cardHere" class="confirm-wrap">
-
-
-    <div class="confirm-card">
-
-
-      <div class="cf-head">
-
-
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /><path d="M12 18v-6M9.5 14.5L12 12l2.5 2.5" /></svg>
-
-
-        <b>{{ state.pendingConfirm.cmd ? 'AI 请求执行命令' : state.pendingConfirm.batch ? 'AI 请求批量替换' : 'AI 请求写入文件' }}</b>
-
-
-      </div>
-
-
-      <div class="cf-row"><span>工作区</span><i>{{ state.pendingConfirm.ws }}</i></div>
-
-
-      <template v-if="state.pendingConfirm.cmd">
-
-
-        <div class="cf-row"><span>命令</span><i class="cf-path">{{ state.pendingConfirm.cmd }}</i></div>
-
-
-        <CodeBlock :text="state.pendingConfirm.preview" path="命令" :max-h="220" />
-
-
-      </template>
-
-
-      <template v-else-if="state.pendingConfirm.batch">
-
-
-        <div class="cf-row"><span>范围</span><i>{{ state.pendingConfirm.path }} · 共 {{ state.pendingConfirm.chars }} 处替换</i></div>
-
-
-        <CodeBlock :text="state.pendingConfirm.preview" path="命中清单" :max-h="260" />
-
-
-      </template>
-
-
-      <template v-else>
-
-
-        <div class="cf-row"><span>文件</span><i class="cf-path">{{ state.pendingConfirm.path }}</i></div>
-
-
-        <div class="cf-row">
-
-
-          <span>方式</span>
-
-
-          <i>{{ state.pendingConfirm.exists ? `覆盖已有文件（原 ${state.pendingConfirm.old_size} 字节）` : '新建文件' }} · {{ state.pendingConfirm.chars }} 字</i>
-
-
-        </div>
-
-
-        <!-- 落盘前改动预览：服务端算好的行级 diff，批准前就看到改了哪几行；没有 diff（新建/内容未变）退回全文预览 -->
-
-
-        <template v-if="state.pendingConfirm.diff">
-
-
-          <div class="cf-diff-head">
-
-
-            <span>改动预览</span>
-
-
-            <span class="cf-diff-stat"><i v-if="state.pendingConfirm.diff.added" class="d-add">+{{ state.pendingConfirm.diff.added }}</i><i v-if="state.pendingConfirm.diff.removed" class="d-rem">-{{ state.pendingConfirm.diff.removed }}</i></span>
-
-
-          </div>
-
-
-          <div class="cf-diff">
-
-
-            <div v-for="(ln, j) in state.pendingConfirm.diff.lines" :key="j" class="dl" :class="{ add: ln.t === '+', del: ln.t === '-', ctx: ln.t === ' ' }">
-
-
-              <span class="dl-sign">{{ ln.t === '+' ? '+' : ln.t === '-' ? '-' : '' }}</span>
-
-
-              <span class="dl-code">{{ ln.s }}</span>
-
-
-            </div>
-
-
-            <div v-if="state.pendingConfirm.diff.truncated" class="dl more">… 改动较多已截断，批准后可在「变更」面板看完整 diff</div>
-
-
-          </div>
-
-
-        </template>
-
-
-        <CodeBlock v-else :text="state.pendingConfirm.preview" :path="state.pendingConfirm.path" :max-h="220" />
-
-
-      </template>
-
-
-            <div class="cf-btns">
-
-
-        <button class="cf-deny" @click="denyConfirm">拒绝</button>
-
-
-        <button class="cf-ok" @click="approveConfirm">{{ state.pendingConfirm.cmd ? '批准执行' : state.pendingConfirm.batch ? '批准替换' : '批准写入' }}</button>
-
-
-      </div>
-
-
-    </div>
-
-
-  </div>
 
 
 </template>
 
 
-
-
-
 <style scoped>
+/* 空会话右上角的右视图展开按钮：贴着顶栏下方，低调的幽灵按钮 */
+.empty-panel-toggle {
+  position: absolute;
+  top: 14px;
+  right: 18px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--txt-dim);
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s;
+}
+.empty-panel-toggle:hover {
+  background: rgba(var(--w-rgb), 0.06);
+  color: var(--txt);
+}
+.resume-banner {
+  flex: 0 0 auto;
+  margin: 0 20px 8px;
+  padding: 9px 12px;
+  border: 1px solid rgba(var(--accent-rgb), .3);
+  border-radius: 10px;
+  background: rgba(var(--accent-rgb), .08);
+  color: var(--txt-dim);
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.resume-banner button {
+  flex: none;
+  padding: 5px 10px;
+  border-radius: 7px;
+  color: var(--accent-text);
+  background: rgba(var(--accent-rgb), .12);
+}
+/* 工作状态行（Kimi Code 式状态栏）：细 spinner + 动作 + 速度，无吉祥物 */
+/* 工作坞：贴着输入框上方的「进行中」状态堆栈，宽度与消息列/输入卡对齐（768px） */
+.work-dock {
+  flex: 0 0 auto;
+  max-width: 768px;
+  width: 100%;
+  margin: 0 auto;
+  padding: 2px 20px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+/* 后台任务胶囊：贴在输入卡上方，和 ChangesStrip 同一套胶囊语言（高度/圆角/字号），
+   两者都在「输入框正上方」这一条视线上，风格必须一致 */
+.dock-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  height: var(--pill-h, 29px);
+  padding: 0 11px 0 9px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  color: var(--pill-fg, #c9c9c9);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition:
+    background var(--dur-2) var(--ease-out),
+    border-color var(--dur-2) var(--ease-out);
+}
+.dock-pill:hover {
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+}
+.dock-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: dockPulse 1.8s ease-in-out infinite;
+}
+@keyframes dockPulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}
+.dock-sep {
+  color: var(--txt-faint);
+}
+@media (prefers-reduced-motion: reduce) {
+  .dock-dot {
+    animation: none;
+  }
+}
+.work-line {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0;
+  padding: 6px 12px;
+  border-radius: 20px;
+  background: var(--surface-2, rgba(var(--accent-rgb), 0.05));
+  border: 1px solid var(--line);
+  color: var(--txt-dim);
+  font-size: 12px;
+}
+.wl-spin {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  border: 2px solid rgba(var(--accent-rgb), 0.25);
+  border-top-color: var(--accent);
+  border-radius: 50%;
+  animation: wl-spin 0.8s linear infinite;
+}
+@keyframes wl-spin { to { transform: rotate(360deg); } }
+.wl-main {
+  color: var(--txt);
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 280px;
+}
+.wl-stat {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--txt-faint);
+  padding-left: 8px;
+  border-left: 1px solid var(--line);
+}
+.wl-dots { display: inline-flex; gap: 3px; flex: none; margin-left: 2px; }
+.wl-dots i {
+  width: 3px; height: 3px; border-radius: 50%;
+  background: var(--accent); opacity: 0.4;
+  animation: wl-blink 1.2s ease-in-out infinite;
+}
+.wl-dots i:nth-child(2) { animation-delay: 0.2s; }
+.wl-dots i:nth-child(3) { animation-delay: 0.4s; }
+@keyframes wl-blink { 0%, 60%, 100% { opacity: 0.25; } 30% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .wl-spin, .wl-dots i { animation: none; }
+}
+
+/* 坞内覆写：计划迷你丸/骨架不再自带消息流边距，堆栈间距统一由 work-dock 的 gap 管 */
+.work-dock .pc-mini {
+  margin: 0;
+}
+/* 计划骨架卡片容器（原本没定义，骨架 children 直接裸排在消息流里） */
+.plan-skel {
+  padding: 12px 14px 12px;
+  border-radius: 14px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-pop);
+  display: flex;
+  flex-direction: column;
+}
+.plan-skel .psk-head {
+  margin-bottom: 6px;
+}
+.plan-skel .psk-actions {
+  margin-top: 10px;
+}
+.psk-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.psk-spark {
+  color: var(--accent);
+  font-size: 13px;
+  animation: psk-pulse 1.4s ease-in-out infinite;
+}
+.psk-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--txt-dim);
+}
+.psk-badge {
+  margin-left: auto;
+  width: 52px;
+  height: 18px;
+  border-radius: 999px;
+  background: rgba(var(--w-rgb), 0.08);
+}
+.psk-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 11px;
+  border-top: 1px solid var(--line);
+}
+.psk-actions i {
+  width: 88px;
+  height: 30px;
+  border-radius: 999px;
+  background: rgba(var(--w-rgb), 0.08);
+}
+.psk-actions i:last-child {
+  background: rgba(var(--accent-rgb), 0.25);
+}
+@keyframes psk-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
 
 
 /* 访问口令弹窗 */
@@ -1667,7 +1717,7 @@ onUnmounted(() => {
   inset: 0;
 
 
-  z-index: 200;
+  z-index: var(--z-modal);
 
 
   display: flex;
@@ -1886,507 +1936,10 @@ onUnmounted(() => {
 
 
 
-/* 写文件确认卡：居中对话框 */
 
-
-.confirm-wrap {
-
-
-  position: fixed;
-
-
-  inset: 0;
-
-
-  z-index: 230;
-
-
-  display: flex;
-
-
-  align-items: center;
-
-
-  justify-content: center;
-
-
-  padding: 24px;
-
-
-  background: rgba(0, 0, 0, 0.45);
-
-
-}
-
-
-.confirm-card {
-
-
-  width: min(520px, 100%);
-
-
-  max-height: 82vh;
-
-
-  overflow-y: auto;
-
-
-  padding: 20px 22px;
-
-
-  border-radius: var(--radius-l);
-
-
-  background: var(--surface);
-
-
-  border: 1px solid var(--line);
-
-
-  box-shadow: var(--shadow-pop);
-
-
-  animation: cfpop 0.2s var(--ease) both;
-
-
-}
-
-
-@keyframes cfpop {
-
-
-  from {
-
-
-    opacity: 0;
-
-
-    transform: translateY(10px) scale(0.98);
-
-
-  }
-
-
-  to {
-
-
-    opacity: 1;
-
-
-    transform: none;
-
-
-  }
-
-
-}
-
-
-.cf-head {
-
-
-  display: flex;
-
-
-  align-items: center;
-
-
-  gap: 9px;
-
-
-  margin-bottom: 12px;
-
-
-  color: var(--txt);
-
-
-}
-
-
-.cf-head b {
-
-
-  font-size: 15px;
-
-
-}
-
-
-.cf-row {
-
-
-  display: flex;
-
-
-  gap: 10px;
-
-
-  padding: 3px 0;
-
-
-  font-size: 12.5px;
-
-
-}
-
-
-.cf-row span {
-
-
-  flex: none;
-
-
-  color: var(--txt-faint);
-
-
-  width: 44px;
-
-
-}
-
-
-.cf-row i {
-
-
-  flex: 1;
-
-
-  min-width: 0;
-
-
-  font-style: normal;
-
-
-  color: var(--txt-dim);
-
-
-  overflow: hidden;
-
-
-  text-overflow: ellipsis;
-
-
-}
-
-
-.cf-row .cf-path {
-
-
-  white-space: nowrap;
-
-
-  direction: rtl;
-
-
-  text-align: left;
-
-
-  font-family: var(--font-mono);
-
-
-}
-
-
-/* 确认卡改动预览（行级 diff）：批准前就看到改了哪几行 */
-
-
-.cf-diff-head {
-
-
-  display: flex;
-
-
-  align-items: center;
-
-
-  justify-content: space-between;
-
-
-  margin: 10px 0 4px;
-
-
-  font-size: 12px;
-
-
-  color: var(--txt-faint);
-
-
-}
-
-
-.cf-diff-stat i {
-
-
-  font-style: normal;
-
-
-  font-family: var(--font-mono);
-
-
-  font-size: 11.5px;
-
-
-  margin-left: 6px;
-
-
-}
-
-
-.d-add {
-
-
-  color: #3fb950;
-
-
-}
-
-
-.d-rem {
-
-
-  color: #f85149;
-
-
-}
-
-
-.cf-diff {
-
-
-  max-height: 260px;
-
-
-  overflow: auto;
-
-
-  border: 1px solid var(--line);
-
-
-  border-radius: var(--radius);
-
-
-  background: var(--surface-2);
-
-
-  padding: 6px 0;
-
-
-  font-family: var(--font-mono);
-
-
-  font-size: 12px;
-
-
-  line-height: 1.55;
-
-
-  scrollbar-width: thin;
-
-
-}
-
-
-.cf-diff .dl {
-
-
-  display: flex;
-
-
-  padding: 0 10px;
-
-
-  white-space: pre;
-
-
-}
-
-
-.cf-diff .dl-sign {
-
-
-  flex: none;
-
-
-  width: 14px;
-
-
-  color: var(--txt-faint);
-
-
-  user-select: none;
-
-
-}
-
-
-.cf-diff .dl-code {
-
-
-  flex: 1;
-
-
-  min-width: 0;
-
-
-  overflow: hidden;
-
-
-  text-overflow: ellipsis;
-
-
-}
-
-
-.cf-diff .dl.add {
-
-
-  background: rgba(63, 185, 80, 0.12);
-
-
-  color: #3fb950;
-
-
-}
-
-
-.cf-diff .dl.del {
-
-
-  background: rgba(248, 81, 73, 0.1);
-
-
-  color: #f85149;
-
-
-}
-
-
-.cf-diff .dl.ctx {
-
-
-  color: var(--txt-faint);
-
-
-}
-
-
-.cf-diff .dl.more {
-
-
-  padding: 4px 10px;
-
-
-  color: var(--txt-faint);
-
-
-  font-size: 11px;
-
-
-}
-
-
-.cf-hint {
-
-
-  margin: 10px 0 0;
-
-
-  font-size: 11.5px;
-
-
-  line-height: 1.6;
-
-
-  color: var(--txt-faint);
-
-
-}
-
-
-.cf-btns {
-
-
-  display: flex;
-
-
-  gap: 10px;
-
-
-  margin-top: 14px;
-
-
-}
-
-
-.cf-btns button {
-
-
-  flex: 1;
-
-
-  height: 38px;
-
-
-  border-radius: var(--radius);
-
-
-  font-size: 14px;
-
-
-  font-weight: 600;
-
-
-}
-
-
-.cf-deny {
-
-
-  background: var(--surface-2);
-
-
-  border: 1px solid var(--line);
-
-
-  color: var(--txt-dim);
-
-
-}
-
-
-.cf-deny:hover {
-
-
-  background: var(--surface-3);
-
-
-  color: var(--txt);
-
-
-}
-
-
-.cf-ok {
-
-
-  background: var(--accent);
-
-
-  color: #fff;
-
-
-}
-
-
-.cf-ok:hover {
-
-
-  filter: brightness(1.08);
-
-
-}
-
-
+/* 长会话窗口化：加载更早消息的入口，低调居中 */
+.load-earlier { display:block; margin:0 auto 20px; padding:6px 14px; border-radius:999px; border:1px solid var(--line); background:transparent; color:var(--txt-dim); font-size:12px; cursor:pointer; transition:background .15s,color .15s; }
+.load-earlier:hover { background:rgba(var(--w-rgb),.06); color:var(--txt); }
 </style>
 
 

@@ -1,10 +1,17 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { state, startNewChat, toast } from '../lib/state'
 import { openSettings, openSkills } from '../lib/api'
 import { shell, toggleSidebar, togglePanel, setPanelTab, openPalette, toggleRemotePage } from '../lib/shell'
+import { upd, openUpdateDialog } from '../lib/updater'
+import { hotkeyHelp } from '../lib/hotkeys'
+import { t } from '../lib/i18n'
 import Logo from './Logo.vue'
 import Icon from './Icon.vue'
+import UiMenu from './ui/UiMenu.vue'
+import UiMenuItem from './ui/UiMenuItem.vue'
+import UiMenuSep from './ui/UiMenuSep.vue'
+import UiModal from './ui/UiModal.vue'
 
 /**
  * 顶部标题栏（Kimi Code 式）：左侧品牌 + 菜单，右侧整块留给原生窗口按钮。
@@ -15,11 +22,17 @@ type MenuKey = 'file' | 'edit' | 'view' | 'help'
 type Item = { label?: string; icon?: string; hint?: string; run?: () => void; sep?: boolean }
 
 const open = ref<MenuKey | ''>('')
+const menuAnchor = ref<HTMLElement | null>(null)
 const about = ref(false)
 const appVer = ref('')
 
-function toggle(k: MenuKey) {
-  open.value = open.value === k ? '' : k
+function toggle(k: MenuKey, e: MouseEvent) {
+  if (open.value === k) {
+    open.value = ''
+    return
+  }
+  menuAnchor.value = e.currentTarget as HTMLElement
+  open.value = k
 }
 function close() {
   open.value = ''
@@ -33,102 +46,93 @@ function newChat() {
   if (state.streaming) state.abort?.abort()
   startNewChat(state.folderFilter)
 }
+/** 更新胶囊：检测到新版本才出现，点击直接弹「发现新版本」框（没查出新版则提示已是最新） */
+function openUpdate() {
+  close()
+  void openUpdateDialog()
+}
+/** 更新胶囊是否显示：发现新版本 / 下载中 / 已就绪都算「有新版本」；安装中保持到装完 */
+const showUpdate = computed(() => upd.status === 'available' || upd.status === 'downloading' || upd.status === 'ready')
 
 function edit(cmd: string) {
   try {
     document.execCommand(cmd)
   } catch {
-    toast('这个操作当前不可用')
+    toast(t('menu.unavailable'))
   }
 }
 
 const menus = computed<{ key: MenuKey; label: string; items: Item[] }[]>(() => [
   {
     key: 'file',
-    label: '文件',
+    label: t('menu.file'),
     items: [
-      { label: '新建对话', icon: 'plus', hint: 'Ctrl+Shift+O', run: newChat },
-      { label: '搜索对话', icon: 'search', hint: 'Ctrl+K', run: openPalette },
+      { label: t('menu.newChat'), icon: 'plus', hint: 'Ctrl+Shift+O', run: newChat },
+      { label: t('menu.searchChat'), icon: 'search', hint: 'Ctrl+K', run: openPalette },
       { sep: true },
-      { label: '插件 & Skill', icon: 'layers', run: openSkills },
-      { label: '设置', icon: 'settings', hint: 'Ctrl+,', run: () => openSettings(false) },
+      { label: t('menu.plugins'), icon: 'layers', run: openSkills },
+      { label: t('menu.settings'), icon: 'settings', hint: 'Ctrl+,', run: () => openSettings(false) },
       { sep: true },
-      { label: '重新加载界面', icon: 'refresh', run: () => location.reload() },
-      { label: '退出', icon: 'close', run: () => window.close() },
+      { label: t('menu.reload'), icon: 'refresh', run: () => location.reload() },
+      { label: t('menu.quit'), icon: 'close', run: () => window.close() },
     ],
   },
   {
     key: 'edit',
-    label: '编辑',
+    label: t('menu.edit'),
     items: [
-      { label: '撤销', hint: 'Ctrl+Z', run: () => edit('undo') },
-      { label: '重做', hint: 'Ctrl+Y', run: () => edit('redo') },
+      { label: t('menu.undo'), hint: 'Ctrl+Z', run: () => edit('undo') },
+      { label: t('menu.redo'), hint: 'Ctrl+Y', run: () => edit('redo') },
       { sep: true },
-      { label: '剪切', hint: 'Ctrl+X', run: () => edit('cut') },
-      { label: '复制', hint: 'Ctrl+C', run: () => edit('copy') },
-      { label: '粘贴', hint: 'Ctrl+V', run: () => edit('paste') },
-      { label: '全选', hint: 'Ctrl+A', run: () => edit('selectAll') },
+      { label: t('menu.cut'), hint: 'Ctrl+X', run: () => edit('cut') },
+      { label: t('menu.copy'), hint: 'Ctrl+C', run: () => edit('copy') },
+      { label: t('menu.paste'), hint: 'Ctrl+V', run: () => edit('paste') },
+      { label: t('menu.selectAll'), hint: 'Ctrl+A', run: () => edit('selectAll') },
     ],
   },
   {
     key: 'view',
-    label: '视图',
+    label: t('menu.view'),
     items: [
-      { label: shell.sidebar ? '收起侧栏' : '展开侧栏', icon: 'sidebar', hint: 'Ctrl+B', run: toggleSidebar },
-      { label: shell.panel ? '收起右面板' : '展开右面板', icon: 'panel-right', hint: 'Ctrl+Shift+E', run: () => togglePanel() },
+      { label: shell.sidebar ? t('menu.collapseSb') : t('menu.expandSb'), icon: 'sidebar', hint: 'Ctrl+B', run: toggleSidebar },
+      { label: shell.panel ? t('menu.collapsePanel') : t('menu.expandPanel'), icon: 'panel-right', hint: 'Ctrl+Shift+E', run: () => togglePanel() },
       { sep: true },
-      { label: '文件', icon: 'folder', run: () => setPanelTab('files') },
-      { label: '变更', icon: 'diff', run: () => setPanelTab('changes') },
-      { label: '终端', icon: 'terminal', run: () => setPanelTab('terminal') },
+      { label: t('menu.files'), icon: 'folder', run: () => setPanelTab('files') },
+      { label: t('menu.code'), icon: 'diff', run: () => setPanelTab('code') },
+      { label: t('menu.terminal'), icon: 'terminal', run: () => setPanelTab('terminal') },
       { sep: true },
-      { label: '手机连接', icon: 'phone', run: toggleRemotePage },
+      { label: t('menu.phone'), icon: 'phone', run: toggleRemotePage },
     ],
   },
   {
     key: 'help',
-    label: '帮助',
+    label: t('menu.help'),
     items: [
-      { label: '关于 SCODE', icon: 'sparkle', run: () => (about.value = true) },
-      { label: '检查更新', icon: 'download', run: () => openSettings(false, 'version') },
-      { label: '快捷键', icon: 'command', run: () => (about.value = true) },
+      { label: t('menu.about'), icon: 'sparkle', run: () => (about.value = true) },
+      { label: t('menu.checkUpdate'), icon: 'download', run: openUpdate },
+      { label: t('menu.shortcuts'), icon: 'command', run: () => (about.value = true) },
     ],
   },
 ])
 
-/* ---------------- 关于面板 ---------------- */
-const shortcuts = [
-  ['Ctrl K', '搜索对话与命令'],
-  ['Ctrl B', '收起 / 展开侧栏'],
-  ['Ctrl Shift E', '收起 / 展开右面板'],
-  ['Ctrl Shift O', '新建对话'],
-  ['Ctrl ,', '打开设置'],
-  ['Space', '按住说话'],
-  ['Enter', '发送消息'],
-]
+/** 当前打开的顶级菜单的菜单项（一次只开一个） */
+const curItems = computed<Item[]>(() => menus.value.find((m) => m.key === open.value)?.items || [])
 
-function onDocDown(e: PointerEvent) {
-  if (!(e.target as HTMLElement | null)?.closest?.('.tb-menu, .tb-m')) close()
-}
-function onKey(e: KeyboardEvent) {
-  if (e.key === 'Escape') {
-    if (open.value) close()
-    else if (about.value) about.value = false
-  }
-}
+/* ---------------- 关于面板 ---------------- */
+/** 全局快捷键直接读注册表（lib/hotkeys.ts），再加两条不是全局组合键的 */
+const shortcuts = computed(() => [
+  ...hotkeyHelp().map((h) => [h.keys, h.label] as [string, string]),
+  ['Space', t('about.holdSpace')],
+  ['Enter', t('about.send')],
+])
 
 onMounted(async () => {
-  document.addEventListener('pointerdown', onDocDown, true)
-  window.addEventListener('keydown', onKey)
   try {
     const api = (window as any).aivoiceShell
     if (api?.appVersion) appVer.value = await api.appVersion()
   } catch {
     /* 浏览器 / 源码模式没有版本接口 */
   }
-})
-onUnmounted(() => {
-  document.removeEventListener('pointerdown', onDocDown, true)
-  window.removeEventListener('keydown', onKey)
 })
 </script>
 
@@ -139,46 +143,47 @@ onUnmounted(() => {
       <span class="tb-name">SCODE</span>
     </div>
 
-    <div class="tb-m">
-      <button class="tb-mbtn tb-menu-toggle" :class="{ on: open === 'file' }" @click.stop="toggle('file')" title="菜单">
-        <Icon name="menu" :size="15" /> 菜单
-      </button>
-      <div v-if="open === 'file'" class="tb-pop" @pointerdown.stop>
-        <template v-for="(it, i) in menus.flatMap((m) => m.items)" :key="i">
-          <div v-if="it.sep" class="tb-sep" />
-          <button v-else class="tb-item" @click="run(it)">
-            <span class="tb-ico"><Icon v-if="it.icon" :name="it.icon" :size="14" /></span>
-            <span class="tb-lab">{{ it.label }}</span>
-            <span v-if="it.hint" class="tb-hint">{{ it.hint }}</span>
-          </button>
-        </template>
+    <!-- Kimi Code 式：菜单拆成 文件 / 编辑 / 视图 / 帮助 四项，各自下拉 -->
+    <nav class="tb-menus">
+      <div v-for="m in menus" :key="m.key" class="tb-m">
+        <button class="tb-mbtn" :class="{ on: open === m.key }" @click="toggle(m.key, $event)">{{ m.label }}</button>
       </div>
-    </div>
+    </nav>
 
     <div class="tb-space" />
+
+    <!-- 检测到新版本才出现的黄底胶囊「更新」，点击弹版本更新面板 -->
+    <button v-if="showUpdate" class="tb-update" @click="openUpdate" :title="t('menu.updateTip', { version: upd.version || '' })">
+      <Icon name="download" :size="12" /> <span>{{ t('menu.update') }}</span>
+    </button>
   </header>
 
-  <Teleport to="body">
-    <div v-if="about" class="about-mask" @click.self="about = false">
-      <div class="about-card">
-        <button class="about-x" aria-label="关闭" @click="about = false"><Icon name="close" :size="15" /></button>
-        <div class="about-head">
-          <div>
-            <div class="about-name">SCODE</div>
-            <div class="about-ver">v{{ appVer || '1.0.0' }} · 本地工作区编程搭子</div>
-          </div>
-        </div>
-        <div class="about-sub">会读你的项目、能改文件、也能按住说话。下面是常用快捷键。</div>
-        <div class="about-keys">
-          <div v-for="k in shortcuts" :key="k[0]" class="about-key">
-            <span class="ak-name">{{ k[1] }}</span>
-            <kbd>{{ k[0] }}</kbd>
-          </div>
-        </div>
-        <div class="about-foot">SCODE · 由 WorkBuddy 驱动的本地 AI 编程助手</div>
+  <!-- 菜单栏下拉：不铺背板，开着菜单时点另一个顶级项直接换菜单 -->
+  <UiMenu :open="!!open" :anchor="menuAnchor" :min-width="214" :backdrop="false" :label="t('menu.ariaLabel')" @close="close">
+    <template v-for="(it, i) in curItems" :key="i">
+      <UiMenuSep v-if="it.sep" />
+      <UiMenuItem v-else :hint="it.hint" @click="run(it)">
+        <template v-if="it.icon" #icon><Icon :name="it.icon" :size="14" /></template>{{ it.label }}
+      </UiMenuItem>
+    </template>
+  </UiMenu>
+
+  <UiModal :open="about" :width="400" closable z="calc(var(--z-modal) + 40)" :label="t('menu.about')" @close="about = false">
+    <div class="about-head">
+      <div>
+        <div class="about-name">SCODE</div>
+        <div class="about-ver">v{{ appVer || '1.0.0' }} · {{ t('about.tagline') }}</div>
       </div>
     </div>
-  </Teleport>
+    <div class="about-sub">{{ t('about.sub') }}</div>
+    <div class="about-keys">
+      <div v-for="k in shortcuts" :key="k[0]" class="about-key">
+        <span class="ak-name">{{ k[1] }}</span>
+        <kbd>{{ k[0] }}</kbd>
+      </div>
+    </div>
+    <div class="about-foot">{{ t('about.foot') }}</div>
+  </UiModal>
 </template>
 
 <style scoped>
@@ -193,7 +198,7 @@ onUnmounted(() => {
   background: var(--bg-soft);
   border-bottom: 1px solid var(--line);
   position: relative;
-  z-index: 45;
+  z-index: calc(var(--z-scrim) + 5);
   user-select: none;
 }
 .tb-brand {
@@ -234,116 +239,7 @@ onUnmounted(() => {
   height: 100%;
 }
 
-/* 下拉菜单 */
-.tb-pop {
-  position: absolute;
-  top: 28px;
-  left: 0;
-  z-index: 220;
-  min-width: 214px;
-  padding: 5px;
-  border-radius: 12px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  box-shadow: var(--shadow-pop);
-  animation: tbpop 0.13s var(--ease) both;
-  transform-origin: top left;
-}
-@keyframes tbpop {
-  from {
-    opacity: 0;
-    transform: translateY(-4px) scale(0.985);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-.tb-item {
-  width: 100%;
-  height: 31px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 9px;
-  border-radius: 7px;
-  color: var(--txt);
-  font-size: 12.5px;
-  text-align: left;
-}
-.tb-item:hover {
-  background: rgba(var(--w-rgb), 0.08);
-}
-.tb-ico {
-  flex: none;
-  width: 16px;
-  display: inline-flex;
-  justify-content: center;
-  color: var(--txt-dim);
-}
-.tb-lab {
-  flex: 1;
-  min-width: 0;
-  white-space: nowrap;
-}
-.tb-hint {
-  flex: none;
-  font-size: 11px;
-  color: var(--txt-faint);
-  font-variant-numeric: tabular-nums;
-}
-.tb-sep {
-  height: 1px;
-  margin: 4px 8px;
-  background: var(--line);
-}
-
-/* 关于 */
-.about-mask {
-  position: fixed;
-  inset: 0;
-  z-index: 260;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-  background: rgba(0, 0, 0, 0.42);
-  animation: fadein 0.16s ease both;
-}
-@keyframes fadein {
-  from {
-    opacity: 0;
-  }
-  to {
-    opacity: 1;
-  }
-}
-.about-card {
-  position: relative;
-  width: min(400px, 100%);
-  padding: 22px 22px 16px;
-  border-radius: 18px;
-  background: var(--surface);
-  border: 1px solid var(--line);
-  box-shadow: var(--shadow-pop);
-  animation: tbpop 0.2s var(--ease) both;
-}
-.about-x {
-  position: absolute;
-  top: 10px;
-  right: 10px;
-  width: 26px;
-  height: 26px;
-  border-radius: 7px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--txt-faint);
-}
-.about-x:hover {
-  background: rgba(var(--w-rgb), 0.08);
-  color: var(--txt);
-}
+/* 下拉菜单的定位 / 外观 / 进退场 / 关闭交给 UiMenu + UiMenuItem；关于面板的外壳交给 UiModal */
 .about-head {
   display: flex;
   align-items: center;
@@ -396,5 +292,22 @@ onUnmounted(() => {
   text-align: center;
 }
 
-.tb-menu-toggle{display:inline-flex;align-items:center;gap:5px;padding:0 10px}
+/* 更新胶囊：检测到新版本才出现，黄底、胶囊形，点击弹更新面板 */
+.tb-update {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: #e3b341;
+  border: 1px solid #d1a32f;
+  color: #241a00;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.tb-update:hover {
+  background: #eec255;
+}
 </style>

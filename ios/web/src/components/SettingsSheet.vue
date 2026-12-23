@@ -12,7 +12,8 @@ import { stopSpeaking } from '../lib/tts'
 import { useSheetDrag } from '../lib/sheetDrag'
 
 const form = reactive({
-  vision_model: '',
+  cu_free_mode: false,
+  cu_custom_instructions: '',
   system_prompt: '',
   temperature: 0.7,
   max_tokens: 0,
@@ -40,10 +41,11 @@ const TABS: { id: SettingsTab; label: string }[] = [
 
 function fill() {
   const c = state.cfg
-  form.vision_model = c.vision_model || ''
+  form.cu_free_mode = (c as any).cu_free_mode === true
+  form.cu_custom_instructions = String((c as any).cu_custom_instructions || '')
   form.system_prompt = c.system_prompt || ''
   form.temperature = c.temperature ?? 0.7
-  form.max_tokens = c.max_tokens ?? 0
+  form.max_tokens = c.max_tokens ?? 0
   form.coding_model = ((c as any).routing || {}).coding_model || ''
   form.perm_mode = String((c as any).perm_mode || "default")
   form.asr_model = c.asr_model || ''
@@ -70,6 +72,18 @@ watch(
   },
 )
 
+// Custom instructions 自动保存（600ms 防抖）
+let ciAutoTimer: ReturnType<typeof setTimeout> | null = null
+watch(() => form.cu_custom_instructions, (val) => {
+  if (!ui.settings) return
+  if (String(val || '').trim() === String((state.cfg as any)?.cu_custom_instructions || '').trim()) return
+  if (ciAutoTimer) clearTimeout(ciAutoTimer)
+  ciAutoTimer = setTimeout(() => {
+    ciAutoTimer = null
+    postConfig({ cu_custom_instructions: String(val || '').slice(0, 4000) }).catch(() => {})
+  }, 600)
+})
+
 // 切到「费用」页签时才去拉数据（要请求运营商接口，不必每次开设置都查一遍）
 watch(tab, (t) => {
   if (t === 'billing' && ui.settings) refreshBilling()
@@ -84,11 +98,12 @@ async function save() {
   saving.value = true
   try {
     const { ok, error } = await postConfig({
-      vision_model: form.vision_model.trim(),
+      cu_free_mode: form.cu_free_mode,
+      cu_custom_instructions: form.cu_custom_instructions,
       system_prompt: form.system_prompt,
       temperature: Number(form.temperature),
-      max_tokens: Number(form.max_tokens || 0),
-      routing: { coding_model: form.coding_model.trim() },
+      max_tokens: Number(form.max_tokens || 0),
+      routing: { coding_model: form.coding_model.trim() },
       perm_mode: form.perm_mode || "default",
       asr_model: form.asr_model.trim(),
       tts_model: form.tts_model.trim(),
@@ -105,6 +120,54 @@ async function save() {
   }
 }
 
+
+/* ---------------- 模型测速：冷首字 / 缓存命中后首字 / TPS / 缓存命中率 ---------------- */
+const speedBusy = ref(false)
+const speedOk = ref<null | boolean>(null)
+const speedText = ref('')
+const speedDetail = ref('')
+function fmtMs(ms?: number | null) {
+  const v = Number(ms || 0)
+  if (!v) return '—'
+  return v >= 1000 ? (v / 1000).toFixed(1) + 's' : Math.round(v) + 'ms'
+}
+function fmtClock(ts?: number | null) {
+  const d = new Date(Number(ts || 0) * 1000)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
+async function runSpeed() {
+  if (speedBusy.value) return
+  speedBusy.value = true
+  speedOk.value = null
+  speedDetail.value = ''
+  speedText.value = '正在测速：发两次小请求，测冷启动首字、输出速度与提示缓存命中…'
+  try {
+    const res = await fetch(withToken('/api/speedtest'), {
+      method: 'POST',
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ model: state.cfg.model || '' }),
+    })
+    const j = await res.json()
+    if (j.ok) {
+      speedOk.value = true
+      const ttft = j.ttft_ms != null ? fmtMs(j.ttft_ms) : '—'
+      const warm = j.warm_ttft_ms != null ? fmtMs(j.warm_ttft_ms) : '—'
+      const tps = (j.decode_tps ?? j.tps) != null ? `${j.decode_tps ?? j.tps} tok/s` : '—'
+      const hit = j.cache_hit_pct != null ? `${Number(j.cache_hit_pct).toFixed(0)}%` : '上游未返回缓存字段'
+      speedText.value = `${j.model}：首字 ${ttft}（缓存命中后 ${warm}） · 生成速度 ${tps} · 缓存命中 ${hit}`
+      speedDetail.value = `输入 ${j.prompt_tokens || 0} tokens（命中 ${j.cached_tokens || 0}），输出 ${j.completion_tokens || 0} tokens，端到端 ${j.tps ?? '—'} tok/s，总耗时 ${fmtMs(j.total_ms || 0)}${j.warm_ok === false ? '；第二次请求失败：' + (j.warm_error || '') : ''}`
+    } else {
+      speedOk.value = false
+      speedText.value = `${j.error || '测速失败'}${j.detail ? '：' + String(j.detail).slice(0, 160) : ''}`
+    }
+  } catch (e: any) {
+    speedOk.value = false
+    speedText.value = '测速请求失败：' + (e?.message || '')
+  } finally {
+    speedBusy.value = false
+  }
+}
 
 /* ---------------- 访问口令 ---------------- */
 /* ---------------- 访问口令 ---------------- */
@@ -836,6 +899,15 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeSettings)
       <div class="field">
         <div class="hint">加运营商、换模型、看上下文窗口、调思考强度都在「模型与运营商管理」里。当前模型：{{ state.cfg.model || '未设置' }}</div>
       </div>
+      <div class="field">
+        <label>模型速度测试</label>
+        <div class="row" style="gap: 8px; align-items: center">
+          <button class="mini-btn" :disabled="speedBusy" @click="runSpeed">{{ speedBusy ? '测速中…' : '测当前模型速度' }}</button>
+          <span class="hint" style="margin: 0">冷首字 / 生成速度 / 提示缓存命中</span>
+        </div>
+        <div v-if="speedText" class="hint" :style="{ color: speedOk === false ? 'var(--danger)' : speedOk === true ? 'var(--ok, inherit)' : '' }">{{ speedText }}</div>
+        <div v-if="speedDetail" class="hint">{{ speedDetail }}</div>
+      </div>
       <div class="section-title">回答风格</div>
       <div class="field">
         <label>系统提示词</label>
@@ -854,28 +926,34 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeSettings)
         <input v-model.number="form.max_tokens" type="text" placeholder="0" inputmode="numeric" />
         <div class="hint">0 = 不限制，用服务商默认值。如果回答总在固定长度处断掉，可填 4096 或 8192</div>
       </div>
-      <div class="section-title">权限模式</div>
-      <div class="field">
-        <label>工具执行权限</label>
-        <select v-model="form.perm_mode">
-          <option value="default">默认（按工作区权限确认）</option>
-          <option value="plan">计划模式（只读，先出方案）</option>
-          <option value="auto">自动（安全操作放行）</option>
-          <option value="bypass">完全放行（谨慎）</option>
-        </select>
-        <div class="hint">plan=只能读文件不能改；auto=新建文件自动放行；bypass=全部不确认。也可以让模型用 ws_plan 控制。</div>
-      </div>
+      <div class="section-title">权限模式</div>
+      <div class="field">
+        <label>工具执行权限</label>
+        <select v-model="form.perm_mode">
+          <option value="default">默认（按工作区权限确认）</option>
+          <option value="plan">计划模式（只读，先出方案）</option>
+          <option value="auto">自动（安全操作放行）</option>
+          <option value="bypass">完全放行（谨慎）</option>
+        </select>
+        <div class="hint">plan=只能读文件不能改；auto=新建文件自动放行；bypass=全部不确认。也可以让模型用 ws_plan 控制。</div>
+      </div>
       <div class="section-title">模型路由</div>
       <div class="field">
         <label>编码模型（工作区会话自动切换）</label>
         <input v-model="form.coding_model" type="text" placeholder="留空 = 跟随当前选择的模型" autocapitalize="off" autocorrect="off" spellcheck="false" />
-        <div class="hint">绑定工作区的对话自动改用这个模型并拉满思考强度，如 kimi-k2.7-code；留空则始终用你当前选的模型</div>
+        <div class="hint">绑定工作区的对话自动改用这个模型并拉满思考强度，如 kimi-k2.7-code；留空则始终用你当前选的模型。手动在模型选择器里选过模型后这个自动切换会暂停，改一下这里的值即可恢复。</div>
       </div>
-      <div class="section-title">看图</div>
       <div class="field">
-        <label>视觉模型（发图片时自动切换）</label>
-        <input v-model="form.vision_model" type="text" placeholder="step-1o-turbo-vision" autocapitalize="off" autocorrect="off" spellcheck="false" />
-        <div class="hint">需要支持图片输入的模型，如 step-1o-turbo-vision</div>
+        <div class="switch-row">
+          <span>纯模型模式（无模板）</span>
+          <div class="switch" :class="{ on: form.cu_free_mode }" @click="form.cu_free_mode = !form.cu_free_mode"><i></i></div>
+        </div>
+        <div class="hint">对齐 freefall / Skydive：关闭本地登录/验证码检测模板与操控纪律提示，「是否等待、何时交还人类」全由模型看画面自主决策；确认卡与人工接管等安全护栏保留。</div>
+      </div>
+      <div class="field">
+        <label>自定义习惯指令（Custom instructions）</label>
+        <textarea v-model="form.cu_custom_instructions" rows="3" maxlength="4000" style="width:100%;min-height:84px;padding:8px 10px;border-radius:8px;font-size:13px;line-height:1.5;resize:vertical;font-family:inherit" placeholder="例如：发邮件优先用 Foxmail；导出文件默认存到 D:\导出。留空即关闭。" />
+        <div class="hint">由你亲手填写，修改后自动保存，每次桌面操控固定注入并优先于默认做法；软件不会在后台自动学习或生成经验卡。</div>
       </div>
       <div class="section-title">语音</div>
       <div class="field">
@@ -998,8 +1076,25 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeSettings)
           </template>
 
           <div v-if="billing.total.unpriced" class="hint">有 {{ billing.total.unpriced }} 次请求用的模型还没有单价，没算进费用。到下面的单价表里补上即可。</div>
+          <div v-if="billing.total.avg_ttft_ms || billing.total.avg_tps" class="hint">
+            平均首字 {{ fmtMs(billing.total.avg_ttft_ms) }} · 平均速度 {{ billing.total.avg_tps || 0 }} tok/s<template v-if="billing.total.retries"> · 重试 {{ billing.total.retries }} 次</template><template v-if="billing.total.failovers"> · 降级切换 {{ billing.total.failovers }} 次</template>
+          </div>
         </div>
         <div v-else class="hint">还没有用量记录。从现在起每次回答结束，都会按运营商返回的 token 数估算费用。</div>
+      </div>
+      <div v-if="billing && billing.recent && billing.recent.length" class="field">
+        <label>最近请求（耗时）</label>
+        <div v-for="r in billing.recent" :key="r.ts + r.model + (r.conv_id || '')" class="bill-row">
+          <div class="bill-line">
+            <span class="bill-name">{{ r.model }}<small v-if="r.kind && r.kind !== 'chat'" class="hint"> · {{ r.kind }}</small></span>
+            <b class="bill-val" :class="{ warn: r.status && r.status !== 'ok' }">
+              <template v-if="r.status && r.status !== 'ok'">{{ r.status }} · </template>首字 {{ fmtMs(r.ttft_ms) }} · {{ r.tps ? r.tps + ' tok/s' : '—' }}
+            </b>
+          </div>
+          <div class="hint">
+            {{ fmtClock(r.ts) }} · {{ r.rounds || 1 }} 轮 · 入 {{ fmtTok(r.prompt) }} / 出 {{ fmtTok(r.completion) }} · 缓存 {{ r.cached_pct != null ? r.cached_pct + '%' : '—' }}<template v-if="r.retries"> · 重试 {{ r.retries }}{{ r.retry_reasons ? '（' + r.retry_reasons + '）' : '' }}</template><template v-if="r.failovers"> · 切换 {{ r.failovers }}</template>
+          </div>
+        </div>
       </div>
       <div v-if="billing && billing.by_model.length" class="field">
         <label>按模型</label>

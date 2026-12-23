@@ -1,10 +1,14 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { state, activeConv, toast } from '../lib/state'
 import { openCodeViewer, wsFile, wsTree, previewUrl, pushBrowserState } from '../lib/api'
+import { mdToHtml } from '../lib/md'
+import { addArtifact } from '../lib/artifacts'
+import { shell, togglePreviewZoom } from '../lib/shell'
 import Icon from './Icon.vue'
 
-/** 右视图「预览」：本地 dev server / 任意 URL 直接在面板里打开；工作区 HTML 可一键渲染。 */
+/** 右视图「预览」：本地 dev server / 任意 URL 直接在面板里打开；工作区 HTML/SVG/图片/MD/PDF 一键渲染。 */
 const url = ref('')
 const input = ref('')
 const frameKey = ref(0)
@@ -12,6 +16,8 @@ const loading = ref(false)
 const htmlFiles = ref<{ ws: string; name: string; path: string }[]>([])
 const currentFile = ref('')
 const srcDoc = ref('')
+/** 渲染方式：html=srcdoc 文档 / image=img 标签 / pdf=iframe src。URL 模式走 html。 */
+const renderMode = ref<'html' | 'image' | 'pdf'>('html')
 
 const ws = computed(() => {
   const id = activeConv()?.ws
@@ -21,6 +27,8 @@ const ws = computed(() => {
 const props = defineProps<{
   request?: { url: string; content?: string; convId?: string; seq: number } | null
   browser?: Record<string, any> | null
+  /** 用户说「验收一下」时 RightPanel 派发：出一份带截图的验收报告并归档产物 */
+  verify?: { seq: number; convId?: string } | null
 }>()
 
 onMounted(async () => {
@@ -28,15 +36,21 @@ onMounted(async () => {
   // 组件可能是被 ws_preview 事件刚切出来的：挂载时 props 里已有地址，watch 不会触发，这里补一次
   applyRequest()
   if (props.browser) applyBrowser(props.browser)
+  tickTimer = window.setInterval(() => { nowTick.value = Date.now() }, 1000)
 })
 onUnmounted(() => {
   if (stateTimer) window.clearInterval(stateTimer)
   stateTimer = undefined
+  if (tickTimer) window.clearInterval(tickTimer)
+  tickTimer = undefined
 })
 watch(() => ws.value?.id, () => void loadHtmlFiles())
 watch(() => props.request?.seq, () => applyRequest())
 watch(() => props.browser?.seq, () => {
   if (props.browser) applyBrowser(props.browser)
+})
+watch(() => props.verify?.seq, () => {
+  if (props.verify) void generateVerifyReport()
 })
 
 /* ===== 浏览器桥：ws_browser 把按键 / 脚本送进同源 iframe，状态推回服务端 ===== */
@@ -44,6 +58,50 @@ const frame = ref<HTMLIFrameElement | null>(null)
 let stateTimer: number | undefined
 let playing = false
 let lastBrowserSeq = 0
+
+/* ===== AI 操作状态条 + 用户接管（Kimi Code 式：AI 操作页面时给状态条，一键接管/交还） ===== */
+const takenOver = ref(false)
+const takeoverSince = ref(0)
+const lastAiAction = ref(0)
+const operateSince = ref(0)
+const nowTick = ref(Date.now())
+let tickTimer: number | undefined
+/** AI 正在操作：自动驾驶脚本在跑，或最近 6 秒内收到过按键/点击/脚本动作 */
+const aiBusy = computed(() => playing || (lastAiAction.value > 0 && nowTick.value - lastAiAction.value < 6000))
+const showAgentBar = computed(() => (aiBusy.value || takenOver.value) && !!(url.value || srcDoc.value))
+const aiElapsed = computed(() => (operateSince.value ? Math.max(0, Math.floor((nowTick.value - operateSince.value) / 1000)) : 0))
+const userElapsed = computed(() => (takeoverSince.value ? Math.max(0, Math.floor((nowTick.value - takeoverSince.value) / 1000)) : 0))
+function fmtElapsed(s: number): string {
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`
+}
+watch(aiBusy, (busy) => { if (!busy) operateSince.value = 0 })
+function markAiAction() {
+  if (!operateSince.value) operateSince.value = Date.now()
+  lastAiAction.value = Date.now()
+}
+/** 我来接管：停掉自动驾驶，告诉服务端操作权在用户手里，AI 动作先拦下 */
+function takeover() {
+  stopPlaying()
+  takenOver.value = true
+  takeoverSince.value = Date.now()
+  lastAiAction.value = 0
+  operateSince.value = 0
+  const w = previewWin()
+  if (w) {
+    w.__aivoiceLogs = (Array.isArray(w.__aivoiceLogs) ? w.__aivoiceLogs : [])
+      .concat(t('用户已接管页面操作，AI 动作暂停')).slice(-60)
+  }
+  pushState()
+  toast(t('已接管：AI 的页面操作已暂停，你直接操作就行'))
+}
+/** 交还给 AI：恢复自动驾驶（如果之前在跑），并通知服务端操作权归还 */
+function handBack() {
+  takenOver.value = false
+  takeoverSince.value = 0
+  pushState()
+  toast(t('已交还：AI 可以继续操作页面'))
+  if (props.browser && String(props.browser.action || '') === 'play') applyBrowser(props.browser)
+}
 
 function previewWin(): any {
   try {
@@ -57,7 +115,10 @@ function previewWin(): any {
  *  依赖 rAF 的游戏主循环就永远不跑（实测 index.html 卡在 intro、蛇不动）。
  *  加载后探测一次：200ms 内没回调就换成 setInterval(16ms) 驱动，保证预览里的动画能跑。 */
 function patchRaf(w: any) {
-  if (!w || w.__aivoiceRafPatched) return
+  if (!w) return
+  // srcdoc 沙箱 iframe 没有 allow-same-origin：读 contentWindow 属性会抛 SecurityError，
+  // 这里直接放弃注入（页面自身的 rAF 仍可用），别把报错打到控制台。
+  try { if (w.__aivoiceRafPatched) return } catch { return }
   w.__aivoiceRafPatched = true
   let nativeOk = false
   try {
@@ -78,7 +139,7 @@ function patchRaf(w: any) {
         try { cb(t) } catch { /* 页面回调异常不影响驱动循环 */ }
       }
     }, 16)
-    console.info('[aivoice] 预览 rAF 被节流，已用 setInterval 兜底驱动')
+    console.info('[aivoice] ' + t('预览 rAF 被节流，已用 setInterval 兜底驱动'))
   }, 200)
 }
 /** 纯 canvas 游戏没有 DOM 按钮，「开始」画在画布里：点一下画布中心 + 补一个 Enter 唤醒。
@@ -97,7 +158,7 @@ function kickCanvas(w: any): string {
         c.dispatchEvent(new w.MouseEvent('mousedown', opts))
         c.dispatchEvent(new w.MouseEvent('mouseup', opts))
         c.dispatchEvent(new w.MouseEvent('click', opts))
-        return `canvas 中心 (${Math.round(x)},${Math.round(y)})`
+        return t('canvas 中心 ({x},{y})', { x: String(Math.round(x)), y: String(Math.round(y)) })
       }
     }
     // 没有画布：给一次 Enter（比 Space 安全，Space 在很多游戏里是暂停）
@@ -137,6 +198,9 @@ function pushState() {
   if (!convId) return
   const w = previewWin()
   const st: Record<string, any> = { url: url.value || currentFile.value || '', error: '' }
+  // 操作权状态：user=用户已接管（AI 动作被拦），ai=AI 操作中，idle=都没在动。
+  // 模型用 ws_browser status 读回去，知道自己该不该继续发动作。
+  st.control = takenOver.value ? 'user' : aiBusy.value ? 'ai' : 'idle'
   // screenshot 由 captureAndPush 单独推，服务端合并状态会保留它，不在轮询里反复传大 base64
   try {
     if (w && w.document) {
@@ -147,11 +211,11 @@ function pushState() {
       try { st.focused = !!w.document.hasFocus() } catch { /* 跨域读不到就算了 */ }
     } else {
       st.error =
-        '预览页还没加载，或外部网址跨域无法注入。跨域时读不到页面、也注入不了脚本：' +
-        '请把页面保存到工作区（ws_write_file）后用 ws_preview 打开；只读内容可以用 read_url；需要交互就请用户手动操作。'
+        t('预览页还没加载，或外部网址跨域无法注入。跨域时读不到页面、也注入不了脚本：') +
+        t('请把页面保存到工作区（ws_write_file）后用 ws_preview 打开；只读内容可以用 read_url；需要交互就请用户手动操作。')
     }
   } catch (e: any) {
-    st.error = e?.message || '读取预览页失败'
+    st.error = e?.message || t('读取预览页失败')
   }
   void pushBrowserState(convId, st)
 }
@@ -170,7 +234,7 @@ async function captureAndPush() {
   if (!convId) return
   const w = previewWin()
   if (!w || !w.document || !w.document.body) {
-    toast('预览页还没加载，无法截图')
+    toast(t('预览页还没加载，无法截图'))
     return
   }
   try {
@@ -187,9 +251,141 @@ async function captureAndPush() {
     const st: Record<string, any> = { screenshot: dataUrl }
     void pushBrowserState(convId, st)
   } catch (e: any) {
-    const msg = e?.message || '截图失败'
-    toast('截图失败：' + msg)
+    const msg = e?.message || t('截图失败')
+    toast(t('截图失败：') + msg)
   }
+}
+
+/** 只截图返回 dataUrl（验收报告 / 批注共用，不推服务端） */
+async function snap(): Promise<string | null> {
+  const w = previewWin()
+  if (!w || !w.document || !w.document.body) {
+    toast(t('预览页还没加载，无法截图'))
+    return null
+  }
+  try {
+    const { default: html2canvas } = await import('html2canvas')
+    const canvas = await html2canvas(w.document.documentElement, {
+      backgroundColor: '#ffffff', scale: 1, useCORS: true, logging: false,
+      windowWidth: w.innerWidth, windowHeight: w.innerHeight,
+    } as any)
+    return canvas.toDataURL('image/png')
+  } catch (e: any) {
+    toast(t('截图失败：') + (e?.message || t('未知错误')))
+    return null
+  }
+}
+
+/* ===== 验收证据：一句「验收一下」→ 截图 + 状态摘要 → 报告归档进产物页 ===== */
+const verifying = ref(false)
+async function generateVerifyReport() {
+  if (verifying.value) return
+  verifying.value = true
+  try {
+    const convId = String(props.verify?.convId || props.browser?.conv_id || props.request?.convId || activeConv()?.id || '')
+    const image = await snap()
+    if (!image) return
+    // 从预览 iframe 抓状态：标题 / URL / 控制台日志 / 自定义验收钩子（__aivoiceScore 等）
+    const w = previewWin()
+    const st: Record<string, any> = {}
+    if (w) {
+      st.title = w.document?.title || ''
+      st.url = w.location?.href || url.value || currentFile.value || ''
+      st.logs = Array.isArray(w.__aivoiceLogs) ? w.__aivoiceLogs.slice(-30) : []
+      for (const k of ['__aivoiceScore', '__aivoiceState', '__aivoiceResult']) {
+        if (k in w) st[k.replace('__aivoice', '')] = w[k]
+      }
+      try { st.text = (w.document?.body?.innerText || '').slice(0, 800) } catch { /* 跨域忽略 */ }
+    }
+    const lines = [
+      '# ' + t('浏览器验收报告'),
+      '',
+      `- ${t('页面：{name}', { name: st.title || st.url || t('（未命名）') })}`,
+      `- ${t('地址：{url}', { url: st.url || '—' })}`,
+      `- ${t('时间：{time}', { time: new Date().toLocaleString() })}`,
+      '',
+      '## ' + t('状态快照'),
+      st.Score != null ? `- ${t('分数 / 结果：{v}', { v: JSON.stringify(st.Score) })}` : '',
+      st.State != null ? `- ${t('运行状态：{v}', { v: JSON.stringify(st.State) })}` : '',
+      st.Result != null ? `- ${t('自定义结果：{v}', { v: JSON.stringify(st.Result) })}` : '',
+      st.text ? `- ${t('页面文字：{v}', { v: st.text.replace(/\n+/g, ' ').slice(0, 300) })}` : '',
+      '',
+      '## ' + t('控制台 / 操作日志'),
+      st.logs.length ? st.logs.map((l: string) => `- ${l}`).join('\n') : '- ' + t('（无日志）'),
+      '',
+      '> ' + t('截图见下方产物附图。发现布局问题可直接在截图上框选批注，反馈会并入会话。'),
+    ].filter((x) => x !== '').join('\n')
+    addArtifact({
+      convId,
+      task: state.convs.find((c) => c.id === convId)?.title || t('浏览器验收'),
+      kind: 'report',
+      title: t('验收报告 · {name}', { name: st.title || currentFile.value || t('预览页') }),
+      text: lines,
+      image,
+      meta: { url: st.url, title: st.title },
+    })
+    toast(t('验收报告已生成，收进产物页了（带截图）'))
+  } finally {
+    verifying.value = false
+  }
+}
+
+/* ===== 批注式反馈：在截图上框选一块 → 写评论 → 直接塞回会话（不打断 agent） ===== */
+const annotating = ref(false)
+const box = ref<{ x: number; y: number; w: number; h: number } | null>(null)
+const boxComment = ref('')
+let dragStart: { x: number; y: number } | null = null
+const annStage = ref<HTMLElement | null>(null)
+function annPos(e: PointerEvent) {
+  const r = annStage.value?.getBoundingClientRect()
+  return r ? { x: e.clientX - r.left, y: e.clientY - r.top } : { x: 0, y: 0 }
+}
+function annDown(e: PointerEvent) {
+  if (!annotating.value) return
+  dragStart = annPos(e)
+  box.value = { x: dragStart.x, y: dragStart.y, w: 0, h: 0 }
+  ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+}
+function annMove(e: PointerEvent) {
+  if (!annotating.value || !dragStart) return
+  const p = annPos(e)
+  box.value = {
+    x: Math.min(dragStart.x, p.x), y: Math.min(dragStart.y, p.y),
+    w: Math.abs(p.x - dragStart.x), h: Math.abs(p.y - dragStart.y),
+  }
+}
+function annUp() { dragStart = null }
+function toggleAnnotate() {
+  annotating.value = !annotating.value
+  if (!annotating.value) { box.value = null; boxComment.value = '' }
+  else toast(t('在预览画面上框选一块区域，再写评论'))
+}
+async function submitAnnotation() {
+  const c = boxComment.value.trim()
+  if (!c) { toast(t('先写点评论内容')); return }
+  const b = box.value || { x: 0, y: 0, w: 0, h: 0 }
+  const image = await snap()
+  if (!image) return
+  const convId = String(props.browser?.conv_id || props.request?.convId || activeConv()?.id || '')
+  const detail = t('区域 [{x},{y} {w}×{h}]', { x: String(Math.round(b.x)), y: String(Math.round(b.y)), w: String(Math.round(b.w)), h: String(Math.round(b.h)) })
+  // 产物归档：截图 + 框选坐标 + 评论
+  addArtifact({
+    convId,
+    task: state.convs.find((x) => x.id === convId)?.title || t('截图批注'),
+    kind: 'annotation',
+    title: t('批注：{c}', { c: c.slice(0, 30) }),
+    text: t('【画面批注】{detail}\n\n{c}', { detail, c }),
+    image,
+    meta: { box: b },
+  })
+  // 反馈并入会话：图 + 文字走同一个 sendQueue，流式中排队、不打断 agent
+  window.dispatchEvent(new CustomEvent('aivoice-annotation', {
+    detail: { text: t('【画面批注】{detail}：{c}', { detail, c }), image, convId },
+  }))
+  annotating.value = false
+  box.value = null
+  boxComment.value = ''
+  toast(t('批注已归档，并送回会话'))
 }
 
 async function applyBrowser(req: Record<string, any>) {
@@ -200,9 +396,17 @@ async function applyBrowser(req: Record<string, any>) {
   const w = previewWin()
   if (!w || !w.document) {
     pushState()
-    toast('预览页还没加载，或外部网址跨域无法注入')
+    toast(t('预览页还没加载，或外部网址跨域无法注入'))
     return
   }
+  // 用户已接管：只放行停止 / 截图，其余动作拦下并记日志，模型从 status 的 control=user 能看出来
+  if (takenOver.value && action !== 'stop' && action !== 'screenshot') {
+    w.__aivoiceLogs = (Array.isArray(w.__aivoiceLogs) ? w.__aivoiceLogs : [])
+      .concat(t('已拦截 AI 动作 {action}：用户接管中', { action })).slice(-60)
+    pushState()
+    return
+  }
+  if (action === 'key' || action === 'click' || action === 'eval' || action === 'play') markAiAction()
   try {
     if (action === 'key') {
       const key = String(req.key || '')
@@ -216,7 +420,7 @@ async function applyBrowser(req: Record<string, any>) {
     } else if (action === 'click') {
       const sel = String(req.selector || '')
       const el = sel ? w.document.querySelector(sel) : w.document.elementFromPoint(Number(req.x) || 0, Number(req.y) || 0)
-      if (!el) throw new Error(sel ? `找不到元素 ${sel}` : '这个坐标上没有元素')
+      if (!el) throw new Error(sel ? t('找不到元素 {sel}', { sel }) : t('这个坐标上没有元素'))
       el.click()
     } else if (action === 'eval') {
       const val = w.eval(String(req.js || ''))
@@ -239,24 +443,25 @@ async function applyBrowser(req: Record<string, any>) {
       // 教程/暂停弹窗是在游戏启动后才弹出的（index.html 首次开局即弹教程并 pause），
       // 所以要在注入之后再点掉，并补一次延迟点击兜住异步渲染。
       const dismissed = dismissBlockers(w)
-      if (dismissed) w.__aivoiceLogs.push('已点掉阻塞弹窗：' + dismissed)
+      if (dismissed) w.__aivoiceLogs.push(t('已点掉阻塞弹窗：') + dismissed)
       w.setTimeout(() => {
         const d2 = dismissBlockers(w)
-        if (d2) { w.__aivoiceLogs.push('已点掉阻塞弹窗：' + d2); return }
+        if (d2) { w.__aivoiceLogs.push(t('已点掉阻塞弹窗：') + d2); return }
         // 没有 DOM 按钮可点：多半是纯 canvas 游戏，点画布中心/Enter 唤醒
         const k = kickCanvas(w)
-        if (k) w.__aivoiceLogs.push('无 DOM 按钮，已用 ' + k + ' 唤醒画面')
+        if (k) w.__aivoiceLogs.push(t('无 DOM 按钮，已用 {k} 唤醒画面', { k }))
       }, 350)
       playing = true
       if (stateTimer) window.clearInterval(stateTimer)
       stateTimer = window.setInterval(pushState, 800)
     } else if (action === 'stop') {
       stopPlaying()
+      lastAiAction.value = 0
     } else if (action === 'screenshot') {
       await captureAndPush()
     }
   } catch (e: any) {
-    const msg = e?.message || '浏览器操作失败'
+    const msg = e?.message || t('浏览器操作失败')
     w.__aivoiceLogs = (Array.isArray(w.__aivoiceLogs) ? w.__aivoiceLogs : []).concat('ERROR ' + msg).slice(-60)
     toast(msg)
   }
@@ -265,14 +470,51 @@ async function applyBrowser(req: Record<string, any>) {
 
 function applyRequest() {
   const u = String(props.request?.url || '').trim()
-  if (!u) return
   const content = String(props.request?.content || '')
-  if (content) {
-    // 服务端已把工作区 HTML 读好发过来：直接渲染，不依赖前端文件树
+  // 纯 content（对话里的 html/svg 代码块）没有 URL，不能因为 url 为空就直接 return——
+  // 这正是「点了预览右侧却是空白提示」的原因。
+  if (!u && !content.trim()) return
+  // 工作区静态资源（/api/preview/...）：一律走服务端 URL，不要 srcdoc。
+  // srcdoc 的基准地址是 about:srcdoc，HTML 里相对路径的 CSS/JS/图片全都加载不到
+  // （实测游戏页变成白底纯文字）；走 /api/preview/ 时相对子资源会带上口令、能正常加载。
+  if (u.startsWith('/api/preview/') && !content) {
     input.value = u
-    srcDoc.value = content
+    url.value = previewUrl(u)
+    currentFile.value = ''
+    srcDoc.value = ''
+    renderMode.value = /\.pdf($|\?)/i.test(u) ? 'pdf'
+      : /\.(png|jpe?g|gif|webp|bmp)($|\?)/i.test(u) ? 'image' : 'html'
+    frameKey.value++
+    loading.value = true
+    return
+  }
+  // 裸图片/PDF 路径（非 /api/preview/）
+  if (/\.(png|jpe?g|gif|webp|bmp|pdf)$/i.test(u)) {
+    input.value = u
+    url.value = previewUrl(u)
+    currentFile.value = ''
+    srcDoc.value = ''
+    renderMode.value = /\.pdf$/i.test(u) ? 'pdf' : 'image'
+    frameKey.value++
+    loading.value = true
+    return
+  }
+  if (content) {
+    // 服务端/文件树已把文本读好发过来：按扩展名决定怎么渲染。
+    // Markdown 先转成 HTML 再塞进 srcdoc，并补一份基础排版，否则裸 md 在 iframe 里就是纯文本。
+    input.value = u
+    let doc = content
+    if (/\.(md|markdown)$/i.test(u)) {
+      doc = '<!doctype html><meta charset="utf-8"><style>body{font:14px/1.7 -apple-system,"Segoe UI",sans-serif;'
+        + 'max-width:860px;margin:32px auto;padding:0 24px;color:#24292f}h1,h2,h3{line-height:1.3}'
+        + 'pre{background:#f6f8fa;padding:12px;border-radius:6px;overflow:auto}code{font-family:Consolas,monospace}'
+        + 'img{max-width:100%}table{border-collapse:collapse}td,th{border:1px solid #d0d7de;padding:4px 10px}'
+        + '</style>' + mdToHtml(content)
+    }
+    srcDoc.value = doc
     currentFile.value = u
     url.value = ''
+    renderMode.value = 'html'
     frameKey.value++
     loading.value = true
   } else if (/^https?:\/\//i.test(u) || u.startsWith('/api/preview/')) {
@@ -281,7 +523,7 @@ function applyRequest() {
   } else {
     const f = htmlFiles.value.find((x) => x.path === u || x.name === u)
     if (f) void openLocal(f)
-    else { input.value = u; toast('工作区里没找到这个 HTML，已填入地址栏') }
+    else { input.value = u; toast(t('工作区里没找到这个 HTML，已填入地址栏')) }
   }
 }
 
@@ -294,7 +536,7 @@ async function loadHtmlFiles() {
       for (const n of nodes || []) {
         const p = prefix ? prefix + '/' + n.name : n.name
         if (n.is_dir || n.dir || n.type === 'dir') walk(n.children || [], p)
-        else if (/\.html?$/i.test(n.name)) htmlFiles.value.push({ ws: ws.value!.id, name: n.name, path: p })
+        else if (/\.(html?|svg|md|markdown|png|jpe?g|gif|webp|bmp|pdf)$/i.test(n.name)) htmlFiles.value.push({ ws: ws.value!.id, name: n.name, path: p })
       }
     }
     walk(tree as any[], '')
@@ -310,6 +552,7 @@ function go() {
   url.value = u
   currentFile.value = ''
   srcDoc.value = ''
+  renderMode.value = /\.pdf$/i.test(v) ? 'pdf' : 'html'
   frameKey.value++
   loading.value = true
 }
@@ -330,16 +573,36 @@ function onLoad() {
 }
 
 async function openLocal(f: { ws: string; name: string; path: string }) {
+  // HTML/SVG/图片/PDF 都走静态资源 URL：相对路径的 CSS/JS 才能加载；
+  // 只有 Markdown 需要读文本转 HTML（它本身没有相对资源）。
+  if (/\.(html?|svg|png|jpe?g|gif|webp|bmp|pdf)$/i.test(f.path)) {
+    input.value = f.path
+    url.value = previewUrl(`/api/preview/${f.ws}/${f.path.split('/').map(encodeURIComponent).join('/')}`)
+    currentFile.value = ''
+    srcDoc.value = ''
+    renderMode.value = /\.pdf$/i.test(f.path) ? 'pdf'
+      : /\.(png|jpe?g|gif|webp|bmp)$/i.test(f.path) ? 'image' : 'html'
+    frameKey.value++
+    loading.value = true
+    return
+  }
   try {
     const r = await wsFile(f.ws, f.path)
-    if (r.truncated) toast('文件太大，预览已截断')
-    srcDoc.value = r.text
+    if (r.truncated) toast(t('文件太大，预览已截断'))
+    let doc = r.text || ''
+    if (/\.(md|markdown)$/i.test(f.path)) {
+      doc = '<!doctype html><meta charset="utf-8"><style>body{font:14px/1.7 -apple-system,"Segoe UI",sans-serif;'
+        + 'max-width:860px;margin:32px auto;padding:0 24px;color:#24292f}pre{background:#f6f8fa;padding:12px;'
+        + 'border-radius:6px;overflow:auto}img{max-width:100%}</style>' + mdToHtml(doc)
+    }
+    srcDoc.value = doc
     currentFile.value = f.path
     url.value = ''
+    renderMode.value = 'html'
     frameKey.value++
     loading.value = true
   } catch (e: any) {
-    toast(e?.message || '读取失败')
+    toast(e?.message || t('读取失败'))
   }
 }
 
@@ -353,24 +616,41 @@ function openExternal() {
 <template>
   <div class="pv">
     <div class="pv-bar">
-      <input v-model="input" placeholder="localhost:5173 或任意网址，回车打开" spellcheck="false" @keydown.enter="go" />
-      <button class="pv-btn" title="打开" @click="go"><Icon name="arrow-up" :size="13" /></button>
-      <button class="pv-btn" title="刷新" @click="reload"><Icon name="refresh" :size="13" /></button>
-      <button class="pv-btn" title="在系统浏览器打开" @click="openExternal"><Icon name="share" :size="13" /></button>
+      <input v-model="input" :placeholder="t('localhost:5173 或任意网址，回车打开')" spellcheck="false" @keydown.enter="go" />
+      <button class="pv-btn" :title="t('打开')" @click="go"><Icon name="arrow-up" :size="13" /></button>
+      <button class="pv-btn" :title="t('刷新')" @click="reload"><Icon name="refresh" :size="13" /></button>
+      <button class="pv-btn" :class="{ on: annotating }" :title="t('框选批注：在画面上圈一块写评论，反馈送回会话')" @click="toggleAnnotate"><Icon name="pen" :size="13" /></button>
+      <button class="pv-btn" :class="{ on: verifying }" :title="t('验收一下：出一份带截图的验收报告，归档进产物页')" @click="generateVerifyReport"><Icon name="check" :size="13" /></button>
+      <button
+        class="pv-btn"
+        :class="{ on: shell.previewZoom }"
+        :title="shell.previewZoom ? t('还原预览宽度（双击分隔条也可复位）') : t('放大预览：占满可用宽度，侧栏收到最窄')"
+        @click="togglePreviewZoom"
+      ><Icon :name="shell.previewZoom ? 'collapse' : 'external'" :size="13" /></button>
+      <button class="pv-btn" :title="t('在系统浏览器打开')" @click="openExternal"><Icon name="share" :size="13" /></button>
     </div>
 
     <div v-if="htmlFiles.length" class="pv-files">
-      <span class="pv-files-label">工作区网页</span>
+      <span class="pv-files-label">{{ t('工作区网页') }}</span>
       <button v-for="f in htmlFiles" :key="f.path" :class="{ on: currentFile === f.path }" @click="openLocal(f)">
         <Icon name="file" :size="12" />{{ f.name }}
       </button>
-      <button v-if="currentFile" class="pv-files-edit" @click="openCodeViewer(ws!.id, currentFile, false)">查看源码</button>
+      <button v-if="currentFile" class="pv-files-edit" @click="openCodeViewer(ws!.id, currentFile, false)">{{ t('查看源码') }}</button>
     </div>
-    <div v-else-if="!ws" class="pv-tip">绑定工作区后，这里会列出里面的 HTML 文件，点一下直接预览。</div>
+    <div v-else-if="!ws" class="pv-tip">{{ t('绑定工作区后，这里会列出里面的 HTML 文件，点一下直接预览。') }}</div>
 
     <div class="pv-stage">
+      <img
+        v-if="renderMode === 'image' && url"
+        :key="frameKey"
+        class="pv-image"
+        :src="url"
+        :alt="t('预览图片')"
+        @load="loading = false"
+        @error="loading = false; toast('图片加载失败')"
+      />
       <iframe
-        v-if="url || srcDoc"
+        v-else-if="url || srcDoc"
         ref="frame"
         :key="frameKey"
         :src="url || undefined"
@@ -380,10 +660,40 @@ function openExternal() {
       ></iframe>
       <div v-else class="pv-empty">
         <Icon name="globe" :size="26" />
-        <p>在上方输入地址，或点工作区里的 HTML 文件</p>
-        <span>本地 dev server（Vite / Next / Python http.server）都能直接在这里看效果</span>
+        <p>{{ t('在上方输入地址，或点文件树里的预览按钮') }}</p>
+        <span>{{ t('HTML / SVG / 图片 / Markdown / PDF 都能直接在这里看效果；本地 dev server 也支持') }}</span>
       </div>
-      <div v-if="loading" class="pv-loading">加载中…</div>
+      <div v-if="loading" class="pv-loading">{{ t('加载中…') }}</div>
+      <!-- AI 操作状态条（Kimi Code 式）：AI 操作页面时浮现，一键接管 / 交还 -->
+      <div v-if="showAgentBar" class="pv-agent" :class="{ user: takenOver }">
+        <span class="pv-agent-dot"></span>
+        <span class="pv-agent-txt">{{ takenOver ? t('已接管 · 操作权在你') : t('AI 正在操作页面') }}</span>
+        <span class="pv-agent-time">{{ fmtElapsed(takenOver ? userElapsed : aiElapsed) }}</span>
+        <button class="pv-agent-btn" @click="takenOver ? handBack() : takeover()">
+          <Icon :name="takenOver ? 'refresh' : 'pen'" :size="12" />
+          {{ takenOver ? t('交还给 AI') : t('我来接管') }}
+        </button>
+      </div>
+      <!-- 批注层：盖在 iframe 上，拖动框选 → 写评论 → 送回会话 -->
+      <div
+        v-if="annotating"
+        ref="annStage"
+        class="pv-ann"
+        @pointerdown="annDown"
+        @pointermove="annMove"
+        @pointerup="annUp"
+        @pointercancel="annUp"
+      >
+        <div v-if="box && box.w > 3 && box.h > 3" class="pv-ann-box" :style="{ left: box.x + 'px', top: box.y + 'px', width: box.w + 'px', height: box.h + 'px' }"></div>
+        <div v-if="box && box.w > 3" class="pv-ann-form" @pointerdown.stop>
+          <span class="pv-ann-tip">{{ t('框选区域已选中') }}</span>
+          <input v-model="boxComment" :placeholder="t('这里有什么问题？如：间距不对 / 按钮太靠边')" @keydown.enter="submitAnnotation" />
+          <div class="pv-ann-acts">
+            <button @click="toggleAnnotate">{{ t('取消') }}</button>
+            <button class="ok" @click="submitAnnotation">{{ t('送回会话 →') }}</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 </template>
@@ -402,8 +712,73 @@ function openExternal() {
 .pv-tip { font-size: 11px; color: var(--txt-dim); line-height: 1.6; flex: none; }
 .pv-stage { position: relative; flex: 1; min-height: 0; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; background: var(--bg); }
 .pv-stage iframe { width: 100%; height: 100%; border: 0; background: #fff; }
+.pv-image { width: 100%; height: 100%; object-fit: contain; display: block; background: #1a1a1a; }
 .pv-empty { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--txt-dim); text-align: center; padding: 20px; }
 .pv-empty p { margin: 0; font-size: 12.5px; color: var(--txt); }
 .pv-empty span { font-size: 11px; line-height: 1.6; }
 .pv-loading { position: absolute; left: 8px; top: 8px; padding: 3px 8px; border-radius: 5px; background: var(--surface); color: var(--txt-dim); font-size: 11px; }
+/* AI 操作状态条：深色胶囊浮在预览画面底部中央（Kimi Code 式） */
+.pv-agent {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: 8;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 8px 7px 12px;
+  border-radius: 999px;
+  background: rgba(18, 18, 24, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+  color: #e8e8ee;
+  font-size: 12px;
+  white-space: nowrap;
+  backdrop-filter: blur(6px);
+}
+.pv-agent-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #e06c75;
+  animation: pv-agent-pulse 1.2s ease-in-out infinite;
+}
+.pv-agent.user .pv-agent-dot {
+  background: #6BA88E;
+  animation: none;
+}
+@keyframes pv-agent-pulse {
+  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(224, 108, 117, 0.5); }
+  50% { opacity: 0.55; box-shadow: 0 0 0 5px rgba(224, 108, 117, 0); }
+}
+.pv-agent-txt { font-weight: 500; }
+.pv-agent.user .pv-agent-txt { color: #9fd4b8; }
+.pv-agent-time { color: rgba(255, 255, 255, 0.55); font-variant-numeric: tabular-nums; font-size: 11.5px; }
+.pv-agent-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 12px;
+  border: 0;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.92);
+  color: #14141a;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.pv-agent-btn:hover { background: #fff; }
+.pv-agent.user .pv-agent-btn { background: rgba(107, 168, 142, 0.9); color: #0e1713; }
+.pv-agent.user .pv-agent-btn:hover { background: #6BA88E; }
+.pv-btn.on { color: var(--accent-text); border-color: var(--accent); background: rgba(var(--accent-rgb), 0.14); }
+/* 批注层：半透明蒙层能看见画面，框选用强调色描边 */
+.pv-ann { position: absolute; inset: 0; z-index: 6; cursor: crosshair; background: rgba(0, 0, 0, 0.04); touch-action: none; }
+.pv-ann-box { position: absolute; border: 2px solid #e5c07b; background: rgba(229, 192, 123, 0.14); box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.12); pointer-events: none; }
+.pv-ann-form { position: absolute; left: 8px; right: 8px; bottom: 8px; display: flex; flex-direction: column; gap: 6px; padding: 10px; border-radius: 9px; background: var(--surface); border: 1px solid var(--accent); box-shadow: var(--shadow-pop); }
+.pv-ann-tip { font-size: 10.5px; color: var(--accent-text); }
+.pv-ann-form input { width: 100%; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--txt); font-size: 12px; }
+.pv-ann-acts { display: flex; justify-content: flex-end; gap: 6px; }
+.pv-ann-acts button { padding: 4px 10px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--txt-dim); font-size: 11px; cursor: pointer; }
+.pv-ann-acts button.ok { color: var(--accent-text); border-color: var(--accent); background: rgba(var(--accent-rgb), 0.12); }
 </style>

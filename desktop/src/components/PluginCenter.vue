@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { t } from '../lib/i18n'
+import { localizeServerMessage } from '../lib/serverText'
 import { computed, onUnmounted, reactive, ref, watch } from 'vue'
 import { ui, toast, state } from '../lib/state'
 import {
@@ -25,6 +27,8 @@ import {
   type McpPreset,
 } from '../lib/api'
 import Icon from './Icon.vue'
+import UiSheet from './ui/UiSheet.vue'
+import UiIconButton from './ui/UiIconButton.vue'
 
 /**
  * 插件中心（商店页版，AutoClaw 式）：
@@ -58,6 +62,7 @@ watch(
       }
     }
   },
+  { immediate: true }, // 整页随 v-if 挂载时 ui.skills 已为 true，watch 不会自己触发，这里补一次
 )
 onUnmounted(() => {
   if (confirmTimer) clearTimeout(confirmTimer)
@@ -98,7 +103,7 @@ async function ensureMarket(force = false) {
     mkt.mcp = r.mcp || []
     mkt.source = r.source || 'online'
   } catch (e: any) {
-    mkt.err = e.message || '市场暂时不可用'
+    mkt.err = e.message || t('市场暂时不可用')
   } finally {
     mkt.loading = false
   }
@@ -114,10 +119,10 @@ async function installSkillEntry(e: MarketSkillEntry) {
   busy[key] = true
   try {
     const r = await importSkill(e.file ? { file: e.file } : { url: e.url })
-    toast(r.updated ? `已更新「${r.name}」` : `已安装「${r.name}」`)
+    toast(r.updated ? t('已更新「{name}」', { name: r.name }) : t('已安装「{name}」', { name: r.name }))
     await refreshQuiet()
   } catch (err: any) {
-    toast(err.message || '安装失败', 4600)
+    toast(err.message || t('安装失败'), 4600)
   } finally {
     busy[key] = false
   }
@@ -126,17 +131,17 @@ async function installSkillEntry(e: MarketSkillEntry) {
 async function installMcpEntry(e: MarketMcpEntry) {
   const key = 'mc:' + e.title
   busy[key] = true
-  toast(`正在安装「${e.title}」…首次会联网下载依赖，可能要十几秒`)
+  toast(t('正在安装「{name}」…首次会联网下载依赖，可能要十几秒', { name: e.title }))
   try {
     const r = await importMcpServers(JSON.stringify(e.config ?? {}))
     const oks = r.results.filter((x) => x.ok)
     const fails = r.results.filter((x) => !x.ok)
-    if (oks.length === 1) toast(`已安装 ${oks[0].name}（${oks[0].tools} 个工具）`)
-    else if (oks.length > 1) toast(`已安装 ${oks.length} 个组件`)
-    if (fails.length) toast(fails.map((x) => `${x.name}：${x.error}`).join('；').slice(0, 180), 5600)
+    if (oks.length === 1) toast(t('已安装 {name}（{n} 个工具）', { name: oks[0].name, n: String(oks[0].tools) }))
+    else if (oks.length > 1) toast(t('已安装 {n} 个组件', { n: String(oks.length) }))
+    if (fails.length) toast(fails.map((x) => `${x.name}: ${x.error}`).join('; ').slice(0, 180), 5600)
     await refreshQuiet()
   } catch (err: any) {
-    toast(err.message || '安装失败', 4600)
+    toast(err.message || t('安装失败'), 4600)
   } finally {
     busy[key] = false
   }
@@ -145,7 +150,7 @@ async function installMcpEntry(e: MarketMcpEntry) {
 /* ---- 引用到对话（WorkBuddy 式：卡片旁聊天图标 → 跳回对话，输入框挂引用标识） ---- */
 function chatWith(s: Skill) {
   state.pendingSkill = { name: s.name, desc: s.desc || '' }
-  toast(`已引用「${s.name}」，回对话输入需求即可`)
+  toast(t('已引用「{name}」，回对话输入需求即可', { name: s.name }))
   closeSkills()
 }
 async function chatWithEntry(e: MarketSkillEntry) {
@@ -156,15 +161,15 @@ async function chatWithEntry(e: MarketSkillEntry) {
       const r = await importSkill(e.file ? { file: e.file } : { url: e.url })
       await refreshQuiet()
       state.pendingSkill = { name: r.name }
-      toast(`已安装并引用「${r.name}」`)
+      toast(t('已安装并引用「{name}」', { name: r.name }))
     } else {
       const s = skills.value.find((x) => x.name.toLowerCase() === e.title.toLowerCase())
       if (s) state.pendingSkill = { name: s.name, desc: s.desc || '' }
-      toast(`已引用「${s?.name || e.title}」，回对话输入需求即可`)
+      toast(t('已引用「{name}」，回对话输入需求即可', { name: s?.name || e.title }))
     }
     closeSkills()
   } catch (err: any) {
-    toast(err.message || '安装失败', 4600)
+    toast(err.message || t('安装失败'), 4600)
   } finally {
     busy[key] = false
   }
@@ -172,7 +177,7 @@ async function chatWithEntry(e: MarketSkillEntry) {
 /* 问一问：不再往输入框塞「用「XX」插件」纯文本，改成 WorkBuddy 式引用胶囊（带图标） */
 function askPlugin(title: string, icon = '🧩', desc = '') {
   state.pendingSkill = { name: title, desc, kind: 'plugin', icon }
-  toast(`已引用插件「${title}」，回对话直接提问即可`)
+  toast(t('已引用插件「{name}」，回对话直接提问即可', { name: title }))
   closeSkills()
 }
 /* 已装 MCP 卡用内部 name（files / thinking），显示名和图标要从 presets 反查 */
@@ -198,23 +203,35 @@ function match(q: string, ...texts: string[]) {
   return texts.join(' ').toLowerCase().includes(q)
 }
 const q = computed(() => query.value.trim().toLowerCase())
+/** 市场加载失败时的配置引导：只显示「暂不可达 + 重试」用户无从下手，
+ *  按错误类型给出 market_url / --market-dir 的具体配置路径。 */
+const marketSetupHint = computed(() => {
+  const e = mkt.err || ''
+  if (e.includes('未配置 market_url'))
+    return t('市场还没配置。两个办法：① 源码运行时在启动命令加 --market-dir 指向市场目录（如 ios/market）；② 打开数据目录的 config.json，把 market_url 设为市场索引 JSON 的地址。配好后点「重试」。')
+  if (e.includes('市场暂不可达'))
+    return t('市场索引拉取失败：检查本机网络，或确认 config.json 里的 market_url 可达；源码运行也可以加 --market-dir 用本地市场目录兜底。')
+  return ''
+})
 
 interface Group<T> {
   name: string
   items: T[]
 }
-const CATS = ['热门推荐', '生态精选', '效率办公', '内容创作', '学习成长', '开发者', '生活助手', '其他']
+const CAT_KEYS = ['热门推荐', '生态精选', '效率办公', '内容创作', '学习成长', '开发者', '生活助手', '其他']
 function groupByCat<T extends { title: string; desc?: string; category?: string }>(list: T[]): Group<T>[] {
   const filtered = list.filter((x) => match(q.value, x.title, x.desc || ''))
   const groups: Group<T>[] = []
-  const push = (name: string) => {
-    const items = filtered.filter((x) => (x.category || '其他') === name)
-    if (items.length) groups.push({ name, items })
+  const push = (raw: string, label: string) => {
+    const items = filtered.filter((x) => (x.category || '其他') === raw)
+    if (items.length) groups.push({ name: label, items })
   }
-  CATS.forEach(push)
+  for (const k of CAT_KEYS) push(k, t(k))
   for (const x of filtered) {
-    const c = x.category || '其他'
-    if (!CATS.includes(c) && !groups.some((g) => g.name === c)) push(c)
+    const raw = x.category || '其他'
+    if (!CAT_KEYS.includes(raw) && !groups.some((g) => g.name === raw)) {
+      groups.push({ name: raw, items: filtered.filter((y) => (y.category || '其他') === raw) })
+    }
   }
   return groups
 }
@@ -254,7 +271,7 @@ async function onToggleMcp(s: McpServer) {
     await toggleMcpServer(s.name)
     await refreshQuiet()
   } catch (e: any) {
-    toast(e.message || '操作失败')
+    toast(e.message || t('操作失败'))
   }
 }
 async function onReconnect(s: McpServer) {
@@ -263,7 +280,7 @@ async function onReconnect(s: McpServer) {
     await reconnectMcpServer(s.name)
     await refreshQuiet()
   } catch (e: any) {
-    toast(e.message || '重连失败')
+    toast(e.message || t('重连失败'))
   } finally {
     busy['rc:' + s.name] = false
   }
@@ -273,9 +290,9 @@ async function onVerify(s: McpServer) {
   try {
     const r = await verifyMcpServer(s.name)
     await refreshQuiet()
-    toast(r.verified === true ? `验证通过 · ${r.ms ?? 0}ms（${r.tool || '工具'}）` : `验证失败：${r.error || '工具调用没通过'}`, r.verified === true ? 2600 : 5200)
+    toast(r.verified === true ? t('验证通过 · {ms}ms（{tool}）', { ms: String(r.ms ?? 0), tool: r.tool || t('工具') }) : t('验证失败：{err}', { err: r.error || t('工具调用没通过') }), r.verified === true ? 2600 : 5200)
   } catch (e: any) {
-    toast(e.message || '验证请求失败')
+    toast(e.message || t('验证请求失败'))
   } finally {
     busy['vf:' + s.name] = false
   }
@@ -293,10 +310,10 @@ async function onDelMcp(s: McpServer) {
   confirmDel.value = ''
   try {
     await delMcpServer(s.name)
-    toast('已删除 ' + s.name)
+    toast(t('已删除 ') + s.name)
     await refreshQuiet()
   } catch (e: any) {
-    toast(e.message || '删除失败')
+    toast(e.message || t('删除失败'))
   }
 }
 
@@ -310,13 +327,13 @@ async function addPreset(p: McpPreset) {
   }
   const key = 'pr:' + p.id
   busy[key] = true
-  toast(`正在接入 ${p.title}…连接验证可能要几秒`)
+  toast(t('正在接入 {name}…连接验证可能要几秒', { name: p.title }))
   try {
     const j = await saveMcpServer({ name: p.name, command: p.command, args: p.args || [], env: p.env })
     reportSaved(j, p.name)
     await refreshQuiet()
   } catch (e: any) {
-    toast(e.message || '添加失败', 4200)
+    toast(e.message || t('添加失败'), 4200)
   } finally {
     busy[key] = false
   }
@@ -324,7 +341,7 @@ async function addPreset(p: McpPreset) {
 async function savePresetKey(p: McpPreset) {
   const k = keyInput.value.trim()
   if (!k) {
-    toast('先填 Key')
+    toast(t('先填 Key'))
     return
   }
   const key = 'key:' + p.id
@@ -347,7 +364,7 @@ async function savePresetKey(p: McpPreset) {
     keyOpen.value = ''
     await refreshQuiet()
   } catch (e: any) {
-    toast(e.message || '接入失败', 4200)
+    toast(e.message || t('接入失败'), 4200)
   } finally {
     busy[key] = false
   }
@@ -357,8 +374,8 @@ function toggleKey(p: McpPreset) {
   keyInput.value = ''
 }
 function reportSaved(j: { ok: boolean; error: string; replaced: boolean; tools: string[] }, name: string) {
-  if (j.ok) toast(`${j.replaced ? '已更新' : '已接入'} ${name}（${j.tools.length} 个工具）`)
-  else toast(`已保存 ${name}，但没连上：${j.error || '未知原因'}`, 5600)
+  if (j.ok) toast(`${j.replaced ? t('已更新') : t('已接入')} ${name}${t('（{n} 个工具）', { n: String(j.tools.length) })}`)
+  else toast(t('已保存 {name}，但没连上：{err}', { name, err: j.error || t('未知原因') }), 5600)
 }
 
 /* ---- 技能：模板库 / 导入 / 增删改 ---- */
@@ -383,7 +400,7 @@ function adoptSuggest(s: { name: string; desc: string; content: string; pattern:
   form.desc = s.desc
   form.content = s.content
   suggestOpen.value = false
-  toast('已填入建议内容，确认后点保存即可')
+  toast(t('已填入建议内容，确认后点保存即可'))
 }
 function dismissSuggest(idx: number) {
   const s = state.skillSuggests[idx]
@@ -397,72 +414,72 @@ function dismissSuggest(idx: number) {
   state.skillSuggests.splice(idx, 1)
 }
 
-const SKILL_TEMPLATES: { name: string; desc: string; content: string }[] = [
+const SKILL_TEMPLATES = computed<{ name: string; desc: string; content: string }[]>(() => [
   {
-    name: '代码审查员',
-    desc: '提交代码前先让 AI 过一遍',
+    name: t('代码审查员'),
+    desc: t('提交代码前先让 AI 过一遍'),
     content:
-      '你现在是严格的代码审查员。审查我给出的代码时：\n1. 先给结论：可合入 / 需修改 / 有严重问题，一句话说明；\n2. 按严重程度列问题：🔴 必须修（bug、安全）、🟡 建议改（性能、命名、结构）、🟢 可选（风格）；\n3. 每个问题都给出修改后的代码片段，不要只讲概念；\n4. 最后两行总结改动影响面和回归风险。所有代码块用 markdown 代码框并标注语言。',
+      t('你现在是严格的代码审查员。审查我给出的代码时：\n1. 先给结论：可合入 / 需修改 / 有严重问题，一句话说明；\n2. 按严重程度列问题：🔴 必须修（bug、安全）、🟡 建议改（性能、命名、结构）、🟢 可选（风格）；\n3. 每个问题都给出修改后的代码片段，不要只讲概念；\n4. 最后两行总结改动影响面和回归风险。所有代码块用 markdown 代码框并标注语言。'),
   },
   {
-    name: '周报生成器',
-    desc: '零散流水账整理成正式周报',
+    name: t('周报生成器'),
+    desc: t('零散流水账整理成正式周报'),
     content:
-      '把我口述的本周工作记录整理成正式周报，结构：\n## 本周完成\n- 按「事项 — 结果/数据」列出，能量化的必须量化\n## 进行中\n- 标注进度和预计完成时间\n## 风险与求助\n- 阻塞点、需要协调的资源\n## 下周计划\n- 3-5 条按优先级排序\n语气专业克制，不夸大，不用表情符号。',
+      t('把我口述的本周工作记录整理成正式周报，结构：\n## 本周完成\n- 按「事项 — 结果/数据」列出，能量化的必须量化\n## 进行中\n- 标注进度和预计完成时间\n## 风险与求助\n- 阻塞点、需要协调的资源\n## 下周计划\n- 3-5 条按优先级排序\n语气专业克制，不夸大，不用表情符号。'),
   },
   {
-    name: '中英互译',
-    desc: '信达雅风格的双向翻译',
+    name: t('中英互译'),
+    desc: t('信达雅风格的双向翻译'),
     content:
-      '你是专业双语译员。我给中文你译成英文，给英文你译成中文：\n1. 先给译文，符合目标语言表达习惯，不逐字硬译；\n2. 专业术语首次出现附原文；\n3. 原文有歧义时在「备注」里列出你的理解假设；\n4. 不添加原文没有的内容，也不遗漏任何信息。',
+      t('你是专业双语译员。我给中文你译成英文，给英文你译成中文：\n1. 先给译文，符合目标语言表达习惯，不逐字硬译；\n2. 专业术语首次出现附原文；\n3. 原文有歧义时在「备注」里列出你的理解假设；\n4. 不添加原文没有的内容，也不遗漏任何信息。'),
   },
   {
-    name: '会议纪要',
-    desc: '口述要点秒变正式纪要',
+    name: t('会议纪要'),
+    desc: t('口述要点秒变正式纪要'),
     content:
-      '我把会议内容口述给你（零散、口语化），你输出正式纪要：\n## 会议主题\n## 参与人\n## 结论与决议（逐条编号）\n## 待办事项（表格：事项 | 负责人 | 截止时间）\n## 遗留问题\n不确定的信息标注「（待确认）」，不要编造没提到的内容。',
+      t('我把会议内容口述给你（零散、口语化），你输出正式纪要：\n## 会议主题\n## 参与人\n## 结论与决议（逐条编号）\n## 待办事项（表格：事项 | 负责人 | 截止时间）\n## 遗留问题\n不确定的信息标注「（待确认）」，不要编造没提到的内容。'),
   },
   {
-    name: '小红书文案',
-    desc: '种草笔记风格，带标题和标签',
+    name: t('小红书文案'),
+    desc: t('种草笔记风格，带标题和标签'),
     content:
-      '把我的产品/主题写成小红书种草笔记：\n1. 20 字内吸睛标题（带 1-2 个 emoji）；\n2. 正文 200-300 字，口语化、有场景感，分段配 emoji；\n3. 结尾 5-7 个话题标签（# 开头）；\n4. 语气真诚不浮夸，突出真实体验而不是广告腔。',
+      t('把我的产品/主题写成小红书种草笔记：\n1. 20 字内吸睛标题（带 1-2 个 emoji）；\n2. 正文 200-300 字，口语化、有场景感，分段配 emoji；\n3. 结尾 5-7 个话题标签（# 开头）；\n4. 语气真诚不浮夸，突出真实体验而不是广告腔。'),
   },
   {
-    name: 'SQL 优化助手',
-    desc: '慢查询分析与改写',
+    name: t('SQL 优化助手'),
+    desc: t('慢查询分析与改写'),
     content:
-      '你是资深 DBA。我给你 SQL 和表结构（或执行计划），你输出：\n1. 这条 SQL 在做什么（一句话）；\n2. 性能风险点逐条指出并解释：全表扫描、索引失效、隐式转换、N+1 等；\n3. 优化后的完整 SQL（可直接执行）；\n4. 建议补充的索引（CREATE INDEX 语句）与预期收益。表结构没给全就先问我，不要瞎猜字段。',
+      t('你是资深 DBA。我给你 SQL 和表结构（或执行计划），你输出：\n1. 这条 SQL 在做什么（一句话）；\n2. 性能风险点逐条指出并解释：全表扫描、索引失效、隐式转换、N+1 等；\n3. 优化后的完整 SQL（可直接执行）；\n4. 建议补充的索引（CREATE INDEX 语句）与预期收益。表结构没给全就先问我，不要瞎猜字段。'),
   },
   {
-    name: '英语陪练',
-    desc: '对话式练习 + 逐句纠错',
+    name: t('英语陪练'),
+    desc: t('对话式练习 + 逐句纠错'),
     content:
-      '做我的英语陪练：\n1. 用日常英语向我提问或回应，自然推进对话；\n2. 我每次回复后：先用英语正常回应推进话题，再用简短列表指出我的语法/用词问题，并给出更地道的说法；\n3. 新单词附中文注释；\n4. 每 5 轮用中文小结一次我的高频错误。',
+      t('做我的英语陪练：\n1. 用日常英语向我提问或回应，自然推进对话；\n2. 我每次回复后：先用英语正常回应推进话题，再用简短列表指出我的语法/用词问题，并给出更地道的说法；\n3. 新单词附中文注释；\n4. 每 5 轮用中文小结一次我的高频错误。'),
   },
   {
-    name: '邮件回复助手',
-    desc: '得体的工作邮件秒回',
+    name: t('邮件回复助手'),
+    desc: t('得体的工作邮件秒回'),
     content:
-      '你现在是职场邮件助手。我给你邮件原文或要点，你输出回复：\n1. 先一句话判断对方意图；\n2. 回复正文：称呼 + 核心回应（先结论后细节）+ 行动项/时间承诺 + 结尾礼貌用语；\n3. 语气专业得体，不卑不亢；敏感事项（拒绝/催办/道歉）单独给出委婉措辞版本；\n4. 原文涉及英文时，中英文版本各给一份。',
+      t('你现在是职场邮件助手。我给你邮件原文或要点，你输出回复：\n1. 先一句话判断对方意图；\n2. 回复正文：称呼 + 核心回应（先结论后细节）+ 行动项/时间承诺 + 结尾礼貌用语；\n3. 语气专业得体，不卑不亢；敏感事项（拒绝/催办/道歉）单独给出委婉措辞版本；\n4. 原文涉及英文时，中英文版本各给一份。'),
   },
   {
-    name: '任务拆解师',
-    desc: '把大目标拆成可执行的小步骤',
+    name: t('任务拆解师'),
+    desc: t('把大目标拆成可执行的小步骤'),
     content:
-      '你现在是任务拆解专家。我给你一个目标（可能很大很模糊），你输出：\n## 目标重述（一句话确认理解）\n## 拆解结果\n- 按「阶段 → 步骤」两层拆，每步一句话可执行、有明确的完成标准\n- 标注每步预估耗时和依赖关系（哪些可以并行）\n## 第一步行动\n- 拆到最小可动手的那一步，让用户现在就能开始\n避免「了解」「学习」这种不可执行的词。',
+      t('你现在是任务拆解专家。我给你一个目标（可能很大很模糊），你输出：\n## 目标重述（一句话确认理解）\n## 拆解结果\n- 按「阶段 → 步骤」两层拆，每步一句话可执行、有明确的完成标准\n- 标注每步预估耗时和依赖关系（哪些可以并行）\n## 第一步行动\n- 拆到最小可动手的那一步，让用户现在就能开始\n避免「了解」「学习」这种不可执行的词。'),
   },
   {
-    name: '读书笔记',
-    desc: '提炼要点、金句与行动项',
+    name: t('读书笔记'),
+    desc: t('提炼要点、金句与行动项'),
     content:
-      '我给你一本书/一篇文章的名称或内容，你输出读书笔记：\n## 一句话总结\n## 核心观点（3-5 条，每条配书中依据）\n## 金句摘录（原文 + 一句话点评）\n## 行动清单（读完就能做的 3 件事）\n## 适合谁读 / 不适合谁读\n语言精炼，不要复述全书。',
+      t('我给你一本书/一篇文章的名称或内容，你输出读书笔记：\n## 一句话总结\n## 核心观点（3-5 条，每条配书中依据）\n## 金句摘录（原文 + 一句话点评）\n## 行动清单（读完就能做的 3 件事）\n## 适合谁读 / 不适合谁读\n语言精炼，不要复述全书。'),
   },
-]
-function useTpl(t: { name: string; desc: string; content: string }) {
-  form.name = t.name
-  form.desc = t.desc
-  form.content = t.content
+])
+function useTpl(tpl: { name: string; desc: string; content: string }) {
+  form.name = tpl.name
+  form.desc = tpl.desc
+  form.content = tpl.content
   form.editing = ''
   form.open = true
   tplOpen.value = false
@@ -479,23 +496,23 @@ async function doImport() {
   const text = imp.text.trim()
   const url = imp.url.trim()
   if (imp.mode === 'text' && !text) {
-    toast('先粘贴 SKILL.md 内容')
+    toast(t('先粘贴 SKILL.md 内容'))
     return
   }
   if (imp.mode === 'url' && !url) {
-    toast('先填链接')
+    toast(t('先填链接'))
     return
   }
   imp.busy = true
   try {
     const r = await importSkill(imp.mode === 'text' ? { text } : { url })
-    toast(r.updated ? `已更新「${r.name}」` : `已导入「${r.name}」`)
+    toast(r.updated ? t('已更新「{name}」', { name: r.name }) : t('已导入「{name}」', { name: r.name }))
     imp.open = false
     imp.text = ''
     imp.url = ''
     await refreshQuiet()
   } catch (e: any) {
-    toast(e.message || '导入失败', 4600)
+    toast(e.message || t('导入失败'), 4600)
   } finally {
     imp.busy = false
   }
@@ -510,11 +527,11 @@ function editSkill(s: Skill) {
 }
 async function submit() {
   if (!form.name.trim()) {
-    toast('先给技能起个名字')
+    toast(t('先给技能起个名字'))
     return
   }
   if (!form.content.trim()) {
-    toast('技能内容（提示词）不能为空')
+    toast(t('技能内容（提示词）不能为空'))
     return
   }
   saving.value = true
@@ -526,11 +543,11 @@ async function submit() {
       content: form.content.trim(),
       enabled: true,
     })
-    toast(form.editing ? '技能已更新' : '技能已添加')
+    toast(form.editing ? t('技能已更新') : t('技能已添加'))
     form.open = false
     await refreshQuiet()
   } catch (e: any) {
-    toast(e.message || '保存失败', 4200)
+    toast(e.message || t('保存失败'), 4200)
   } finally {
     saving.value = false
   }
@@ -540,7 +557,7 @@ async function onToggleSkill(s: Skill) {
     await toggleSkill(s.id)
     await refreshQuiet()
   } catch (e: any) {
-    toast(e.message || '操作失败')
+    toast(e.message || t('操作失败'))
   }
 }
 async function onDelSkill(s: Skill) {
@@ -556,33 +573,33 @@ async function onDelSkill(s: Skill) {
   confirmDel.value = ''
   try {
     await delSkill(s.id)
-    toast('已删除')
+    toast(t('已删除'))
     await refreshQuiet()
   } catch (e: any) {
-    toast(e.message || '删除失败')
+    toast(e.message || t('删除失败'))
   }
 }
 </script>
 
 <template>
-  <div id="pluginCenter" class="sheet" :class="{ open: ui.skills }" :inert="!ui.skills">
+  <UiSheet id="pluginCenter" :open="ui.skills" bare @close="closeSkills">
     <div class="pc-head">
-      <button class="icon-btn" aria-label="返回" @click="closeSkills">
+      <UiIconButton :label="t('返回')" @click="closeSkills">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 12H5M12 19l-7-7 7-7" /></svg>
-      </button>
-      <h2>插件中心</h2>
+      </UiIconButton>
+      <h2>{{ t('插件中心') }}</h2>
       <div class="pc-search">
         <Icon name="search" :size="14" />
-        <input v-model="query" placeholder="搜索插件或技能" />
+        <input v-model="query" :placeholder="t('搜索插件或技能')" />
       </div>
-      <button class="icon-btn" title="刷新" @click="refreshAll"><Icon name="refresh" :size="15" /></button>
+      <UiIconButton :label="t('刷新')" @click="refreshAll"><Icon name="refresh" :size="15" /></UiIconButton>
     </div>
 
     <div class="pc-body">
       <div class="pc-hero">
         <div class="pc-hero-txt">
-          <h3>让你的助手学习新技能</h3>
-          <p>探索、安装技能与插件，给语音助手更强大的能力。</p>
+          <h3>{{ t('让你的助手学习新技能') }}</h3>
+          <p>{{ t('探索、安装技能与插件，给语音助手更强大的能力。') }}</p>
         </div>
         <div class="pc-hero-art" aria-hidden="true">
           <span>🧩</span><span>🧠</span><span>🎨</span><span>📘</span>
@@ -590,16 +607,16 @@ async function onDelSkill(s: Skill) {
       </div>
 
       <div class="pc-tabs">
-        <button :class="{ on: tab === 'plugins' }" @click="tab = 'plugins'">插件</button>
+        <button :class="{ on: tab === 'plugins' }" @click="tab = 'plugins'">{{ t('插件') }}</button>
         <button :class="{ on: tab === 'skills' }" @click="tab = 'skills'">Skill</button>
-        <button :class="{ on: tab === 'connectors' }" @click="tab = 'connectors'">连接器</button>
-        <span v-if="mkt.source === 'local'" class="pc-tabs-note">离线目录</span>
+        <button :class="{ on: tab === 'connectors' }" @click="tab = 'connectors'">{{ t('连接器') }}</button>
+        <span v-if="mkt.source === 'local'" class="pc-tabs-note">{{ t('离线目录') }}</span>
       </div>
 
       <!-- ======================== 插件（MCP） ======================== -->
       <template v-if="tab === 'plugins'">
         <section v-if="installedMcp.length">
-          <h4 class="pc-sec">已安装（{{ installedMcp.length }}）<button class="pc-manage" @click="gotoMcp">管理 ›</button></h4>
+          <h4 class="pc-sec">{{ t('已安装（{n}）', { n: String(installedMcp.length) }) }}<button class="pc-manage" @click="gotoMcp">{{ t('管理 ›') }}</button></h4>
           <div class="pc-grid">
             <div v-for="s in installedMcp" :key="s.name" class="pc-card" :class="{ off: !s.enabled }">
               <div class="pc-ico" :class="grad(s.name)">{{ s.transport === 'http' ? '☁️' : '🧩' }}</div>
@@ -608,14 +625,14 @@ async function onDelSkill(s: Skill) {
                 <span
                   class="pc-vfy"
                   :class="s.verified === true ? 'ok' : s.verified === false ? 'bad' : ''"
-                  :title="s.verified === true ? `工具已跑通${s.verify_ms ? ' · ' + s.verify_ms + 'ms' : ''}` : (s.verified === false ? `连接成功但工具没跑通：${s.verify_error || ''}` : '还没验证工具是否真能用')"
-                >{{ s.verified === true ? '已验证' : s.verified === false ? '验证失败' : '仅连接' }}</span>
+                  :title="s.verified === true ? t('工具已跑通{ms}', { ms: s.verify_ms ? ' · ' + s.verify_ms + 'ms' : '' }) : (s.verified === false ? t('连接成功但工具没跑通：{err}', { err: s.verify_error || '' }) : t('还没验证工具是否真能用'))"
+                >{{ s.verified === true ? t('已验证') : s.verified === false ? t('验证失败') : t('仅连接') }}</span>
                 <span class="pc-desc">
-                  {{ s.desc || (s.transport === 'http' ? '远程服务' : '本地进程') }} · {{ s.tools.length }} 个工具
+                  {{ t(s.desc) || (s.transport === 'http' ? t('远程服务') : t('本地进程')) }} · {{ t('{n} 个工具', { n: String(s.tools.length) }) }}
                   <template v-if="s.status === 'error'"> · {{ s.error?.slice(0, 40) }}</template>
                 </span>
                 <button v-if="s.status === 'error'" class="pc-link" @click="onReconnect(s)">
-                  {{ busy['rc:' + s.name] ? '重连中…' : '重新连接' }}
+                  {{ busy['rc:' + s.name] ? t('重连中…') : t('重新连接') }}
                 </button>
               </div>
               <div class="pc-acts">
@@ -623,7 +640,7 @@ async function onDelSkill(s: Skill) {
                   class="pc-plus"
                   :class="{ busy: busy['vf:' + s.name] }"
                   :disabled="!!busy['vf:' + s.name] || !s.enabled || s.status !== 'running'"
-                  title="验证工具是否真能用（不只是连上）"
+                  :title="t('验证工具是否真能用（不只是连上）')"
                   @click="onVerify(s)"
                 >
                   <Icon name="shield" :size="14" />
@@ -631,15 +648,15 @@ async function onDelSkill(s: Skill) {
                 <button
                   class="pc-plus"
                   :disabled="!s.enabled || s.status !== 'running'"
-                  :title="s.enabled && s.status === 'running' ? '问一问（引用插件）' : '插件未连接或未启用，先恢复连接'"
+                  :title="s.enabled && s.status === 'running' ? t('问一问（引用插件）') : t('插件未连接或未启用，先恢复连接')"
                   @click="() => { const m = presetMeta(s.name); askPlugin(m.title, m.icon, s.desc) }"
                 >
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" /></svg>
                 </button>
-                <button class="pc-plus" :class="{ on: s.enabled }" :title="s.enabled ? '点击停用' : '点击启用'" @click="onToggleMcp(s)">
+                <button class="pc-plus" :class="{ on: s.enabled }" :title="s.enabled ? t('点击停用') : t('点击启用')" @click="onToggleMcp(s)">
                   <Icon :name="s.enabled ? 'check' : 'close'" :size="14" />
                 </button>
-                <button class="pc-plus danger" :title="confirmDel === 'mcp:' + s.name ? '再点一次确认删除' : '删除'" @click="onDelMcp(s)">
+                <button class="pc-plus danger" :title="confirmDel === 'mcp:' + s.name ? t('再点一次确认删除') : t('删除')" @click="onDelMcp(s)">
                   <Icon name="trash" :size="14" />
                 </button>
               </div>
@@ -648,16 +665,16 @@ async function onDelSkill(s: Skill) {
         </section>
 
         <section v-if="presetPlugins.length">
-          <h4 class="pc-sec">本机推荐 · 一键接入</h4>
+          <h4 class="pc-sec">{{ t('本机推荐 · 一键接入') }}</h4>
           <div class="pc-grid">
             <div v-for="p in presetPlugins" :key="p.id" class="pc-card">
               <div class="pc-ico" :class="grad(p.id)">{{ PRESET_ICON[p.id] || '🧩' }}</div>
               <div class="pc-main">
-                <b>{{ p.title }}</b>
-                <span class="pc-desc">{{ p.desc }}</span>
+                <b>{{ t(p.title) }}</b>
+                <span class="pc-desc">{{ t(p.desc) }}</span>
               </div>
-              <span v-if="mcpNames.has(p.name)" class="pc-installed">已接入</span>
-              <button v-if="!mcpNames.has(p.name)" class="pc-plus" :class="{ busy: busy['pr:' + p.id] }" :title="busy['pr:' + p.id] ? '接入中…' : '安装 ' + p.title" :disabled="busy['pr:' + p.id]" @click="addPreset(p)">
+              <span v-if="mcpNames.has(p.name)" class="pc-installed">{{ t('已接入') }}</span>
+              <button v-if="!mcpNames.has(p.name)" class="pc-plus" :class="{ busy: busy['pr:' + p.id] }" :title="busy['pr:' + p.id] ? t('接入中…') : t('安装 ') + p.title" :disabled="busy['pr:' + p.id]" @click="addPreset(p)">
                 <Icon :name="busy['pr:' + p.id] ? 'refresh' : 'plus'" :size="16" />
               </button>
             </div>
@@ -666,16 +683,16 @@ async function onDelSkill(s: Skill) {
 
         <template v-for="g in mcpGroups" :key="g.name">
           <section>
-            <h4 class="pc-sec">{{ g.name }}</h4>
+            <h4 class="pc-sec">{{ t(g.name) }}</h4>
             <div class="pc-grid">
               <div v-for="e in g.items" :key="e.title" class="pc-card">
                 <div class="pc-ico" :class="grad(e.title)">{{ e.icon || '🧩' }}</div>
                 <div class="pc-main">
-                  <b>{{ e.title }}</b>
-                  <span class="pc-desc">{{ e.desc }}</span>
+                  <b>{{ t(e.title) }}</b>
+                  <span class="pc-desc">{{ t(e.desc || '') }}</span>
                 </div>
-                <span v-if="isInstalledMcp(e)" class="pc-installed">已安装</span>
-                <button v-if="!isInstalledMcp(e)" class="pc-plus" :class="{ busy: busy['mc:' + e.title] }" :title="busy['mc:' + e.title] ? '安装中…' : '安装 ' + e.title" :disabled="busy['mc:' + e.title]" @click="installMcpEntry(e)">
+                <span v-if="isInstalledMcp(e)" class="pc-installed">{{ t('已安装') }}</span>
+                <button v-if="!isInstalledMcp(e)" class="pc-plus" :class="{ busy: busy['mc:' + e.title] }" :title="busy['mc:' + e.title] ? t('安装中…') : t('安装 ') + e.title" :disabled="busy['mc:' + e.title]" @click="installMcpEntry(e)">
                   <Icon :name="busy['mc:' + e.title] ? 'refresh' : 'plus'" :size="16" />
                 </button>
               </div>
@@ -683,99 +700,100 @@ async function onDelSkill(s: Skill) {
           </section>
         </template>
 
-        <div v-if="mkt.loading" class="pc-note">读取市场…</div>
+        <div v-if="mkt.loading" class="pc-note">{{ t('读取市场…') }}</div>
         <div v-else-if="mkt.err && !mcpGroups.length" class="pc-note">
-          {{ mkt.err }}
-          <button class="pc-link" @click="retryMarket">重试</button>
+          {{ localizeServerMessage(mkt.err) }}
+          <button class="pc-link" @click="retryMarket">{{ t('重试') }}</button>
+          <p v-if="marketSetupHint" class="pc-setup-hint">{{ marketSetupHint }}</p>
         </div>
         <div v-else-if="!mkt.loading && !mcpGroups.length && !installedMcp.length && !presetPlugins.length" class="pc-note">
-          没有匹配「{{ query }}」的插件。
+          {{ t('没有匹配「{q}」的插件。', { q: query }) }}
         </div>
       </template>
 
       <!-- ======================== Skill ======================== -->
       <template v-else-if="tab === 'skills'">
         <div v-if="!form.open" class="pc-tb">
-          <button class="pc-btn ghost" @click="tplOpen = !tplOpen">📚 模板库</button>
-          <button class="pc-btn ghost" @click="openImport">📥 导入</button>
+          <button class="pc-btn ghost" @click="tplOpen = !tplOpen">{{ t('📚 模板库') }}</button>
+          <button class="pc-btn ghost" @click="openImport">{{ t('📥 导入') }}</button>
           <button v-if="state.skillSuggests.length" class="pc-btn ghost" @click="suggestOpen = !suggestOpen">
-            ✨ 建议 {{ state.skillSuggests.length }}
+            ✨ {{ t('建议 {n}', { n: String(state.skillSuggests.length) }) }}
           </button>
-          <button class="pc-btn" @click="newSkill"><Icon name="plus" :size="14" />新建技能</button>
+          <button class="pc-btn" @click="newSkill"><Icon name="plus" :size="14" />{{ t('新建技能') }}</button>
         </div>
 
         <div v-if="suggestOpen && !form.open && state.skillSuggests.length" class="pc-form">
-          <div style="font-size:12px;color:var(--txt-dim);margin-bottom:6px;">检测到你反复做这些操作，采纳后存成技能，以后一句话就能复用：</div>
+          <div style="font-size:12px;color:var(--txt-dim);margin-bottom:6px;">{{ t('检测到你反复做这些操作，采纳后存成技能，以后一句话就能复用：') }}</div>
           <div v-for="(s, i) in state.skillSuggests" :key="s.name" class="suggest-item">
             <div style="flex:1;min-width:0;">
               <b style="font-size:13px;">{{ s.name }}</b>
               <span style="font-size:11px;color:var(--txt-dim);display:block;">{{ s.desc }}</span>
             </div>
-            <button class="pc-btn" @click="adoptSuggest(s)">采纳</button>
-            <button class="pc-btn ghost" @click="dismissSuggest(i)">忽略</button>
+            <button class="pc-btn" @click="adoptSuggest(s)">{{ t('采纳') }}</button>
+            <button class="pc-btn ghost" @click="dismissSuggest(i)">{{ t('忽略') }}</button>
           </div>
         </div>
 
         <div v-if="tplOpen && !form.open" class="tpl-grid">
-          <button v-for="t in SKILL_TEMPLATES" :key="t.name" class="tpl-card" @click="useTpl(t)">
-            <b>{{ t.name }}</b>
-            <span>{{ t.desc }}</span>
+          <button v-for="tpl in SKILL_TEMPLATES" :key="tpl.name" class="tpl-card" @click="useTpl(tpl)">
+            <b>{{ tpl.name }}</b>
+            <span>{{ tpl.desc }}</span>
           </button>
         </div>
 
         <div v-if="imp.open && !form.open" class="pc-form">
           <div class="imp-seg">
-            <button :class="{ on: imp.mode === 'text' }" @click="imp.mode = 'text'">粘贴文本</button>
-            <button :class="{ on: imp.mode === 'url' }" @click="imp.mode = 'url'">链接</button>
+            <button :class="{ on: imp.mode === 'text' }" @click="imp.mode = 'text'">{{ t('粘贴文本') }}</button>
+            <button :class="{ on: imp.mode === 'url' }" @click="imp.mode = 'url'">{{ t('链接') }}</button>
           </div>
           <textarea
             v-if="imp.mode === 'text'"
             v-model="imp.text"
             class="pc-area"
             rows="8"
-            placeholder="粘贴 SKILL.md 全文（带不带 frontmatter 都行）……"
+            :placeholder="t('粘贴 SKILL.md 全文（带不带 frontmatter 都行）……')"
           ></textarea>
-          <input v-else v-model="imp.url" class="pc-input" placeholder="GitHub / Gitee 链接：SKILL.md 文件或技能仓库地址" />
+          <input v-else v-model="imp.url" class="pc-input" :placeholder="t('GitHub / Gitee 链接：SKILL.md 文件或技能仓库地址')" />
           <div class="pc-form-act">
-            <button class="pc-btn" :disabled="imp.busy" @click="doImport">{{ imp.busy ? '导入中…' : '导入' }}</button>
-            <button class="pc-btn ghost" @click="imp.open = false">取消</button>
+            <button class="pc-btn" :disabled="imp.busy" @click="doImport">{{ imp.busy ? t('导入中…') : t('导入') }}</button>
+            <button class="pc-btn ghost" @click="imp.open = false">{{ t('取消') }}</button>
           </div>
         </div>
 
         <div v-if="form.open" class="pc-form">
-          <input v-model="form.name" class="pc-input" placeholder="技能名称，如：程序员代码风格" maxlength="40" />
-          <input v-model="form.desc" class="pc-input" placeholder="一句话描述（可选）" maxlength="120" />
+          <input v-model="form.name" class="pc-input" :placeholder="t('技能名称，如：程序员代码风格')" maxlength="40" />
+          <input v-model="form.desc" class="pc-input" :placeholder="t('一句话描述（可选）')" maxlength="120" />
           <textarea
             v-model="form.content"
             class="pc-area"
-            placeholder="技能提示词：写清楚你希望 AI 遵循的规范、风格、流程。"
+            :placeholder="t('技能提示词：写清楚你希望 AI 遵循的规范、风格、流程。')"
             rows="8"
           ></textarea>
           <div class="pc-form-act">
-            <button class="pc-btn" :disabled="saving" @click="submit">{{ saving ? '保存中…' : '保存' }}</button>
-            <button class="pc-btn ghost" @click="form.open = false">取消</button>
+            <button class="pc-btn" :disabled="saving" @click="submit">{{ saving ? t('保存中…') : t('保存') }}</button>
+            <button class="pc-btn ghost" @click="form.open = false">{{ t('取消') }}</button>
           </div>
         </div>
 
         <section v-if="installedSkills.length && !form.open">
-          <h4 class="pc-sec">我的技能（{{ installedSkills.length }}）</h4>
+          <h4 class="pc-sec">{{ t('我的技能（{n}）', { n: String(installedSkills.length) }) }}</h4>
           <div class="pc-grid">
             <div v-for="s in installedSkills" :key="s.id" class="pc-card" :class="{ off: !s.enabled }">
               <div class="pc-ico" :class="grad(s.name)">📘</div>
               <div class="pc-main">
-                <b>{{ s.name }}</b>
-                <span v-if="s.desc" class="pc-desc" :title="s.desc">{{ s.desc }}</span>
-                <span class="pc-use">用法：聊天里说「用 {{ s.name }}：…」，相关任务助手也会自动调用</span>
+                <b>{{ t(s.name) }}</b>
+                <span v-if="s.desc" class="pc-desc" :title="s.desc">{{ t(s.desc) }}</span>
+                <span class="pc-use">{{ t('用法：聊天里说「用 {name}：…」，相关任务助手也会自动调用', { name: s.name }) }}</span>
               </div>
               <div class="pc-acts">
-                <button class="pc-plus" title="引用到对话" @click="chatWith(s)">
+                <button class="pc-plus" :title="t('引用到对话')" @click="chatWith(s)">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" /></svg>
                 </button>
-                <button class="pc-plus" :class="{ on: s.enabled }" :title="s.enabled ? '点击停用' : '点击启用'" @click="onToggleSkill(s)">
+                <button class="pc-plus" :class="{ on: s.enabled }" :title="s.enabled ? t('点击停用') : t('点击启用')" @click="onToggleSkill(s)">
                   <Icon :name="s.enabled ? 'check' : 'close'" :size="14" />
                 </button>
-                <button class="pc-plus" title="编辑" @click="editSkill(s)"><Icon name="edit" :size="14" /></button>
-                <button class="pc-plus danger" :title="confirmDel === 'sk:' + s.id ? '再点一次确认删除' : '删除'" @click="onDelSkill(s)">
+                <button class="pc-plus" :title="t('编辑')" @click="editSkill(s)"><Icon name="edit" :size="14" /></button>
+                <button class="pc-plus danger" :title="confirmDel === 'sk:' + s.id ? t('再点一次确认删除') : t('删除')" @click="onDelSkill(s)">
                   <Icon name="trash" :size="14" />
                 </button>
               </div>
@@ -783,24 +801,24 @@ async function onDelSkill(s: Skill) {
           </div>
         </section>
         <div v-else-if="!form.open && !imp.open" class="pc-note">
-          还没有技能。去下面的市场挑一个，或点右上「新建技能」。
+          {{ t('还没有技能。去下面的市场挑一个，或点右上「新建技能」。') }}
         </div>
 
         <template v-for="g in skillGroups" :key="g.name">
           <section v-if="!form.open">
-            <h4 class="pc-sec">{{ g.name }}</h4>
+            <h4 class="pc-sec">{{ t(g.name) }}</h4>
             <div class="pc-grid">
               <div v-for="e in g.items" :key="e.title" class="pc-card">
                 <div class="pc-ico" :class="grad(e.title)">{{ e.icon || '📘' }}</div>
                 <div class="pc-main">
-                  <b>{{ e.title }}</b>
-                  <span class="pc-desc">{{ e.desc }}</span>
+                  <b>{{ t(e.title) }}</b>
+                  <span class="pc-desc">{{ t(e.desc || '') }}</span>
                 </div>
-                <span v-if="isInstalledSkill(e)" class="pc-installed">已安装</span>
-                <button class="pc-plus" :class="{ busy: busy['ck:' + e.title] }" :title="isInstalledSkill(e) ? '引用到对话' : '安装并引用到对话'" :disabled="busy['ck:' + e.title]" @click="chatWithEntry(e)">
+                <span v-if="isInstalledSkill(e)" class="pc-installed">{{ t('已安装') }}</span>
+                <button class="pc-plus" :class="{ busy: busy['ck:' + e.title] }" :title="isInstalledSkill(e) ? t('引用到对话') : t('安装并引用到对话')" :disabled="busy['ck:' + e.title]" @click="chatWithEntry(e)">
                   <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z" /></svg>
                 </button>
-                <button v-if="!isInstalledSkill(e)" class="pc-plus" :class="{ busy: busy['sk:' + e.title] }" :title="busy['sk:' + e.title] ? '安装中…' : '安装 ' + e.title" :disabled="busy['sk:' + e.title]" @click="installSkillEntry(e)">
+                <button v-if="!isInstalledSkill(e)" class="pc-plus" :class="{ busy: busy['sk:' + e.title] }" :title="busy['sk:' + e.title] ? t('安装中…') : t('安装 ') + e.title" :disabled="busy['sk:' + e.title]" @click="installSkillEntry(e)">
                   <Icon :name="busy['sk:' + e.title] ? 'refresh' : 'plus'" :size="16" />
                 </button>
               </div>
@@ -808,20 +826,21 @@ async function onDelSkill(s: Skill) {
           </section>
         </template>
 
-        <div v-if="mkt.loading && !form.open" class="pc-note">读取市场…</div>
+        <div v-if="mkt.loading && !form.open" class="pc-note">{{ t('读取市场…') }}</div>
         <div v-else-if="mkt.err && !skillGroups.length && !form.open" class="pc-note">
-          {{ mkt.err }}
-          <button class="pc-link" @click="retryMarket">重试</button>
+          {{ localizeServerMessage(mkt.err) }}
+          <button class="pc-link" @click="retryMarket">{{ t('重试') }}</button>
+          <p v-if="marketSetupHint" class="pc-setup-hint">{{ marketSetupHint }}</p>
         </div>
       </template>
 
       <!-- ======================== 连接器 ======================== -->
       <template v-else>
         <div class="pc-note left">
-          连接器是需要你自己的 Key 的在线服务：填一次 Key 就一直能用。本地工具类插件在「插件」页。
+          {{ t('连接器是需要你自己的 Key 的在线服务：填一次 Key 就一直能用。本地工具类插件在「插件」页。') }}
         </div>
         <section v-if="presetConnectors.length">
-          <h4 class="pc-sec">可接入的服务</h4>
+          <h4 class="pc-sec">{{ t('可接入的服务') }}</h4>
           <div class="pc-grid">
             <div v-for="p in presetConnectors" :key="p.id" class="pc-card col">
               <div class="pc-row">
@@ -830,33 +849,33 @@ async function onDelSkill(s: Skill) {
                   <b>{{ p.title }}</b>
                   <span class="pc-desc">{{ p.desc }}</span>
                 </div>
-                <span v-if="mcpNames.has(p.name)" class="pc-installed">已接入</span>
-                <button v-else class="pc-plus" title="接入" @click="toggleKey(p)">
+                <span v-if="mcpNames.has(p.name)" class="pc-installed">{{ t('已接入') }}</span>
+                <button v-else class="pc-plus" :title="t('接入')" @click="toggleKey(p)">
                   <Icon :name="keyOpen === p.id ? 'close' : 'plus'" :size="16" />
                 </button>
               </div>
               <div v-if="keyOpen === p.id && !mcpNames.has(p.name)" class="pc-keyrow">
                 <input v-model="keyInput" class="pc-input" :placeholder="p.needs_key" spellcheck="false" />
-                <button class="pc-btn" :disabled="busy['key:' + p.id]" @click="savePresetKey(p)">{{ busy['key:' + p.id] ? '接入中…' : '接入' }}</button>
+                <button class="pc-btn" :disabled="busy['key:' + p.id]" @click="savePresetKey(p)">{{ busy['key:' + p.id] ? t('接入中…') : t('接入') }}</button>
               </div>
             </div>
           </div>
         </section>
         <section>
-          <h4 class="pc-sec">全部连接器</h4>
+          <h4 class="pc-sec">{{ t('全部连接器') }}</h4>
           <div class="pc-grid">
             <button class="pc-card link" @click="gotoMcp">
               <div class="pc-ico" :class="grad('manage')">🛠️</div>
               <div class="pc-main">
-                <b>打开 MCP 管理</b>
-                <span class="pc-desc">查看连接日志、试运行单个工具、手写 JSON 导入更多服务器。</span>
+                <b>{{ t('打开 MCP 管理') }}</b>
+                <span class="pc-desc">{{ t('查看连接日志、试运行单个工具、手写 JSON 导入更多服务器。') }}</span>
               </div>
               <span class="pc-installed">›</span>
             </button>
           </div>
         </section>
         <section v-if="mcpGroups.length">
-          <h4 class="pc-sec">市场里的云服务插件</h4>
+          <h4 class="pc-sec">{{ t('市场里的云服务插件') }}</h4>
           <div class="pc-grid">
             <div v-for="e in mcpGroups.flatMap((g) => g.items)" :key="e.title" class="pc-card">
               <div class="pc-ico" :class="grad(e.title)">{{ e.icon || '🔌' }}</div>
@@ -864,8 +883,8 @@ async function onDelSkill(s: Skill) {
                 <b>{{ e.title }}</b>
                 <span class="pc-desc">{{ e.desc }}</span>
               </div>
-              <span v-if="isInstalledMcp(e)" class="pc-installed">已安装</span>
-              <button v-else class="pc-plus" :class="{ busy: busy['mc:' + e.title] }" :title="busy['mc:' + e.title] ? '安装中…' : '安装 ' + e.title" :disabled="busy['mc:' + e.title]" @click="installMcpEntry(e)">
+              <span v-if="isInstalledMcp(e)" class="pc-installed">{{ t('已安装') }}</span>
+              <button v-else class="pc-plus" :class="{ busy: busy['mc:' + e.title] }" :title="busy['mc:' + e.title] ? t('安装中…') : t('安装 ') + e.title" :disabled="busy['mc:' + e.title]" @click="installMcpEntry(e)">
                 <Icon :name="busy['mc:' + e.title] ? 'refresh' : 'plus'" :size="16" />
               </button>
             </div>
@@ -873,7 +892,7 @@ async function onDelSkill(s: Skill) {
         </section>
       </template>
     </div>
-  </div>
+  </UiSheet>
 </template>
 
 <style scoped>
@@ -1143,7 +1162,7 @@ async function onDelSkill(s: Skill) {
   justify-content: center;
   color: var(--txt-dim);
   border: 1px solid var(--line);
-  transition: all 0.15s;
+  transition: background-color var(--dur-1) var(--ease-out), border-color var(--dur-1) var(--ease-out), color var(--dur-1) var(--ease-out);
 }
 .pc-plus:hover {
   background: var(--accent);
@@ -1372,6 +1391,17 @@ async function onDelSkill(s: Skill) {
 .pc-note.left {
   text-align: left;
   padding: 10px 2px 0;
+}
+.pc-setup-hint {
+  margin: 10px auto 0;
+  max-width: 520px;
+  padding: 9px 12px;
+  border: 1px solid rgba(250, 199, 117, 0.35);
+  border-radius: 9px;
+  color: #fac775;
+  font-size: 12px;
+  line-height: 1.7;
+  text-align: left;
 }
 .suggest-item {
   display: flex;

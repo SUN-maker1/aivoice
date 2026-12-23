@@ -1,6 +1,9 @@
 import { reactive, watch } from 'vue'
+import { localizeServerMessage } from './serverText'
+import { uiSound } from './sound'
+import type { ToolDetail } from './toolDetail'
 
-import { shell, closeRemotePage } from './shell'
+import { shell, palette, closeRemotePage, closePluginsPage } from './shell'
 
 
 
@@ -26,19 +29,44 @@ export interface Usage {
 
   model: string
 
+  /** 实际模型的运营商名（降级后是备用那家） */
+
+  provider?: string
+
+  /** 路由原因：selected/default/coding/vision/failover */
+
+  reason?: string
+
+  /** 用户原本选的模型；与实际不同时可提示「已路由/降级」 */
+
+  requested?: string
+
   prompt: number
 
   completion: number
 
+  /** 本轮改动后的验证状态：passed / failed / unverified / none */
+  verify?: 'passed' | 'failed' | 'unverified' | 'none'
+
   /** 缓存命中的输入 tokens */
 
   cached?: number
+
+  /** 末次请求的 prompt / 缓存 tokens（上下文窗口占用口径，非多轮累计） */
+  last_prompt?: number
+  last_cached?: number
+  /** 模型实际生成总耗时（毫秒，剔除工具执行空转） */
+  gen_ms?: number
 
   /** 估算费用（人民币元）；null = 单价表没收录，算不出 */
 
   cost: number | null
 
   price_source?: string
+
+  /** 服务端拆分口径：system / history / tools / cached / other（本地估算，prompt 总数以上游为准） */
+
+  breakdown?: { system?: number; history?: number; tools?: number; cached?: number; other?: number }
 
 }
 
@@ -68,6 +96,9 @@ export interface Msg {
 
   error?: string
 
+  /** 本轮非正常结束：用户手动停止 / 出错中断（下一轮发「1/继续」时注入断点上下文） */
+  interrupted?: 'stopped' | 'error'
+
   /** 本轮回答里 AI 读/写过的工作区文件（点开进代码阅读器） */
 
   wsFiles?: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[]
@@ -89,11 +120,11 @@ export interface Msg {
 
   /** 工具活动历史（聚合摘要用） */
 
-  activity?: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[]
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null }[]
 
   /** 思考分段（两次工具调用之间的思考各一段） */
 
-  thinkSegs?: { sec: number; at: number; text?: string; tl?: number }[]
+  thinkSegs?: { sec: number; at: number; text?: string; tl?: number; commentary?: boolean }[]
 
   usage?: Usage
 
@@ -123,6 +154,14 @@ export type ActivityKind = '查阅' | '修改' | '执行' | '搜索'
 
 
 
+export interface ResumeTask {
+  taskId: string
+  cursor: number
+  startedAt: number
+  status: 'reconnecting' | 'running' | 'expired' | 'failed'
+  error?: string
+}
+
 export interface Conv {
 
   id: string
@@ -132,6 +171,9 @@ export interface Conv {
   messages: Msg[]
 
   ts: number
+
+  /** 服务端仍在运行、但客户端连接中断的任务；按会话持久化，刷新后可继续接回 */
+  resumeTasks?: ResumeTask[]
 
   starred?: boolean
 
@@ -227,6 +269,10 @@ export interface ConfirmCard {
 
   convId?: string
 
+  /** 触发确认的工具名，供「本次会话都允许」放行同类操作 */
+
+  tool?: string
+
   ws: string
 
   /** 命令确认卡（ws_run_command）：cmd 非空 = 执行命令而非写文件 */
@@ -301,9 +347,14 @@ export interface ModelMeta {
 
   caps: string[]
 
-  /** 上下文窗口（token） */
+  /** 上下文窗口（token）；0 = 上游和名称都没给出可信窗口，UI 要显示「未知」 */
 
   ctx: number
+
+  /** 窗口来源：upstream=/models 返回 · manual=用户手填 · inferred=按名称推断 · unknown=未知
+   *  展示上限时必须标出来，不能把推断值伪装成模型真实窗口。 */
+
+  ctx_source?: 'upstream' | 'manual' | 'inferred' | 'unknown'
 
   /** 思考强度：auto / off / low / medium / high */
 
@@ -349,7 +400,8 @@ const media = typeof matchMedia === 'function' ? matchMedia('(prefers-color-sche
 
 
 
-export const theme = reactive({ mode: (localStorage.getItem(LS_THEME) || 'light') as ThemeMode })
+/* 默认深色：对齐 Kimi Code 的高对比深色风格（用户已存过的偏好照旧尊重） */
+export const theme = reactive({ mode: (localStorage.getItem(LS_THEME) || 'dark') as ThemeMode })
 
 
 
@@ -454,19 +506,28 @@ export const state = reactive({
   // 回答完成的提示音效（气泡音），设置里可关（默认开）
 
   soundOn: localStorage.getItem('aivoice.sound') !== '0',
-  // 吉祥物浮球：默认打开，设置里可关
-  mascotOn: localStorage.getItem('aivoice.mascot') !== '0',
+
+  /** 多 agent 并行时的模型分配：key 是槽位序号（1~6），value 是模型 ID（空=跟随主模型）。
+   *  随请求体 agent_models 发给后端，派子代理时按槽位覆盖，用户配置优先于模型自己填的。 */
+  agentModels: JSON.parse(localStorage.getItem('aivoice.agentModels') || '{}') as Record<string, string>,
 
   handsFree: false,
 
-  searchMode: (localStorage.getItem('aivoice.search') || 'auto') as 'auto' | 'on' | 'off',
+  // 运行模式胶囊：normal=代码（自主做完，多方案才问）/ plan=规划（先规划→批准→执行→验证）/ fast=极速（少思考、快出结果）
+  // 运行模式胶囊已移除：不再让用户手动选代码/规划/极速，固定 normal，
+  // 由后端按工程规模与任务复杂度自动选择精简工具链和读取窗口。
+  runMode: 'normal' as 'normal' | 'plan' | 'fast',
 
   pendingImages: [] as string[],
 
   // 插件中心「引用到对话」：下一条消息显式携带的技能（输入框出现引用标识，发送后清空）
 
   /** 当前会话的自主目标（ws_goal） */
-  goal: null as null | { id: string; goal: string; criteria: string; state: string; rounds: number; max: number },
+  goal: null as null | {
+    id: string; goal: string; criteria: string; state: string; rounds: number; max: number
+    budget_sec?: number; budget_tokens?: number; elapsed_sec?: number; used_tokens?: number
+    remain_sec?: number; remain_tokens?: number; block_reason?: string
+  },
 
   /** 执行计划（ws_plan）：approved=true 时就地转为可勾选执行清单 */
   plan: null as null | { conv_id: string; goal: string; steps: string[]; risk: string; approved?: boolean },
@@ -474,15 +535,13 @@ export const state = reactive({
 
   // 插件中心 MCP 卡「问一问」：预填输入框文本（seq 变化触发 Composer 追加）
 
-  prefill: null as null | { text: string; seq: number },
+  prefill: null as null | { text: string; seq: number; images?: string[]; files?: { name: string; chars: number; truncated?: boolean; text: string }[] },
 
   providers: [] as Provider[],
 
   openGroups: new Set<string>(),
 
   editingProvider: null as string | null,
-
-  resumeTask: null as null | { convId: string; taskId: string },
 
   activeTask: null as string | null,
 
@@ -512,7 +571,7 @@ export const state = reactive({
 
   // 待发送的文件附件（解析后的文本）
 
-  pendingFiles: [] as { name: string; chars: number; truncated?: boolean; text: string }[],
+  pendingFiles: [] as { name: string; chars: number; truncated?: boolean; text: string; file_id?: string; kb_id?: number }[],
 
   // 流式识别：按住说话边说边出字（用上游 step-asr-*-stream）
 
@@ -536,7 +595,7 @@ export const state = reactive({
 
     string,
 
-    { text: string; images: string[]; files?: { name: string; chars: number; truncated?: boolean; text: string }[] }
+    { text: string; images: string[]; files?: { name: string; chars: number; truncated?: boolean; text: string; file_id?: string; kb_id?: number }[] }
 
   >,
 
@@ -592,17 +651,33 @@ export function clearJobs() {
   try { localStorage.removeItem('aivoice.jobs') } catch { /* ignore */ }
 }
 
+/** 删除对话时清掉它关联的最近任务（否则对话没了、任务还挂在侧栏，点进去是空的） */
+export function removeJobsByConv(convId: string) {
+  if (!convId) return
+  const before = state.recentJobs.length
+  state.recentJobs = state.recentJobs.filter((j) => j.convId !== convId)
+  if (state.recentJobs.length === before) return
+  try {
+    localStorage.setItem('aivoice.jobs', JSON.stringify(state.recentJobs.slice(0, 30)))
+  } catch { /* 存不下就算了 */ }
+}
+
 
 
 /** 界面状态：抽屉/弹层/语音层/提示，对应原版直接改 DOM class 的那些地方 */
 
 export const ui = reactive({
+  /** Ctrl+O：展开完整过程记录（工具调用流水按条列出，不折叠） */
+  processFull: false,
 
   drawer: false,
 
   settings: false,
 
   modelSheet: false,
+
+  /** 打开模型面板时是否直达「添加运营商」表单（从模型浮层的添加入口进来时置 true） */
+  modelSheetAddForm: false,
 
   toolSheet: false,
 
@@ -611,10 +686,6 @@ export const ui = reactive({
   fsSheet: false,
 
   wsSheet: false,
-
-  // 手机连接（配对二维码 + 在线设备）
-
-  pair: false,
 
   scrim: false,
 
@@ -627,6 +698,12 @@ export const ui = reactive({
   phase: 'idle' as 'idle' | 'listening' | 'thinking' | 'speaking',
 
   voiceText: '',
+
+  voiceDraft: '',
+
+  voiceConvId: null as string | null,
+
+  voiceMuted: false,
 
   voiceDim: true,
 
@@ -656,12 +733,17 @@ export const ui = reactive({
 
   bashLogs: [] as { label: string; cmd?: string; out?: string; exit?: number; ts: number }[],
 
+  /** 右视图「终端」：后台任务列表（服务端推送 + 打开面板时拉取，运行中 2s 轮询） */
+
+  btasks: [] as { id: string; cmd: string; done: boolean; exit: number | null; ts: number; secs: number | null; conv_id: string; out_tail: string }[],
+
+  /** 「当前进度」页：最近一份 todo_write 清单（会话级，跨轮保留直到下一轮更新） */
+
+  todoCur: null as null | { text: string; done: boolean }[],
+
   jumpLatest: false,
 
-  toastMsg: '',
-
-  toastShow: false,
-
+  /** 语音浮层打开时把 toast 挪到顶部 */
   toastTop: false,
 
   // 编辑消息弹层
@@ -680,12 +762,11 @@ export const ui = reactive({
 
   skills: false,
 
-  // 洞察中心：成本仪表盘 / 任务中心（中视图，as-page）
+  // 收件箱：跨对话通知（待审批 / 后台任务 / 失败 / 最近产物）+ 任务中心 + 成本仪表盘
+  inbox: false,
 
-  insight: false,
-
-  /** 洞察中心打开时落在哪个页签 */
-  insightTab: 'cost' as 'cost' | 'jobs',
+  /** 收件箱打开时落在哪个页签 */
+  inboxTab: 'todo' as 'todo' | 'jobs' | 'cost',
 
   // 打开设置页时指定的初始页签（如 'mcp'），用一次就清
 
@@ -694,6 +775,10 @@ export const ui = reactive({
   // Ctrl+F 对话内搜索条
 
   findOpen: false,
+
+  /** 当前独占焦点的浮层 key；设置时其余浮层自动收起。取值见 layerOn() 的键名。
+   *  这是跨层互斥的中枢：命令面板/搜索/语音/代码阅读器/确认卡也纳入。 */
+  focus: '' as string,
 
 })
 
@@ -707,59 +792,189 @@ export const ui = reactive({
 
  * 注意：skills（插件中心）与远程页都是中视图（as-page），不压全窗 scrim。 */
 
-export const SHEET_KEYS = ['drawer', 'settings', 'modelSheet', 'toolSheet', 'kbSheet', 'fsSheet', 'wsSheet', 'pair', 'modelPick', 'skills', 'insight'] as const
+export const SHEET_KEYS = ['drawer', 'settings', 'modelSheet', 'toolSheet', 'kbSheet', 'fsSheet', 'wsSheet', 'modelPick', 'skills', 'inbox'] as const
+
+/** 统一焦点键：sheet:<SHEET_KEYS 之一> / edit / remote / palette / find / voice / codeView /
+ *  confirm / choice / pill:<changes|plan|bash|task|agent> / pop:<ctx|perm|model|mode>；'' = 无焦点。 */
+export type FocusKey = string
 
 let _viewMutex = false
 
-watch(
+/** 代码阅读器（IDE 风格只读查看工作区文件）。
+ *  必须定义在 globalLayerStates() 之前：那个 watch 用 flush:'sync' 在模块初始化时立即求值，
+ *  放在后面会在 TDZ 里读 codeView.open，启动就抛 Cannot read properties of undefined。 */
+export const codeView = reactive({
+  open: false,
+  wsId: '',
+  /** 文件树侧栏是否展开 */
+  tree: false,
+  path: '',
+  name: '',
+  text: '',
+  loading: false,
+  error: '',
+  truncated: false,
+})
 
-  () => [...SHEET_KEYS.map((k) => ui[k]), ui.editIndex >= 0, shell.page === 'remote'],
+/** 全局浮层（能被中枢直接观测状态、自动推断打开的那一层）。
+ *  输入栏胶囊/工具弹层是 Composer 内本地 ref，不在此列——它们打开时由 Composer 调 setFocus 登记。 */
+const GLOBAL_LAYER_KEYS = [
+  ...SHEET_KEYS.map((k) => `sheet:${k}`),
+  'edit',
+  'remote',
+  'palette',
+  'find',
+  'codeView',
+  'confirm',
+  'choice',
+] as const
 
-  (now, prev) => {
+/** 与各层一一对应的开合状态快照（顺序必须与 GLOBAL_LAYER_KEYS 完全一致） */
+function globalLayerStates(): boolean[] {
+  return [
+    ...SHEET_KEYS.map((k) => !!ui[k]),
+    ui.editIndex >= 0,
+    shell.page === 'remote',
+    palette.open,
+    ui.findOpen,
+    codeView.open,
+    !!state.pendingConfirm,
+    !!state.pendingChoice,
+  ]
+}
 
-    if (!prev || _viewMutex) return
+/** 关掉除 keep 外的所有全局浮层。confirm/choice 是服务端挂起的阻塞卡，
+ *  不被其它层打开时误清（只能由用户拍板关闭），故 keep 为其它值时跳过它们。 */
+function closeGlobalLayers(keep: string) {
+  if (_viewMutex) return
+  _viewMutex = true
 
-    const opened = now.findIndex((v, i) => v && !prev[i])
+  SHEET_KEYS.forEach((k) => {
+    if (`sheet:${k}` !== keep) ui[k] = false
+  })
+  if (keep !== 'edit') ui.editIndex = -1
+  if (keep !== 'remote' && shell.page !== 'chat') closeRemotePage()
+  if (keep !== 'palette') palette.open = false
+  if (keep !== 'find') ui.findOpen = false
+  if (keep !== 'codeView') codeView.open = false
 
-    if (opened >= 0) {
+  ui.scrim = SHEET_KEYS.filter((k) => k !== 'skills').some((k) => ui[k]) || ui.editIndex >= 0
 
-      _viewMutex = true
+  _viewMutex = false
+}
 
-      if (opened === SHEET_KEYS.length + 1) {
+/** 打开某浮层并独占焦点：全局层全收、输入栏层由 Composer watch(focus) 同步收起。
+ *  key 传 '' 可关闭全部全局浮层。Composer 的胶囊/弹层打开时调它登记 pill:/pop: 键。 */
+export function setFocus(key: FocusKey) {
+  ui.focus = key
+  closeGlobalLayers(key)
+}
 
-        // 打开远程页整页：收掉所有弹层与编辑弹层
+/** 当前焦点是否等于 key */
+export function hasFocus(key: FocusKey): boolean {
+  return ui.focus === key
+}
 
-        SHEET_KEYS.forEach((k) => (ui[k] = false))
+/** Escape 逐层退出：关掉当前焦点那层（没有焦点时按优先级兜底关掉任意开着的一层）。
+ *  返回 true 表示确实关掉了一层。确认卡/方案卡通过事件让组件走正常拒绝流程（服务端在等应答）。 */
+export function closeTopLayer(): boolean {
+  const key = ui.focus
 
-        ui.editIndex = -1
+  // 阻塞卡：交给各自组件发拒绝应答，服务端挂起才能及时释放
+  if (key === 'confirm' && state.pendingConfirm) {
+    window.dispatchEvent(new CustomEvent('aivoice-decline-confirm', { detail: { id: state.pendingConfirm.id } }))
+    ui.focus = ''
+    return true
+  }
+  if (key === 'choice' && state.pendingChoice) {
+    window.dispatchEvent(new CustomEvent('aivoice-decline-choice', { detail: { id: state.pendingChoice.id } }))
+    ui.focus = ''
+    return true
+  }
 
-      } else {
+  // 输入栏胶囊/弹层：清焦点即可，Composer watch(focus) 会收起本地 ref
+  if (key.startsWith('pill:') || key.startsWith('pop:')) {
+    ui.focus = ''
+    return true
+  }
 
-        // 打开任意弹层/编辑：其余弹层全收，并退回对话页（避免远程页与弹层叠在一起）
-
-        SHEET_KEYS.forEach((k, i) => {
-
-          if (i !== opened && ui[k]) ui[k] = false
-
-        })
-
-        if (opened !== SHEET_KEYS.length && ui.editIndex >= 0) ui.editIndex = -1
-
-        if (shell.page !== 'chat') closeRemotePage()
-
-      }
-
-      _viewMutex = false
-
-      now = [...SHEET_KEYS.map((k) => ui[k]), ui.editIndex >= 0, shell.page === 'remote']
-
+  // 全局浮层：按焦点关掉对应那一层
+  if (key === 'palette' && palette.open) { palette.open = false; ui.focus = ''; return true }
+  if (key === 'find' && ui.findOpen) { ui.findOpen = false; ui.focus = ''; return true }
+  if (key === 'codeView' && codeView.open) { codeView.open = false; ui.focus = ''; return true }
+  if (key === 'voice' && ui.voiceOpen) { window.dispatchEvent(new CustomEvent('aivoice-close-voice')); ui.focus = ''; return true }
+  if (key === 'edit' && ui.editIndex >= 0) { ui.editIndex = -1; ui.focus = ''; return true }
+  if (key.startsWith('sheet:')) {
+    const k = key.slice(6) as (typeof SHEET_KEYS)[number]
+    if ((ui[k] as boolean)) {
+      ui[k] = false
+      ui.scrim = SHEET_KEYS.filter((s) => s !== 'skills').some((s) => ui[s]) || ui.editIndex >= 0
+      ui.focus = ''
+      return true
     }
+  }
+  if (key === 'remote' && shell.page === 'remote') { closeRemotePage(); ui.focus = ''; return true }
 
-    ui.scrim = SHEET_KEYS.filter((k) => k !== 'skills' && k !== 'insight').some((k) => ui[k]) || ui.editIndex >= 0
+  // 兜底：焦点没跟上时，按「输入栏 → 全局浮层 → Sheet」优先级关掉任一开着的层
+  if (state.pendingConfirm) { window.dispatchEvent(new CustomEvent('aivoice-decline-confirm', { detail: { id: state.pendingConfirm.id } })); return true }
+  if (state.pendingChoice) { window.dispatchEvent(new CustomEvent('aivoice-decline-choice', { detail: { id: state.pendingChoice.id } })); return true }
+  if (palette.open) { palette.open = false; return true }
+  if (ui.findOpen) { ui.findOpen = false; return true }
+  if (codeView.open) { codeView.open = false; return true }
+  if (ui.voiceOpen) { window.dispatchEvent(new CustomEvent('aivoice-close-voice')); return true }
+  const openSheet = SHEET_KEYS.find((k) => ui[k])
+  if (openSheet) {
+    ui[openSheet] = false
+    ui.scrim = SHEET_KEYS.filter((s) => s !== 'skills').some((s) => ui[s]) || ui.editIndex >= 0
+    return true
+  }
+  if (shell.page === 'remote') { closeRemotePage(); return true }
+  return false
+}
 
+/** 统一互斥中枢：监听所有全局浮层的开合状态，谁新打开就以它为焦点，
+ *  其余全局层 + 输入栏胶囊/弹层（经 focus）全部收起。这样既兼容已有的
+ *  ui.xxx=true / openXxx() 调用，也覆盖 palette/find/voice/codeView/confirm/choice。 */
+watch(
+  globalLayerStates,
+  (now, prev) => {
+    if (!prev || _viewMutex) return
+    const opened = now.findIndex((v, i) => v && !prev[i])
+    if (opened >= 0) {
+      const key = GLOBAL_LAYER_KEYS[opened]
+      // 直接赋值 focus（不调 setFocus，避免与本次 watcher 递归），由同一个中枢收起其余层
+      ui.focus = key
+      closeGlobalLayers(key)
+    }
+    ui.scrim = SHEET_KEYS.filter((k) => k !== 'skills').some((k) => ui[k]) || ui.editIndex >= 0
   },
-
+  { flush: 'sync' },
 )
+
+
+
+/** 本轮真正发请求的模型（服务端首帧 + failover 时下发），界面显示以此为准 */
+export interface RuntimeModel {
+
+  model: string
+
+  provider: string
+
+  /** selected=用户快切 / default=配置默认 / coding=工作区编码模型 / vision=视觉兜底 / failover=自动降级 */
+
+  reason: string
+
+  /** 用户原本选的模型（用于提示「实际与所选不同」） */
+
+  requested?: string
+
+  /** failover 的具体原因：quota / error / empty / stall */
+
+  detail?: string
+
+  thinking?: string
+
+}
 
 
 
@@ -815,11 +1030,11 @@ export interface LiveState {
 
   /** 工具活动历史（不覆盖，逐条追加；ts=发生时间，secs=真实执行耗时，命令类带 cmd/out/exit 供时间线展开） */
 
-  activity: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number }[]
+  activity: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null }[]
 
   /** 思考分段：两次工具调用之间的思考各算一段（时间线里的「思考过程 · Ns」行） */
 
-  thinkSegs: { sec: number; at: number; text?: string; tl?: number }[]
+  thinkSegs: { sec: number; at: number; text?: string; tl?: number; commentary?: boolean }[]
 
   /** 本轮已读/写的工作区文件（含 diff 行级数据，时间线里的修改行靠它下拉展开） */
 
@@ -841,9 +1056,25 @@ export interface LiveState {
 
   prep: { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number } | null
 
+  /** 模型正在生成 ws_plan 参数（计划骨架屏：卡片框架先出，内容好了瞬间替换） */
+
+  planPrep: boolean
+
+  /** 模型正在生成 ask_choice 参数（选项骨架屏） */
+
+  choicePrep: boolean
+
   /** 本轮产生的可视化卡片 */
 
   widgets: { title: string; code: string; loading?: string[] }[] | null
+
+  /** 本轮用户/配置所选模型（发请求前记录，用来和实际模型对账） */
+
+  requestedModel: string
+
+  /** 本轮实际调用的模型；首帧 runtime_model 事件到达后写入，failover 时更新 */
+
+  runtimeModel: RuntimeModel | null
 
 }
 
@@ -899,7 +1130,15 @@ function makeLive(): LiveState {
 
     prep: null,
 
+    planPrep: false,
+
+    choicePrep: false,
+
     widgets: null,
+
+    requestedModel: '',
+
+    runtimeModel: null,
 
   }
 
@@ -985,46 +1224,47 @@ export const hooks = {
 
 
 
-/** 代码阅读器（IDE 风格只读查看工作区文件） */
+/* ---------------- toast：可叠加、带类型、可带一个操作按钮 ---------------- */
+export type ToastKind = 'info' | 'success' | 'warn' | 'error'
 
-export const codeView = reactive({
+export interface ToastItem {
+  id: number
+  msg: string
+  kind: ToastKind
+  ms: number
+  action?: { label: string; run: () => void }
+}
 
-  open: false,
+export interface ToastOpts {
+  kind?: ToastKind
+  ms?: number
+  action?: ToastItem['action']
+}
 
-  wsId: '',
+/** 当前显示的 toast 栈（ToastHost 渲染，新的在最后） */
+export const toasts = reactive<ToastItem[]>([])
 
-  /** 文件树侧栏是否展开 */
+let toastSeq = 0
 
-  tree: false,
+export function dismissToast(id: number) {
+  const i = toasts.findIndex((t) => t.id === id)
+  if (i >= 0) toasts.splice(i, 1)
+}
 
-  path: '',
-
-  name: '',
-
-  text: '',
-
-  loading: false,
-
-  error: '',
-
-  truncated: false,
-
-})
-
-
-
-let toastTimer: ReturnType<typeof setTimeout> | undefined
-
-export function toast(msg: string, ms = 2200) {
-
-  ui.toastMsg = msg
-
-  ui.toastShow = true
-
-  clearTimeout(toastTimer)
-
-  toastTimer = setTimeout(() => (ui.toastShow = false), ms)
-
+/** toast('已保存') · toast('失败', 3200) · toast('已删除', { kind: 'success', action: { label: '撤销', run } }) */
+export function toast(msg: string, msOrOpts?: number | ToastOpts) {
+  msg = localizeServerMessage(msg)
+  const o: ToastOpts = typeof msOrOpts === 'number' ? { ms: msOrOpts } : msOrOpts || {}
+  const kind = o.kind || 'info'
+  // 同样的话不叠两条：旧的收掉，重新弹一条
+  const dup = toasts.findIndex((t) => t.msg === msg && t.kind === kind)
+  if (dup >= 0) toasts.splice(dup, 1)
+  const item: ToastItem = { id: ++toastSeq, msg, kind, ms: o.ms ?? (kind === 'error' ? 4200 : 2400), action: o.action }
+  uiSound(kind === 'error' ? 'error' : kind === 'success' ? 'success' : 'toast')
+  toasts.push(item)
+  // 最多叠 4 条，多的从最旧的开始收
+  if (toasts.length > 4) toasts.splice(0, toasts.length - 4)
+  setTimeout(() => dismissToast(item.id), item.ms)
 }
 
 
@@ -1035,7 +1275,34 @@ export function activeConv(): Conv | null {
 
 }
 
+export function upsertResumeTask(convId: string, task: ResumeTask) {
+  const conv = state.convs.find((c) => c.id === convId)
+  if (!conv || !task.taskId) return
+  const list = conv.resumeTasks || (conv.resumeTasks = [])
+  const i = list.findIndex((t) => t.taskId === task.taskId)
+  if (i >= 0) list[i] = { ...list[i], ...task }
+  else list.push(task)
+  conv.ts = Date.now()
+}
 
+export function removeResumeTask(convId: string, taskId?: string) {
+  const conv = state.convs.find((c) => c.id === convId)
+  if (!conv?.resumeTasks) return
+  conv.resumeTasks = taskId
+    ? conv.resumeTasks.filter((t) => t.taskId !== taskId)
+    : []
+}
+
+export function hasResumeTask(convId: string, taskId?: string) {
+  const conv = state.convs.find((c) => c.id === convId)
+  return !!conv?.resumeTasks?.some((t) =>
+    (t.status === 'reconnecting' || t.status === 'running') && (!taskId || t.taskId === taskId),
+  )
+}
+
+export function resumableTasks() {
+  return state.convs.flatMap((conv) => (conv.resumeTasks || []).map((task) => ({ conv, task })))
+}
 
 export function loadStore() {
 
@@ -1083,6 +1350,32 @@ export function loadStore() {
 
 
 
+/* 会话级 undo：每次发送消息前压一份消息/计划/待办快照，/undo 恢复上一份（不回滚代码改动） */
+interface UndoSnap { messages: Msg[]; ts: number }
+const UNDO_STACK = new Map<string, UndoSnap[]>()
+export function pushUndoSnapshot(convId: string): void {
+  if (!convId) return
+  const conv = state.convs.find((c) => c.id === convId)
+  if (!conv) return
+  const list = UNDO_STACK.get(convId) || []
+  list.push({ messages: JSON.parse(JSON.stringify(conv.messages || [])), ts: Date.now() })
+  if (list.length > 10) list.shift()
+  UNDO_STACK.set(convId, list)
+}
+export function undoLastPrompt(convId: string): boolean {
+  const list = UNDO_STACK.get(convId)
+  if (!list || !list.length) return false
+  const conv = state.convs.find((c) => c.id === convId)
+  if (!conv) return false
+  const snap = list.pop()!
+  conv.messages = snap.messages
+  conv.ts = Date.now()
+  // 计划/待办随提示词一起回滚：只清前端状态，服务端快照由下一轮 sync 自然覆盖
+  state.plan = null
+  saveStore(true)
+  return true
+}
+
 let saveTimer: ReturnType<typeof setTimeout> | undefined
 
 
@@ -1093,13 +1386,23 @@ export function saveStore(immediate = false) {
 
     saveTimer = undefined
 
-    localStorage.setItem(LS_CONV, JSON.stringify(state.convs.slice(0, 80)))
+    // 序列化时剔除 activity.out（命令原始输出，常达数十 KB，前端从不读取、只是存量垃圾），
+    // 显著降低长任务会话的落盘体积与主线程 stringify 耗时；内存数据不动。
+    const slim = state.convs.slice(0, 80).map((c) => ({
+      ...c,
+      messages: (c.messages || []).map((m) => {
+        if (!m.activity?.length) return m
+        return { ...m, activity: m.activity.map((a) => { const { out, ...rest } = a; return rest }) }
+      }),
+    }))
+    localStorage.setItem(LS_CONV, JSON.stringify(slim))
 
     if (state.activeId) localStorage.setItem(LS_ACTIVE, state.activeId)
 
     else localStorage.removeItem(LS_ACTIVE)
 
     localStorage.setItem('aivoice.deleted', JSON.stringify(state.deletedIds.slice(-100)))
+    localStorage.setItem('aivoice.agentModels', JSON.stringify(state.agentModels))
 
   }
 
@@ -1209,11 +1512,14 @@ export async function syncToServer() {
 
       body: JSON.stringify({
 
-        convs: state.convs,
+        convs: state.convs.map(({ resumeTasks: _resumeTasks, ...conv }) => conv),
 
         deleted_ids: state.deletedIds,
 
         since: Number(localStorage.getItem('aivoice.sync.ts') || 0),
+
+        // 增量同步：只回这个 rev 之后真正变过的会话；老客户端不带此字段时服务端回全量
+        rev: Number(localStorage.getItem('aivoice.sync.rev') || 0),
 
       }),
 
@@ -1223,13 +1529,16 @@ export async function syncToServer() {
 
     if (!j?.ok || !Array.isArray(j.convs)) return
 
-    // 其它设备的删除：本地同步移除
-
+    // 其它设备的删除：本地同步移除。
+    // 生成中的会话延后处理（服务端保护 + 游标不推进，删除会随下次同步重发）——
+    // 否则任务还在跑，对话框却被同步隔空抹掉，且 activeId 被切走。
     const gone: string[] = j.deleted_ids || []
 
     if (gone.length) {
 
-      const set = new Set(gone)
+      const streaming = new Set(state.streamingConvIds)
+
+      const set = new Set(gone.filter((id) => !streaming.has(id)))
 
       state.convs = state.convs.filter((c) => !set.has(c.id))
 
@@ -1241,7 +1550,9 @@ export async function syncToServer() {
 
     // 任何一个对话在生成中都不合并（并行生成时防止旧快照冲掉正在写的对话）
 
-    if (!state.streamingConvIds.length) {
+    const canMerge = !state.streamingConvIds.length
+
+    if (canMerge) {
 
       const local = new Map(state.convs.map((c) => [c.id, c]))
 
@@ -1249,7 +1560,10 @@ export async function syncToServer() {
 
         const lc = local.get(sc.id)
 
-        if (!lc || (sc.ts || 0) >= (lc.ts || 0)) local.set(sc.id, sc)
+        if (!lc || (sc.ts || 0) >= (lc.ts || 0)) {
+          // resumeTasks 是客户端恢复状态，不随服务端快照覆盖或上传。
+          local.set(sc.id, lc?.resumeTasks?.length ? { ...sc, resumeTasks: lc.resumeTasks } : sc)
+        }
 
       }
 
@@ -1263,7 +1577,15 @@ export async function syncToServer() {
 
     }
 
-    localStorage.setItem('aivoice.sync.ts', String(j.now || Date.now()))
+    // 只在真正合并成功时推进游标：生成中跳过了合并，若此时把 rev 推到最新，
+    // 流式中其它设备推来的会话会被永久漏掉，下次同步再也拿不回来。
+    if (canMerge) {
+
+      localStorage.setItem('aivoice.sync.ts', String(j.now || Date.now()))
+
+      if (Number.isFinite(Number(j.rev))) localStorage.setItem('aivoice.sync.rev', String(j.rev))
+
+    }
 
     localStorage.setItem(LS_CONV, JSON.stringify(state.convs.slice(0, 80)))
 
@@ -1332,9 +1654,10 @@ export function startNewChat(folder?: string) {
 
   ui.skills = false
 
-  ui.insight = false
+  ui.inbox = false
 
   closeRemotePage()
+  closePluginsPage()
 
   newConv(folder && folder !== '__ungrouped__' ? folder : undefined)
 

@@ -1,0 +1,221 @@
+// 本地工具单元测试：直接调 runTool，不起服务、不连真实模型、不烧 token。
+// 用法：node --import tsx test-tools.mjs   （或在 server/ 下 npx tsx test-tools.mjs）
+// 目的：给 TS 后端迁移建立「可回归的安全网」，每补一个工具就加一组断言。
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+import Database from 'better-sqlite3'
+import { SessionStore } from './src/store.ts'
+import { runTool } from './src/tools.ts'
+import { archiveAppend } from './src/lib/agent/histarchive.ts'
+
+let pass = 0, fail = 0
+const check = (label, cond, detail = '') => {
+  if (cond) { pass++; console.log(`  [PASS] ${label}`) }
+  else { fail++; console.log(`  [FAIL] ${label}` + (detail ? ` -- ${detail}` : '')) }
+}
+
+const root = mkdtempSync(join(tmpdir(), 'aivoice-ts-test-'))
+const store = new SessionStore(root)
+const db = store.open()
+db.prepare('INSERT OR REPLACE INTO workspaces(id,path,name,perm) VALUES(?,?,?,?)')
+  .run('wstest', root, '测试工作区', 'full')
+
+const ctx = (body = {}) => ({ store, body: { ws_id: 'wstest', ...body }, readState: {} })
+
+async function main() {
+  // 准备测试文件
+  mkdirSync(join(root, 'sub'), { recursive: true })
+  writeFileSync(join(root, 'hello.txt'), 'alpha\nbeta\ngamma\n', 'utf-8')
+  writeFileSync(join(root, 'sub', 'nested.py'), 'def foo():\n    return 1\n', 'utf-8')
+
+  console.log('\n== ws_list_dir ==')
+  let r = await runTool('ws_list_dir', { path: '' }, ctx())
+  check('列出根目录', r.ok !== false && /hello\.txt/.test(r.for_model || ''), JSON.stringify(r))
+  check('含子目录', /sub\//.test(r.for_model || ''), JSON.stringify(r))
+  r = await runTool('ws_list_dir', { path: 'not-exist-dir' }, ctx())
+  check('目录不存在返回 ok=false', r.ok === false, JSON.stringify(r))
+
+  console.log('\n== ws_run_command 退出码状态 ==')
+  r = await runTool('ws_run_command', { command: 'node -e "process.exit(3)"' }, ctx())
+  check('非零退出码返回 ok=false 且 exit=3', r.ok === false && r.exit === 3, JSON.stringify(r))
+  r = await runTool('ws_run_command', { command: 'node -e "console.log(1)"' }, ctx())
+  check('零退出码返回 ok=true', r.ok === true && r.exit === 0, JSON.stringify(r))
+
+  console.log('\n== ws_run_command 输出编码（GBK/ANSI，Windows 编译工具链）==')
+  // 直接往 stdout 写 GBK 字节，模拟 cl/msbuild/gcc 中文版的中文报错
+  r = await runTool('ws_run_command', { command: 'node -e "process.stdout.write(Buffer.from([0xd6,0xd0,0xce,0xc4,0xb4,0xed,0xce,0xf3]))"' }, ctx())
+  check('GBK 命令输出解码为中文', (r.output || '').includes('中文错误'), JSON.stringify(r))
+  r = await runTool('ws_run_command', { command: 'node -e "console.log(\'ok中文\')"' }, ctx())
+  check('UTF-8 命令输出不回归', (r.output || '').includes('ok中文'), JSON.stringify(r))
+  r = await runTool('ws_run_command', { command: 'node -e "process.stdout.write(\'\\x1b[31mRED\\x1b[0mplain\')"' }, ctx())
+  check('ANSI 颜色序列被剥除', (r.output || '').includes('REDplain') && !/\x1B\[31m/.test(r.output || ''), JSON.stringify(r))
+
+  console.log('\n== GBK 源码文件读取/搜索 ==')
+  writeFileSync(join(root, 'gbk-src.txt'), Buffer.from([0xd6,0xd0,0xce,0xc4,0xb1,0xe4,0xc1,0xbf]))
+  r = await runTool('ws_read_file', { path: 'gbk-src.txt' }, ctx())
+  check('GBK 文件解码为中文', (r.for_model || '').includes('中文变量'), JSON.stringify(r))
+  r = await runTool('ws_grep', { pattern: '中文', path: '' }, ctx())
+  check('GBK 文件可中文 grep 命中', (r.for_model || '').includes('gbk-src.txt'), JSON.stringify(r))
+
+  console.log('\n== ws_read_file ==')
+  r = await runTool('ws_read_file', { path: 'hello.txt' }, ctx())
+  check('读取全文', /alpha/.test(r.for_model || '') && /gamma/.test(r.for_model || ''))
+  r = await runTool('ws_read_file', { path: 'hello.txt', offset: 2, limit: 1 }, ctx())
+  check('按行段读取', /2\s+beta/.test(r.for_model || ''), r.for_model)
+  check('行段不含相邻行', !/alpha/.test(r.for_model || ''))
+
+  console.log('\n== 路径越界防护 ==')
+  r = await runTool('ws_read_file', { path: '../../etc/passwd' }, ctx())
+  check('拒绝越界路径', r.ok === false, JSON.stringify(r))
+
+  console.log('\n== ws_write_file + ws_edit_file ==')
+  r = await runTool('ws_write_file', { path: 'new.txt', content: 'one\ntwo\n' }, ctx())
+  check('写新文件', r.ok !== false && (r.summary || '').includes('写入'), JSON.stringify(r))
+  r = await runTool('ws_read_file', { path: 'new.txt' }, ctx())
+  check('回读写入内容', /two/.test(r.for_model || ''))
+  r = await runTool('ws_edit_file', { path: 'new.txt', edits: [{ old: 'one', new: 'ONE' }] }, ctx())
+  check('编辑文件', r.ok !== false, JSON.stringify(r))
+  r = await runTool('ws_read_file', { path: 'new.txt' }, ctx())
+  check('回读编辑结果', /ONE/.test(r.for_model || ''))
+
+  console.log('\n== ws_grep / ws_glob ==')
+  r = await runTool('ws_grep', { pattern: 'gamma', path: '' }, ctx())
+  check('grep 命中', /gamma/.test(r.for_model || ''), JSON.stringify(r))
+  r = await runTool('ws_glob', { pattern: '*.py', path: '' }, ctx())
+  check('glob 命中嵌套文件', /nested\.py/.test(r.for_model || ''), JSON.stringify(r))
+
+  console.log('\n== ws_git（真实 git 命令，临时仓库）==')
+  const { spawnSync } = await import('node:child_process')
+  const git = (...a) => spawnSync('git', ['-C', root, ...a], { encoding: 'utf-8' })
+  git('init', '-q')
+  git('config', 'user.email', 'test@local')
+  git('config', 'user.name', 'Test')
+  r = await runTool('ws_git', { action: 'status' }, ctx())
+  check('git status 可用', /Git status/.test(r.summary || ''), JSON.stringify(r))
+  r = await runTool('ws_git', { action: 'commit', message: 'first snapshot' }, ctx())
+  check('git commit 成功', (r.summary || '').includes('快照已提交'), JSON.stringify(r))
+  r = await runTool('ws_git', { action: 'log' }, ctx())
+  check('git log 含提交', /first snapshot/.test(r.for_model || ''), JSON.stringify(r))
+  r = await runTool('ws_git', { action: 'commit', message: 'no changes' }, ctx())
+  check('无改动时不重复提交', (r.summary || '').includes('没有可提交'), JSON.stringify(r))
+
+  console.log('\n== 新接入工具（L1 模块支撑）==')
+  r = await runTool('ws_find', { query: 'foo' }, ctx())
+  check('ws_find 命中源码文件', r.ok !== false && /nested\.py/.test(r.for_model || ''), JSON.stringify(r).slice(0, 200))
+  r = await runTool('ws_find', { query: '' }, ctx())
+  check('ws_find 缺参数', r.ok === false)
+  r = await runTool('ws_symbols', { query: 'foo' }, ctx())
+  check('ws_symbols 可用（含新写的符号）', r.for_model !== undefined, JSON.stringify(r).slice(0, 150))
+  r = await runTool('ws_tool_search', { query: 'grep' }, ctx())
+  check('ws_tool_search 命中', r.ok !== false && /ws_grep/.test(r.for_model || ''), JSON.stringify(r).slice(0, 200))
+  r = await runTool('ws_usage', { scope: 'all' }, ctx())
+  check('ws_usage 空库提示', /用量|token/.test(r.for_model || ''), JSON.stringify(r).slice(0, 150))
+  r = await runTool('ws_recall', { index: 1, count: 5 }, ctx({ conv_id: 'archconv' }))
+  check('ws_recall 无存档时明确提示', /存档/.test(r.for_model || ''), JSON.stringify(r).slice(0, 150))
+  r = await runTool('ws_goal', { action: 'set', goal: '跑完迁移' }, ctx({ conv_id: 'goalconv' }))
+  check('ws_goal 设定', (r.summary || '').includes('目标已设定'), JSON.stringify(r))
+  r = await runTool('ws_goal', { action: 'status' }, ctx({ conv_id: 'goalconv' }))
+  check('ws_goal 查询', /跑完迁移/.test(r.for_model || ''), JSON.stringify(r).slice(0, 200))
+  r = await runTool('ws_goal', { action: 'cancel' }, ctx({ conv_id: 'goalconv' }))
+  check('ws_goal 取消', (r.summary || '').includes('取消'))
+  r = await runTool('ws_diagnostics', { path: 'nested.py' }, ctx())
+  check('ws_diagnostics 无 LS 时优雅降级', r.summary !== undefined, JSON.stringify(r).slice(0, 150))
+
+  console.log('\n== 批A：工具链/替换/记忆/计划/可视化 ==')
+  r = await runTool('ws_toolchain', { action: 'status' }, ctx())
+  check('ws_toolchain status', /PATH|挂载/.test(r.for_model || ''), JSON.stringify(r).slice(0, 150))
+  r = await runTool('ws_toolchain', { action: 'detect' }, ctx())
+  check('ws_toolchain detect', r.ok !== false && 'report' in r, JSON.stringify(r).slice(0, 150))
+  writeFileSync(join(root, 'rep.txt'), 'foo bar foo\n')
+  r = await runTool('ws_replace_in_files', { pattern: 'foo', replacement: 'baz', include: '*.txt' }, ctx())
+  check('ws_replace_in_files 生效', r.ok !== false && (r.summary || '').includes('替换'), JSON.stringify(r).slice(0, 150))
+  r = await runTool('ws_read_file', { path: 'rep.txt' }, ctx())
+  check('替换后内容正确', /baz bar baz/.test(r.for_model || ''))
+  r = await runTool('save_memory', { fact: '用户喜欢深色主题', scope: 'user', kind: 'preference' }, ctx())
+  check('save_memory', (r.summary || '').includes('已记住'), JSON.stringify(r))
+  // ws_recall 对齐 tools.json 描述：按编号取回「压缩归档」的早期对话原文（恢复指针），不是长期记忆
+  archiveAppend(root, 'archconv', [
+    { role: 'user', content: '早期任务：把深色主题写进配置' },
+    { role: 'assistant', content: '已写入 config.json，exit=0' },
+  ])
+  r = await runTool('ws_recall', { index: 1, count: 5 }, ctx({ conv_id: 'archconv' }))
+  check('ws_recall 按行号取回存档', /深色主题/.test(r.for_model || '') && /#1 \[user\]/.test(r.for_model || ''), JSON.stringify(r).slice(0, 250))
+  r = await runTool('ws_recall', { index: 3, count: 2 }, ctx({ conv_id: 'archconv' }))
+  check('ws_recall 超界提示总行数', /共 2 行/.test(r.for_model || ''), JSON.stringify(r).slice(0, 150))
+  const again = archiveAppend(root, 'archconv', [
+    { role: 'user', content: '早期任务：把深色主题写进配置' },
+    { role: 'assistant', content: '已写入 config.json，exit=0' },
+  ])
+  check('重复压缩幂等（不重复追加）', again.appended === 0 && again.total === 2, JSON.stringify(again))
+  const inc = archiveAppend(root, 'archconv', [
+    { role: 'user', content: '早期任务：把深色主题写进配置' },
+    { role: 'assistant', content: '已写入 config.json，exit=0' },
+    { role: 'user', content: '第三轮追问' },
+  ])
+  check('增量追加只加尾部', inc.first === 3 && inc.appended === 1 && inc.total === 3, JSON.stringify(inc))
+  r = await runTool('search_knowledge', { query: '不存在的内容xyz' }, ctx())
+  check('search_knowledge 空库', /资料库|没有/.test(r.for_model || ''))
+  r = await runTool('ws_plan', { steps: ['读文件', '改代码', '跑测试'], title: '测试计划' }, ctx({ conv_id: 'planc' }))
+  check('ws_plan 提交', r.plan && r.plan.steps.length === 3 && r.plan.status === 'waiting', JSON.stringify(r).slice(0, 200))
+  r = await runTool('show_widget', { title: '测试图', widget_code: '<svg viewBox="0 0 680 100"></svg>' }, ctx())
+  check('show_widget 生成卡片', r.widget && r.widget.code.includes('680'), JSON.stringify(r).slice(0, 150))
+  r = await runTool('show_widget', { title: '恶意', widget_code: '<script>alert(1)</script>' }, ctx())
+  check('show_widget 拦截脚本', r.ok === false && (r.summary || '').includes('拦截'), JSON.stringify(r))
+  r = await runTool('ws_read_media', { path: 'hello.txt' }, ctx())
+  check('ws_read_media 拒绝非媒体', r.ok === false && (r.summary || '').includes('图片'), JSON.stringify(r))
+  writeFileSync(join(root, 'pixel.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLpwAAAAABJRU5ErkJggg==', 'base64'))
+  r = await runTool('ws_read_media', { path: 'pixel.png' }, ctx())
+  check('ws_read_media 返回模型图片输入', r.ok === true && r.model_images?.[0]?.url?.startsWith('data:image/png;base64,') && r.model_images[0].width === 1, JSON.stringify(r).slice(0, 250))
+  writeFileSync(join(root, 'fake.png'), 'not really a png')
+  r = await runTool('ws_read_media', { path: 'fake.png' }, ctx())
+  check('ws_read_media 拒绝伪装图片', r.ok === false && /图片数据无效/.test(r.summary || ''), JSON.stringify(r))
+  r = await runTool('ws_notebook_edit', { path: 'n.ipynb', cell: 0, source: 'print(1)' }, ctx())
+  check('ws_notebook_edit 缺文件', r.ok !== false || r.summary !== undefined)
+
+  console.log('\n== 批B/C：状态类工具 ==')
+  r = await runTool('ws_fork', { title: '测试分叉', keep: 3 }, ctx())
+  check('ws_fork 生成 id', (r.summary || '').includes('分叉') && !!r.fork_id, JSON.stringify(r))
+  r = await runTool('ws_compact', { keep: 2, hint: '重点' }, ctx({ history: [{ role: 'user', content: '早期消息一' }, { role: 'assistant', content: '回复一' }, { role: 'user', content: '近条一' }, { role: 'user', content: '近条二' }] }))
+  check('ws_compact 压缩历史', r.compact && /早期消息/.test(r.compact.digest), JSON.stringify(r).slice(0, 200))
+  r = await runTool('ws_artifact', { title: 'demo report', content: '<h1>hi</h1>', format: 'html' }, ctx())
+  check('ws_artifact 写文件', r.ok !== false && !!r.artifact_path, JSON.stringify(r))
+  r = await runTool('ws_task_list', {}, ctx())
+  check('ws_task_list 可用', r.for_model !== undefined && /后台任务/.test(r.for_model || ''), JSON.stringify(r).slice(0, 150))
+  r = await runTool('ws_cron', { action: 'create', prompt: '提醒喝水', every_sec: 60 }, ctx())
+  check('ws_cron 创建', (r.summary || '').includes('创建'), JSON.stringify(r))
+  r = await runTool('ws_cron', { action: 'list' }, ctx())
+  check('ws_cron 列表含新任务', /提醒喝水/.test(r.for_model || ''), JSON.stringify(r).slice(0, 200))
+  const cronId = (r.for_model || '').match(/(cron_[0-9a-f]+)/)?.[1] || ''
+  r = await runTool('ws_cron', { action: 'delete', id: cronId }, ctx())
+  check('ws_cron 删除', r.ok !== false && !!cronId)
+  r = await runTool('ws_monitor', { action: 'list' }, ctx())
+  check('ws_monitor 列表', r.ok === true && /监控/.test(r.for_model || ''))
+  r = await runTool('ws_notify', { message: '测试通知', level: 'info' }, ctx())
+  check('ws_notify', r.ok === true && r.notify && r.notify.message === '测试通知')
+  r = await runTool('ws_remote', { prompt: '远程任务', ttl_sec: 120 }, ctx())
+  check('ws_remote', r.ok === true && !!r.remote?.id)
+  r = await runTool('ws_channel', { action: 'post', channel: 'general', message: 'hi' }, ctx())
+  check('ws_channel', r.ok === true && !!r.channel)
+  r = await runTool('generate_image', { prompt: '一只猫' }, ctx())
+  check('generate_image 降级代码生成', r.ok === false && /SVG|代码/.test(r.for_model || ''), JSON.stringify(r).slice(0, 150))
+  r = await runTool('manage_reminders', { op: 'list' }, ctx())
+  check('manage_reminders 列表', r.for_model !== undefined)
+  r = await runTool('ws_browser', { action: 'status' }, ctx())
+  check('ws_browser 优雅降级', r.ok === false && /预览/.test(r.for_model || ''))
+  r = await runTool('ws_worktree', { action: 'list' }, ctx())
+  check('ws_worktree 列表', r.ok === true)
+
+  console.log('\n== 未实现工具优雅降级 ==')
+  r = await runTool('ws_nonexistent_tool_xyz', {}, ctx())
+  check('未知工具返回明确提示', r.ok === false && /未实现/.test(r.summary || ''), JSON.stringify(r))
+
+  console.log(`\n=== 结果：${pass} 通过 / ${fail} 失败 ===`)
+  try { store.close?.() } catch {}
+  try { db.close() } catch {}
+  setTimeout(() => {
+    try { rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }) } catch {}
+    process.exit(fail ? 1 : 0)
+  }, 100)
+}
+main().catch((e) => { console.error(e); process.exit(2) })
