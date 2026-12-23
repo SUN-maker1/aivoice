@@ -142,7 +142,7 @@ export interface Msg {
 
   /** 可视化卡片（show_widget 生成的 SVG/HTML 片段） */
 
-  widgets?: { title: string; code: string; loading?: string[] }[]
+  widgets?: { title: string; code: string; loading?: string[]; at?: number; tl?: number }[]
 
 }
 
@@ -1066,7 +1066,7 @@ export interface LiveState {
 
   /** 本轮产生的可视化卡片 */
 
-  widgets: { title: string; code: string; loading?: string[] }[] | null
+  widgets: { title: string; code: string; loading?: string[]; at?: number; tl?: number }[] | null
 
   /** 本轮用户/配置所选模型（发请求前记录，用来和实际模型对账） */
 

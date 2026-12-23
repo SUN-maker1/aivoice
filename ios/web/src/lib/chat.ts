@@ -370,6 +370,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   /* 每段思考各自的文本起点：分段落盘时切出属于这一段的内容，
      时间线里每段「思考过程」展开是自己那段，而不是整份思考链 */
   let segStartLen = 0
+  let segStartTl = 0
   live.bashRunning = false
   live.editRunning = false
   ;(ui as any).bashLogs = []
@@ -1020,7 +1021,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             const cid = String(w.conv_id || '')
             if (!cid || cid === state.activeId) {
               const arr = (live.widgets || (live.widgets = []))
-              arr.push({ title: String(w.title || '可视化'), code: String(w.code || ''), loading: Array.isArray(w.loading) ? w.loading : [] })
+              arr.push({ title: String(w.title || '可视化'), code: String(w.code || ''), loading: Array.isArray(w.loading) ? w.loading : [], at: Date.now(), tl: full.length })
               live.thinking = false
             }
             continue
@@ -1043,10 +1044,11 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                 sec: Math.max(1, Math.round((Date.now() - segStartAt) / 1000)),
                 at: segStartAt,
                 text: reasoningFull.slice(segStartLen),
-                tl: full.length,
+                tl: segStartTl,
               })
               segStartAt = Date.now()
               segStartLen = reasoningFull.length
+              segStartTl = full.length
             }
             if (t.name === 'ws_run_command' && t.status !== 'running' && t.cmd !== undefined) {
               const logs = (ui as any).bashLogs as { label: string; cmd?: string; out?: string; exit?: number; ts: number }[]
@@ -1168,7 +1170,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
         sec: Math.max(1, Math.round((lastReasoningAt - segStartAt) / 1000)),
         at: segStartAt,
         text: reasoningFull.slice(segStartLen),
-        tl: full.length,
+        tl: segStartTl,
       })
     }
     // 流结束：思考链若一直没静默（如 reasoning 和正文粘连到达），攒住的正文在此放出

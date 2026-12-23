@@ -382,6 +382,9 @@ kbd {
   border-bottom: 1px solid rgba(var(--w-rgb), 0.06);
   padding: 8px 12px;
 }
+.md td {
+  color: var(--txt);
+}
 .md thead th {
   border-top: 1px solid rgba(var(--w-rgb), 0.1);
   border-bottom: 1px solid rgba(var(--w-rgb), 0.1);

@@ -73,7 +73,7 @@ const props = withDefaults(
   /** 思考分段：两次工具调用之间的思考各一段（操作时间线里的「思考过程 · Ns」行） */
   thinkSegs?: { sec: number; at: number; text?: string; tl?: number; commentary?: boolean }[]
   /** 可视化卡片（show_widget） */
-  widgets?: { title: string; code: string; loading?: string[] }[]
+  widgets?: { title: string; code: string; loading?: string[]; at?: number; tl?: number }[]
 }>(), {
   branchCount: 0,
   branchActive: -1,
@@ -172,16 +172,6 @@ function thinkSegLines(row: { segText?: string; kind?: string }) {
   }
   return lines.length ? lines : [t('（思考过程已省略）')]
 }
-/* 思考链区别度：把清洗后的思考文本按 markdown 渲染（编号列表、行内代码高亮、加粗层次），
-   像 WorkBuddy 那样有排版层次而不是一坨纯灰字；以 <tag 开头的裸 HTML 片段包成行内代码，
-   避免被 DOMPurify 当真实标签吞掉或异常渲染。 */
-function thinkSegHtml(row: { segText?: string; kind?: string }): string {
-  const lines = thinkSegLines(row)
-  const md = lines
-    .map((l) => (/^\s*<\/?[a-z]/i.test(l) ? '`' + l.replace(/`/g, '') + '`' : l))
-    .join('\n')
-  return mdToHtml(md)
-}
 /* 行有没有可展开的内容：没有就只是状态行（不再展开出一句重复的话） */
 /* 运行中的写入行：第一次出现时自动展开看实时内容；用户手动收起后就不再自动顶开
    （每次 prep 更新都重设 open=true 的话，用户刚收起又被弹开，也是一种「跳」） */
@@ -209,18 +199,49 @@ onUpdated(() => {
   restoreCodeScroll()
   mountInlineWidgets()
 })
-/* 思考详情限高 260px：展开后内容还在流式增长，必须持续贴底，
-   否则用户看到的是开头几行，内容再变就突然"跳出去"。 */
+/* 思考详情限高 260px 自动跟随状态机（WorkBuddy 同款）：
+   - 默认贴底跟随新输出；
+   - 用户往上滚（滚轮上滚 / 拖滚动条 / 键盘上移，scrollTop 变小）→ 立即停止跟随，原地不动给用户看；
+   - 用户重新滚回最新部分（距底 ≤16px）→ 恢复自动跟随；
+   - 用户再次上滑 → 再次停住；
+   - 收起再展开 → 重置为贴底并滚到最新。 */
+const thinkStick = new WeakMap<HTMLElement, boolean>()
+const thinkLastTop = new WeakMap<HTMLElement, number>()
+function onThinkBoxScroll(e: Event) {
+  const el = e.currentTarget as HTMLElement
+  if (!el) return
+  const prev = thinkLastTop.get(el) ?? el.scrollTop
+  thinkLastTop.set(el, el.scrollTop)
+  const gap = el.scrollHeight - el.scrollTop - el.clientHeight
+  if (gap <= 16) thinkStick.set(el, true)
+  else if (el.scrollTop < prev - 1) thinkStick.set(el, false)
+}
+function onThinkBoxWheel(e: WheelEvent) {
+  if (e.deltaY >= 0) return
+  const el = e.currentTarget as HTMLElement
+  if (el) thinkStick.set(el, false)
+}
+function pinThinkBox(el: HTMLElement | null | undefined, force = false) {
+  if (!el) return
+  if (!force && thinkStick.get(el) === false) return
+  thinkStick.set(el, true)
+  el.scrollTop = el.scrollHeight
+  thinkLastTop.set(el, el.scrollTop)
+}
 function pinThinkDetails() {
   const els = assistantEl.value?.querySelectorAll<HTMLElement>('.op-row.think[open] .op-detail')
-  els?.forEach((el) => { el.scrollTop = el.scrollHeight })
+  els?.forEach((el) => pinThinkBox(el, false))
 }
 watch(
   [() => props.reasoning, () => (props.thinkSegs || []).map((s) => s.text || '').join('')],
   () => { nextTick(pinThinkDetails) },
 )
 function onOpToggle(e: Event) {
-  if ((e.target as HTMLDetailsElement)?.open) nextTick(pinThinkDetails)
+  const det = e.target as HTMLDetailsElement
+  if (det?.open) {
+    const box = det.querySelector<HTMLElement>('.op-detail')
+    nextTick(() => pinThinkBox(box, true))
+  }
 }
 function rowOpenAttr(row: OpsRow): Record<string, boolean> {
   // 失败的结构化结果（MCP 报错等）默认展开让人立刻看到原因；手动收起后不再自动顶开
@@ -453,9 +474,26 @@ function summarize(rows: OpsRow[]): string {
 /* ===== 交错时间线（Kimi 式）：文本段与操作组按发生顺序交替渲染 =====
    事件用 tl（发生时的正文长度）插回当时的文本位置：
    文本块 → 操作组（一行汇总，可展开）→ 文本块 → …… 流式时逐条出现，不再一次性全堆在顶部 */
+type WidgetItem = { title: string; code: string; loading?: string[]; at?: number; tl?: number }
 type MsgBlock =
   | { kind: 'text'; html: string; raw: string }
   | { kind: 'ops'; rows: OpsRow[]; summary: string; active?: boolean; key: string }
+  | { kind: 'widget'; wg: WidgetItem; key: string }
+/* show_widget 卡片插入位置（WorkBuddy 式）：
+   放在过程/思考步骤（最后一个 ops 块）之后、后续正文之前，与 show_widget 工具调用位置对应；
+   流式中与结束后位置一致，卡片 DOM 节点不移动、不重建，iframe 绝不重载刷新。 */
+function withWidgetBlocks(base: MsgBlock[]): MsgBlock[] {
+  const ws = props.widgets || []
+  if (!ws.length) return base
+  const wBlocks: MsgBlock[] = ws.map((wg, i) => ({ kind: 'widget', wg, key: `wg-${wg.at ?? 'idx' + i}` }))
+  let lastOps = -1
+  base.forEach((b, i) => { if (b.kind === 'ops') lastOps = i })
+  if (lastOps >= 0) {
+    base.splice(lastOps + 1, 0, ...wBlocks)
+    return base
+  }
+  return [...wBlocks, ...base]
+}
 const chunkCache = new Map<string, string>()
 function renderChunk(text: string, key: string): string {
   // 抽样哈希进键：多版本回答切换时同位置不同内容不会串缓存
@@ -585,12 +623,12 @@ const blocks = computed<MsgBlock[]>(() => {
     if (rawShow.trim() && !isTrivialText(rawShow)) {
       outFinal.push({ kind: 'text', html: renderChunk(raw, '0:end'), raw })
     }
-    return outFinal
+    return withWidgetBlocks(outFinal)
   }
   // 「思考中」实时行已移除：它展开的是完整 reasoning，和底部「正在思考」状态行展开的内容
   // 一模一样，两处叠着出现就是用户看到的重复。实时思考只由底部状态行独占——
   // 它自带左滚预览 + 扫光高亮 + 点击下拉，正是要的效果；历史分段仍由 rowSegs 的「深度思考」行承载。
-  return out
+  return withWidgetBlocks(out)
 })
 
 /* ===== 过程折叠（WorkBuddy 式）=====
@@ -613,17 +651,20 @@ const textBlocks = computed<TextBlock[]>(() => blocks.value.filter((b): b is Tex
 type TimelineItem =
   | { t: 'text'; html: string; key: string }
   | { t: 'ops'; rows: OpsRow[]; key: string }
+  | { t: 'widget'; wg: WidgetItem; key: string }
 const timeline = computed<TimelineItem[]>(() => {
+  const wItems = blocks.value.filter((b): b is Extract<MsgBlock, { kind: 'widget' }> => b.kind === 'widget')
   // hidden：只显示正文，工具/思考/过程记录一律不暴露给用户（界面保持干净，像普通对话）
   if (processStyle.value === 'hidden') {
-    return textBlocks.value.map((b, i): TimelineItem => ({ t: 'text', html: b.html, key: `tx${i}` }))
+    const tx = textBlocks.value.map((b, i): TimelineItem => ({ t: 'text', html: b.html, key: `tx${i}` }))
+    return [...tx, ...wItems.map((b): TimelineItem => ({ t: 'widget', wg: b.wg, key: b.key }))]
   }
   if (processStyle.value === 'flat') {
-    return blocks.value.map((b, i): TimelineItem =>
-      b.kind === 'text'
-        ? { t: 'text', html: b.html, key: `t${i}` }
-        : { t: 'ops', rows: dedupRows(b.rows), key: `o${i}` },
-    )
+    return blocks.value.map((b, i): TimelineItem => {
+      if (b.kind === 'text') return { t: 'text', html: b.html, key: `t${i}` }
+      if (b.kind === 'ops') return { t: 'ops', rows: dedupRows(b.rows), key: `o${i}` }
+      return { t: 'widget', wg: b.wg, key: b.key }
+    })
   }
   if (processStyle.value === 'grouped') {
     // grouped：把连续的一段工具调用（两次正文之间）收进一张卡，正文另列但按原顺序插回。
@@ -636,9 +677,12 @@ const timeline = computed<TimelineItem[]>(() => {
     }
     blocks.value.forEach((b, i) => {
       if (b.kind === 'ops') pending.push(...b.rows)
-      else {
+      else if (b.kind === 'text') {
         flush(`g${i}`)
         out.push({ t: 'text', html: b.html, key: `t${i}` })
+      } else {
+        flush(`g${i}`)
+        out.push({ t: 'widget', wg: b.wg, key: b.key })
       }
     })
     flush('g-end')
@@ -648,6 +692,7 @@ const timeline = computed<TimelineItem[]>(() => {
   const out: TimelineItem[] = []
   const rows = dedupRows(opsBlocks.value.flatMap((b) => b.rows))
   if (rows.length) out.push({ t: 'ops', rows, key: 'ops-all' })
+  wItems.forEach((b) => out.push({ t: 'widget', wg: b.wg, key: b.key }))
   textBlocks.value.forEach((b, i) => out.push({ t: 'text', html: b.html, key: `tx${i}` }))
   return out
 })
@@ -788,16 +833,16 @@ const wlBodyLines = computed(() =>
     .map((s) => s.trim())
     .filter((s) => s && !/^(thinking|thought|思考)$/i.test(s)),
 )
-function wlScrollBody() {
-  const el = wlBody.value
-  if (el) el.scrollTop = el.scrollHeight
+function wlScrollBody(force = false) {
+  pinThinkBox(wlBody.value, force)
 }
 function onWlToggle(e: Event) {
   wlOpen.value = (e.target as HTMLDetailsElement).open
-  if (wlOpen.value) nextTick(() => wlScrollBody())
+  // 展开（含收起后重新打开）→ 贴底看最新；之后用户上滚则停住
+  if (wlOpen.value) nextTick(() => wlScrollBody(true))
 }
 watch(wlBodyLines, () => {
-  if (wlOpen.value) nextTick(() => wlScrollBody())
+  if (wlOpen.value) nextTick(() => wlScrollBody(false))
 })
 
 /**
@@ -1083,17 +1128,44 @@ function isInteractiveWidget(code: string): boolean {
 }
 /* 沙箱 iframe 文档：sandbox="allow-scripts"（无 allow-same-origin），脚本跑在 opaque origin，
    碰不到宿主 DOM/Cookie/Electron API；用 postMessage 上报高度贴合内容。 */
+function readWidgetTheme() {
+  const root = document.documentElement
+  const mode: 'light' | 'dark' = root.dataset.theme === 'light' ? 'light' : 'dark'
+  const bg = (getComputedStyle(root).getPropertyValue('--bg') || '').trim() || (mode === 'light' ? '#ffffff' : '#181818')
+  return { mode, bg }
+}
+const widgetTheme = ref(readWidgetTheme())
+let widgetThemeObs: MutationObserver | null = null
+onMounted(() => {
+  widgetTheme.value = readWidgetTheme()
+  widgetThemeObs = new MutationObserver(() => { widgetTheme.value = readWidgetTheme() })
+  widgetThemeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+})
+onUnmounted(() => {
+  widgetThemeObs?.disconnect()
+  widgetThemeObs = null
+})
+const widgetDocCache = new Map<string, string>()
 function widgetSrcDoc(code: string): string {
+  const { mode, bg } = widgetTheme.value
+  const key = `${mode}|${bg}|${code}`
+  const cached = widgetDocCache.get(key)
+  if (cached) return cached
   let doc = String(code || '')
-  const bridge = `<script>(function(){function p(){try{parent.postMessage({__aivoice_wg_h:Math.ceil(document.documentElement.scrollHeight)},'*')}catch(e){}}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',p);else p();window.addEventListener('load',p);if(window.ResizeObserver)new ResizeObserver(p).observe(document.body);setTimeout(p,80);setTimeout(p,400)})();<\/script>`
-  // 主题融合：模型常给 body 写浅色渐变背景 + padding，iframe 渲染出一圈白边跟宿主深色主题突兀。
-  // 强制透明化 iframe 的 html/body 背景、去掉默认 margin，让卡片直接贴在主题色容器里。
-  const baseCss = '<style>html,body{background:transparent!important;margin:0!important}</style>'
+  // 高度桥：只量 body 自然内容高度（body 已被下方 CSS 压成 height:auto/min-height:0，
+  // 不受 100vh 视口高度影响，彻底避免「iframe 越高→100vh 又变大→无限变高/抖动」循环）；
+  // 高度没变不发消息，CSS 动画过程不刷屏。
+  const bridge = `<script>(function(){var last=0,obs=false;function p(){try{var b=document.body;if(!b)return;var h=Math.ceil(Math.max(b.scrollHeight,b.getBoundingClientRect().height));if(h>0&&Math.abs(h-last)>1){last=h;parent.postMessage({__aivoice_wg_h:h},'*')}}}catch(e){}}function r(){if(!obs&&window.ResizeObserver&&document.body){obs=true;new ResizeObserver(p).observe(document.body)}}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',function(){r();p()});else{r();p()}window.addEventListener('load',p);setTimeout(p,80);setTimeout(p,400);setTimeout(p,1000)})();<\/script>`
+  // 主题融合：画布底色直接用宿主聊天背景实色（防 iframe 默认白画布露白边），
+  // 去掉 body margin/padding/100vh，color-scheme 跟随宿主深浅色（iframe 内 prefers-color-scheme 媒体查询随之生效）。
+  const baseCss = `<style>:root{color-scheme:${mode}}html,body{margin:0!important;padding:0!important;background:${bg}!important;background-color:${bg}!important;min-height:0!important;height:auto!important;overflow-x:hidden;color-scheme:${mode}}</style>`
   if (/<\/head>/i.test(doc)) doc = doc.replace(/<\/head>/i, baseCss + '</head>')
   else if (/<body[^>]*>/i.test(doc)) doc = doc.replace(/<body[^>]*>/i, (m) => m + baseCss)
   else doc = baseCss + doc
-  if (/<\/body>/i.test(doc)) return doc.replace(/<\/body>/i, bridge + '</body>')
-  return doc + bridge
+  const fullDoc = /<\/body>/i.test(doc) ? doc.replace(/<\/body>/i, bridge + '</body>') : doc + bridge
+  if (widgetDocCache.size > 40) widgetDocCache.clear()
+  widgetDocCache.set(key, fullDoc)
+  return fullDoc
 }
 /* 高度上报直接设 DOM 高度：既能作用于 props.widgets 的 iframe，也能作用于
    从 ```html 代码块挂载的内联卡片，且不触发 Vue 重渲染打断卡片交互。 */
@@ -1455,6 +1527,18 @@ const usageTitle = computed(() => {
       <div v-if="opsBlocks.length && fmtTotal(elapsed ? elapsed / 1000 : stepAgg.dur)" class="ops-total-dur">{{ t('act.processed', { t: fmtTotal(elapsed ? elapsed / 1000 : stepAgg.dur) }) }}</div>
       <template v-for="item in timeline" :key="item.key">
         <div v-if="item.t === 'text'" class="md" :class="{ 'ui-stream-tail': showCaret && item === lastTextItem }" v-html="item.html" @click="onMdClick" @contextmenu="onMdMenu" @mouseup="onSelectText"></div>
+        <div v-else-if="item.t === 'widget'" class="wd-card">
+          <div class="wd-head"><span class="wd-dot"></span><span class="wd-title">{{ item.wg.title }}</span></div>
+          <iframe
+            v-if="isInteractiveWidget(item.wg.code)"
+            class="wd-frame"
+            :srcdoc="widgetSrcDoc(item.wg.code)"
+            sandbox="allow-scripts"
+            referrerpolicy="no-referrer"
+            style="height: 220px"
+          ></iframe>
+          <div v-else class="wd-body" v-html="cleanWidget(item.wg.code)"></div>
+        </div>
         <div v-else class="op-group" :class="{ 'op-group-flat': processStyle === 'flat', 'op-group-grouped': processStyle === 'grouped', 'op-group-collapsed': processStyle === 'collapsed' }">
           <!-- collapsed/grouped 风格显示汇总标题；flat 风格直接进入动作行 -->
           <button
@@ -1506,7 +1590,7 @@ const usageTitle = computed(() => {
                 <svg v-if="row.ok === false" class="op-fail-x" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
                 <svg v-if="hasDetail(row)" class="op-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
               </summary>
-              <div v-if="hasDetail(row)" class="op-detail">
+              <div v-if="hasDetail(row)" class="op-detail" @scroll.passive="onThinkBoxScroll" @wheel.passive="onThinkBoxWheel">
                 <template v-if="row.children && row.children.length">
                   <div v-for="(ch, j) in row.children" :key="j" class="od-child" :class="{ fail: ch.ok === false }">
                     <span class="od-child-t" :class="{ 'od-child-q': ch.verb === 'Searched' }" :title="ch.target">{{ ch.target }}</span>
@@ -1573,7 +1657,7 @@ const usageTitle = computed(() => {
                   </div>
                 </template>
                 <template v-else-if="row.kind === '思考' || row.kind === '过程'">
-                  <div class="think-md md" v-html="thinkSegHtml(row)"></div>
+                  <div v-for="(ln, li) in thinkSegLines(row)" :key="li" class="tt-line">{{ ln }}</div>
                 </template>
                 <div v-else class="od-cap">{{ row.label ? t(row.label) : row.label }}</div>
               </div>
@@ -1581,19 +1665,6 @@ const usageTitle = computed(() => {
           </div>
         </div>
       </template>
-
-      <!-- 可视化卡片（show_widget）：放在正文之后、与正文内联卡片同区，不浮在思考链上方 -->
-      <div v-for="(wg, wi) in (props.widgets || [])" :key="'wg' + wi" class="wd-card">
-        <div class="wd-head"><span class="wd-dot"></span>{{ wg.title }}</div>
-        <iframe
-          v-if="isInteractiveWidget(wg.code)"
-          class="wd-frame"
-          :srcdoc="widgetSrcDoc(wg.code)"
-          sandbox="allow-scripts"
-          style="height: 220px"
-        ></iframe>
-        <div v-else class="wd-body" v-html="cleanWidget(wg.code)"></div>
-      </div>
 
       <!-- AutoClaw 式实时状态行：收起 = 亮字标签 + 预览滚动扫光；点开下拉看完整实时输出 -->
       <details v-if="showWorkLive" class="work-live" @toggle="onWlToggle">
@@ -1606,7 +1677,7 @@ const usageTitle = computed(() => {
           </span>
           <svg class="wl-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
         </summary>
-        <div v-if="wlOpen" ref="wlBody" class="wl-body">
+        <div v-if="wlOpen" ref="wlBody" class="wl-body" @scroll.passive="onThinkBoxScroll" @wheel.passive="onThinkBoxWheel">
           <div v-for="(line, i) in wlBodyLines" :key="i" class="tt-line">{{ line }}</div>
         </div>
       </details>
@@ -1855,62 +1926,14 @@ const usageTitle = computed(() => {
   max-height: 260px;
   overflow-y: auto;
 }
-/* 思考内容：统一浅灰（置顶思考块与操作时间线里的思考行共用），不抢正文 */
+/* 思考内容：柔和次级灰（比正文弱一档但清晰可读），置顶思考块与时间线思考行共用 */
 .tt-line {
   font-size: 12px;
   line-height: 1.65;
-  color: var(--txt-faint);
+  color: var(--txt-dim);
 }
 .tt-line + .tt-line {
   margin-top: 3px;
-}
-/* 思考链 markdown 渲染：复用 .md 的列表/行内代码/加粗层次，压小字号并统一柔和灰调，
-   不抢正文；olid/ul 缩进收紧，避免长思考把限高区撑得难读。 */
-.think-md.md {
-  font-size: 12px;
-  line-height: 1.6;
-  color: var(--txt-dim);
-}
-.think-md.md p,
-.think-md.md li {
-  color: var(--txt-dim);
-  margin: 0 0 0.35em;
-}
-.think-md.md > :last-child {
-  margin-bottom: 0;
-}
-.think-md.md strong {
-  color: var(--txt);
-  font-weight: 600;
-}
-.think-md.md ol,
-.think-md.md ul {
-  margin: 0.2em 0 0.4em;
-  padding-left: 1.35em;
-}
-.think-md.md li {
-  margin-bottom: 0.2em;
-}
-.think-md.md code.inline {
-  font-size: 11px;
-  padding: 1px 4px;
-  border-radius: 4px;
-  background: var(--surface-2);
-  color: var(--txt);
-}
-.think-md.md .h1,
-.think-md.md .h2,
-.think-md.md .h3,
-.think-md.md .h4 {
-  font-size: 12.5px;
-  color: var(--txt);
-  margin: 0.35em 0 0.2em;
-}
-.think-md.md a {
-  color: var(--link);
-}
-.think-md.md blockquote {
-  color: var(--txt-faint);
 }
 
 /* 过程区顶部总耗时（WorkBuddy 式「已处理 1m46s」）：灰字，不抢正文 */
@@ -3480,8 +3503,9 @@ const usageTitle = computed(() => {
 .img-lb-close:hover { background: rgba(255, 255, 255, 0.22); }
 
 /* 可视化卡片 */
-.wd-card{border:1px solid var(--line);border-radius:12px;background:var(--bg-soft);margin:10px 0;overflow:hidden}
-.wd-head{display:flex;align-items:center;gap:8px;padding:9px 13px;font-size:12.5px;color:var(--txt-dim);border-bottom:1px solid var(--line);background:var(--surface-2)}
+.wd-card{border:1px solid var(--line);border-radius:12px;background:var(--bg);margin:10px 0;overflow:hidden}
+.wd-head{display:flex;align-items:center;gap:7px;padding:8px 12px;font-size:12px;color:var(--txt-dim);border-bottom:1px solid var(--line);background:transparent}
+.wd-title{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .wd-dot{width:6px;height:6px;border-radius:50%;background:var(--accent);flex:none}
 .wd-body{padding:12px 13px;overflow-x:auto;font-size:13px;color:var(--txt);user-select:text;-webkit-user-select:text;cursor:text}
 .wd-body svg text{user-select:text;-webkit-user-select:text}
@@ -3489,8 +3513,8 @@ const usageTitle = computed(() => {
 .wd-body div{overflow-wrap:anywhere}
 .wd-body svg{width:100%;height:auto;display:block}
 .wd-body svg text{font-family:var(--font-sans)}
-.wd-frame{display:block;width:100%;border:0;background:transparent;color-scheme:dark}
-.inline-widget-slot{border:1px solid var(--line);border-radius:12px;background:var(--bg-soft);margin:10px 0;overflow:hidden}
+.wd-frame{display:block;width:100%;border:0;background:var(--bg)}
+.inline-widget-slot{border:1px solid var(--line);border-radius:12px;background:var(--bg);margin:10px 0;overflow:hidden}
 
 /* 复制成功：图标原地变成对勾，弹一下 */
 .msg-actions button.copy.done{color:var(--accent)}
