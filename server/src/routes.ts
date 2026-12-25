@@ -7,16 +7,17 @@ import { networkInterfaces } from 'node:os'
 import { Hono } from 'hono'
 import { openDb } from './db.js'
 import {
-  apiRoot,
   applyUpstreamModelMeta,
-  authHeaders,
   loadConfig,
+  modelsUrlFor,
+  llmHeaders,
   normalizeConfig,
   probeMissingModelMeta,
   publicConfig,
   saveConfig,
   type ConfigStore,
 } from './config.js'
+import { isMasterRequest } from './auth.js'
 
 const NO_STORE = { 'Cache-Control': 'no-store' }
 
@@ -72,7 +73,7 @@ export function registerRoutes(
   // main.py:7225/7230 — 读公开配置；写时保留 Python 侧全部校验语义
   app.get('/api/config', (c) => {
     void probeMissingModelMeta(store)
-    return c.json(publicConfig(loadConfig(store)), 200, NO_STORE)
+    return c.json(publicConfig(loadConfig(store), isMasterRequest(store, c)), 200, NO_STORE)
   })
 
   app.post('/api/config', async (c) => {
@@ -81,6 +82,13 @@ export function registerRoutes(
       body = await c.req.json()
     } catch {
       return c.json({ ok: false, error: '请求体不是 JSON' }, 400)
+    }
+    if (!isMasterRequest(store, c) && (
+      (body.api_key && String(body.api_key).trim() && !String(body.api_key).includes('•'))
+      || (body.base_url && String(body.base_url).trim())
+      || body.protocol === 'anthropic' || body.protocol === 'openai'
+    )) {
+      return c.json({ ok: false, error: '修改接口协议、地址或 API Key 需要主口令' }, 403)
     }
     const cfg = normalizeConfig(loadConfig(store))
     const neverEmpty = new Set(['base_url', 'model'])
@@ -116,12 +124,16 @@ export function registerRoutes(
     if ('tts_enabled' in body) cfg.tts_enabled = !!body.tts_enabled
     if ('cu_free_mode' in body) cfg.cu_free_mode = body.cu_free_mode === true
     if ('routing' in body && typeof body.routing === 'object' && body.routing) {
-      // 手动选过模型后 model_locked=true；这里改了编码模型 = 想用自动路由，顺手解锁
-      const oldRouting = (cfg.routing || {}) as { coding_model?: string; model_locked?: boolean }
+      // 显式传 model_locked 布尔值优先（支持干净解锁）；改 coding_model 但未显式指定时按旧规则顺手解锁
+      const oldRouting = (cfg.routing || {}) as Record<string, any>
       const oldCoding = String(oldRouting.coding_model || '').trim()
-      const newCoding = String(body.routing.coding_model || '').trim()
-      const locked = !!oldRouting.model_locked && newCoding === oldCoding
-      cfg.routing = { coding_model: newCoding, model_locked: locked }
+      const hasCoding = Object.prototype.hasOwnProperty.call(body.routing, 'coding_model')
+      const newCoding = hasCoding ? String(body.routing.coding_model || '').trim() : oldCoding
+      const locked = typeof body.routing.model_locked === 'boolean'
+        ? body.routing.model_locked
+        : (!!oldRouting.model_locked && (!hasCoding || newCoding === oldCoding))
+      cfg.routing = { ...oldRouting, coding_model: newCoding, model_locked: locked }
+      cfg.model_locked = locked
     }
     if ('api_key' in body) {
       const rawKey = String(body.api_key).trim()
@@ -139,44 +151,47 @@ export function registerRoutes(
         for (const f of ['base_url', 'api_key', 'vision_model', 'cu_aux_model', 'planner_model', 'asr_model', 'tts_model', 'tts_voice']) {
           if (f in cfg) prov[f] = cfg[f] ?? ''
         }
+        if (body.protocol === 'anthropic' || body.protocol === 'openai') prov.protocol = body.protocol
         if (cfg.model && !prov.models.includes(cfg.model)) prov.models.push(cfg.model)
         break
       }
     }
     saveConfig(store, cfg)
     setCuFreeMode(!!cfg.cu_free_mode)
+    const masterNow = isMasterRequest(store, c)
 
     if (body.verify) {
       try {
-        const res = await fetch(`${apiRoot(cfg)}/models`, { headers: authHeaders(cfg), signal: AbortSignal.timeout(15000) })
+        const prov = (cfg.providers || []).find((p: any) => p.id === active.provider) || cfg
+        const res = await fetch(modelsUrlFor(prov), { headers: llmHeaders(prov), signal: AbortSignal.timeout(15000) })
         if (!res.ok) {
           const text = (await res.text()).slice(0, 200)
-          return c.json({ ok: false, error: `上游返回 ${res.status}: ${text}`, config: publicConfig(cfg) })
+          return c.json({ ok: false, error: `上游返回 ${res.status}: ${text}`, config: publicConfig(cfg, masterNow) })
         }
         const data: any = await res.json().catch(() => null)
-        const items = Array.isArray(data) ? data : data?.data || []
-        const prov = (cfg.providers || []).find((p: any) => p.id === active.provider)
-        if (prov && items.length && applyUpstreamModelMeta(prov, items)) saveConfig(store, cfg)
-        return c.json({ ok: true, config: publicConfig(cfg) })
+        const items = Array.isArray(data) ? data : (data?.data || data?.models || [])
+        if (prov && prov.models && items.length && applyUpstreamModelMeta(prov, items)) saveConfig(store, cfg)
+        return c.json({ ok: true, config: publicConfig(cfg, masterNow) })
       } catch (e: any) {
-        return c.json({ ok: false, error: `${e?.name || 'Error'}: ${e?.message || e}`, config: publicConfig(cfg) })
+        return c.json({ ok: false, error: `${e?.name || 'Error'}: ${e?.message || e}`, config: publicConfig(cfg, masterNow) })
       }
     }
-    return c.json({ ok: true, config: publicConfig(cfg) })
+    return c.json({ ok: true, config: publicConfig(cfg, masterNow) })
   })
 
   // main.py:7640 — 代理上游 /models
   app.get('/api/models', async (c) => {
     const cfg = loadConfig(store)
+    const prov = (cfg.providers || []).find((p: any) => p.id === cfg.active?.provider) || cfg
     try {
-      const res = await fetch(`${apiRoot(cfg)}/models`, { headers: authHeaders(cfg), signal: AbortSignal.timeout(20000) })
+      const res = await fetch(modelsUrlFor(prov), { headers: llmHeaders(prov), signal: AbortSignal.timeout(20000) })
       if (!res.ok) {
         const text = (await res.text()).slice(0, 200)
         return c.json({ ok: false, error: `上游返回 ${res.status}: ${text}`, models: [] })
       }
       const data: any = await res.json()
-      const items = Array.isArray(data) ? data : data.data
-      const models = [...new Set((items || []).filter((m: any) => m && m.id).map((m: any) => String(m.id)))].sort()
+      const items = Array.isArray(data) ? data : (data.data || data.models || [])
+      const models = [...new Set((items || []).filter((m: any) => m && (m.id || m.name)).map((m: any) => String(m.id || m.name)))].sort()
       return c.json({ ok: true, models }, 200, NO_STORE)
     } catch (e: any) {
       return c.json({ ok: false, error: `${e?.name || 'Error'}: ${e?.message || e}`, models: [] })

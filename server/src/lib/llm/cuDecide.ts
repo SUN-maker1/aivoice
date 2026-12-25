@@ -4,7 +4,12 @@
 // 不烧完整对话窗口。绝不把 realtime 专用模型拿到 /chat/completions 上调用。
 import { loadConfig, type ConfigStore } from '../../config.js'
 import { providerForModel, modelCanSee, thinkingParams } from '../../llm.js'
-import { registerProviderRequest, providerReqKey, providerSlotWait, providerRpm } from '../../failover.js'
+import { registerProviderRequest, providerReqKey, providerSlotWait, providerRpm, isQuotaExhausted } from '../../failover.js'
+
+function isDecideQuotaError(msg: string): boolean {
+  const s = String(msg || '')
+  return isQuotaExhausted(0, s) || /上游返回 402\b|余额不足|额度不足|insufficient[_ ]?(?:quota|balance)|预扣费/i.test(s)
+}
 import { llmOnce, type Msg } from './llmonce.js'
 import { recordLatency } from '../tools/cuLatency.js'
 import { pickLocateModel, pickAltLocateModel } from '../tools/cuVisionLocate.js'
@@ -141,19 +146,20 @@ async function cuDecideSingle(store: ConfigStore, input: CuDecideInput, modelOve
     const extraBody: Cfg = { ...(withThinkOff && hasThinkOff ? thinkOff : {}), ...(withThinkOff ? { temperature: 0 } : {}), ...(withJsonFormat ? { response_format: { type: 'json_object' } } : {}) }
     let track: CuDecideAnswer['usage']
     const text = await llmOnce(store, cfg, msgs, {
-      model, maxTokens, timeoutMs: input.timeoutMs ?? 20_000,
+      model, provider: prov || undefined, maxTokens, timeoutMs: input.timeoutMs ?? 20_000,
       onUsage: (u) => { track = { prompt: u.prompt, completion: u.completion, cached: u.cached } },
       onError: (m) => { callErr = m },
       ...(Object.keys(extraBody).length ? { extraBody } : {}),
     })
-    if (track) usage = track
+    if (track) usage = { prompt: (usage?.prompt || 0) + track.prompt, completion: (usage?.completion || 0) + track.completion, cached: (usage?.cached || 0) + track.cached }
     return { text, err: callErr }
   }
 
   let usage: CuDecideAnswer['usage']
   const firstCap = canDisableThinking ? 96 : 500
   let r = await ask(firstCap, true, true)
-  if (r.text === null && /400|参数|param|invalid|unknown|unsupported|not allowed|response_format|temperature/i.test(r.err) && !/image|图片|vision/i.test(r.err)) {
+  const quotaAbort = r.text === null && isDecideQuotaError(r.err)
+  if (!quotaAbort && r.text === null && /400|参数|param|invalid|unknown|unsupported|not allowed|response_format|temperature/i.test(r.err) && !/image|图片|vision/i.test(r.err)) {
     // 400 多为网关不支持 response_format/temperature：保留关思考参数（勿把 enable_thinking:false 一并删掉诱发长思考），非思考模型再关 thinkOff
     r = await ask(firstCap, true, false)
     if (r.text === null && hasThinkOff && /400|参数|param|invalid|unknown|unsupported|thinking|reasoning|enable_thinking/i.test(r.err) && !/image|图片|vision/i.test(r.err)) {
@@ -195,10 +201,17 @@ export async function cuDecide(store: ConfigStore, input: CuDecideInput): Promis
   const firstModel = String(input.model || pickCuDecideModel(cfg, input.imageUrl ? true : false)?.model || '').trim()
   if (!firstModel) return cuDecideSingle(store, input)
   const first = await cuDecideSingle(store, input, firstModel)
-  if (!first.error) return first
+  if (!first.error || isDecideQuotaError(first.error)) return first
   // 首选失败（典型：辅助模型 qwen3.5-flash 等不接受图片输入、超时或限流）→ 换下一个真视觉模型最多再试一次，不直接 fail-open 放行
   const alt = pickAltLocateModel(cfg, firstModel)
   if (!alt || alt.model === firstModel) return first
   const second = await cuDecideSingle(store, input, alt.model, alt.prov)
+  if (first.usage) {
+    second.usage = {
+      prompt: first.usage.prompt + (second.usage?.prompt || 0),
+      completion: first.usage.completion + (second.usage?.completion || 0),
+      cached: (first.usage.cached || 0) + (second.usage?.cached || 0),
+    }
+  }
   return second
 }

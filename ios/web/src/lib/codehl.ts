@@ -67,6 +67,7 @@ const COMB_JS = comb([
   [NUM, 'n'],
   [`\\b(?:${KW_JS_CONTROL})\\b`, 'k'],
   [`\\b(?:${KW_JS_DECL})\\b`, 't'],
+  [String.raw`\b(?:string|number|boolean|any|unknown|never)\b`, 'v'],
   [FUNC, 'f'],
   [TYPE, 'y'],
 ])

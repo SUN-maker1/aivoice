@@ -549,7 +549,9 @@ async function pickPerm(v: WsPerm) {
       <button class="ts-pill" :class="{ on: state.realtimeMode }" @click="toggleRealtime">实时{{ state.realtimeMode ? '·开' : '' }}</button>
     </div>
 
-    <div class="composer-inner" :class="{ dragover: dragOver }" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
+    <div class="composer-inner" :class="{ dragover: dragOver, 'ai-streaming': state.streaming }" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
+      <i class="cp-ai-glow" aria-hidden="true"></i>
+      <i class="cp-ai-line" aria-hidden="true"></i>
       <button id="btnTools" :class="{ open: ui.toolSheet }" aria-label="更多工具" @click="openToolSheet">
         <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg>
       </button>
@@ -951,8 +953,84 @@ async function pickPerm(v: WsPerm) {
 .gen-status i:nth-child(2) { animation-delay: .15s; }
 .gen-status i:nth-child(3) { animation-delay: .3s; }
 @keyframes genbounce { 0%,60%,100% { opacity: .3; transform: translateY(0) } 30% { opacity: 1; transform: translateY(-3px) } }
-.composer-inner { position: relative; }
+.composer-inner { position: relative; isolation: isolate; }
 .composer-inner.dragover { outline: 2px dashed var(--accent, #4c8bf5); outline-offset: 3px; border-radius: 12px; }
+.cp-ai-line {
+  position: absolute;
+  left: 26px;
+  right: 26px;
+  top: -1px;
+  height: 2px;
+  border-radius: 999px;
+  pointer-events: none;
+  z-index: 3;
+  background: linear-gradient(90deg, #5b8def 0%, #7d86f2 34%, #a57ee6 68%, #5b8def 100%);
+  background-size: 260% 100%;
+  background-position: 0% 50%;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 14%, #000 86%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0, #000 14%, #000 86%, transparent 100%);
+  opacity: 0.34;
+  transition: opacity 0.45s ease;
+  animation: cp-ai-line-flow 10s ease-in-out infinite alternate;
+}
+.cp-ai-glow {
+  position: absolute;
+  left: 12%;
+  right: 12%;
+  top: -8px;
+  height: 34px;
+  border-radius: 999px;
+  pointer-events: none;
+  z-index: -1;
+  background: linear-gradient(90deg, rgba(91, 141, 239, 0.55), rgba(125, 134, 242, 0.52), rgba(165, 126, 230, 0.5), rgba(91, 141, 239, 0.55));
+  background-size: 240% 100%;
+  filter: blur(26px);
+  opacity: 0.1;
+  transform: scaleY(1);
+  transition: opacity 0.6s ease, transform 0.6s ease;
+  animation: cp-ai-aura-drift 12s ease-in-out infinite alternate;
+}
+.composer-inner:focus-within .cp-ai-line {
+  opacity: 0.6;
+  animation-duration: 8s;
+}
+.composer-inner:focus-within .cp-ai-glow {
+  opacity: 0.2;
+  transform: scaleY(1.18);
+}
+.composer-inner.ai-streaming .cp-ai-line {
+  opacity: 0.72;
+  animation: cp-ai-line-flow 5s ease-in-out infinite alternate;
+  background-size: 240% 100%;
+}
+.composer-inner.ai-streaming .cp-ai-glow {
+  opacity: 0.28;
+  transform: scaleY(1.3);
+  animation: cp-ai-aura-softpulse 5s ease-in-out infinite, cp-ai-aura-drift 9s linear infinite alternate;
+}
+[data-theme='light'] .cp-ai-line { opacity: 0.4; }
+[data-theme='light'] .composer-inner:focus-within .cp-ai-line { opacity: 0.65; }
+[data-theme='light'] .cp-ai-glow { opacity: 0.12; }
+[data-theme='light'] .composer-inner:focus-within .cp-ai-glow { opacity: 0.2; }
+[data-theme='light'] .composer-inner.ai-streaming .cp-ai-glow { opacity: 0.26; }
+@keyframes cp-ai-line-flow {
+  from { background-position: 0% 50%; }
+  to { background-position: 100% 50%; }
+}
+@keyframes cp-ai-aura-drift {
+  from { background-position: 0% 50%; }
+  to { background-position: 100% 50%; }
+}
+@keyframes cp-ai-aura-softpulse {
+  0%, 100% { opacity: 0.22; transform: scaleY(1.12); }
+  50% { opacity: 0.32; transform: scaleY(1.35); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cp-ai-line,
+  .cp-ai-glow {
+    animation: none !important;
+  }
+}
 .slash-menu {
   position: absolute; left: 8px; right: 8px; bottom: calc(100% + 6px); z-index: 40;
   max-height: 260px; overflow-y: auto; padding: 5px;

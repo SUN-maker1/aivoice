@@ -10,8 +10,8 @@ export type CodeSub = 'changes' | 'git' | 'checkpoints'
 /** 兼容旧调用：'changes' / 'git' 自动落到「代码」页对应子页签 */
 export type PanelTabRequest = PanelTab | 'changes' | 'git'
 
-/** 中心视图页面：chat = 对话（默认），remote = 远程控制，plugins = 插件中心（均为 AutoClaw 式整页） */
-export type CenterPage = 'chat' | 'remote' | 'plugins'
+/** 中心视图页面：chat = 对话（默认），remote = 远程控制，plugins = 插件中心，office = AI 办公室 */
+export type CenterPage = 'chat' | 'remote' | 'plugins' | 'office'
 
 const LS = 'aivoice.shell.v1'
 
@@ -59,7 +59,7 @@ function load(): {
     const previewW = Math.min(panelMax(true), Math.max(320, Math.round(Number(j.previewW) || previewDefault())))
     const previewZoom = j.previewZoom === true
     const sbW = Math.min(SB_W_MAX, Math.max(SB_W_MIN, Math.round(Number(j.sbW) || SB_W_DEFAULT)))
-    const page: CenterPage = j.page === 'remote' || j.page === 'plugins' ? j.page : 'chat'
+    const page: CenterPage = j.page === 'remote' || j.page === 'plugins' || j.page === 'office' ? j.page : 'chat'
     // Kimi Code 式可关闭标签：只渲染用户打开过的，默认文件页；兼容旧数据（缺失时把当前 tab 放进去）
     const openTabs: PanelTab[] = Array.isArray(j.openTabs)
       ? (j.openTabs.filter((t: unknown) => ALL_TABS.includes(t as PanelTab)) as PanelTab[])
@@ -148,6 +148,18 @@ export function openPluginsPage() {
 export function closePluginsPage() {
   if (shell.page !== 'chat') {
     shell.page = 'chat'
+    persistShell()
+  }
+}
+
+export function toggleOfficePage() {
+  shell.page = shell.page === 'office' ? 'chat' : 'office'
+  persistShell()
+}
+
+export function openOfficePage() {
+  if (shell.page !== 'office') {
+    shell.page = 'office'
     persistShell()
   }
 }

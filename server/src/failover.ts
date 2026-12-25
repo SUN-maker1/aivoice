@@ -47,8 +47,20 @@ export function failoverBanned(provId: string): boolean {
 // —— 降级模型挑选（_failover_model_score / _pick_failover_model 对齐）——
 const FAST_HINTS: Array<[string, number]> = [['highspeed', 45], ['flash-lite', 42], ['lite', 35], ['turbo', 35], ['mini', 30], ['flash', 28]]
 const SLOW_HINTS: Array<[string, number]> = [['-preview', 35], ['k3', 25], ['reasoner', 30], ['-pro', 15], ['thinking', 20]]
-// 出现这些词的模型多半是检索/识别/编辑类工具，不能当降级目标
-const CAP_BLOCK = ['search', 'ocr', 'remove', 'upscale', 'matting', 'segment', 'caption', 'embed', 'rerank', 'moderation', 'detect', 'parse', 'edit', 'describe']
+// 出现这些词的模型多半是检索/识别/编辑/非文本对话类模型，不能当降级目标
+const CAP_BLOCK = [
+  'search', 'ocr', 'remove', 'upscale', 'matting', 'segment', 'caption', 'embed', 'rerank', 'moderation', 'detect', 'parse', 'edit', 'describe',
+  'realtime', 'tts', 'asr', 'audio', 'speech', 'voice', 'image-gen', 'text2img', 'imagegen', 'dall-e', 'flux', 'seedream', 'imagen', 'lyria',
+  'sora', 'veo', 'kling', 'video-gen', 'cogvideo', ':batch', ':tee', 'batch-only', 'guard', 'intent-detect',
+]
+const NON_CHAT_SUFFIX_RE = /(?:-image|-image-highspeed|tts-next|-tts|-asr|embeddings?)(?:$|[:@])/i
+
+/** 判断是否为不适合做主对话自动降级的专用/非同步对话模型 */
+export function isNonChatFailoverModel(model: string): boolean {
+  const low = String(model || '').toLowerCase()
+  if (!low) return true
+  return CAP_BLOCK.some((w) => low.includes(w)) || NON_CHAT_SUFFIX_RE.test(low)
+}
 
 export function failoverModelScore(m: string, prov: Cfg, cfg?: Cfg | null): number {
   if (!m) return -9999
@@ -79,7 +91,7 @@ export function pickFailoverModel(prov: Cfg, want = '', cfg?: Cfg | null): strin
   if (!models.length) return ''
   const routing = (cfg || {}).routing || {}
   const exclude = ((routing.failover_exclude || []) as any[]).map((x) => String(x).toLowerCase()).filter(Boolean)
-  const usable = models.filter((m: string) => !CAP_BLOCK.some((w) => m.toLowerCase().includes(w)))
+  const usable = models.filter((m: string) => !isNonChatFailoverModel(m))
   if (!usable.length) return ''
   let pool = usable.filter((m: string) => !exclude.some((x) => m.toLowerCase().includes(x)))
   if (!pool.length) pool = usable
@@ -151,7 +163,7 @@ export function registerProviderRequest(provId: string): void {
 }
 
 /** 等一个请求窗口位；返回排队秒数（>0.5 时调用方应发 rate_limited 事件）。窗口满且等待超 20s 直接放行（撞 429 由 failover 兜底） */
-export async function awaitProviderSlot(provId: string, rpm: number): Promise<number> {
+export async function awaitProviderSlot(provId: string, rpm: number, shouldAbort?: () => boolean): Promise<number> {
   const now = Date.now() / 1000
   const win = (_providerReqs.get(provId) || []).filter((t) => now - t < 60)
   const waitNeeded = rpm - win.length // 窗口还能容纳的请求数
@@ -160,7 +172,14 @@ export async function awaitProviderSlot(provId: string, rpm: number): Promise<nu
     const oldest = win[0]!
     queued = Math.max(0, 60 - (now - oldest))
     if (queued > MAX_QUEUE_WAIT_S) queued = 0 // 不干等，撞 429 走 Retry-After + failover
-    else if (queued > 0) await new Promise((r) => setTimeout(r, queued * 1000))
+    else if (queued > 0) {
+      const deadline = Date.now() + queued * 1000
+      while (Date.now() < deadline) {
+        if (shouldAbort?.()) return queued
+        await new Promise((r) => setTimeout(r, Math.min(150, Math.max(10, deadline - Date.now()))))
+      }
+      if (shouldAbort?.()) return queued
+    }
   }
   const t2 = Date.now() / 1000
   const win2 = (_providerReqs.get(provId) || []).filter((t) => t2 - t < 60)

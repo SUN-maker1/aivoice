@@ -17,6 +17,7 @@ import {
 import { highlightLines, langOf } from '../lib/codehl'
 import { copyText } from '../lib/clipboard'
 import Icon from './Icon.vue'
+import FileIcon from './FileIcon.vue'
 import UiMenu from './ui/UiMenu.vue'
 import UiMenuItem from './ui/UiMenuItem.vue'
 import UiMenuSep from './ui/UiMenuSep.vue'
@@ -272,80 +273,6 @@ watch(
 )
 onMounted(() => void loadTree())
 
-/* ---------------- 文件类型图标（VSCode 观感：字母徽标 + 类型色） ---------------- */
-const FILE_ICON: Record<string, { t: string; c: string }> = {
-  ts: { t: 'TS', c: '#519aba' },
-  tsx: { t: 'TS', c: '#519aba' },
-  js: { t: 'JS', c: '#cbcb41' },
-  jsx: { t: 'JS', c: '#cbcb41' },
-  mjs: { t: 'JS', c: '#cbcb41' },
-  cjs: { t: 'JS', c: '#cbcb41' },
-  json: { t: '{}', c: '#cbcb41' },
-  vue: { t: 'V', c: '#41b883' },
-  html: { t: '<>', c: '#e37933' },
-  htm: { t: '<>', c: '#e37933' },
-  xml: { t: '<>', c: '#e37933' },
-  svg: { t: 'SV', c: '#a074c4' },
-  css: { t: '#', c: '#519aba' },
-  scss: { t: '#', c: '#c6538c' },
-  less: { t: '#', c: '#519aba' },
-  py: { t: 'PY', c: '#3572a5' },
-  md: { t: 'MD', c: '#519aba' },
-  sh: { t: '$', c: '#89e051' },
-  bat: { t: '$', c: '#89e051' },
-  ps1: { t: 'PS', c: '#4a7fb5' },
-  c: { t: 'C', c: '#5998c5' },
-  h: { t: 'h', c: '#a074c4' },
-  cpp: { t: 'C+', c: '#f34b7d' },
-  cc: { t: 'C+', c: '#f34b7d' },
-  hpp: { t: 'h+', c: '#a074c4' },
-  s: { t: 'AS', c: '#6e7681' },
-  asm: { t: 'AS', c: '#6e7681' },
-  java: { t: 'J', c: '#b07219' },
-  go: { t: 'GO', c: '#00add8' },
-  rs: { t: 'RS', c: '#dea584' },
-  swift: { t: 'SW', c: '#f05138' },
-  yml: { t: 'Y', c: '#cb171e' },
-  yaml: { t: 'Y', c: '#cb171e' },
-  toml: { t: 'T', c: '#9c6a3f' },
-  ini: { t: 'I', c: '#8c8c8c' },
-  sql: { t: 'DB', c: '#e38c00' },
-  txt: { t: 'TX', c: '#6e7681' },
-  pdf: { t: 'PD', c: '#d13333' },
-  zip: { t: 'Z', c: '#afb42b' },
-  xlsx: { t: 'X', c: '#21a366' },
-  xls: { t: 'X', c: '#21a366' },
-  docx: { t: 'W', c: '#2b579a' },
-  doc: { t: 'W', c: '#2b579a' },
-  pptx: { t: 'P', c: '#d24726' },
-  png: { t: 'I', c: '#a074c4' },
-  jpg: { t: 'I', c: '#a074c4' },
-  jpeg: { t: 'I', c: '#a074c4' },
-  gif: { t: 'I', c: '#a074c4' },
-  ico: { t: 'I', c: '#a074c4' },
-  bin: { t: 'B', c: '#6e7681' },
-  hex: { t: 'HX', c: '#6e7681' },
-  lib: { t: 'L', c: '#6e7681' },
-  a: { t: 'L', c: '#6e7681' },
-  o: { t: 'O', c: '#6e7681' },
-  makefile: { t: 'MK', c: '#e37933' },
-  mk: { t: 'MK', c: '#e37933' },
-  gitignore: { t: 'G', c: '#e37933' },
-  lock: { t: 'L', c: '#8c8c8c' },
-}
-function fileIcon(name: string) {
-  const lower = name.toLowerCase()
-  const base = lower.split('/').pop() || lower
-  if (FILE_ICON[base]) return FILE_ICON[base]
-  const ext = base.includes('.') ? base.split('.').pop() || '' : ''
-  return FILE_ICON[ext] || { t: (base[0] || '·').toUpperCase(), c: '#8b949e' }
-}
-
-/** 类型色 → 半透明底色（彩色小徽标，VSCode 观感；color-mix WebView2/Chromium 均支持） */
-function iconBg(c: string) {
-  return `color-mix(in srgb, ${c} 18%, transparent)`
-}
-
 /* ---------------- 右键菜单 / 重命名 / 新建 / 删除 ---------------- */
 const menu = ref<{ x: number; y: number; node: Node | null } | null>(null)
 const menuNode = computed(() => menu.value?.node ?? null)
@@ -521,7 +448,7 @@ onMounted(() => {
           <!-- 根目录新建输入 -->
           <div v-if="creating && creating.parent === ''" class="pf-row creating" :style="{ paddingLeft: '8px' }">
             <span class="chev-sp"></span>
-            <span class="pf-ic dir"><Icon :name="creating.dir ? 'folder' : 'file'" :size="13" /></span>
+            <FileIcon :name="creating.name" :dir="creating.dir" :size="16" />
             <input
               v-model="creating.name"
               class="pf-create-input"
@@ -551,8 +478,8 @@ onMounted(() => {
               ></span>
               <Icon v-if="n.dir" name="chevron-right" :size="11" class="chev" :class="{ open: expanded.has(n.p) }" />
               <span v-else class="chev-sp"></span>
-              <span v-if="n.dir" class="pf-ic dir"><Icon name="folder" :size="13" /></span>
-              <span v-else class="pf-ic" :style="{ color: fileIcon(n.name).c, background: iconBg(fileIcon(n.name).c) }">{{ fileIcon(n.name).t }}</span>
+              <FileIcon v-if="n.dir" :name="n.name" dir :open="expanded.has(n.p)" :size="16" />
+              <FileIcon v-else :name="n.name" :size="16" />
 
               <input
                 v-if="renaming && renaming.p === n.p"
@@ -585,7 +512,7 @@ onMounted(() => {
               :style="{ paddingLeft: 8 + (n.depth + 1) * 12 + 'px' }"
             >
               <span class="chev-sp"></span>
-              <span class="pf-ic dir"><Icon :name="creating.dir ? 'folder' : 'file'" :size="13" /></span>
+              <FileIcon :name="creating.name" :dir="creating.dir" :size="16" />
               <input
                 v-model="creating.name"
                 class="pf-create-input"
@@ -603,7 +530,7 @@ onMounted(() => {
       <div v-else class="pf-view">
         <div class="pf-view-head">
           <button class="pf-mini" :title="t('返回文件列表')" @click="backToList"><Icon name="back" :size="14" /></button>
-          <span class="pf-ic" :style="{ color: fileIcon(selName).c }">{{ fileIcon(selName).t }}</span>
+          <FileIcon :name="selName" :size="16" />
           <span class="pf-name" :title="sel">{{ sel }}</span>
           <span v-if="!fileLoading && !fileErr" class="pf-meta">{{ lang === 'txt' ? t('纯文本') : lang.toUpperCase() }} · {{ lineTotal }} {{ t('行') }}</span>
           <button v-if="previewable(selName)" class="pf-mini" :title="t('在右视图预览（渲染效果）')" @click="previewInPanel(sel)"><Icon name="globe" :size="13" /></button>
@@ -792,31 +719,10 @@ onMounted(() => {
   flex: none;
   width: 11px;
 }
-/* 类型徽标：彩色底小方块（VSCode 图标观感），亮色型别一眼可辨 */
 .pf-ic {
   flex: none;
-  width: 17px;
-  height: 17px;
-  border-radius: 4.5px;
-  overflow: hidden;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  text-align: center;
-  font-family: var(--font-mono);
-  font-size: 8px;
-  font-weight: 800;
-  letter-spacing: -0.02em;
-  line-height: 1;
-  opacity: 1;
-}
-.pf-ic.dir {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: #8ab4f8;
-  background: color-mix(in srgb, #8ab4f8 16%, transparent);
-  border-radius: 4.5px;
+  width: 16px;
+  height: 16px;
 }
 .pf-row .n {
   flex: 1;

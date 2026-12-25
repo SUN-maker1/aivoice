@@ -10,6 +10,16 @@ import { setPanelTab } from '../lib/shell'
 import { humanizeToolNames, stripNarration } from '../lib/toolText'
 import { fileBadge } from '../lib/files'
 import ToolDetail from './ToolDetail.vue'
+import CommandCard from './CommandCard.vue'
+import {
+  groupConsecutiveCommands,
+  isCommandFailed,
+  commandGroupFailCount,
+  cleanCommandText,
+  opRowStableKey,
+} from '../lib/toolGrouping'
+import FileIcon from './FileIcon.vue'
+import DotMatrix16 from './DotMatrix16.vue'
 import type { ToolDetail as ToolDetailT } from '../lib/toolDetail'
 
 const props = withDefaults(
@@ -222,15 +232,7 @@ watch(
    （每次 prep 更新都重设 open=true 的话，用户刚收起又被弹开，也是一种「跳」） */
 const autoOpenedRows = ref(new Set<string | number>())
 function rowOpenAttr(row: OpsRow): Record<string, boolean> {
-  // 失败的结构化结果（MCP 报错等）默认展开让人立刻看到原因；手动收起后不再自动顶开
-  if (row.ok === false && row.detail) {
-    const key = `d${row.at}`
-    if (!autoOpenedRows.value.has(key)) {
-      autoOpenedRows.value.add(key)
-      return { open: true }
-    }
-    return {}
-  }
+  // Kimi Code 式：失败行不自动展开（行内只留尾部红状态图标，点开才看原因/输出）
   if (!(row.running && props.prep && props.prep.tail)) return {}
   if (autoOpenedRows.value.has(row.at)) return {}
   autoOpenedRows.value.add(row.at)
@@ -238,9 +240,12 @@ function rowOpenAttr(row: OpsRow): Record<string, boolean> {
 }
 
 function hasDetail(row: OpsRow): boolean {
+  if (row.commandGroup && row.commandGroup.length) return true
   // 正在生成的写入：详情就是实时内容预览（写完自动换成红绿 diff）
   if (row.running && props.prep && props.prep.tail) return true
   if (row.kind === '命令' || row.kind === '进展') return !!(row.cmd || row.out)
+  // 失败行的原因收进展开体（Kimi Code 式：行内只留动作 + 文件名 + 尾部红状态图标）
+  if (row.ok === false && row.meta) return true
   if (row.kind === '修改') return !!(row.diff && row.diff.length)
   if (row.detail) return true
   if (row.kind === '思考' || row.kind === '过程') return thinkSegLines(row).length > 0
@@ -272,10 +277,16 @@ type OpsRow = {
   tl?: number
   /** 工具执行失败（编辑未生效/写入失败/被拒绝等） */
   ok?: boolean
+  /** 写后语法检查未通过：文件已落盘，属可恢复警告（黄色），不按硬失败标红 */
+  warn?: boolean
+  /** 恢复折叠后合并进成功行的重试次数（Kimi Code 式「重试 N 次」胶囊） */
+  retries?: number
   /** 正在执行中（蓝点慢闪，代替时长） */
   running?: boolean
   /** 合并了 N 条同类事件（时间线去重：连续思考/同类工具只留一行） */
   count?: number
+  /** 连续 ≥3 条已完成命令的折叠组：每条完整保留 cmd/out/exit，点开组再逐条展开 */
+  commandGroup?: OpsRow[]
   /** 结构化明细（Kimi Code 式卡片：grep 分组 / glob 清单 / read 片段 / MCP 请求结果对照） */
   detail?: ToolDetailT | null
 }
@@ -304,6 +315,9 @@ const opsRows = computed<OpsRow[]>(() => {
       a.kind === '修改'
         ? (props.wsFiles || []).find((f) => f.written && p.target && (f.path === p.target || f.path.endsWith('/' + p.target)))
         : undefined
+    const warn = a.ok === false && /，但有语法错误$/.test(a.label || '')
+    // Kimi Code 式：失败行不展示 +A -R 统计和 diff（只有落盘的语法警告行保留真实改动计数）
+    const hardFail = a.ok === false && !warn
     rows.push({
       kind: a.kind,
       verb: p.verb,
@@ -316,13 +330,14 @@ const opsRows = computed<OpsRow[]>(() => {
       out: a.out,
       segText: a.kind === '进展' ? String(a.out || '') : undefined,
       exit: a.exit,
-      diff: wf?.diff,
-      diffTruncated: wf?.diffTruncated,
-      added: a.added ?? wf?.added,
-      removed: a.removed ?? wf?.removed,
+      diff: hardFail ? undefined : wf?.diff,
+      diffTruncated: hardFail ? undefined : wf?.diffTruncated,
+      added: hardFail ? undefined : (a.added ?? wf?.added),
+      removed: hardFail ? undefined : (a.removed ?? wf?.removed),
       detail: a.detail ?? null,
       tl: a.tl ?? 0,
       ok: a.ok !== false,
+      warn,
     })
   }
   // 真正的思考链段才叫「思考过程」；模型在工具轮之间的过程旁白（commentary）单列为「过程说明」
@@ -343,8 +358,34 @@ const opsRows = computed<OpsRow[]>(() => {
     // 向下取整：1.6s 显示 1s、2.9s 显示 2s，按 1s 步进而不是四舍五入跳成 2s/3s
     rows[i].dur = Math.max(1, Math.floor(((nextAt ? nextAt : endAt) - base) / 1000))
   }
-  return mergeAdjacent(rows)
+  return foldRecoveredWarnings(mergeAdjacent(rows))
 })
+
+/** Kimi Code 式恢复折叠：同一文件的语法警告如果后面有成功写入，警告行不再摊在时间线上——
+ *  收进成功行的「重试 N 次」胶囊，失败计数与红点都不算它们。 */
+function foldRecoveredWarnings(rows: OpsRow[]): OpsRow[] {
+  const keyOf = (r: OpsRow) => `${r.kind}|${r.target}`
+  const pending = new Map<string, OpsRow[]>()
+  const drop = new Set<OpsRow>()
+  for (const r of rows) {
+    const k = keyOf(r)
+    if (r.warn) {
+      const arr = pending.get(k) || []
+      arr.push(r)
+      pending.set(k, arr)
+      continue
+    }
+    if (r.kind === '修改' && r.ok !== false) {
+      const arr = pending.get(k)
+      if (arr && arr.length) {
+        for (const w of arr) drop.add(w)
+        r.retries = (r.retries || 0) + arr.length
+        pending.delete(k)
+      }
+    }
+  }
+  return drop.size ? rows.filter((r) => !drop.has(r)) : rows
+}
 
 /**
  * 时间线去重（WorkBuddy 式）：相邻同类事件压成一行，别把「思考 → 思考 → 思考」
@@ -376,6 +417,10 @@ function mergeAdjacent(rows: OpsRow[]): OpsRow[] {
 
 /** 相邻的「思考」永远合并；工具则要求同类+同目标才合并，免得把不同文件揉成一行 */
 function sameKind(a: OpsRow, b: OpsRow): boolean {
+  // 命令不在 mergeAdjacent 压行（会丢前几次 cmd/out），统一由 groupConsecutiveCommands 成组
+  if (a.kind === '命令' || b.kind === '命令') return false
+  // 失败/警告行单独成行：不和成功行合并（否则成功会掩盖失败状态，恢复折叠也无从判断）
+  if (a.ok === false || b.ok === false) return false
   if (a.kind === '思考' && b.kind === '思考') return true
   if (a.kind === '过程' && b.kind === '过程') return true
   if (a.kind === '清单' && b.kind === '清单') return true
@@ -400,7 +445,7 @@ function summarize(rows: OpsRow[]): string {
   let fail = 0
   for (const r of rows) {
     c[r.kind] = (c[r.kind] || 0) + 1
-    if (r.ok === false || (r.kind === '命令' && r.exit != null && r.exit !== 0)) fail++
+    if ((r.ok === false && !r.warn) || (r.kind === '命令' && r.exit != null && r.exit !== 0)) fail++
   }
   const parts: string[] = []
   // 极简：做什么就说什么，不写「已处理」这类废话；时长只在末尾带一下
@@ -449,6 +494,23 @@ function diffHl(row: OpsRow): string[] {
   if (hlCache.size > 60) hlCache.clear()
   hlCache.set(key, html)
   return html
+}
+function diffPathParts(p: string): { dir: string; file: string } {
+  const s = p || ''
+  const idx = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'))
+  return idx >= 0 ? { dir: s.slice(0, idx + 1), file: s.slice(idx + 1) } : { dir: '', file: s }
+}
+async function copyDiffLines(row: OpsRow, ev: Event) {
+  ev.stopPropagation()
+  ev.preventDefault()
+  const text = (row.diff || []).map((ln) => `${ln.t === ' ' ? '  ' : ln.t + ' '}${ln.s}`).join('\n')
+  if (!text.trim()) return
+  try {
+    await navigator.clipboard.writeText(text)
+    toast('已复制')
+  } catch {
+    toast('复制失败')
+  }
 }
 
 /** 工具插入点吸附到句子边界，避免正文被从句子中间劈开（对齐桌面端） */
@@ -584,6 +646,8 @@ const flatRows = computed<OpsRow[]>(() => {
   for (const r of all) freq.set(keyOf(r), (freq.get(keyOf(r)) || 0) + 1)
   const out: OpsRow[] = []
   for (const r of all) {
+    // 命令不做同标签合并，保留每条输出；连续命令交给 groupConsecutiveCommands
+    if (r.kind === '命令' || r.ok === false) { out.push({ ...r }); continue }
     const k = keyOf(r)
     if ((freq.get(k) || 0) >= 3) {
       const hit = out.find((x) => keyOf(x) === k)
@@ -603,8 +667,19 @@ const flatRows = computed<OpsRow[]>(() => {
     }
     out.push({ ...r })
   }
-  return out
+  return groupConsecutiveCommands(out)
 })
+
+function cmdItemFailed(r: { ok?: boolean; exit?: number }): boolean {
+  return isCommandFailed(r)
+}
+function cmdSubText(c: OpsRow): string {
+  return cleanCommandText(c.cmd || c.target || c.label)
+}
+function cmdSubExit(c: OpsRow): string {
+  if (c.exit != null) return `退出码 ${c.exit}`
+  return c.meta || (c.ok === false ? '失败' : '')
+}
 
 /* 折叠行摘要：过程行的分类计数 + 总时长 */
 const stepAgg = computed(() => {
@@ -615,7 +690,7 @@ const stepAgg = computed(() => {
   for (const r of rows) {
     counts.set(r.kind, (counts.get(r.kind) || 0) + 1)
     dur += r.dur || 0
-    if (r.ok === false) failed++
+    if (r.ok === false && !r.warn) failed++
   }
   const parts = [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([k, v]) => `${k} ${v}`).join(' · ')
   return { parts, dur, failed, active: opsBlocks.value.some((b) => b.active) }
@@ -650,7 +725,7 @@ const wlLabel = computed(() => {
   if (thinkLive.value || textPaused.value) {
     return props.reasoningSec > 0 ? `正在思考 · ${props.reasoningSec}s` : '正在思考'
   }
-  return note
+  return note || '正在思考'
 })
 /** 思考预览：思考链尾部一行（跟 AutoClaw 状态行一样滚动着看） */
 const wlPreview = computed(() => {
@@ -781,6 +856,13 @@ function actParts(label: string) {
     if (m) {
       rest = m[1].trim()
       tail = m[2]
+    } else {
+      // 「已编辑 a.ts，但有语法错误」：把「，但…」拆到尾部说明，不并进文件名
+      const b = /^(.*?)，但(.+)$/.exec(rest)
+      if (b) {
+        rest = b[1].trim()
+        tail = b[2]
+      }
     }
     return { verb: p, target: rest, tail }
   }
@@ -985,7 +1067,7 @@ function widgetSrcDoc(code: string): string {
   const cached = widgetDocCache.get(key)
   if (cached) return cached
   let doc = String(code || '')
-  const bridge = `<script>(function(){var last=0,obs=false;function p(){try{var b=document.body;if(!b)return;var h=Math.ceil(Math.max(b.scrollHeight,b.getBoundingClientRect().height));if(h>0&&Math.abs(h-last)>1){last=h;parent.postMessage({__aivoice_wg_h:h},'*')}}}catch(e){}}function r(){if(!obs&&window.ResizeObserver&&document.body){obs=true;new ResizeObserver(p).observe(document.body)}}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',function(){r();p()});else{r();p()}window.addEventListener('load',p);setTimeout(p,80);setTimeout(p,400);setTimeout(p,1000)})();<\/script>`
+  const bridge = `<script>(function(){var last=0,obs=false;function p(){try{var b=document.body;if(!b)return;var rect=b.getBoundingClientRect();var h=Math.ceil(Math.max(b.scrollHeight,rect.height))+4;if(h>0&&Math.abs(h-last)>1){last=h;parent.postMessage({__aivoice_wg_h:h},'*')}}catch(e){}}function r(){if(!obs&&window.ResizeObserver&&document.body){obs=true;new ResizeObserver(p).observe(document.body)}}function start(){r();p()}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();window.addEventListener('load',p);setTimeout(p,80);setTimeout(p,400);setTimeout(p,1000)})();<\/script>`
   const baseCss = `<style>:root{color-scheme:${mode}}html,body{margin:0!important;padding:0!important;background:${bg}!important;background-color:${bg}!important;min-height:0!important;height:auto!important;overflow-x:hidden;color-scheme:${mode}}</style>`
   if (/<\/head>/i.test(doc)) doc = doc.replace(/<\/head>/i, baseCss + '</head>')
   else if (/<body[^>]*>/i.test(doc)) doc = doc.replace(/<body[^>]*>/i, (m) => m + baseCss)
@@ -1018,7 +1100,6 @@ function mountInlineWidgets() {
     const frame = document.createElement('iframe')
     frame.className = 'wd-frame'
     frame.setAttribute('sandbox', 'allow-scripts')
-    frame.style.height = '220px'
     frame.srcdoc = widgetSrcDoc(code)
     slot.appendChild(frame)
   })
@@ -1212,14 +1293,16 @@ const usageTitle = computed(() => {
         <div class="wf-agg-body">
           <details
             v-for="(row, i) in flatRows"
-            :key="i"
+            :key="opRowStableKey(flatRows, row, i)"
             v-bind="rowOpenAttr(row)"
             class="op-row"
             :class="[
               `k-${row.kind}`,
               {
                 think: row.kind === '思考',
-                fail: row.ok === false,
+                fail: row.ok === false && !row.warn && !row.commandGroup?.length,
+                warn: row.warn === true,
+                'cmd-group-row': !!row.commandGroup?.length,
                 'no-detail': !hasDetail(row),
                 live: streaming && i === flatRows.length - 1,
                 doing: rowDoing(row),
@@ -1231,30 +1314,53 @@ const usageTitle = computed(() => {
                 <span class="act-ico" aria-hidden="true">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path :d="kindIcon(row.kind)" /></svg>
                 </span>
-                <span v-if="displayVerb(row.kind, row.verb, rowDoing(row))" class="op-verb">{{ displayVerb(row.kind, row.verb, rowDoing(row)) }}</span>
-                <span class="op-target" :class="{ 'st-shimmer': rowDoing(row) }" :title="row.target">{{ row.target }}</span>
-                <span v-if="row.count && row.count > 1" class="op-count">×{{ row.count }}</span>
+                <span v-if="row.commandGroup?.length" class="op-verb">运行了 {{ row.commandGroup.length }} 条命令</span>
+                <span v-else-if="displayVerb(row.kind, row.verb, rowDoing(row))" class="op-verb">{{ displayVerb(row.kind, row.verb, rowDoing(row)) }}</span>
+                <span v-if="!row.commandGroup?.length" class="op-target" :class="{ 'st-shimmer': rowDoing(row) }" :title="row.target">{{ row.target }}</span>
+                <span v-if="!row.commandGroup?.length && row.count && row.count > 1" class="op-count">×{{ row.count }}</span>
                 <span v-if="row.added != null || row.removed != null" class="op-diff"><i class="d-add">+{{ row.added || 0 }}</i><i class="d-rem">-{{ row.removed || 0 }}</i></span>
-                <span v-if="row.meta" class="op-meta">· {{ row.meta }}</span>
+                <span v-if="row.meta && !row.warn && !(row.ok === false && row.kind === '修改')" class="op-meta">· {{ row.meta }}</span>
+                <span v-if="row.commandGroup?.length && commandGroupFailCount(row)" class="op-meta cg-fail-meta">· {{ commandGroupFailCount(row) }} 条失败</span>
                 <span v-if="rowDoing(row)" class="op-doing" aria-hidden="true"><i></i></span>
                 <span v-if="rowDoing(row)" class="op-dur">· {{ fmtDur(runSecs(row)) }}</span>
                 <span v-else-if="row.kind !== '图像'" class="op-dur">· {{ fmtDur(row.dur) }}</span>
-                <svg v-if="row.ok === false" class="op-fail-x" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
+                <span v-if="row.retries" class="op-retry-chip" title="语法检查未通过，后续写入已修复">重试 {{ row.retries }} 次</span>
                 <svg v-if="hasDetail(row)" class="op-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+                <span v-if="row.ok === false && !row.warn && !row.commandGroup?.length" class="op-status err" :title="row.meta || '失败'" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg></span>
+                <span v-else-if="row.warn" class="op-status warn" :title="row.meta" aria-hidden="true"><i></i></span>
               </summary>
-              <div v-if="hasDetail(row)" class="op-detail" @scroll.passive="onThinkBoxScroll" @wheel.passive="onThinkBoxWheel">
+              <!-- 命令组：点开先出 N 条命令清单（各自默认收起），再点某一条才展开它的命令/输出卡 -->
+              <div v-if="row.commandGroup && row.commandGroup.length" class="cg-group-detail">
+                <details
+                  v-for="(c, ci) in row.commandGroup"
+                  :key="(c.at || 0) + ':' + ci"
+                  class="cg-item"
+                  :class="{ fail: cmdItemFailed(c) }"
+                >
+                  <summary class="cg-item-sum">
+                    <span class="cg-item-prompt" aria-hidden="true">›</span>
+                    <span class="cg-item-cmd" :title="cmdSubText(c)">{{ cmdSubText(c) }}</span>
+                    <span v-if="cmdSubExit(c)" class="cg-item-exit">{{ cmdSubExit(c) }}</span>
+                    <span v-if="cmdItemFailed(c)" class="op-status err" aria-hidden="true"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg></span>
+                    <svg class="cg-item-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
+                  </summary>
+                  <div class="cg-item-body">
+                    <CommandCard :cmd="c.cmd || c.target" :out="c.out" :ok="!cmdItemFailed(c)" />
+                  </div>
+                </details>
+              </div>
+              <div v-else-if="hasDetail(row)" class="op-detail" @scroll.passive="onThinkBoxScroll" @wheel.passive="onThinkBoxWheel">
                 <template v-if="row.kind === '进展'">
                   <div v-for="(ln, li) in thinkSegLines(row)" :key="li" class="progress-line">{{ ln }}</div>
                 </template>
                 <template v-else-if="row.kind === '命令'">
-                  <div class="od-cap">命令{{ row.exit != null ? ` · 退出码 ${row.exit}` : '' }}</div>
-                  <div class="cmd-card">
-                    <pre v-if="row.cmd" class="od-pre cmd-card-pre">{{ row.cmd }}</pre>
-                    <pre class="od-pre cmd-card-pre">{{ row.out || '（无输出）' }}</pre>
-                  </div>
+                  <CommandCard :cmd="row.cmd || row.target" :out="row.out" :ok="!cmdItemFailed(row)" />
                 </template>
                 <template v-else-if="row.detail">
                   <ToolDetail :detail="row.detail" />
+                </template>
+                <template v-else-if="row.ok === false && row.meta">
+                  <div class="od-err">{{ row.meta }}</div>
                 </template>
                 <template v-else-if="row.running && prep && prep.tail">
                   <div class="ac-diff">
@@ -1273,13 +1379,15 @@ const usageTitle = computed(() => {
                 <template v-else-if="row.kind === '修改' && row.diff && row.diff.length">
                   <div class="ac-diff">
                     <div class="ac-diff-head">
-                      <span class="ac-path" :title="row.target">{{ row.target }}</span>
-                      <span class="op-diff"><i v-if="row.added" class="d-add">+{{ row.added }}</i><i v-if="row.removed" class="d-rem">-{{ row.removed }}</i></span>
+                      <span class="ac-path" :title="row.target"><span v-if="diffPathParts(row.target).dir" class="ac-dir">{{ diffPathParts(row.target).dir }}</span><span class="ac-file">{{ diffPathParts(row.target).file }}</span></span>
+                      <span class="op-diff"><i v-if="row.added" class="d-add">+{{ row.added }}</i><i v-if="row.removed" class="d-rem">−{{ row.removed }}</i></span>
+                      <button type="button" class="ac-copy" title="复制" @click.stop.prevent="copyDiffLines(row, $event)">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg>
+                      </button>
                     </div>
-                    <div class="ac-lines">
+                    <div class="ac-lines code-surface">
                       <div v-for="(ln, j) in row.diff" :key="j" class="dl" :class="{ add: ln.t === '+', del: ln.t === '-', ctx: ln.t === ' ' }">
-                        <span class="dl-no">{{ ln.a || '' }}</span>
-                        <span class="dl-no">{{ ln.b || '' }}</span>
+                        <span class="dl-sign">{{ ln.t === '-' ? '-' : ln.t === '+' ? '+' : '' }}</span>
                         <span class="dl-code" v-html="diffHl(row)[j]"></span>
                       </div>
                       <div v-if="row.diffTruncated" class="dl more">… 改动超过 240 行已截断，点文件条目看完整文件</div>
@@ -1305,7 +1413,7 @@ const usageTitle = computed(() => {
           :srcdoc="widgetSrcDoc(wg.code)"
           sandbox="allow-scripts"
           referrerpolicy="no-referrer"
-          style="height: 220px"
+          scrolling="no"
         ></iframe>
         <div v-else class="wd-body" v-html="cleanWidget(wg.code)"></div>
       </div>
@@ -1316,6 +1424,7 @@ const usageTitle = computed(() => {
       <!-- AutoClaw 式实时状态行：收起 = 亮字标签 + 预览滚动扫光；点开下拉看完整实时输出 -->
       <details v-if="showWorkLive" class="work-live" @toggle="onWlToggle">
         <summary>
+          <DotMatrix16 :size="20" class="wl-dots" />
           <span class="wl-line">
             <span class="wl-label st-shimmer">{{ wlLabel }}</span>
             <span v-if="wlPreview" ref="wlDetail" class="wl-detail" :style="{ '--wl-shift': wlShift + 'px' }">
@@ -1347,6 +1456,7 @@ const usageTitle = computed(() => {
         <div class="wc-body">
           <template v-for="(f, fi) in wsFiles" :key="f.path">
             <button v-if="fi < 3 || showAllFiles" class="ws-file" :title="f.path" @click="openWsFile(f.path)">
+              <FileIcon :name="baseName(f.path)" :size="15" />
               <span class="wf-name">{{ baseName(f.path) }}</span>
               <span v-if="dirName(f.path)" class="wf-dir">{{ dirName(f.path) }}</span>
               <span v-if="f.written && (f.added != null || f.removed != null)" class="wf-diff">
@@ -1560,7 +1670,8 @@ const usageTitle = computed(() => {
   font-variant-numeric: tabular-nums;
 }
 .wf-agg-fail {
-  color: var(--danger, #d9534f);
+  /* Kimi Code 式：失败数只是普通摘要文字，不标红 */
+  color: var(--txt-dim);
 }
 .wf-agg-live {
   flex: none;
@@ -1666,7 +1777,9 @@ const usageTitle = computed(() => {
   gap: 8px;
   padding: 1px 0;
   font-size: 13px;
-  color: var(--txt-faint);
+  letter-spacing: 0;
+  font-variant-ligatures: none;
+  color: var(--txt-dim);
   cursor: pointer;
   list-style: none;
   user-select: none;
@@ -1681,17 +1794,38 @@ const usageTitle = computed(() => {
 }
 .op-row .op-verb {
   flex: none;
-  color: var(--txt-faint);
-  font-weight: 400;
+  color: var(--txt-dim);
+  font-weight: 500;
 }
-/* 失败的工具调用（编辑未生效/被拒绝等）：动词和目标标红 + 行尾红 ✕ */
-.op-row.fail .op-verb,
-.op-row.fail .op-target {
-  color: var(--danger);
-}
-.op-row .op-fail-x {
+/* 失败/警告不改文字颜色（Kimi Code 式：整行文字保持中性，只有尾部状态图标带颜色） */
+.op-row .op-status {
   flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.op-row .op-status.err {
   color: var(--danger);
+}
+.op-row .op-status.warn {
+  color: var(--warn, #e5c07b);
+}
+.op-row .op-status.warn i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+/* 恢复折叠后的重试胶囊（Kimi Code 式「重试 N 次」） */
+.op-row .op-retry-chip {
+  flex: none;
+  font-size: 10.5px;
+  line-height: 16px;
+  padding: 0 6px;
+  border-radius: 999px;
+  color: var(--txt-faint);
+  background: rgba(var(--w-rgb), 0.06);
+  white-space: nowrap;
 }
 /* ===== 进行中高亮：不加方框，靠「文字变蓝 + 扫光」表达在干活 =====
    覆盖：正在看图（正文未出）/ 工具执行中 / 实时思考。 */
@@ -1733,6 +1867,8 @@ const usageTitle = computed(() => {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: inherit;
+  letter-spacing: 0;
+  font-variant-ligatures: none;
   font-size: 13px;
   color: var(--txt);
   font-weight: 400;
@@ -1774,12 +1910,35 @@ const usageTitle = computed(() => {
   color: var(--txt-faint);
   transition: transform 0.15s var(--ease);
 }
-.op-row[open] .op-chev {
+.op-row[open] > summary .op-chev {
   transform: rotate(180deg);
 }
 .op-row .op-detail {
-  margin: 2px 0 6px 20px;
-  padding: 6px 0;
+  position: relative;
+  margin: 2px 0 6px 6px;
+  padding: 6px 0 6px 22px;
+}
+/* Kimi Code 式竖向虚线引导线：从行首图标列下方垂下来，把展开体和对应操作行绑在一起 */
+.op-row .op-detail::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 1px;
+  background-image: repeating-linear-gradient(to bottom, var(--line) 0 2px, transparent 2px 4px);
+}
+/* 失败行展开后的原因文本（填充块、无边框） */
+.op-row .od-err {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(var(--w-rgb), 0.05);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--txt-dim);
+  user-select: text;
+  cursor: text;
 }
 /* 思考行的下拉详情限高滚动，长思考流不会把消息撑开 */
 .op-row.think .op-detail {
@@ -1815,19 +1974,78 @@ const usageTitle = computed(() => {
   color: var(--txt-faint);
   margin-bottom: 4px;
 }
-/* 命令明细统一包一层底框，内部 pre 去掉各自边框避免双框 */
-.op-row .cmd-card {
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  background: #0b0b0d;
-  padding: 4px;
-  max-height: 300px;
-  overflow: auto;
+/* 连续命令折叠组（手机端触控行高 ≥34px；全部默认收起，用户逐层点开） */
+.op-row > summary .cg-fail-meta {
+  color: var(--txt-faint);
 }
-.op-row .cmd-card-pre {
-  border: 0;
-  background: transparent;
-  margin: 0;
+.cg-group-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 3px 0 8px 16px;
+  padding: 3px 0 3px 10px;
+  border-left: 1px solid var(--line);
+  min-width: 0;
+}
+.cg-item {
+  border-radius: 6px;
+  min-width: 0;
+}
+.cg-item > summary.cg-item-sum {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  min-height: 34px;
+  padding: 4px 4px;
+  font-size: 12px;
+  color: var(--txt-dim);
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  border-radius: 6px;
+}
+.cg-item > summary.cg-item-sum::-webkit-details-marker {
+  display: none;
+}
+.cg-item > summary.cg-item-sum:active {
+  background: rgba(var(--w-rgb), 0.05);
+}
+.cg-item-prompt {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  color: var(--txt-faint);
+}
+.cg-item-cmd {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--txt);
+}
+.cg-item-exit {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--txt-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cg-item-chev {
+  flex: none;
+  color: var(--txt-faint);
+  transition: transform 0.15s var(--ease);
+}
+.cg-item[open] > summary .cg-item-chev {
+  transform: rotate(180deg);
+}
+/* Kimi Code 式：命令子项失败不改文字颜色，只尾部状态图标标红（上方 .op-status.err） */
+.cg-item-body {
+  margin: 2px 0 8px 4px;
+  min-width: 0;
 }
 .op-row .progress-line {
   padding: 2px 0;
@@ -1841,7 +2059,7 @@ const usageTitle = computed(() => {
   margin: 0 0 6px;
   padding: 7px 10px;
   border-radius: 7px;
-  background: #0b0b0d;
+  background: var(--code-bg);
   border: 1px solid var(--line);
   font-family: var(--font-mono);
   font-size: 11px;
@@ -1850,7 +2068,7 @@ const usageTitle = computed(() => {
   word-break: break-all;
   max-height: 260px;
   overflow: auto;
-  color: #c9d1d9;
+  color: var(--code-text);
   user-select: text;
   cursor: auto;
 }
@@ -1862,74 +2080,105 @@ const usageTitle = computed(() => {
 
 /* ===== 修改行的下拉 diff（AutoClaw 式）：卡片头 + 双行号栏 + 语法高亮，无 +/- 符号列 ===== */
 .ac-diff {
-  border: 1px solid var(--line);
-  border-radius: 8px;
+  border: 1px solid var(--code-border, var(--line));
+  border-radius: 10px;
   overflow: hidden;
-  background: #0b0b0d;
+  background: var(--code-bg-card, var(--code-bg));
 }
 .ac-diff-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 10px;
-  border-bottom: 1px solid var(--line);
-  background: rgba(var(--w-rgb), 0.04);
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(var(--w-rgb), 0.08);
+  background: var(--code-bg-card, var(--code-bg));
+  font-family: var(--font-ui);
+  font-size: 13px;
+  line-height: 1.5;
 }
 .ac-path {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 400;
+}
+.ac-dir { color: var(--txt-faint); }
+.ac-file { color: var(--txt); }
+.ac-diff-head .op-diff {
+  flex: none;
+  font-family: var(--font-ui);
+  font-size: 12.5px;
+}
+.ac-copy {
+  flex: none;
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin-top: -2px;
+  margin-bottom: -2px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--txt-faint);
+  cursor: pointer;
+}
+.ac-copy:active {
+  background: rgba(var(--w-rgb), 0.1);
   color: var(--txt);
 }
 .ac-lines {
   max-height: 320px;
   overflow: auto;
-  padding: 5px 0;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.6;
+  padding: 4px 0 8px;
+  /* 对齐 Kimi Code 官方 --font-mono-system：ui-monospace 优先，不强制 JetBrains Mono */
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, "Cascadia Mono", Consolas, monospace;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 21px;
+  letter-spacing: 0;
+  font-feature-settings: "liga" 0, "calt" 0;
+  font-variant-ligatures: none;
+  background: var(--code-bg-card, var(--code-bg));
 }
 .ac-lines .dl {
   display: flex;
-  align-items: baseline;
+  align-items: stretch;
+  width: max-content;
+  min-width: 100%;
+  min-height: 21px;
+  line-height: 21px;
   white-space: pre;
 }
-.ac-lines .dl-no {
+.ac-lines .dl-sign {
   flex: none;
-  width: 30px;
-  padding-right: 6px;
-  text-align: right;
-  color: var(--txt-faint);
-  opacity: 0.7;
-  font-variant-numeric: tabular-nums;
+  width: 16px;
+  margin-left: 6px;
+  text-align: center;
   user-select: none;
 }
 .ac-lines .dl-code {
   flex: 1;
   min-width: 0;
-  padding: 0 10px 0 6px;
+  padding: 0 12px 0 0;
+  color: var(--code-text);
 }
 .ac-lines .dl.add {
-  background: rgba(63, 185, 80, 0.13);
+  background: var(--code-add-bg);
 }
 .ac-lines .dl.del {
-  background: rgba(248, 81, 73, 0.12);
+  background: var(--code-del-bg);
 }
-.ac-lines .dl.add .dl-code {
-  color: var(--diff-add-txt);
-}
-.ac-lines .dl.del .dl-code {
-  color: var(--diff-del-txt);
-}
-.ac-lines .dl.ctx .dl-code {
-  color: var(--txt-dim);
-}
+.ac-lines .dl.add .dl-sign { color: var(--diff-add); }
+.ac-lines .dl.del .dl-sign { color: var(--diff-del); }
 .ac-lines .dl.more {
-  padding: 5px 10px;
+  padding: 5px 12px;
   color: var(--txt-faint);
   white-space: normal;
 }
@@ -2275,8 +2524,15 @@ const usageTitle = computed(() => {
 .work-live > summary::-webkit-details-marker {
   display: none;
 }
+.work-live .wl-dots {
+  margin-right: 4px;
+}
+.work-live .wl-inner {
+  opacity: 0.55;
+}
 .work-live .wl-line {
   flex: 1 1 auto;
+  align-items: center;
 }
 .wl-chev {
   flex: none;
@@ -2851,6 +3107,6 @@ const usageTitle = computed(() => {
 .wd-body div{overflow-wrap:anywhere}
 .wd-body svg{width:100%;height:auto;display:block}
 .wd-body svg text{font-family:var(--font-sans)}
-.wd-frame{display:block;width:100%;border:0;background:var(--bg)}
+.wd-frame{display:block;width:100%;height:320px;border:0;background:var(--bg)}
 .inline-widget-slot{border:1px solid var(--line);border-radius:12px;background:var(--bg);margin:10px 0;overflow:hidden}
 </style>

@@ -435,6 +435,11 @@ async function openSkydiveWindow(opts = {}) {
   });
   skydiveWin.setAlwaysOnTop(true, 'screen-saver');
   skydiveWin.setIgnoreMouseEvents(false, { forward: true });
+  try { skydiveWin.setContentProtection(true); } catch { /* ignore */ }
+  markWindowExcludeFromCapture(skydiveWin);
+  skydiveWin.on('show', () => {
+    try { skydiveWin?.setContentProtection(true); } catch { /* ignore */ }
+  });
   startSkydiveFrameGuard(skydiveWin);
   const localPrefix = `http://127.0.0.1:${backendPort}`;
   try {
@@ -480,6 +485,10 @@ ipcMain.on('skydive:resize', (e, size) => {
 ipcMain.on('skydive:ignore-mouse', (e, ignore) => {
   if (!skydiveWin || skydiveWin.isDestroyed() || e.sender !== skydiveWin.webContents) return;
   skydiveWin.setIgnoreMouseEvents(!!ignore, { forward: true });
+});
+ipcMain.on('skydive:blur', (e) => {
+  if (!skydiveWin || skydiveWin.isDestroyed() || e.sender !== skydiveWin.webContents) return;
+  try { skydiveWin.blur(); } catch { /* ignore */ }
 });
 ipcMain.on('skydive:drag-begin', (e) => {
   if (!skydiveWin || skydiveWin.isDestroyed() || e.sender !== skydiveWin.webContents) return;

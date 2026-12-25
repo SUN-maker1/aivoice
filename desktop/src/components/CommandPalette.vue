@@ -3,7 +3,7 @@ import { t } from '../lib/i18n'
 import { computed, nextTick, ref, watch } from 'vue'
 import { state, theme, setTheme, newConv, saveStore, toast, type Conv } from '../lib/state'
 import { openSettings, openWsSheet, openSkills, withToken, apiHeaders } from '../lib/api'
-import { shell, palette, closePalette, toggleSidebar, togglePanel, setPanelTab } from '../lib/shell'
+import { shell, palette, closePalette, toggleSidebar, togglePanel, setPanelTab, openOfficePage } from '../lib/shell'
 import Icon from './Icon.vue'
 import { dayLabel } from '../lib/time'
 
@@ -18,6 +18,7 @@ const commands = computed<Cmd[]>(() => {
   return [
     { id: 'new', label: t('新建对话'), icon: 'plus', kbd: 'Ctrl ⇧ O', run: () => newConv() },
     { id: 'ws', label: t('管理工作区（添加 / 删除文件夹）'), icon: 'folder', run: () => openWsSheet() },
+    { id: 'office', label: 'AI 办公室（角色工位 / 团队协作）', icon: 'office', run: () => { closePalette(); openOfficePage() } },
   { id: 'plugins', label: t('插件中心（插件 / Skill / 连接器）'), icon: 'sparkle', run: () => openSkills() },
     { id: 'settings', label: t('打开设置'), icon: 'settings', kbd: 'Ctrl ,', run: () => openSettings(false) },
     { id: 'terminal', label: t('终端（后台命令输出）'), icon: 'terminal', run: () => togglePanel('terminal') },

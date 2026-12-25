@@ -13,6 +13,7 @@
   --accent:#4d6bfe;
   --danger:#ff6b6b;
   --danger-rgb:255,107,107;
+  --warn:#e5c07b;
   --safe-b:env(safe-area-inset-bottom,0px);
   --safe-t:env(safe-area-inset-top,0px);
   --header-h:52px;
@@ -33,8 +34,8 @@
   --accent-bright:#7d97ff;
   --accent-soft:#6d88ff;
   --accent-text:#8ba2ff;
-  /* 查阅明细（文件路径/符号名）用冷灰：早期亮绿刺眼，时间线要的是「安静的辅助信息」 */
-  --read-tint:#9aa7b8;
+  /* 查阅明细用中性灰：早期亮绿刺眼，冷灰也带蓝味，统一纯灰 */
+  --read-tint:#a3a3a3;
   --danger-soft:#e98b8b;
   --border-strong:#4a4a4a;
   --conv-txt:#dbdbdb;
@@ -47,6 +48,25 @@
   --diff-del:#f85149;
   --diff-add-txt:#7ee787;
   --diff-del-txt:#ffa198;
+  /* 代码/命令阅读表面：纯中性灰分层（R=G=B，无蓝底），靠外卡/命令条/输出槽三档明暗差区分 */
+  --code-bg-card:#1e1e1e;
+  --code-bg:#1a1a1a;
+  --code-bg-head:#272727;
+  --code-text:#dedede;
+  --code-dim:#ababab;
+  --code-no:#7a7a7a;
+  --code-border:rgba(255,255,255,.12);
+  --code-add-bg:#152b1f;
+  --code-del-bg:#3d2524;
+  --tok-c:#7ea172;
+  --tok-s:#d69d85;
+  --tok-n:#b5cea8;
+  --tok-k:#c792ea;
+  --tok-t:#6aaef3;
+  --tok-y:#4ec9b0;
+  --tok-f:#e5c07b;
+  --tok-p:#89a4c7;
+  --tok-v:#9cdcfe;
   /* 状态胶囊统一规格：以后台 Bash 为基准，四类胶囊同宽高、同字体色（贴近纯白，读清优先级最高） */
   --pill-min-w:132px;
   --pill-h:29px;
@@ -97,6 +117,7 @@
   --accent:#3a5bef;
   --danger:#d93025;
   --danger-rgb:217,48,37;
+  --warn:#9a6700;
   --w-rgb:0,0,0;
   --accent-rgb:58,91,239;
   --surface:#f1f3f4;
@@ -114,8 +135,8 @@
   --accent-bright:#3a5bef;
   --accent-soft:#3a5bef;
   --accent-text:#2f4de0;
-  /* 查阅明细浅色主题用深一点的冷灰，白底上清晰 */
-  --read-tint:#5f6b7a;
+  /* 查阅明细浅色主题用中灰，白底上清晰 */
+  --read-tint:#666666;
   --danger-soft:#c5221f;
   --border-strong:#dadce0;
   --conv-txt:#3c4043;
@@ -136,6 +157,24 @@
   --diff-del:#cf222e;
   --diff-add-txt:#1a7f37;
   --diff-del-txt:#cf222e;
+  --code-bg-card:#ffffff;
+  --code-bg:#f4f4f4;
+  --code-bg-head:#e9e9e9;
+  --code-text:#242424;
+  --code-dim:#5c5c5c;
+  --code-no:#8c8c8c;
+  --code-border:rgba(0,0,0,.12);
+  --code-add-bg:#dafbe1;
+  --code-del-bg:#ffebe9;
+  --tok-c:#6e7781;
+  --tok-s:#0a3069;
+  --tok-n:#0550ae;
+  --tok-k:#cf222e;
+  --tok-t:#0550ae;
+  --tok-y:#116329;
+  --tok-f:#8250df;
+  --tok-p:#57606a;
+  --tok-v:#116329;
   --pill-min-w:132px;
   --pill-h:29px;
   --pill-fg:#3c4043;
@@ -245,28 +284,32 @@ body{height:100dvh}
 .md{word-break:normal;overflow-wrap:break-word;max-width:100%;min-width:0;font-weight:400;color:var(--txt)}
 .md strong{font-weight:600;color:var(--txt)}
 .md img{max-width:100%;height:auto;border-radius:10px}
-.md p{margin:0 0 .75em}
+.md p{margin:0 0 .78em;line-height:1.7}
 .md > :first-child{margin-top:0}
 .md > :last-child{margin-bottom:0}
-.md .h1,.md .h2,.md .h3,.md .h4{font-weight:600;margin:1.15em 0 .4em;letter-spacing:0;line-height:1.45}
-.md .h1{font-size:20px;font-weight:700}
-.md .h2{font-size:17.5px;font-weight:650}
-.md .h3{font-size:15.5px}
+.md .h1,.md .h2,.md .h3,.md .h4{font-weight:600;margin:1.2em 0 .45em;letter-spacing:0;line-height:1.4;color:var(--txt)}
+.md .h1{font-size:21px;font-weight:700}
+.md .h2{font-size:19px;font-weight:650;margin:1.3em 0 .48em}
+.md .h3{font-size:16.5px;font-weight:650}
 .md .h4{font-size:15px}
-.md ul,.md ol{margin:.15em 0 .75em;padding-left:1.3em}
-.md li{margin:.28em 0}
+.md ul,.md ol{margin:.25em 0 .8em;padding-left:1.35em}
+.md li{margin:.3em 0;padding-left:.12em}
+.md li::marker{color:rgba(var(--accent-rgb),.78)}
+.md ol > li::marker{color:var(--txt-dim);font-weight:500}
 .md li > p{margin:0}
 .md li > p + p{margin-top:.4em}
-/* inline code：极淡底色 + 与正文协调的字号，整句多个术语时不抢视觉 */
+.md input[type="checkbox"]{accent-color:var(--accent);margin:0 6px 0 0;vertical-align:-1px}
+.md li:has(> input[type="checkbox"]){list-style:none}
+/* inline code：淡强调色胶囊，术语在正文里一眼可辨 */
 .md code.inline{
-  background:rgba(255,255,255,.035);
-  color:#cfd4de;
-  padding:.05em .32em;border-radius:4px;font-size:.87em;
+  background:rgba(var(--w-rgb),.08);
+  color:inherit;
+  padding:.08em .34em;border-radius:5px;font-size:.87em;
   font-family:var(--font-mono);line-height:1.45;
   overflow-wrap:anywhere;word-break:normal;
   box-decoration-break:clone;-webkit-box-decoration-break:clone;
 }
-[data-theme="light"] .md code.inline{background:rgba(15,23,42,.05);color:#334155}
+[data-theme="light"] .md code.inline{background:rgba(15,23,42,.065);color:inherit}
 .md pre{position:relative;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:13px 14px;overflow-x:auto;max-width:100%;margin:.6em 0}
 /* 代码块：外壳 + 底部信息条（语言名 + 复制按钮），GPT 式 */
 .md .code-block{margin:.6em 0}
@@ -275,18 +318,20 @@ body{height:100dvh}
 .md .code-lang{font-size:10.5px;color:var(--txt-faint);letter-spacing:.4px;text-transform:uppercase}
 .md .code-foot .code-copy{font-size:11.5px;color:var(--txt-dim);background:var(--surface-2);border:1px solid var(--line);border-radius:9px;padding:4px 12px}
 .md .code-foot .code-copy:active{background:var(--surface-3);color:var(--txt)}
-.md pre code{font-family:var(--font-mono);font-size:13.5px;line-height:1.55;white-space:pre}
-.md a{color:var(--link);text-decoration:none}
-.md a:active{text-decoration:underline}
-.md blockquote{border-left:3px solid var(--border-strong);padding-left:12px;color:var(--txt-dim);margin:.5em 0}
-.md hr{border:0;border-top:1px solid var(--line);margin:.9em 0}
-.table-wrap{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;margin:.8em 0}
-.md table{border-collapse:collapse;font-size:13.5px;white-space:normal;width:100%}
-.md th,.md td{border:0;border-bottom:1px solid rgba(var(--w-rgb),.06);padding:8px 12px;text-align:left}
+.md pre code{font-family:var(--font-mono);font-size:13px;line-height:1.65;letter-spacing:0;font-feature-settings:"liga" 1,"calt" 1;white-space:pre;-webkit-font-smoothing:antialiased}
+.md a{color:var(--link);text-decoration:underline;text-decoration-color:rgba(var(--accent-rgb),.35);text-underline-offset:3px}
+.md a:hover{text-decoration-color:currentColor}
+.md blockquote{border-left:3px solid rgba(var(--accent-rgb),.5);background:rgba(var(--accent-rgb),.065);border-radius:0 10px 10px 0;padding:8px 14px;color:var(--txt-dim);margin:.85em 0}
+.md blockquote p{margin:0}
+.md blockquote p + p{margin-top:.4em}
+.md hr{border:0;border-top:1px solid rgba(var(--w-rgb),.1);margin:1.3em 0}
+.table-wrap{max-width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;margin:.95em 0 1.1em;border:1px solid var(--line);border-radius:12px;background:rgba(var(--w-rgb),.015)}
+.md table{border-collapse:collapse;font-size:13.5px;line-height:1.58;white-space:normal;width:100%;margin:0}
+.md th,.md td{border:0;border-bottom:1px solid rgba(var(--w-rgb),.08);padding:9px 14px;text-align:left;vertical-align:top}
 .md td{color:var(--txt)}
-.md thead th{border-top:1px solid rgba(var(--w-rgb),.1);border-bottom:1px solid rgba(var(--w-rgb),.1);color:var(--txt-dim)}
+.md thead th{background:rgba(var(--w-rgb),.05);border-bottom:1px solid var(--line-strong);color:var(--txt);font-weight:600}
+.md tbody tr:nth-child(even){background:rgba(var(--w-rgb),.02)}
 .md tbody tr:last-child td{border-bottom:0}
-.md th{background:transparent;font-weight:600}
 
 .msg-actions{display:flex;align-items:center;gap:2px;margin-top:9px;height:26px}
 .msg-actions button{
@@ -447,6 +492,8 @@ body{height:100dvh}
 .sheet-body{overflow-y:auto;padding:16px 18px calc(22px + var(--safe-b))}
 
 /* 表单控件（输入 / 文本域 / 下拉）的外观全在 UiInput / UiTextarea / UiSelect 里，这里只管外框 */
+.proto-select{width:100%;background:var(--surface);color:var(--txt);border:1px solid var(--line,rgba(128,128,128,.25));border-radius:10px;padding:10px 12px;font-size:13px;outline:none}
+.proto-hint{font-size:12px;color:var(--txt-faint,var(--txt-dim));margin-top:6px;line-height:1.45}
 .field{margin-bottom:18px}
 .field label{display:block;font-size:13px;color:var(--txt-dim);margin-bottom:7px;font-weight:500}
 .field .hint{font-size:11.5px;color:var(--txt-faint);margin-top:6px;line-height:1.45}
@@ -955,3 +1002,49 @@ html.kb-open{--safe-b:0px}
 .tk-f { color: #dcdcaa; }
 .tk-p { color: #569cd6; }
 .tk-v { color: #9cdcfe; }
+
+/* 主题自适应代码表面（命令卡 / read 片段 / 右栏 diff）：token 颜色跟随深/浅色主题 */
+.code-surface {
+  font-family: var(--font-mono);
+  font-kerning: normal;
+  font-variant-ligatures: contextual;
+  font-feature-settings: "liga" 1, "calt" 1;
+  -webkit-font-smoothing: antialiased;
+  color: var(--code-text);
+  font-variant-numeric: tabular-nums;
+}
+.code-surface .tk-c { color: var(--tok-c); }
+.code-surface .tk-s { color: var(--tok-s); }
+.code-surface .tk-n { color: var(--tok-n); }
+.code-surface .tk-k { color: var(--tok-k); }
+.code-surface .tk-t { color: var(--tok-t); }
+.code-surface .tk-y { color: var(--tok-y); }
+.code-surface .tk-f { color: var(--tok-f); }
+.code-surface .tk-p { color: var(--tok-p); }
+.code-surface .tk-v { color: var(--tok-v); }
+
+/* diff 修改卡专用配色（对齐 Kimi Code GitHub Dark 参考板）：只在本卡生效，不污染正文代码块 */
+.ac-lines.code-surface {
+  --code-text:#dde0e3;
+  --tok-c:#8b949e;
+  --tok-s:#a5d6ff;
+  --tok-n:#79c0ff;
+  --tok-k:#f97583;
+  --tok-t:#f97583;
+  --tok-y:#b392f0;
+  --tok-f:#d2a8ff;
+  --tok-p:#9aa4b2;
+  --tok-v:#79b8ff;
+}
+[data-theme="light"] .ac-lines.code-surface {
+  --code-text:#1f2328;
+  --tok-c:#6e7781;
+  --tok-s:#0a3069;
+  --tok-n:#0550ae;
+  --tok-k:#cf222e;
+  --tok-t:#cf222e;
+  --tok-y:#8250df;
+  --tok-f:#8250df;
+  --tok-p:#57606a;
+  --tok-v:#0550ae;
+}

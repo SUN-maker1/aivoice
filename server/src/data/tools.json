@@ -1103,6 +1103,14 @@
       "count": {
        "type": "integer",
        "description": "取几条，默认 3，最多 8"
+      },
+      "scope": {
+       "type": "string",
+       "enum": [
+        "main",
+        "turn"
+       ],
+       "description": "存档范围：main=跨轮前情压缩存档（默认），turn=本轮长任务内压缩存档（轮内压缩摘要脚注给 turn 行号时传 turn）"
       }
      },
      "required": [

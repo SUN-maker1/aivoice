@@ -3,6 +3,8 @@
 import { loadConfig, saveConfig, type ConfigStore } from '../../config.js'
 import { pushWeb } from './webpush.js'
 import { llmOnce } from '../llm/llmonce.js'
+import { estimateCost } from '../../llm.js'
+import type { SessionStore } from '../../store.js'
 
 const pad2 = (n: number) => String(n).padStart(2, '0')
 const dateStr = (d: Date) => `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`
@@ -44,17 +46,27 @@ export function nextRun(job: any, now = new Date()): string {
   return ''
 }
 
-async function fireJob(store: ConfigStore, cfg: any, job: any): Promise<void> {
+async function fireJob(store: ConfigStore, cfg: any, job: any, sessions?: SessionStore): Promise<void> {
   const title = String(job.title || '提醒')
   let body = title
   if (job.ai) {
     const now = new Date()
     const zh = `${now.getFullYear()}年${now.getMonth() + 1}月${now.getDate()}日 ${pad2(now.getHours())}:${pad2(now.getMinutes())}`
     const prompt = `现在是${zh}。请围绕「${title}」生成一段简短口语化的中文播报，100 字以内，直接说内容，不要开场白和客套话。`
+    let usage = { prompt: 0, completion: 0, cached: 0 }
     const out = await llmOnce(store, cfg, [
       { role: 'system', content: '你在生成一条定时任务的语音播报。简短、直接、口语化，不要调用工具。' },
       { role: 'user', content: prompt },
-    ], { maxTokens: 300, timeoutMs: 90000 })
+    ], { maxTokens: 300, timeoutMs: 90000, onUsage: (u) => { usage = u } })
+    if (usage.prompt || usage.completion) {
+      const [cost] = estimateCost(cfg, String(cfg.model || ''), usage.prompt, usage.completion, usage.cached)
+      try {
+        sessions?.logUsage({
+          provider: String(cfg.providers?.find((p: any) => p.id === cfg.active?.provider)?.name || ''),
+          model: String(cfg.model || ''), ...usage, cost, kind: 'job',
+        })
+      } catch { /* ignore */ }
+    }
     if (out) body = out
   }
   const [ok, detail] = await pushWeb(store, title, body)
@@ -62,7 +74,7 @@ async function fireJob(store: ConfigStore, cfg: any, job: any): Promise<void> {
 }
 
 /** 长驻模式下启动调度循环（cli / Electron 进程内共用） */
-export function startJobLoop(store: ConfigStore): void {
+export function startJobLoop(store: ConfigStore, sessions?: SessionStore): void {
   const tick = async () => {
     try {
       const cfg = loadConfig(store)
@@ -72,7 +84,7 @@ export function startJobLoop(store: ConfigStore): void {
       for (const job of jobs) {
         if (!jobDue(job, now)) continue
         try {
-          await fireJob(store, cfg, job)
+          await fireJob(store, cfg, job, sessions)
         } catch (exc: any) {
           console.warn(`[jobs] 执行失败（${job.id}）：${exc?.message || exc}`)
         }

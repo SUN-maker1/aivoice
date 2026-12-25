@@ -42,6 +42,15 @@ export function extractToken(c: Context): string {
   return (c.req.query('token') || '').trim()
 }
 
+export function masterTokenOk(store: ConfigStore, token: string): boolean {
+  const main = (loadConfig(store).access_token || '').trim()
+  return !!main && safeEqual(String(token || '').trim(), main)
+}
+
+export function isMasterRequest(store: ConfigStore, c: Context): boolean {
+  return masterTokenOk(store, extractToken(c))
+}
+
 export function createAuthMiddleware(store: ConfigStore) {
   return async (c: Context, next: Next) => {
     const path = new URL(c.req.url).pathname

@@ -4,20 +4,23 @@
 // 浏览器的 WebSocket 没法带 Authorization 头，所以由服务端代为鉴权、拨号；
 // 客户端事件原样透传，服务端不碰协议内容。
 import { WebSocket as Upstream } from 'ws'
-import { loadConfig, type ConfigStore } from '../../config.js'
+import { loadConfig, apiRoot, type ConfigStore } from '../../config.js'
 import { providerForModel } from '../../llm.js'
+import { tokenOk } from '../../auth.js'
 
 function guardToken(store: ConfigStore, token: string): boolean {
-  const main = (loadConfig(store).access_token || '').trim()
-  return !!main && token.trim() === main
+  return tokenOk(store, String(token || '').trim())
 }
 
 function resolveProvider(cfg: any, model: string, upstreamPath: string): { prov: any; url: string } | { error: string } {
   const prov = providerForModel(cfg, model)
   if (!prov) return { error: `没有运营商配置了模型 ${model}` }
-  const root = String(prov.base_url || '').trim().replace(/\/+$/, '')
-  if (!root) return { error: '该运营商没有配置 base_url' }
-  return { prov, url: root.replace(/^http/, 'ws') + upstreamPath }
+  try {
+    const root = apiRoot(prov)
+    return { prov, url: root.replace(/^http/, 'ws') + upstreamPath }
+  } catch (e: any) {
+    return { error: `该运营商接口地址无效：${e?.message || e}` }
+  }
 }
 
 function closeQuiet(ws: { close: (code?: number, reason?: string) => void }, code?: number) {

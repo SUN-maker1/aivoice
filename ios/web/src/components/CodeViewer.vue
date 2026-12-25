@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { codeView, state } from '../lib/state'
 import { closeCodeViewer, openCodeViewer, wsTreeChildren, type WsTreeEntry } from '../lib/api'
 import { highlightLines, langOf } from '../lib/codehl'
+import FileIcon from './FileIcon.vue'
 
 /* VS Code「Dark Modern」风格只读代码阅读器（配色对齐官方 dark_modern.json）：
    - 虚拟滚动：固定 20px 行高，只渲染可见 ±20 行，几千行也不卡
@@ -18,7 +19,7 @@ interface TNode {
   cut?: boolean
 }
 
-const LINE_H = 20
+const LINE_H = 22
 
 /* ---------------- 左侧资源管理器（文件树） ---------------- */
 const flat = ref<TNode[]>([])
@@ -246,19 +247,6 @@ const crumbDim = computed(() => {
 })
 const crumbCur = computed(() => codeView.name || '未选择文件')
 
-/* 文件类型色点（Seti 图标风） */
-const EXT_COLOR: Record<string, string> = {
-  ts: '#519aba', tsx: '#519aba', js: '#cbcb41', jsx: '#cbcb41', mjs: '#cbcb41', cjs: '#cbcb41',
-  json: '#cbcb41', vue: '#41b883', html: '#e37933', htm: '#e37933', xml: '#e37933', svg: '#a074c4',
-  css: '#519aba', scss: '#c6538c', less: '#519aba', py: '#3572a5', md: '#519aba', sh: '#89e051',
-  bat: '#89e051', c: '#8c8c8c', h: '#8c8c8c', cpp: '#f34b7d', java: '#b07219', go: '#00add8',
-  rs: '#dea584', swift: '#f05138', yml: '#cb171e', yaml: '#cb171e', sql: '#e38c00', txt: '#6e7681',
-  pdf: '#d13333', zip: '#afb42b',
-}
-function dotColor(name: string) {
-  return EXT_COLOR[(name.split('.').pop() || '').toLowerCase()] || '#6e7681'
-}
-const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
 </script>
 
 <template>
@@ -280,7 +268,7 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
     <!-- 编辑器 Tab 条（Dark Modern：活动 Tab 顶部 #0078D4 蓝条） -->
     <div v-if="codeView.path" class="cv-tabs">
       <div class="cv-tab">
-        <span class="cv-tab-dot" :style="{ background: curDot }"></span>
+        <FileIcon :name="codeView.name || codeView.path || ''" :size="14" />
         <span class="cv-tab-name">{{ codeView.name || codeView.path }}</span>
         <span class="cv-tab-lang">{{ langLabel }}</span>
       </div>
@@ -318,7 +306,8 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
             @click="openFile(n)"
           >
             <svg v-if="n.dir" class="cv-chev" :class="{ open: expanded.has(n.p) }" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
-            <span v-else class="cv-dot" :style="{ background: dotColor(n.name) }"></span>
+            <FileIcon v-if="n.dir" :name="n.name" dir :open="expanded.has(n.p)" :size="15" />
+            <FileIcon :name="n.name" :size="15" />
             <span class="cv-nname">{{ n.name }}</span>
             <span v-if="!n.dir && n.size != null && n.size < 102400" class="cv-nsize">{{ n.size < 1024 ? n.size + 'B' : (n.size / 1024).toFixed(0) + 'K' }}</span>
           </button>
@@ -368,7 +357,7 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
   color: #cccccc;
   display: flex;
   flex-direction: column;
-  font-family: var(--font-mono);
+  font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Segoe UI', sans-serif;
 }
 /* 标题栏：padding-top 带上刘海安全区（与应用顶栏同一变量），按钮 40×40 好点 */
 .cv-top {
@@ -591,6 +580,12 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
   position: relative;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 22px;
+  letter-spacing: 0;
+  font-feature-settings: "liga" 1, "calt" 1;
+  -webkit-font-smoothing: antialiased;
 }
 .cv-note {
   padding: 20px 16px;
@@ -660,7 +655,8 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
   position: absolute;
   left: 0;
   display: flex;
-  height: 20px;
+  height: 22px;
+  line-height: 22px;
   width: max-content;
   min-width: 100%;
 }
@@ -669,10 +665,12 @@ const curDot = computed(() => dotColor(codeView.name || codeView.path || ''))
   position: sticky;
   left: 0;
   flex: none;
-  width: 48px;
-  padding-right: 14px;
+  width: 52px;
+  padding-right: 12px;
   text-align: right;
-  color: #6e7681;
+  font-size: 11px;
+  line-height: 22px;
+  color: #7d8590;
   background: #1f1f1f;
   z-index: 1;
   user-select: none;

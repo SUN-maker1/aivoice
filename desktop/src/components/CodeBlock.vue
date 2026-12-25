@@ -102,19 +102,20 @@ const dotColor = computed(() => EXT_COLOR[(baseName.value.split('.').pop() || ''
   -webkit-overflow-scrolling: touch;
   padding: 6px 0 8px;
   font-size: 12px;
-  line-height: 18px;
+  line-height: 20px;
+  font-feature-settings: "liga" 1, "calt" 1;
 }
 .cb-line {
   display: flex;
   min-width: 100%;
   width: max-content;
-  height: 18px;
+  height: 20px;
 }
 .cb-ln {
   position: sticky;
   left: 0;
   flex: none;
-  width: 36px;
+  width: 40px;
   padding-right: 10px;
   text-align: right;
   color: #6e7681;

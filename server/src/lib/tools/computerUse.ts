@@ -753,7 +753,7 @@ function buildDaemonPayload(psAction: string, args: Cfg): Cfg {
     'image', 'side', 'left', 'right', 'timeout_ms', 'tolerance', 'allow_dangerous', 'duration_ms',
     'observe', 'relative', 'new_instance', 'preview_only', 'since_ts',
     'observe_budget_ms', 'observe_stable_ms', 'observe_quiet_ms', 'modelw', 'modelq', 'model_only', 'hold_ms',
-    'table_id', 'stable_ms', 'quiet_ms', 'always_frame', 'skip_tree', 'clear', 'enter', 'paste_wait_ms', 'uia_timeout_ms', 'observe_min_change', 'hdelta',
+    'table_id', 'stable_ms', 'quiet_ms', 'always_frame', 'skip_tree', 'clear', 'enter', 'paste_wait_ms', 'uia_timeout_ms', 'observe_min_change', 'hdelta', 'print_window',
   ]
   for (const k of keys) {
     if (args[k] !== undefined && args[k] !== null) payload[k] = args[k]
@@ -898,6 +898,7 @@ export async function runComputerUse(args: Cfg, opts: { convId?: string; dataDir
   recordLatency({
     kind: 'cu_action', action,
     ok: res?.ok !== false, interrupted: res?.interrupted === 'human_takeover' ? 1 : 0,
+    ...(res?.interrupted === 'human_takeover' ? { takeover_kind: String(res?.takeover_kind || '') } : {}),
     // elapsed_ms 必须是本工具完整墙钟耗时（如 vision_click 含截图+VL 定位），内部子步骤耗时另记 inner_ms
     elapsed_ms: ms, inner_ms: Number(res?.elapsed_ms) || undefined,
   })

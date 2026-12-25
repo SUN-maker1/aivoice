@@ -13,13 +13,14 @@ import toolsData from './data/tools.json' with { type: 'json' }
 import type { SessionStore } from './store.js'
 import type { ConfigStore } from './config.js'
 import { loadConfig as loadCfg, apiRoot, authHeaders } from './config.js'
-import { usageOf, estimateCost, thinkingParams } from './llm.js'
-import { awaitProviderSlot, providerRpm } from './failover.js'
-import { clipHeadTail, foldStaleToolOutputs } from './lib/agent/longtask.js'
+import { usageOf, estimateCost, thinkingParams, providerForModel } from './llm.js'
+import { llmOnceDetailed } from './lib/llm/llmonce.js'
+import { awaitProviderSlot, isQuotaExhausted, providerRpm } from './failover.js'
+import { clipHeadTail, foldStaleToolOutputs, budgetToolResult } from './lib/agent/longtask.js'
 import { extractErrorLine } from './lib/agent/workMemory.js'
 import { discoverProjectSkills, findSkill, mergeSkills, skillDetail } from './lib/agent/skills.js'
 import { checkCommandSandbox, scrubEnv } from './lib/tools/cmdSandbox.js'
-import { permMode } from './lib/agent/permissions.js'
+import { permMode, allows } from './lib/agent/permissions.js'
 import { buildMap, find as repoFind } from './lib/agent/repomap.js'
 import { definition, references, diagnostics } from './lib/tools/lspclient.js'
 import { MemorySystem } from './lib/agent/memory.js'
@@ -42,7 +43,7 @@ import { parseFrontmatter } from './lib/agent/skills.js'
 import { pathRules } from './lib/agent/workspaceContext.js'
 import { syntaxCheck } from './lib/tools/syntaxCheck.js'
 import { decodeBufferAuto, stripAnsi } from './lib/common/textdecode.js'
-import { archiveRead } from './lib/agent/histarchive.js'
+import { archiveRead, archiveReadLoop } from './lib/agent/histarchive.js'
 import { encodeDataUrl, imageSize, sniffMime } from './lib/tools/vision_image.js'
 import { generateImages } from './lib/integrations/imagegen.js'
 import { querySheet } from './lib/tools/sheetQuery.js'
@@ -369,7 +370,7 @@ function wsDiffLines(oldLines: string[], newLines: string[], cap = 240) {
 
 /** 读后写冲突检测：文件在本会话读过之后被外部改动（mtime 变化）则拒绝覆盖，
  *  避免模型拿旧内容整文件覆盖掉用户/其它进程的改动。新建文件不受限。 */
-function staleWriteGuard(wsrow: any, rel: string, readState: Record<string, number>): Cfg | null {
+function staleWriteGuard(wsrow: any, rel: string, readState: Record<string, number>, verb = '编辑'): Cfg | null {
   const key = readStateKey(rel)
   const seen = readState[key]
   if (!seen) return null
@@ -378,9 +379,19 @@ function staleWriteGuard(wsrow: any, rel: string, readState: Record<string, numb
   const now = statSync(target).mtimeMs
   if (Math.abs(now - seen) < 2) return null
   return {
-    ok: false, summary: '文件已被外部改动',
+    ok: false, summary: `已${verb} ${rel}，但文件已被外部改动`,
     for_model: `文件 ${rel} 自你上次读取后已被外部改动（或另一进程写入）。为避免覆盖别人的改动，本次写入已拒绝。请重新 ws_read_file 读取最新内容后再写，或改用 ws_edit_file 做精确局部替换。`,
   }
+}
+
+/** 写盘后把 readState 刷到最新 mtime。
+ *  之前只在 r.ok 为真时刷新，但「已写入但有语法错误」同样已经落盘（ok=false），
+ *  不刷新会让模型下一次编辑自己的写入被 staleWriteGuard 误判成「文件已被外部改动」而拒绝。 */
+function refreshReadState(wsrow: any, rel: string, readState: Record<string, number>, r: Cfg): void {
+  if (r.summary === '路径无效' || r.summary === '写入失败') return
+  try {
+    readState[readStateKey(rel)] = statSync(resolve(String(wsrow.path), rel)).mtimeMs
+  } catch { /* 文件没落盘/被删：不记 */ }
 }
 
 // —— 写入 + diff 统计（_ws_write_with_diff 对齐；语法检查层未移植）——
@@ -629,8 +640,47 @@ const BTASK_LISTENERS = new Set<(t: BgTaskView) => void>()
 // 批 B/C 工具所需的进程级状态（对齐 Python _MONITORS/_CRON_TASKS/_AGENT_SESSIONS）
 const MONITORS = new Map<string, { path: string; rel: string; pattern: string; buf: string; done: boolean; offset: number; timer?: NodeJS.Timeout }>()
 const CRON_TASKS = new Map<string, { prompt: string; every: number; next: number; at_only: boolean }>()
-const AGENT_SESSIONS = new Map<string, { role: string; task: string; parent: string; status: string; done: boolean; report: string; ts: number; readonly: boolean }>()
+type AgentSessionRec = {
+  role: string; task: string; parent: string; status: string; done: boolean; report: string; ts: number; readonly: boolean
+  model?: string; thinking?: string; err?: string; steps?: string[]; startedAt?: number; ctx?: ToolCtx
+  history?: Array<{ role: string; content: string }>
+}
+const AGENT_SESSIONS = new Map<string, AgentSessionRec>()
 const AGENT_SESSIONS_MAX = 40
+
+/** 供 /api/agents 与右侧子代理面板读取真实运行会话（ts 为毫秒时间戳）。 */
+export function listAgentSessions(): Cfg[] {
+  const now = Date.now()
+  return [...AGENT_SESSIONS.entries()]
+    .sort((a, b) => b[1].ts - a[1].ts)
+    .map(([id, a]) => ({
+      id, conv_id: a.parent, task: a.task, role: a.role, model: a.model || '', team: a.parent,
+      status: a.status, readonly: a.readonly, write_scopes: a.readonly ? [] : ['workspace'],
+      report: a.report || '', error: a.err || '', steps: (a.steps || []).slice(-40),
+      secs: a.startedAt ? Math.max(0, ((a.done ? a.ts : now) - a.startedAt) / 1000) : null,
+      ts: a.ts,
+    }))
+}
+
+export function retryAgentSession(aid: string): Cfg {
+  const sess = AGENT_SESSIONS.get(aid)
+  if (!sess) return { ok: false, error: '子任务不存在或已清理' }
+  if (sess.status === 'running') return { ok: false, error: '该子任务正在运行中' }
+  const ctx = sess.ctx
+  if (!ctx) return { ok: false, error: '该子任务的运行上下文已失效，请在对话中重新指派' }
+  sess.status = 'running'; sess.done = false; sess.err = ''; sess.report = ''
+  sess.steps = []; sess.ts = Date.now(); sess.startedAt = sess.ts
+  const sid = aid
+  void runSubAgent(sess.task, sess.role, ctx, 8, {
+    sessionId: sid, model: sess.model, thinking: sess.thinking || undefined, history: sess.history,
+  }).then(({ report, err, history }) => {
+    const s = AGENT_SESSIONS.get(sid)
+    if (!s) return
+    s.report = report.slice(0, 4000); s.done = !err; s.status = err ? 'error' : 'done'
+    s.err = err; s.history = history || s.history; s.ts = Date.now()
+  })
+  return { ok: true, status: 'running' }
+}
 
 function bgGc(): void {
   const now = Date.now()
@@ -934,6 +984,13 @@ export interface ToolCtx {
   cfgStore?: ConfigStore
   body: Cfg
   readState: Record<string, number>
+  /** chat 主循环注入的受控工具执行器：子代理内部工具同样过权限、确认卡与 hooks */
+  execAgentTool?: (name: string, args: Cfg) => Promise<Cfg>
+  /** 当前回合 MCP 全量 schema 池（供 ws_tool_search 检索延迟加载） */
+  mcpSpecs?: Cfg[]
+  /** 主循环当前实际使用的模型/运营商（failover 后同步，子代理跟随而不是死守旧 cfg.model） */
+  currentModel?: string
+  currentProviderId?: string
 }
 
 const NO_WORKSPACE = {
@@ -978,29 +1035,43 @@ function releaseSubagentSlot(): void {
   subagentWaiters.shift()?.()
 }
 
+function isQuotaFailureText(err: string): boolean {
+  const s = String(err || '')
+  if (!s) return false
+  return isQuotaExhausted(0, s) || /上游返回 402\b|余额不足|额度不足|额度已用尽|insufficient[_ ]?(?:quota|balance)|预扣费/i.test(s)
+}
+
 /** 简化子代理循环：独立上下文调 LLM，带工具子集，跑有限轮后返回汇报。 */
 async function runSubAgent(
   task: string, role: string, ctx: ToolCtx, maxRounds = 8,
-): Promise<{ report: string; err: string }> {
+  opts: { sessionId?: string; model?: string; thinking?: string; history?: Array<{ role: string; content: string }> } = {},
+): Promise<{ report: string; err: string; history?: Array<{ role: string; content: string }> }> {
+  const sess = opts.sessionId ? AGENT_SESSIONS.get(opts.sessionId) : undefined
+  if (ctx.cfgStore && sess) { sess.ctx = ctx; sess.startedAt = sess.startedAt || Date.now() }
   if (!ctx.cfgStore) return { report: '', err: '子代理需要配置存储（cfgStore），当前调用上下文不提供。' }
   if (Number((ctx.body as any)._agent_depth || 0) >= 1) return { report: '', err: '子代理不能再派子代理（禁止递归）。' }
   try {
     const cfg = loadCfg(ctx.cfgStore)
-    const model = String(cfg.model || '')
-    const prov = (cfg.providers || []).find((p: any) => (p.models || []).includes(model)) || (cfg.providers || [])[0]
+    const model = String(opts.model || ctx.currentModel || cfg.model || '')
+    const thinkLevel = opts.thinking || 'low'
+    const provByCurrent = (cfg.providers || []).find((p: any) => String(p.id || '') === String(ctx.currentProviderId || '') && (p.models || []).includes(model))
+    const prov = provByCurrent || providerForModel(cfg, model) || (cfg.providers || [])[0]
     if (!prov) return { report: '', err: '没有可用的模型运营商。' }
-    const root = apiRoot(prov)
-    const headers = authHeaders(prov)
+    if (sess) { sess.model = model; sess.thinking = thinkLevel }
     const r = normalizeRole(role)
     const readonly = !AGENT_ROLES[r]!.write
     const allow = new Set(readonly
       ? ['ws_list_dir', 'ws_read_file', 'ws_grep', 'ws_glob', 'ws_symbols', 'ws_find', 'ws_git', 'ws_definition', 'ws_references', 'ws_diagnostics']
       : ['ws_list_dir', 'ws_read_file', 'ws_grep', 'ws_glob', 'ws_symbols', 'ws_find', 'ws_git', 'ws_write_file', 'ws_edit_file', 'ws_run_command'])
     const tools = WS_TOOLS.filter((t: any) => allow.has(t.function.name))
+    const prior = (opts.history || []).filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content).slice(-16)
+      .map((m) => ({ role: m.role, content: m.content }))
     const messages: any[] = [
       { role: 'system', content: `你是子代理，在独立上下文里完成一个代码工作区子任务。\n${roleRules(r)}\n中间过程不进主对话，只回传最终汇报。需要改动但没权限时，把具体内容写进汇报让主代理执行。${ctx.body.ws_id ? `\n工作区 id：${ctx.body.ws_id}` : ''}` },
+      ...prior,
       { role: 'user', content: task },
     ]
+    const buildHistory = (finalReport: string) => [...prior, { role: 'user', content: task }, { role: 'assistant', content: finalReport }]
     const subCtx: ToolCtx = { ...ctx, body: { ...ctx.body, _agent_depth: Number((ctx.body as any)._agent_depth || 0) + 1 } }
     let report = ''
     // 子代理/审阅/复核/工作流的消耗此前完全不记账：界面显示的用量比真实账单低一截，
@@ -1010,7 +1081,7 @@ async function runSubAgent(
     const logAgentUsage = () => {
       if (!usageTotal.prompt && !usageTotal.completion) return
       try {
-        const [cost] = estimateCost(cfg, model, usageTotal.prompt, usageTotal.completion, usageTotal.cached)
+        const [cost] = estimateCost(cfg, model, usageTotal.prompt, usageTotal.completion, usageTotal.cached, String(prov.id || prov.name || ''))
         ctx.store.logUsage({
           provider: String(prov.name || prov.id || ''),
           model,
@@ -1028,40 +1099,40 @@ async function runSubAgent(
     }
     try {
       for (let round = 0; round < maxRounds; round++) {
-        await acquireSubagentSlot()
+        let res: Awaited<ReturnType<typeof llmOnceDetailed>>
         try {
-          await awaitProviderSlot(String(prov.id || prov.name || 'default'), providerRpm(prov))
-        } catch { /* 限流闸门异常不阻塞 */ }
-        let resp: Response
-        try {
-          resp = await fetch(`${root}/chat/completions`, {
-            method: 'POST', headers,
-            body: JSON.stringify({
-              model, messages,
+          await acquireSubagentSlot()
+          try {
+            await awaitProviderSlot(String(prov.id || prov.name || 'default'), providerRpm(prov))
+            res = await llmOnceDetailed(ctx.cfgStore, cfg, messages as any, {
+              model,
+              provider: prov,
+              maxTokens: 8192,
+              timeoutMs: 120000,
               tools: tools.length ? tools : undefined,
-              temperature: 0.3,
-              max_tokens: 8192,
-              ...thinkingParams(model, 'low'),
-            }),
-            signal: AbortSignal.timeout(120000),
-          })
-        } finally {
-          releaseSubagentSlot()
+              extraBody: { temperature: 0.3, ...thinkingParams(model, thinkLevel) },
+            })
+          } finally {
+            releaseSubagentSlot()
+          }
+        } catch (e: any) {
+          return { report, err: `子代理请求异常：${e?.message || e}` }
         }
-        if (!resp.ok) return { report, err: `LLM HTTP ${resp.status}: ${(await resp.text().catch(() => '')).slice(0, 200)}` }
-        const data: any = await resp.json()
-        const u = usageOf(data)
-        if (u) {
-          usageTotal.prompt += u.prompt
-          usageTotal.completion += u.completion
-          usageTotal.cached += u.cached
+        if (res.usage) {
+          usageTotal.prompt += res.usage.prompt
+          usageTotal.completion += res.usage.completion
+          usageTotal.cached += res.usage.cached
+        }
+        if (res.error && (isQuotaExhausted(res.status, res.error) || isQuotaFailureText(res.error))) {
+          return { report, err: `子代理遇到额度不足已停止（不自动换 Key 重试）：${res.error}` }
+        }
+        if (!res.message || (res.text === null && !res.message.tool_calls)) {
+          return { report, err: res.error || '子代理模型调用失败' }
         }
         rounds += 1
-        const choice = data?.choices?.[0]
-        if (!choice) return { report, err: 'LLM 返回空 choices' }
-        const msg = choice.message || {}
+        const msg = res.message
         report = String(msg.content || '').trim() || report
-        const calls: any[] = msg.tool_calls || []
+        const calls: any[] = Array.isArray(msg.tool_calls) ? msg.tool_calls.slice(0, 16) : []
         if (!calls.length) break
         messages.push({ role: 'assistant', content: msg.content || null, tool_calls: calls })
         for (const call of calls) {
@@ -1069,13 +1140,31 @@ async function runSubAgent(
           let args: Cfg = {}
           try { args = JSON.parse(call.function?.arguments || '{}') } catch { /* 忽略 */ }
           let result: Cfg
-          if (AGENT_FORBIDDEN.has(name)) result = { summary: '禁止递归', for_model: '子代理不能再派子代理。', ok: false }
-          else result = await runTool(name, args, subCtx)
-          messages.push({ role: 'tool', tool_call_id: call.id, content: String(result.for_model ?? result.summary ?? '') })
+          if (!allow.has(name) || AGENT_FORBIDDEN.has(name)) {
+            result = { summary: '角色权限外工具已拦截', for_model: `当前子代理角色（${r}）无权调用 ${name}，本次未执行。`, ok: false }
+          } else if (ctx.body._plan_active && !READ_ONLY_TOOLS.has(name)) {
+            result = { summary: '计划模式已拦截写操作', for_model: `计划模式下子代理也不能执行 ${name}。`, ok: false }
+          } else if (ctx.execAgentTool) {
+            try { result = await ctx.execAgentTool(name, args) } catch (e: any) { result = { ok: false, summary: '工具执行异常', for_model: String(e?.message || e) } }
+          } else {
+            const fresh = loadCfg(ctx.cfgStore)
+            const gate = allows(fresh, name)
+            if (!gate.ok) result = { summary: '权限已拦截', for_model: gate.reason, ok: false }
+            else result = await runTool(name, args, subCtx)
+          }
+          if (sess) {
+            sess.steps = [...(sess.steps || []), `${name}: ${String(result.summary || (result.ok === false ? '失败' : '完成')).slice(0, 70)}`].slice(-60)
+          }
+          messages.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            content: budgetToolResult(String(result.for_model ?? result.summary ?? '')),
+          })
         }
         foldStaleToolOutputs(messages, 4)
       }
-      return { report: clipHeadTail(report || '（子代理没有产出汇报）', 4000), err: '' }
+      const finalReport = clipHeadTail(report || '（子代理没有产出汇报）', 4000)
+      return { report: finalReport, err: '', history: buildHistory(finalReport) }
     } finally {
       logAgentUsage()
     }
@@ -1371,10 +1460,10 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       if (!rel || typeof content !== 'string') {
         return { summary: '参数不全', for_model: 'ws_write_file 需要 path 和 content 两个参数（content 是完整文件内容）。' }
       }
-      const stale = staleWriteGuard(wsrow, rel, readState)
+      const stale = staleWriteGuard(wsrow, rel, readState, '写入')
       if (stale) return stale
       const r = wsWriteWithDiff(wsrow, rel, content, '写入')
-      if (!r.ok && r.summary !== '路径无效') readState[readStateKey(rel)] = statSync(resolve(String(wsrow.path), rel)).mtimeMs
+      refreshReadState(wsrow, rel, readState, r)
       return r
     }
 
@@ -1384,13 +1473,10 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       if (err || content === null) {
         return { summary: '编辑未生效', for_model: err || '编辑失败。', label: '工作区 › 编辑 ' + (rel || '?'), ok: false }
       }
-      const stale = staleWriteGuard(wsrow, rel, readState)
+      const stale = staleWriteGuard(wsrow, rel, readState, '编辑')
       if (stale) return stale
       const r = wsWriteWithDiff(wsrow, rel, content, '编辑')
-      if (!r.ok) return r
-      try {
-        readState[readStateKey(rel)] = statSync(resolve(String(wsrow.path), rel)).mtimeMs
-      } catch { /* ignore */ }
+      refreshReadState(wsrow, rel, readState, r)
       return r
     }
 
@@ -1535,7 +1621,10 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       const isPs = kind === 'powershell'
       // Windows cmd /c 直接拼参数会吞掉命令里的嵌套双引号（如 node -e "process.exit(3)" 退出码变 0）。
       // 用 /d /s /c "..." + windowsVerbatimArguments 保留原始引号，退出码与 & 连接符都准确。
-      const shellCmd = isPs ? ['powershell', '-NoProfile', '-NonInteractive', '-Command', command] : ['cmd', '/d', '/s', '/c', `"${command}"`]
+      // PS5.1 的 Get-Content 默认按 ANSI(GBK) 读取无 BOM 的 UTF-8 文件导致中文乱码；
+      // 通过 PSDefaultParameterValues 设置默认编码为 UTF8（用户显式 -Encoding 参数仍优先），stdout 仍走 decodeBufferAuto。
+      const psCommand = "$PSDefaultParameterValues['Get-Content:Encoding']='UTF8';\n" + command
+      const shellCmd = isPs ? ['powershell', '-NoProfile', '-NonInteractive', '-Command', psCommand] : ['cmd', '/d', '/s', '/c', `"${command}"`]
       const freshCfg = ctx.cfgStore ? loadCfg(ctx.cfgStore) : {}
       const wantFullSandbox = String(args.sandbox || '').toLowerCase() === 'full'
       const bypassMode = permMode(freshCfg) === 'bypass'
@@ -1895,14 +1984,22 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
     case 'ws_tool_search': {
       const q = String(args.query || '').trim().toLowerCase()
       if (!q) return { summary: '缺少关键词', for_model: 'ws_tool_search 需要 query（要找的工具/能力关键词）。', ok: false }
-      const all = [...IMPLEMENTED_WS, ...IMPLEMENTED_UI]
-      // 用完整 schema 搜索并回传参数详情（延迟加载的下半程：模型据此拿到可调用的参数定义）
-      const spec = selectToolSpec({ tools: true, ws_id: wsid, tool_full: true })
+      // 用完整 schema 搜索并回传参数详情（延迟加载的下半程：内置工具 + 本轮 MCP 工具池一起检索）
+      const seenNames = new Set<string>()
+      const spec = [...selectToolSpec({ tools: true, ws_id: wsid, tool_full: true }), ...(ctx.mcpSpecs || [])].filter((t: any) => {
+        const n = String(t?.function?.name || '')
+        if (!n || seenNames.has(n)) return false
+        seenNames.add(n)
+        return true
+      })
+      const terms = q.split(/\s+/).filter(Boolean)
       const matches = spec.filter((t: any) => {
         const f = t.function || {}
-        return `${f.name || ''} ${f.description || ''}`.toLowerCase().includes(q)
+        const hay = `${f.name || ''} ${f.description || ''}`.toLowerCase()
+        return hay.includes(q) || (terms.length > 1 && terms.every((w) => hay.includes(w)))
       })
-      if (!matches.length) return { summary: '没有匹配的工具', for_model: `没有找到和「${q}」相关的工具。当前可用工具：${all.join('、')}`, ok: false, quiet: true }
+      const all = [...new Set(spec.map((t: any) => String(t?.function?.name || '')).filter(Boolean))]
+      if (!matches.length) return { summary: '没有匹配的工具', for_model: `没有找到和「${q}」相关的工具。部分可用工具：${all.slice(0, 80).join('、')}`, ok: false, quiet: true }
       const lines = matches.slice(0, 6).map((t: any) => {
         const f = t.function || {}
         const params = f.parameters?.properties || {}
@@ -1969,12 +2066,14 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       if (!cid) return { summary: '缺少会话', for_model: 'ws_recall 取的是当前会话的压缩存档，需要绑定会话才能用。', ok: false }
       const index = Math.max(1, Math.trunc(Number(args.index) || 1))
       const count = Math.max(1, Math.min(20, Math.trunc(Number(args.count) || 5)))
-      const ar = archiveRead(store.getDataDir(), cid, index, count)
+      const scope = String(args.scope || '') === 'turn' ? 'turn' : 'main'
+      const ar = scope === 'turn' ? archiveReadLoop(store.getDataDir(), cid, index, count) : archiveRead(store.getDataDir(), cid, index, count)
+      const scopeLabel = scope === 'turn' ? '本轮内压缩存档' : '跨轮压缩存档'
       if (!ar.total) {
-        return { summary: '没有压缩存档', for_model: '当前会话还没有被压缩归档的早期历史（ws_recall 的编号来自前情提要里的「原始历史存档」脚注）。如果摘要缺细节，用只读工具（ws_read_file / ws_grep）直接查看文件或命令现状。', label: '历史取回', ok: false }
+        return { summary: '没有压缩存档', for_model: `当前会话还没有${scopeLabel}（编号范围见摘要脚注；轮内压缩存档可用 scope='turn' 取回）。如果摘要缺细节，用只读工具（ws_read_file / ws_grep）直接查看文件或命令现状。`, label: '历史取回', ok: false }
       }
       if (!ar.entries.length) {
-        return { summary: '超出存档范围', for_model: `压缩存档共 ${ar.total} 行，第 ${index} 行起没有内容了。编号范围是 1~${ar.total}。`, label: '历史取回', ok: false }
+        return { summary: '超出存档范围', for_model: `${scopeLabel}共 ${ar.total} 行，第 ${index} 行起没有内容了。编号范围是 1~${ar.total}。`, label: '历史取回', ok: false }
       }
       const lines = ar.entries.map((e) => `#${e.n} [${e.role}] ${e.text.replace(/\s+/g, ' ').slice(0, 3000)}`)
       const firstN = ar.entries[0]!.n
@@ -2592,21 +2691,33 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       const role = body._plan_active && AGENT_ROLES[norm]?.write ? 'explore' : norm
       const resume = String(args.resume || '').trim()
       let aid = resume
+      const slotModels: Cfg = (body as Cfg).agent_models && typeof (body as Cfg).agent_models === 'object' ? (body as Cfg).agent_models : {}
+      const model = String(args.model || slotModels[String(args.slot || 1)] || '')
+      const think = String(args.thinking || args.think_level || '')
       if (!aid || !AGENT_SESSIONS.has(aid)) {
         aid = 'ag_' + randomBytes(6).toString('hex')
-        AGENT_SESSIONS.set(aid, { role, task, parent: String(body.conv_id || ''), status: 'running', done: false, report: '', ts: Date.now(), readonly: !AGENT_ROLES[role]!.write })
+        AGENT_SESSIONS.set(aid, {
+          role, task, parent: String(body.conv_id || ''), status: 'running', done: false, report: '', ts: Date.now(),
+          readonly: !AGENT_ROLES[role]!.write, model, thinking: think, steps: [], startedAt: Date.now(), ctx,
+        })
         if (AGENT_SESSIONS.size > AGENT_SESSIONS_MAX) {
           const oldest = [...AGENT_SESSIONS.entries()].sort((a, b) => a[1].ts - b[1].ts)[0]
           if (oldest) AGENT_SESSIONS.delete(oldest[0])
         }
       }
       const sess = AGENT_SESSIONS.get(aid)!
-      const model = String(args.model || '')
-      const fullTask = `${task}${model ? `\n（指定模型：${model}，若不可用则回退主模型）` : ''}`
-      const { report, err } = await runSubAgent(fullTask, role, ctx)
+      sess.task = task; sess.role = role; sess.status = 'running'; sess.done = false; sess.err = ''
+      if (model) sess.model = model
+      if (think) sess.thinking = think
+      sess.ts = Date.now(); sess.ctx = ctx
+      const { report, err, history } = await runSubAgent(task, role, ctx, 8, {
+        sessionId: aid, model: sess.model, thinking: sess.thinking || undefined, history: sess.history,
+      })
       sess.report = report.slice(0, 4000)
       sess.done = !err
       sess.status = err ? 'error' : 'done'
+      sess.err = err
+      if (history) sess.history = history
       sess.ts = Date.now()
       return {
         summary: err ? `子代理失败：${err}` : `子代理完成（${role}）`,
@@ -2633,36 +2744,60 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       const valid = tasks.filter((t) => String(t?.task || t?.prompt || '').trim())
       if (!valid.length) return { summary: '没有有效任务', for_model: 'tasks 里没有有效的 task。', ok: false }
 
-      // 并发闸门：默认 5 路同时跑，避免一次打满模型池；可用 max_concurrency 调整
-      const maxC = Math.max(1, Math.min(128, Math.trunc(Number(args.max_concurrency) || 8)))
+      // 并发闸门：默认最多 8 路并发，且单批硬顶 8 防模型传 max_concurrency=128 打爆上游与 Key
+      const maxC = Math.max(1, Math.min(8, Math.trunc(Number(args.max_concurrency) || 8)))
       const results: Array<{ i: number; role: string; aid: string; report: string; err: string }> = []
       let cursor = 0
+      let quotaStopped = false
       const worker = async () => {
         while (cursor < valid.length) {
+          if (quotaStopped) break
           const i = cursor++
           const t = valid[i]!
           const task = String(t?.task || t?.prompt || '').trim()
           const norm = normalizeRole(String(t?.kind || t?.role || args.role || 'explore'))
           const role = body._plan_active && AGENT_ROLES[norm]?.write ? 'explore' : norm
           const aid = 'ag_' + randomBytes(5).toString('hex')
-          AGENT_SESSIONS.set(aid, { role, task, parent: String(body.conv_id || ''), status: 'running', done: false, report: '', ts: Date.now(), readonly: !AGENT_ROLES[role]!.write })
-          const { report, err } = await runSubAgent(task, role, ctx, 6)
-          AGENT_SESSIONS.get(aid)!.report = report.slice(0, 4000)
-          AGENT_SESSIONS.get(aid)!.done = true
-          AGENT_SESSIONS.get(aid)!.status = err ? 'error' : 'done'
+          const slotModels: Cfg = (body as Cfg).agent_models && typeof (body as Cfg).agent_models === 'object' ? (body as Cfg).agent_models : {}
+          const slotModel = String(t.model || slotModels[String((i % 5) + 1)] || args.model || '')
+          const slotThink = String(t.thinking || args.thinking || '')
+          AGENT_SESSIONS.set(aid, {
+            role, task, parent: String(body.conv_id || ''), status: 'running', done: false, report: '', ts: Date.now(),
+            readonly: !AGENT_ROLES[role]!.write, model: slotModel, thinking: slotThink, steps: [], startedAt: Date.now(), ctx,
+          })
+          const { report, err, history } = await runSubAgent(task, role, ctx, 6, {
+            sessionId: aid, model: slotModel || undefined, thinking: slotThink || undefined,
+          })
+          const rec = AGENT_SESSIONS.get(aid)!
+          rec.report = report.slice(0, 4000)
+          rec.done = true
+          rec.status = err ? 'error' : 'done'
+          rec.err = err
+          if (history) rec.history = history
+          rec.ts = Date.now()
           results.push({ i, role, aid, report, err })
+          // 任一子代理额度耗尽立即熔断整个任务队列：未开始的任务不再发任何新请求
+          if (isQuotaFailureText(err)) quotaStopped = true
         }
       }
       await Promise.all(Array.from({ length: Math.min(maxC, valid.length) }, () => worker()))
+      if (quotaStopped) {
+        const doneIdx = new Set(results.map((r) => r.i))
+        for (let i = 0; i < valid.length; i++) {
+          if (doneIdx.has(i)) continue
+          const t = valid[i]!
+          results.push({ i, role: normalizeRole(String(t?.kind || t?.role || args.role || 'explore')), aid: '', report: '', err: '已跳过（额度不足触发全局停止，未发起模型请求）' })
+        }
+      }
       results.sort((a, b) => a.i - b.i)
       const reports = results.map((r) => `【${r.role}${r.err ? ' · 失败' : ''}】${(r.report || r.err).slice(0, 1200)}`)
-      const ids = results.map((r) => r.aid)
+      const ids = results.map((r) => r.aid).filter(Boolean)
       const failed = results.filter((r) => r.err).length
       const label = swarmMode ? '子代理 › swarm' : '子代理 › 并行'
       return {
-        summary: `${reports.length} 路子代理完成${failed ? `（${failed} 路失败）` : ''}`,
-        for_model: `并行子代理汇报（供你综合，不要照搬原文）：\n\n${reports.join('\n\n')}`,
-        label, agent_ids: ids, ok: failed === 0,
+        summary: quotaStopped ? `额度不足已停止（仅执行 ${valid.length - results.filter((r) => r.aid === '' && r.err.includes('已跳过')).length}/${valid.length} 路）` : `${reports.length} 路子代理完成${failed ? `（${failed} 路失败）` : ''}`,
+        for_model: `${quotaStopped ? '【已按「没额度就停止」中止队列】有子代理返回余额/额度不足，剩余排队任务一律未再调用模型，请勿立刻重试或换家烧 Key。\n\n' : ''}并行子代理汇报（供你综合，不要照搬原文）：\n\n${reports.join('\n\n')}`,
+        label, agent_ids: ids, ok: failed === 0 && !quotaStopped,
       }
     }
 
@@ -2676,8 +2811,13 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         const task = String(args.task || '').trim()
         if (!task) return { summary: '缺少任务', for_model: 'ws_team 派活需要 task。', ok: false }
         const role = normalizeRole(String(args.role || 'coder'))
-        const { report, err } = await runSubAgent(task, role, ctx)
-        return { summary: err ? `派活失败：${err}` : `成员完成（${role}）`, for_model: err ? err : `【成员汇报 · ${role}】\n${report}\n\n请综合后回答用户，不要照搬原文。`, label: '团队 › 派活', report, ok: !err }
+        const aid = 'ag_' + randomBytes(5).toString('hex')
+        AGENT_SESSIONS.set(aid, { role, task, parent: String(body.conv_id || ''), status: 'running', done: false, report: '', ts: Date.now(), readonly: !AGENT_ROLES[role]!.write, steps: [], startedAt: Date.now(), ctx })
+        const { report, err, history } = await runSubAgent(task, role, ctx, 8, { sessionId: aid, history: AGENT_SESSIONS.get(aid)?.history })
+        const rec = AGENT_SESSIONS.get(aid)!
+        rec.report = report.slice(0, 4000); rec.done = !err; rec.status = err ? 'error' : 'done'; rec.err = err; rec.ts = Date.now()
+        if (history) rec.history = history
+        return { summary: err ? `派活失败：${err}` : `成员完成（${role}）`, for_model: err ? err : `【成员汇报 · ${role}】\n${report}\n\n请综合后回答用户，不要照搬原文。`, label: '团队 › 派活', report, agent_id: aid, ok: !err }
       }
       return { summary: '未知操作', for_model: 'action 只能是 list/create。', ok: false }
     }
@@ -2688,8 +2828,13 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       if (!to || !message) return { summary: '参数不全', for_model: 'ws_send 需要 to（成员 id）和 message（追问）。', ok: false }
       const sess = AGENT_SESSIONS.get(to)
       if (!sess) return { summary: '成员不存在', for_model: `没有 id=${to} 的成员。用 ws_team(list) 查看。`, ok: false }
-      const { report, err } = await runSubAgent(`（追问）${message}\n\n原任务：${sess.task}`, sess.role, ctx, 6)
+      sess.status = 'running'; sess.done = false; sess.ctx = ctx
+      const { report, err, history } = await runSubAgent(message, sess.role, ctx, 6, {
+        sessionId: to, model: sess.model, thinking: sess.thinking || undefined, history: sess.history,
+      })
       sess.report = report.slice(0, 4000)
+      sess.done = !err; sess.status = err ? 'error' : 'done'; sess.err = err
+      if (history) sess.history = history
       sess.ts = Date.now()
       return { summary: err ? `追问失败：${err}` : '已回复', for_model: err ? err : `【${sess.role} 回复】\n${report}`, label: '团队 › 追问', ok: !err }
     }
@@ -2732,18 +2877,29 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       const angles: any[] = Array.isArray(args.angles) ? args.angles.filter((a) => a && typeof a === 'object') : []
       if (!goal || angles.length < 2 || angles.length > 8) return { summary: '参数不对', for_model: 'ws_workflow 需要 goal 和 2~8 路 angles（每路含 task）。', ok: false }
       const reports: string[] = []
+      let quotaStopped = false
       for (const a of angles) {
         const label = String(a.label || a.name || '视角')
         const task = String(a.task || '').trim()
         if (!task) continue
-        const { report } = await runSubAgent(`总目标：${goal}\n你的视角：${label}\n任务：${task}`, 'explore', ctx, 6)
-        reports.push(`【${label}】${report.slice(0, 1200)}`)
+        const { report, err } = await runSubAgent(`总目标：${goal}\n你的视角：${label}\n任务：${task}`, 'explore', ctx, 6)
+        if (err && isQuotaFailureText(err)) {
+          quotaStopped = true
+          reports.push(`【${label}】额度不足已停止：${err.slice(0, 200)}`)
+          break
+        }
+        reports.push(`【${label}】${err ? `（本路失败：${err.slice(0, 200)}）` : report.slice(0, 1200)}`)
       }
-      if (args.cross_check !== false && reports.length) {
-        const { report } = await runSubAgent(`下面是多个视角对同一目标的分析。做交叉核对：指出矛盾点、共识、遗漏。目标：${goal}\n\n${reports.join('\n\n')}`, 'plan', ctx, 4)
-        reports.push(`【交叉核对】${report.slice(0, 1200)}`)
+      if (!quotaStopped && args.cross_check !== false && reports.length) {
+        const { report, err } = await runSubAgent(`下面是多个视角对同一目标的分析。做交叉核对：指出矛盾点、共识、遗漏。目标：${goal}\n\n${reports.join('\n\n')}`, 'plan', ctx, 4)
+        if (report) reports.push(`【交叉核对】${report.slice(0, 1200)}`)
+        if (err && isQuotaFailureText(err)) quotaStopped = true
       }
-      return { summary: `${reports.length} 路工作流完成`, for_model: `多视角分析（供你综合）：\n\n${reports.join('\n\n')}`, label: '工作流', ok: true }
+      return {
+        summary: quotaStopped ? '工作流因额度不足提前停止' : `${reports.length} 路工作流完成`,
+        for_model: `${quotaStopped ? '【额度不足已停止】后续视角与交叉核对均未再调用模型。\n\n' : ''}多视角分析（供你综合）：\n\n${reports.join('\n\n')}`,
+        label: '工作流', ok: !quotaStopped,
+      }
     }
 
     case 'ws_notify': {
@@ -2789,7 +2945,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       const prompt = String(args.prompt || '').trim()
       if (!prompt) return { summary: '缺少画面描述', for_model: '缺少画面描述，请让用户补充想画什么。', ok: false }
       const cfg = ctx.cfgStore ? loadCfg(ctx.cfgStore) : {}
-      const r = await generateImages(cfg, prompt)
+      const r = await generateImages(cfg, prompt, '', (entry) => { try { ctx.store?.logUsage(entry) } catch { /* ignore */ } })
       if (!r.ok || !r.images?.length) {
         return {
           summary: '生图失败（可改用代码生成）',

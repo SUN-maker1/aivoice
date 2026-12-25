@@ -128,10 +128,17 @@ export function parseCuCommandLine(rawLine: string): CuLineCommand | null {
     case 'input':
     case 'type_text':
       if (!tok.length) return { kind: 'invalid', text: `type 缺少文本：${raw.slice(0, 80)}`, raw }
-      return { kind: 'action', verb, groupable: true, raw, toolArgs: { action: 'type', text: tok[0]! } }
+      return { kind: 'action', verb, groupable: true, raw, toolArgs: { action: 'type', text: tok.join(' ') } }
     case 'type_enter':
       if (!tok.length) return { kind: 'invalid', text: `type_enter 缺少文本：${raw.slice(0, 80)}`, raw }
-      return { kind: 'action', verb, groupable: true, raw, toolArgs: { action: 'type', text: tok[0]!, enter: true } }
+      return { kind: 'action', verb, groupable: true, raw, toolArgs: { action: 'type', text: tok.join(' '), enter: true } }
+    case 'file_paste':
+    case 'paste_file': {
+      const rawPaths = tok.length ? tok : [rest.replace(/^["']|["']$/g, '').trim()]
+      const paths = rawPaths.flatMap((s) => String(s).split(/[;；]/)).map((s) => s.trim()).filter(Boolean)
+      if (!paths.length) return { kind: 'invalid', text: `file_paste 缺少文件绝对路径：${raw.slice(0, 80)}`, raw }
+      return { kind: 'action', verb: 'file_paste', groupable: false, raw, toolArgs: { action: 'key', keys: 'ctrl+v', files: paths, paste_wait_ms: 800 } }
+    }
     case 'press':
     case 'key': {
       const spec = tok.join(' ').trim() || rest

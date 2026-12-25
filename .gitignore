@@ -118,4 +118,4 @@ ios/skydive-pos.json
 ios/uploads/
 ios/mcp_files/
 *.tsbuildinfo
-server/{const
+server/\{const/

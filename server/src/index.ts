@@ -13,8 +13,11 @@ import type { Server } from 'node:http'
 import { createAuthMiddleware } from './auth.js'
 import { createConfigStore, resolveDataDir, type ConfigStore } from './config.js'
 import { initCuLatency } from './lib/tools/cuLatency.js'
+import { setAuxUsageLogger } from './lib/llm/auxUsageLog.js'
+import { estimateCost } from './llm.js'
 import { registerRoutes } from './routes.js'
 import { registerChatRoutes } from './chat.js'
+import { registerOfficeRoutes } from './routes/office.js'
 import { registerPublicRoutes, registerWebFallback } from './routes/public.js'
 import { SessionStore } from './store.js'
 import { configure as configurePermissions } from './lib/agent/permissions.js'
@@ -62,6 +65,18 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
   const sessions = new SessionStore(dataDir)
   configureWsBackup(dataDir)
   initCuLatency(dataDir)
+  setAuxUsageLogger((entry) => {
+    try {
+      const e = { ...entry }
+      if (e.cost == null && (Number(e.prompt) > 0 || Number(e.completion) > 0)) {
+        const [c] = estimateCost(loadConfig(store), String(e.model || ''), Number(e.prompt) || 0, Number(e.completion) || 0, Number(e.cached) || 0)
+        e.cost = c
+      }
+      sessions.logUsage(e)
+    } catch {
+      /* ignore */
+    }
+  })
   const holder = { port: opts.port ?? 8080 }
   const app = new Hono()
   const ws = createNodeWebSocket({ app })
@@ -78,6 +93,7 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
     sessions,
   })
   registerChatRoutes(app, { cfg: store, sessions })
+  registerOfficeRoutes(app, { cfg: store, sessions })
   scheduleMemoryPipeline(store, sessions)
   // 后台预热 Computer Use 常驻 PowerShell（仅 Windows），首次桌面操控零冷启动
   if (process.platform === 'win32') {
@@ -117,7 +133,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   bundle.setBoundPort(boundPort)
   bundle.injectWS(server as unknown as Server)
   // 自动化任务调度（每 20s 扫一遍，到点推送 iPhone）——长驻模式才跑
-  startJobLoop(bundle.store)
+  startJobLoop(bundle.store, bundle.sessions)
 
   // 后台预热 PDF 渲染栈（unpdf/pdfjs + @napi-rs/canvas 首次加载约 900ms）：
   // 不阻塞启动，用户首次上传扫描件时已就绪，避免首帧把上传响应拖到 1 秒。

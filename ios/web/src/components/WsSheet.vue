@@ -12,6 +12,7 @@ import {
 import { useSheetDrag } from '../lib/sheetDrag'
 import { timeLabel as fmtTimeShort } from '../lib/time'
 import { sendMessage } from '../lib/chat'
+import FileIcon from './FileIcon.vue'
 
 /* mode：list=一级工作区列表（展开二级对话）；browse=新建工作区（浏览电脑文件夹） */
 const mode = ref<'list' | 'browse'>('list')
@@ -275,8 +276,8 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
           :class="{ dir: e.dir }"
           @click="openDir(e)"
         >
-          <svg v-if="e.dir" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg>
-          <svg v-else width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /></svg>
+          <FileIcon v-if="e.dir" :name="e.name" dir :size="16" />
+          <FileIcon v-else :name="e.name" :size="16" />
           <span class="fs-name">{{ e.name }}</span>
           <span v-if="!e.dir && e.size != null" class="fs-size">{{ e.size }} B</span>
         </button>
@@ -556,9 +557,8 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeWsSheet)
   color: var(--txt);
   font-weight: 500;
 }
-.fs-row svg {
+.fs-row > .file-svg-icon {
   flex: none;
-  color: var(--txt-faint);
 }
 .fs-name {
   flex: 1;

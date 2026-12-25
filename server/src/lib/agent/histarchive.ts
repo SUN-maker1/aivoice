@@ -106,3 +106,60 @@ export function archiveRead(dataDir: string, convId: string, index: number, coun
 export function archiveTotal(dataDir: string, convId: string): number {
   return knownCount(archivePath(dataDir, convId))
 }
+
+// —— 轮内压缩段存档（<conv>-loop.jsonl）：与跨轮单调前缀存档分离，绝不用 prev 跳过重逻辑 ——
+const LOOP_COUNTS = new Map<string, number>()
+function loopArchivePath(dataDir: string, convId: string): string {
+  return join(archiveDir(dataDir), `${safeId(convId)}-loop.jsonl`)
+}
+function knownLoopCount(path: string): number {
+  if (!LOOP_COUNTS.has(path)) LOOP_COUNTS.set(path, countLines(path))
+  return LOOP_COUNTS.get(path)!
+}
+
+/** 把本轮内被压缩移出的完整消息组追加进轮内存档（每次只传「本次新裁出的段」一次） */
+export function archiveAppendLoop(dataDir: string, convId: string, items: any[]): ArchiveAppendResult {
+  const path = loopArchivePath(dataDir, convId)
+  const prev = knownLoopCount(path)
+  if (!items || !items.length) return { first: 0, appended: 0, total: prev }
+  try {
+    if (existsSync(path) && statSync(path).size > MAX_FILE_BYTES) return { first: 0, appended: 0, total: prev }
+    mkdirSync(archiveDir(dataDir), { recursive: true })
+    const lines = items.map((m, i) => {
+      const role = String(m?.role || '?')
+      let text = typeof m?.content === 'string' ? m.content : JSON.stringify(m?.content ?? '')
+      if (Array.isArray(m?.tool_calls) && m.tool_calls.length) {
+        text += `\n[tool_calls] ${m.tool_calls.map((tc: any) => `${tc?.function?.name || ''}(${String(tc?.function?.arguments || '').slice(0, 300)})`).join('; ')}`
+      }
+      if (text.length > MAX_LINE_CHARS) text = `${text.slice(0, MAX_LINE_CHARS)}\n…（本条已截断，原文过长）`
+      return JSON.stringify({ n: prev + i + 1, role, text, scope: 'turn' })
+    })
+    appendFileSync(path, lines.join('\n') + '\n', 'utf-8')
+    LOOP_COUNTS.set(path, prev + items.length)
+    return { first: prev + 1, appended: items.length, total: prev + items.length }
+  } catch {
+    return { first: 0, appended: 0, total: prev }
+  }
+}
+
+export function archiveReadLoop(dataDir: string, convId: string, index: number, count: number): { entries: ArchiveEntry[]; total: number } {
+  const path = loopArchivePath(dataDir, convId)
+  const total = knownLoopCount(path)
+  const out: ArchiveEntry[] = []
+  if (!total || index < 1 || index > total) return { entries: out, total }
+  try {
+    const lines = readFileSync(path, 'utf-8').split('\n')
+    const end = Math.min(total, index - 1 + Math.max(1, Math.min(50, count)))
+    for (let i = index - 1; i < end; i++) {
+      const ln = lines[i]
+      if (!ln) continue
+      try {
+        const obj = JSON.parse(ln)
+        out.push({ n: Number(obj.n) || i + 1, role: String(obj.role || '?'), text: String(obj.text || '') })
+      } catch {
+        out.push({ n: i + 1, role: '?', text: ln.slice(0, 1000) })
+      }
+    }
+  } catch { /* ignore */ }
+  return { entries: out, total }
+}

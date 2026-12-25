@@ -5,6 +5,8 @@ import { activeConv, state, ui, toast } from '../lib/state'
 import { openCodeViewer, openWsSheet, revertWsFile } from '../lib/api'
 import { setPanelTab } from '../lib/shell'
 import Icon from './Icon.vue'
+import FileIcon from './FileIcon.vue'
+import { diffLineNumbers, highlightDiffLines, isDiffGapRow } from '../lib/codePreview'
 
 /** 右面板「变更」页：本对话里 AI 读 / 写过的工作区文件（Kimi Code 式：M/R 徽章 + 列表/树形切换） */
 
@@ -135,7 +137,9 @@ function goFiles() {
 const hasWs = computed(() => !!ws.value)
 
 /* 「本轮改动」diff 视图：消息区文件卡点击后注入（Kimi Code 式右栏 diff） */
-const view = computed(() => (ui as any).changeView as null | { wsId: string; path: string; diff: { t: string; s: string }[]; added?: number; removed?: number; truncated?: boolean })
+const view = computed(() => (ui as any).changeView as null | { wsId: string; path: string; diff: { t: string; s: string; a?: number; b?: number }[]; added?: number; removed?: number; truncated?: boolean })
+const viewDiffHtml = computed(() => highlightDiffLines(view.value?.diff || [], view.value?.path || ''))
+const viewLineNos = computed(() => diffLineNumbers(view.value?.diff || []))
 function closeView() {
   ;(ui as any).changeView = null
 }
@@ -167,12 +171,14 @@ const wsRemoved = computed(() => !!activeConv()?.ws && !ws.value)
 const annotateIdx = ref(-1)
 const annotateText = ref('')
 function lineNo(idx: number): number {
-  let n = 0
-  for (let i = 0; i <= idx; i++) {
-    const t = (view.value?.diff || [])[i]?.t
-    if (t === '+' || t === ' ') n++
+  for (let i = idx; i >= 0; i--) {
+    const n = viewLineNos.value[i]
+    if (n !== '' && n != null) return n
   }
-  return n
+  return 1
+}
+function rowNewNo(idx: number): number | '' {
+  return viewLineNos.value[idx] ?? ''
 }
 function openAnnotate(idx: number) {
   annotateIdx.value = annotateIdx.value === idx ? -1 : idx
@@ -202,6 +208,7 @@ function sendAnnotate(idx: number) {
         <button class="pcv-back" @click="closeView">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6" /></svg>
         </button>
+        <FileIcon :name="view.path" :size="15" class="pcv-fico" />
         <span class="pcv-path" :title="view.path">{{ view.path }}</span>
         <span v-if="view.added != null || view.removed != null" class="pcv-diff">
           <i v-if="view.added" class="d-add">+{{ view.added }}</i><i v-if="view.removed" class="d-rem">-{{ view.removed }}</i>
@@ -213,12 +220,13 @@ function sendAnnotate(idx: number) {
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 4H4v5M15 4h5v5M9 20H4v-5M15 20h5v-5" /></svg>
         </button>
       </div>
-      <div v-if="view.diff && view.diff.length" class="pcv-lines">
+      <div v-if="view.diff && view.diff.length" class="pcv-lines code-surface">
         <template v-for="(ln, i) in view.diff" :key="i">
-          <div class="dl-wrap">
+          <div v-if="isDiffGapRow(ln)" class="pcv-gap" aria-hidden="true"><span>···</span></div>
+          <div v-else class="dl-wrap">
             <div class="dl" :class="{ add: ln.t === '+', del: ln.t === '-', ctx: ln.t === ' ' }">
-              <span class="dl-no">{{ lineNo(i) || '' }}</span>
-              <span class="dl-sign">{{ ln.t }}</span><span class="dl-txt">{{ ln.s || ' ' }}</span>
+              <span class="dl-gutter"><span class="dl-no">{{ rowNewNo(i) }}</span><span class="dl-sign">{{ ln.t === ' ' ? '' : ln.t }}</span></span>
+              <span class="dl-txt" v-html="viewDiffHtml[i] || ' '"></span>
               <button
                 v-if="ln.t !== '-'"
                 class="dl-anno-btn"
@@ -320,9 +328,11 @@ function sendAnnotate(idx: number) {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 9px 10px;
-  border-bottom: 1px solid var(--line);
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--code-border, var(--line));
+  background: var(--code-bg-head, var(--panel));
 }
+.pcv-fico { flex: none; }
 .pcv-back {
   flex: none;
   width: 26px;
@@ -343,8 +353,10 @@ function sendAnnotate(idx: number) {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: var(--font-ui);
+  font-family: var(--font-mono);
   font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
   color: var(--txt);
 }
 .pcv-diff {
@@ -354,12 +366,18 @@ function sendAnnotate(idx: number) {
   font-family: var(--font-mono);
   font-size: 11px;
 }
+.pcv-diff i {
+  padding: 1px 5px;
+  border-radius: 4px;
+}
 .pcv-diff .d-add {
   color: var(--diff-add);
+  background: rgba(63, 185, 80, 0.1);
   font-style: normal;
 }
 .pcv-diff .d-rem {
   color: var(--diff-del);
+  background: rgba(248, 81, 73, 0.1);
   font-style: normal;
 }
 .pcv-full {
@@ -380,70 +398,144 @@ function sendAnnotate(idx: number) {
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 6px 0;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.6;
+  padding: 6px 0 10px;
+  background: var(--code-bg);
+  font-size: 12px;
+  line-height: 21px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(128, 136, 150, 0.32) transparent;
 }
-.dl-wrap { position: relative; }
+.pcv-lines::-webkit-scrollbar { width: 8px; height: 8px; }
+.pcv-lines::-webkit-scrollbar-track { background: transparent; }
+.pcv-lines::-webkit-scrollbar-thumb {
+  background: rgba(128, 136, 150, 0.28);
+  border: 2px solid transparent;
+  border-radius: 6px;
+  background-clip: content-box;
+}
+.pcv-lines::-webkit-scrollbar-thumb:hover { background: rgba(128, 136, 150, 0.48); border: 2px solid transparent; background-clip: content-box; }
+
+/* 上下文省略段：独立于代码行，绝不占新文件行号 */
+.pcv-gap {
+  position: sticky;
+  left: 0;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 260px;
+  height: 24px;
+  margin: 3px 0;
+  background: var(--code-bg);
+  color: var(--code-no);
+  font-family: var(--font-ui);
+  font-size: 11px;
+  letter-spacing: 2px;
+  user-select: none;
+}
+.pcv-gap::before,
+.pcv-gap::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--code-border);
+}
+.pcv-gap span { padding: 0 10px; line-height: 1; letter-spacing: 1px; }
+
+.dl-wrap { position: relative; width: max-content; min-width: 100%; }
 .dl-anno-btn {
-  flex: none; width: 16px; height: 16px; margin-left: auto;
+  position: absolute; right: 8px; top: 2px; z-index: 3;
+  width: 20px; height: 17px;
   border: 1px solid var(--line); border-radius: 4px; background: var(--surface);
-  color: var(--txt-faint); font-size: 11px; line-height: 1; cursor: pointer; opacity: 0;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+  color: var(--txt-faint); font-size: 12px; line-height: 1; cursor: pointer; opacity: 0;
 }
 .dl-wrap:hover .dl-anno-btn, .dl-anno-btn.on { opacity: 1; }
 .dl-anno-btn:hover, .dl-anno-btn.on { color: var(--accent); border-color: var(--accent); }
 .dl-anno {
-  display: flex; gap: 6px; padding: 5px 10px 7px 34px; background: rgba(var(--accent-rgb), 0.06);
+  display: flex; gap: 6px; padding: 5px 10px 7px 54px; background: rgba(var(--accent-rgb), 0.06);
 }
 .dl-anno input {
   flex: 1; min-width: 0; padding: 4px 7px; border: 1px solid var(--line); border-radius: 5px;
-  background: var(--surface); color: var(--txt); font-family: var(--font-sans); font-size: 11.5px; outline: none;
+  background: var(--surface); color: var(--txt); font-family: var(--font-ui); font-size: 11.5px; outline: none;
 }
 .dl-anno input:focus { border-color: var(--accent); }
 .dl-anno button {
   flex: none; padding: 0 8px; border: 1px solid var(--accent); border-radius: 5px;
-  background: rgba(var(--accent-rgb), 0.12); color: var(--accent-text); font-family: var(--font-sans); font-size: 10.5px; cursor: pointer;
+  background: rgba(var(--accent-rgb), 0.12); color: var(--accent-text); font-family: var(--font-ui); font-size: 10.5px; cursor: pointer;
 }
 .dl-anno button:disabled { opacity: 0.45; cursor: default; }
-.pcv-lines .dl-no {
-  position: absolute; left: 4px; top: 0; width: 30px; text-align: right;
-  color: var(--txt-faint); opacity: 0.55; user-select: none; font-size: 10px; line-height: 1.6;
-}
+
 .pcv-lines .dl {
+  --row-bg: var(--code-bg);
   display: flex;
-  padding: 0 10px 0 40px;
+  align-items: stretch;
+  width: 100%;
+  min-height: 21px;
+  border-left: 2px solid transparent;
+  font-size: 12px;
+  line-height: 21px;
   white-space: pre;
+  background: var(--row-bg);
+}
+.pcv-lines .dl-gutter {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  flex: none;
+  display: flex;
+  width: 52px;
+  background: var(--row-bg);
+  user-select: none;
+}
+.pcv-lines .dl-no {
+  flex: none;
+  width: 35px;
+  padding-right: 7px;
+  text-align: right;
+  font-size: 11px;
+  line-height: 21px;
+  color: var(--code-no);
+  font-variant-numeric: tabular-nums;
 }
 .pcv-lines .dl-sign {
   flex: none;
-  width: 14px;
-  opacity: 0.7;
+  width: 17px;
+  text-align: center;
+  font-size: 11px;
+  line-height: 21px;
+  opacity: 0.85;
   user-select: none;
 }
 .pcv-lines .dl-txt {
+  flex: 1 0 auto;
   min-width: 0;
+  padding-right: 28px;
+  color: inherit;
+  white-space: pre;
+  user-select: text;
 }
 .pcv-lines .dl.add {
-  background: rgba(63, 185, 80, 0.13);
-  color: var(--diff-add-txt);
+  --row-bg: var(--code-add-bg);
+  border-left-color: rgba(63, 185, 80, 0.68);
+  color: var(--code-text);
 }
-.pcv-lines .dl.add .dl-sign {
-  color: var(--diff-add);
-}
+.pcv-lines .dl.add .dl-no { color: #63a379; }
+.pcv-lines .dl.add .dl-sign { color: var(--diff-add); opacity: 1; }
 .pcv-lines .dl.del {
-  background: rgba(248, 81, 73, 0.12);
-  color: var(--diff-del-txt);
+  --row-bg: var(--code-del-bg);
+  border-left-color: rgba(248, 81, 73, 0.65);
+  color: var(--code-text);
 }
-.pcv-lines .dl.del .dl-sign {
-  color: var(--diff-del);
-}
+.pcv-lines .dl.del .dl-no { color: #b97878; }
+.pcv-lines .dl.del .dl-sign { color: var(--diff-del); opacity: 1; }
 .pcv-lines .dl.ctx {
-  color: var(--txt-faint);
+  color: var(--code-dim);
 }
 .pcv-lines .dl.more {
-  color: var(--txt-faint);
-  padding-top: 5px;
+  color: var(--code-dim);
+  font-family: var(--font-ui);
+  padding: 8px 14px;
+  white-space: normal;
 }
 .pcv-none {
   padding: 26px 16px;

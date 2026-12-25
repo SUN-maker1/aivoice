@@ -57,7 +57,7 @@ function statusKey(a: AgentRow) {
 }
 function fmtTime(ts: number) {
   if (!ts) return ''
-  const d = new Date(ts * 1000)
+  const d = new Date(ts > 1e12 ? ts : ts * 1000)
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 

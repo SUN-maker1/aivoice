@@ -100,7 +100,7 @@ async function main() {
   console.log('\n== 工具目录瘦身 ==')
   const lean = selectToolSpec({ tools: true, ws_id: 'wsm' })
   const search = lean.find((t) => t.function.name === 'ws_tool_search')
-  check('核心常驻集为 21 个（14 基础 + 7 高频搜索/时间/计算/天气等）', CORE_TOOL_NAMES.size === 21, String(CORE_TOOL_NAMES.size))
+  check('核心常驻集为 22 个（含 show_widget 与精简 cu_desktop 等）', CORE_TOOL_NAMES.size === 22, String(CORE_TOOL_NAMES.size))
   check('半成品工具不进默认目录', !/ws_worktree|ws_team|ws_workflow|ws_channel|ws_notify/.test(search.function.description), search.function.description)
   check('常用扩展工具仍可检索', /ws_agent/.test(search.function.description) && /ws_git/.test(search.function.description))
   check('全量模式仍包含被隐藏工具', selectToolSpec({ tools: true, ws_id: 'wsm', tool_full: true }).some((t) => t.function.name === 'ws_team'))

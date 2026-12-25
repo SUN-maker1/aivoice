@@ -47,7 +47,12 @@ export function imageCandidates(cfg: Record<string, any>, preferModel = ''): Arr
   return out
 }
 
-export async function generateImages(cfg: Record<string, any>, prompt: string, preferModel = ''): Promise<ImageGenResult> {
+export async function generateImages(
+  cfg: Record<string, any>,
+  prompt: string,
+  preferModel = '',
+  onSuccessUsage?: (entry: Record<string, any>) => void,
+): Promise<ImageGenResult> {
   const cands = imageCandidates(cfg, preferModel).slice(0, 4)
   if (!cands.length) {
     return { ok: false, error: '没有可用的生图模型：请在模型能力里勾选「生图」', fallback: 'code_svg', status: 400 }
@@ -74,7 +79,20 @@ export async function generateImages(cfg: Record<string, any>, prompt: string, p
           const url = typeof item?.url === 'object' ? item.url?.url : (item?.url || item?.image_url)
           if (url) images.push(await fetchImageAsDataUrl(url))
         }
-        if (images.length) return { ok: true, model, images }
+        if (images.length) {
+          try {
+            onSuccessUsage?.({
+              provider: String(prov.name || prov.id || ''),
+              model,
+              prompt: 0,
+              completion: 0,
+              cached: 0,
+              cost: null,
+              kind: 'imagegen',
+            })
+          } catch { /* ignore */ }
+          return { ok: true, model, images }
+        }
       } catch (e: any) {
         errs.push(`${prov.name || prov.id}/${model}: ${String(e?.message || e).slice(0, 110)}`)
       }

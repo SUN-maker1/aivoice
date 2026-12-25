@@ -29,16 +29,15 @@ export function resolveTemperature(cfg: Cfg, scene = 'chat', body?: Cfg | null):
   return TEMP_PROFILE_DEFAULTS[scene] ?? 0.3
 }
 
-export function resolveThinking(cfg: Cfg, model: string, override?: unknown): string {
+export function resolveThinking(cfg: Cfg, model: string, override?: unknown, preferProviderId?: string): string {
   if (typeof override === 'string' && (THINK_LEVELS as readonly string[]).includes(override)) {
     return override
   }
-  for (const prov of cfg.providers || []) {
-    if ((prov.models || []).includes(model)) {
-      const meta = providerModelMeta(prov)[model] || {}
-      const level = meta.thinking || 'auto'
-      if (level !== 'auto') return level
-    }
+  const prov = providerForModel(cfg, model, preferProviderId)
+  if (prov) {
+    const stored = (prov.model_meta || {})[model] || {}
+    const level = (providerModelMeta(prov)[model] || {}).thinking || stored.thinking || 'auto'
+    if (level !== 'auto' && (THINK_LEVELS as readonly string[]).includes(level)) return level
   }
   return (THINK_LEVELS as readonly string[]).includes(cfg.thinking) ? cfg.thinking : 'auto'
 }
@@ -58,10 +57,11 @@ export function thinkingParams(model: string, level: string): Cfg {
     if (effLevel === 'off') return { thinking: { type: 'disabled' } }
     return { thinking: { type: 'enabled', budget_tokens: budget } }
   }
-  if (low.includes('kimi')) {
+  const bareK3 = /(^|[\/])k3(?:[._-]|$)/i.test(low)
+  if (low.includes('kimi') || bareK3) {
     if (low.includes('k3')) {
-      if (effLevel === 'off') return {}
-      return { reasoning_effort: ({ low: 'low', medium: 'high', high: 'max', xhigh: 'max' } as Record<string, string>)[effLevel] }
+      if (effLevel === 'off') return { reasoning_effort: 'low' }
+      return { reasoning_effort: ({ low: 'low', medium: 'high', high: 'high', xhigh: 'max' } as Record<string, string>)[effLevel] || 'low' }
     }
     if (low.includes('k2.7')) return {}
     if (low.includes('k2')) return { thinking: { type: effLevel !== 'off' ? 'enabled' : 'disabled' } }
@@ -72,10 +72,8 @@ export function thinkingParams(model: string, level: string): Cfg {
     if (effLevel !== 'off') params.thinking_budget = budget
     return params
   }
-  // reasoning_effort 系：实测只有 "none" 能真正关思考且正文干净（2026-12-11）
-  // 只放行各家真实存在的档位：xhigh 对确认支持 max 的上游用 max，否则退回 high，免得中转站 400
   const effortMap: Record<string, string> = { low: 'low', medium: 'medium', high: 'high' }
-  if (/deepseek|kimi|glm|qwen|claude|gemini|gpt-5|gpt-6/.test(low)) effortMap.xhigh = 'max'
+  if (/deepseek/.test(low)) effortMap.xhigh = 'max'
   return { reasoning_effort: effLevel === 'off' ? 'none' : (effortMap[effLevel] || 'high') }
 }
 
@@ -89,12 +87,18 @@ const BUILT_IN_PRICES: Record<string, [number, number, number]> = {
 }
 const PRICE_SOURCE_OFFICIAL = '阶跃官方价目（2026-11-26）'
 
-export function lookupPrice(cfg: Cfg, model: string): [number, number, number, string] | null {
+export function lookupPrice(cfg: Cfg, model: string, provKey = ''): [number, number, number, string] | null {
   const m = (model || '').trim()
   if (!m) return null
+  const pk = String(provKey || '').trim()
+  const ptables: Array<[Record<string, any>, string]> = []
+  if (pk && cfg.provider_prices && typeof cfg.provider_prices === 'object') {
+    const scoped = cfg.provider_prices[pk]
+    if (scoped && typeof scoped === 'object') ptables.push([scoped, `运营商(${pk})专属单价`])
+  }
   const custom = cfg.prices && typeof cfg.prices === 'object' ? cfg.prices : {}
   const ml = m.toLowerCase()
-  for (const [table, source] of [[custom, ''], [BUILT_IN_PRICES, PRICE_SOURCE_OFFICIAL]] as Array<[Record<string, any>, string]>) {
+  for (const [table, source] of [...ptables, [custom, ''], [BUILT_IN_PRICES, PRICE_SOURCE_OFFICIAL]] as Array<[Record<string, any>, string]>) {
     // 大小写不敏感：同一模型在不同运营商的大小写不统一（AMD 用 DeepSeek-V4.1-Flash，
     // 价格表 key 是 deepseek-v4.1-flash）。精确命中优先，再退到忽略大小写的精确/前缀匹配，
     // 否则费用面板在这些线路上会静默显示「单价表未收录」、cost=null。
@@ -115,7 +119,7 @@ export function lookupPrice(cfg: Cfg, model: string): [number, number, number, s
         const pin = Number(hit.in || 0)
         const pcached = Number(hit.cached_in ?? hit.in ?? 0)
         const pout = Number(hit.out || 0)
-        return [pin, pcached, pout, String(hit.source || '自定义单价')]
+        return [pin, pcached, pout, String(hit.source || source || '自定义单价')]
       }
       const [a, b, c] = hit as [number, number, number]
       return [Number(a), Number(b), Number(c), PRICE_SOURCE_OFFICIAL]
@@ -126,14 +130,16 @@ export function lookupPrice(cfg: Cfg, model: string): [number, number, number, s
   return null
 }
 
-export function estimateCost(cfg: Cfg, model: string, prompt: number, completion: number, cached: number): [number | null, string] {
-  const price = lookupPrice(cfg, model)
+export function estimateCost(cfg: Cfg, model: string, prompt: number, completion: number, cached: number, provKey = '', cacheCreate = 0): [number | null, string] {
+  const price = lookupPrice(cfg, model, provKey)
   if (!price) return [null, '单价表未收录']
   const [pin, pcached, pout, source] = price
   prompt = Math.max(0, Math.trunc(prompt || 0))
   completion = Math.max(0, Math.trunc(completion || 0))
   cached = Math.max(0, Math.min(Math.trunc(cached || 0), prompt))
-  const cost = ((prompt - cached) * pin + cached * pcached + completion * pout) / 1_000_000
+  // Anthropic 缓存写入（cache_creation_input_tokens）官方通常按输入价 1.25 倍计费，不能混在普通未缓存输入里按 1 倍少算
+  const cc = Math.max(0, Math.min(prompt - cached, Math.trunc(Number(cacheCreate) || 0)))
+  const cost = ((prompt - cached - cc) * pin + cached * pcached + cc * pin * 1.25 + completion * pout) / 1_000_000
   return [Math.max(0, cost), source]
 }
 
@@ -145,7 +151,7 @@ export function estimateCost(cfg: Cfg, model: string, prompt: number, completion
 //   Google Gemini   : usage.cached_content_token_count
 //   部分国产中转    : usage.cached_tokens
 // 兼容写法按「最具体 → 最通用」排列，取第一个有效值；miss 字段不在这里用（命中率只认 hit）。
-export function usageOf(obj: Cfg | null | undefined): { prompt: number; completion: number; cached: number } | null {
+export function usageOf(obj: Cfg | null | undefined): { prompt: number; completion: number; cached: number; reasoning: number; cacheCreate: number } | null {
   const u = obj && typeof obj === 'object' ? obj.usage : null
   if (!u || typeof u !== 'object') return null
   const prompt = Number(u.prompt_tokens ?? u.input_tokens ?? 0) || 0
@@ -159,7 +165,9 @@ export function usageOf(obj: Cfg | null | undefined): { prompt: number; completi
     ?? u.cached_tokens
     ?? 0
   const cached = Number(rawCached)
-  return { prompt, completion, cached: Number.isFinite(cached) && cached >= 0 ? cached : 0 }
+  const reasoningRaw = u.completion_tokens_details?.reasoning_tokens ?? u.reasoning_tokens ?? 0
+  const cacheCreate = Number(u.cache_creation_input_tokens ?? 0) || 0
+  return { prompt, completion, cached: Number.isFinite(cached) && cached >= 0 ? cached : 0, reasoning: Math.max(0, Number(reasoningRaw) || 0), cacheCreate: Math.max(0, cacheCreate) }
 }
 
 // main.py:_est_tokens — 按字符类型分档估 token，宁可略高估
@@ -205,17 +213,14 @@ export function providerForModel(cfg: Cfg, model: string, preferProviderId?: str
   return first
 }
 
-export function modelCanSee(cfg: Cfg, model: string): boolean {
+export function modelCanSee(cfg: Cfg, model: string, preferProviderId?: string): boolean {
   if (!model) return false
-  for (const prov of cfg.providers || []) {
-    if ((prov.models || []).includes(model)) {
-      const meta = providerModelMeta(prov)[model] || {}
-      // 只有「明确记录过 caps」（用户手填 / 上游 metadata，capsCustom）才是权威结论；
-      // 只是有 ctx/thinking 等其它 meta ≠ caps 是定的——按名字推断错过 gemma（真多模态被当成盲模型，
-      // 图片被剥掉还解锁了 failover）。没有权威 caps 的按支持处理（unknown = optimistic）。
-      if (meta.capsCustom === true) return (meta.caps || []).includes('vision')
-      break
-    }
+  const prov = providerForModel(cfg, model, preferProviderId)
+  if (prov) {
+    const stored = (prov.model_meta || {})[model] || {}
+    const meta = providerModelMeta(prov)[model] || {}
+    const capsCustom = Array.isArray(stored.caps) || meta.capsCustom === true
+    if (capsCustom) return (meta.caps || stored.caps || []).includes('vision')
   }
   return true
 }

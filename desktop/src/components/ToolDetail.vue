@@ -13,9 +13,22 @@ import { t } from '../lib/i18n'
 import { toast } from '../lib/state'
 import { copyText } from '../lib/clipboard'
 import { langOf, highlightLines } from '../lib/codehl'
+import { parseNumberedSnippet } from '../lib/codePreview'
 
 const props = defineProps<{ detail: ToolDetail }>()
 const d = computed(() => props.detail)
+const readSnippet = computed(() => (
+  d.value.t === 'read' && d.value.snippet
+    ? parseNumberedSnippet(d.value.snippet, d.value.path, d.value.from)
+    : null
+))
+/** grep 扁平命中行（Kimi Code GrepTool 式）：path:n + 单行文本，不按文件分组、不加分割线 */
+const grepRows = computed(() => {
+  if (d.value.t !== 'grep') return [] as { path: string; n: number; text: string }[]
+  const out: { path: string; n: number; text: string }[] = []
+  for (const f of d.value.files) for (const ln of f.lines) out.push({ path: f.path, n: ln.n, text: ln.text })
+  return out
+})
 
 /* reqres 的请求是 JSON.stringify(args) 的字符串，其中 content/code 这类长文本字段
    含转义的 \n，原样塞进 <pre> 就是一坨「\n<html…」没法读。
@@ -118,26 +131,19 @@ async function copy(s: string, ev: MouseEvent) {
 
 <template>
   <div class="td-card" :class="[d.t, { fail: d.t === 'reqres' && d.ok === false }]">
-    <!-- grep：按文件分组（Kimi Code「Read 5 files」式卡片） -->
+    <!-- grep：扁平行列表（Kimi Code GrepTool 式：path:line 淡灰 + 单行文本，hover 强调） -->
     <template v-if="d.t === 'grep'">
       <div class="td-head">
         <span class="td-title">{{ t('td.filesMatches', { f: String(d.files.length), m: String(d.matches) }) }}</span>
         <span class="td-sub">/{{ d.pattern }}/</span>
       </div>
-      <div v-for="(f, i) in d.files" :key="i" class="td-file">
-        <div class="td-file-head">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6" /></svg>
-          <span class="td-path" :title="f.path">{{ f.path }}</span>
-          <span v-if="f.count" class="td-file-meta">· {{ f.count }}</span>
-        </div>
-        <div class="td-lines">
-          <div v-for="ln in f.lines" :key="ln.n" class="td-line">
-            <span class="td-no">{{ ln.n }}</span>
-            <span class="td-code" v-html="hlLine(ln.text, d.pattern)"></span>
-          </div>
-          <div v-if="f.more" class="td-more">{{ t('td.moreInFile', { n: String(f.more) }) }}</div>
+      <div v-if="grepRows.length" class="td-matches">
+        <div v-for="(m, i) in grepRows" :key="i" class="td-match">
+          <span class="td-mref" :title="m.path">{{ m.path }}:{{ m.n }}</span>
+          <span class="td-mtext" v-html="hlLine(m.text, d.pattern)"></span>
         </div>
       </div>
+      <div v-if="d.files.some((f) => f.more)" class="td-more">{{ t('td.moreInFile', { n: String(d.files.reduce((s, f) => s + (f.more || 0), 0)) }) }}</div>
       <div v-if="d.moreFiles" class="td-more">{{ t('td.moreFiles', { n: String(d.moreFiles) }) }}</div>
       <div v-if="d.truncated" class="td-more">{{ t('td.truncated') }}</div>
     </template>
@@ -163,11 +169,16 @@ async function copy(s: string, ev: MouseEvent) {
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6" /></svg>
         <span class="td-path" :title="d.path">{{ d.path }}</span>
         <span class="td-file-meta">{{ t('td.lineRange', { a: String(d.from), b: String(d.to), t: String(d.total) }) }}</span>
-        <button v-if="d.snippet" type="button" class="td-copy" :title="t('act.copy')" @click="copy(d.snippet || '', $event)">
+        <button v-if="d.snippet" type="button" class="td-copy" :title="t('act.copy')" @click="copy(readSnippet?.raw || d.snippet || '', $event)">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg>
         </button>
       </div>
-      <pre v-if="d.snippet" class="td-pre">{{ d.snippet }}</pre>
+      <div v-if="readSnippet" class="td-read-code code-surface">
+        <div v-for="(r, i) in readSnippet.rows" :key="i" class="td-rc-row">
+          <span class="td-rc-no">{{ r.no }}</span>
+          <code class="td-rc-code" v-html="r.html"></code>
+        </div>
+      </div>
     </template>
 
     <!-- reqres：请求 / 结果对照块（截图 3 样式） -->
@@ -184,7 +195,7 @@ async function copy(s: string, ev: MouseEvent) {
           <div v-for="s in parsedReq.scalars" :key="s.k" class="td-kv"><span class="td-k">{{ s.k }}</span><span class="td-v">{{ s.v }}</span></div>
           <details v-for="b in parsedReq.blocks" :key="b.k" class="td-codeblk" :open="b.lines.length <= 12">
             <summary class="td-codeblk-head">{{ b.k }} <em>· {{ b.lang }} · {{ t('{n} 行', { n: String(b.raw.split('\n').length) }) }} · {{ b.lines.length > 12 ? t('点击展开') : t('已展开') }}{{ b.truncated ? ' · ' + t('内容已截断') : '' }}</em></summary>
-            <pre class="td-pre td-code"><code><span v-for="(ln, i) in b.lines" :key="i" class="td-cl" v-html="ln || ' '"></span></code></pre>
+            <pre class="td-pre td-code code-surface"><code><span v-for="(ln, i) in b.lines" :key="i" class="td-cl" v-html="ln || ' '"></span></code></pre>
           </details>
         </template>
         <pre v-else-if="d.req" class="td-pre">{{ d.req }}</pre>
@@ -206,10 +217,11 @@ async function copy(s: string, ev: MouseEvent) {
 /* Kimi Code 式明细卡：暗色圆角框 + 细分隔线，行内文字用灰阶，命中/路径用等宽。
    圆角/内边距与同列的命令底框（.cmd-card）对齐——相邻两个带框卡片尺寸不一致会显得「没对齐」 */
 .td-card {
-  border: 1px solid var(--line);
-  background: rgba(var(--w-rgb), 0.035);
-  border-radius: 7px;
-  padding: 7px 10px;
+  /* Kimi Code ToolPanel 式：无边框填充块，靠底色和间距分层 */
+  border: 0;
+  background: rgba(var(--w-rgb), 0.05);
+  border-radius: 10px;
+  padding: 8px 11px;
   font-size: 12px;
   line-height: 1.55;
   color: var(--txt-dim);
@@ -217,16 +229,101 @@ async function copy(s: string, ev: MouseEvent) {
   min-width: 0;
   overflow: hidden;
 }
-.td-card.reqres.fail {
-  border-color: rgba(var(--danger-rgb), 0.4);
+/* read 片段：卡片头与代码阅读面分离，行号独立 gutter、JetBrains Mono 等高行距 */
+.td-card.read {
+  padding: 0;
+  background: var(--code-bg);
+  border-radius: 10px;
+}
+.td-card.read .td-head {
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 11px;
+  background: var(--code-bg-head);
+}
+.td-card.read .td-head > svg {
+  flex: none;
+  color: var(--code-dim);
+}
+.td-card.read .td-path {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--code-text);
+}
+.td-card.read .td-file-meta {
+  font-size: 11px;
+  color: var(--code-dim);
+  opacity: 0.85;
+  white-space: nowrap;
+}
+.td-card.read .td-head .td-copy {
+  background: transparent;
+  color: var(--code-dim);
+}
+.td-read-code {
+  max-height: 360px;
+  overflow: auto;
+  padding: 6px 0 8px;
+  font-size: 12px;
+  line-height: 20px;
+  white-space: pre;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(128, 136, 150, 0.35) transparent;
+}
+.td-read-code::-webkit-scrollbar { width: 8px; height: 8px; }
+.td-read-code::-webkit-scrollbar-track { background: transparent; }
+.td-read-code::-webkit-scrollbar-thumb {
+  background: rgba(128, 136, 150, 0.3);
+  border: 2px solid transparent;
+  border-radius: 6px;
+  background-clip: content-box;
+}
+.td-read-code::-webkit-scrollbar-thumb:hover { background: rgba(128, 136, 150, 0.5); border: 2px solid transparent; background-clip: content-box; }
+.td-rc-row {
+  display: flex;
+  align-items: stretch;
+  width: max-content;
+  min-width: 100%;
+  height: 20px;
+  transition: background 0.12s ease;
+}
+.td-rc-row:hover { background: rgba(128, 136, 150, 0.06); }
+.td-rc-no {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  flex: none;
+  width: 50px;
+  padding-right: 14px;
+  text-align: right;
+  font-size: 11px;
+  line-height: 20px;
+  color: var(--code-no);
+  background: var(--code-bg);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+.td-rc-code {
+  flex: none;
+  padding-right: 20px;
+  font: inherit;
+  line-height: inherit;
+  color: var(--code-text);
+  white-space: pre;
+  user-select: text;
+}
+.td-code.code-surface {
+  color: var(--code-text);
+  font-size: 12px;
+  line-height: 1.65;
 }
 .td-head {
   display: flex;
   align-items: baseline;
   gap: 8px;
-  padding-bottom: 6px;
-  margin-bottom: 6px;
-  border-bottom: 1px solid rgba(var(--w-rgb), 0.06);
+  padding-bottom: 4px;
+  margin-bottom: 2px;
 }
 .td-title {
   font-weight: 600;
@@ -235,23 +332,46 @@ async function copy(s: string, ev: MouseEvent) {
 .td-sub {
   font-family: var(--font-mono);
   font-size: 11px;
-  color: #9aa7b8;
+  color: var(--code-dim);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   min-width: 0;
 }
-.td-file + .td-file {
-  margin-top: 8px;
-  padding-top: 8px;
-  border-top: 1px solid rgba(var(--w-rgb), 0.06);
+/* grep 扁平行列表（Kimi Code GrepTool 式）：path:line 淡灰 + 文本单行省略，无横向分割线 */
+.td-matches {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
-.td-file-head {
+.td-match {
   display: flex;
   align-items: baseline;
-  gap: 6px;
+  gap: 8px;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.571;
+  font-variant-ligatures: none;
+}
+.td-mref {
+  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--txt-faint);
-  margin-bottom: 3px;
+}
+.td-mtext {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--code-text);
+}
+.td-match:hover .td-mref,
+.td-match:hover .td-mtext {
+  color: var(--accent-text);
 }
 .td-path {
   font-family: var(--font-mono);
@@ -295,12 +415,13 @@ async function copy(s: string, ev: MouseEvent) {
 .td-code {
   font-family: var(--font-mono);
   font-size: 11.5px;
-  color: #cdd6e4;
+  color: var(--code-text);
   white-space: pre-wrap;
   word-break: break-all;
   min-width: 0;
 }
-.td-code mark {
+.td-code mark,
+.td-mtext mark {
   /* 命中高亮：柔和的主题强调色下划线 + 极淡底色，取代刺眼的黄光 */
   background: rgba(var(--accent-rgb), 0.14);
   color: var(--accent-text);
@@ -332,16 +453,13 @@ async function copy(s: string, ev: MouseEvent) {
   color: var(--txt);
 }
 .td-block {
-  border: 1px solid rgba(var(--w-rgb), 0.07);
+  border: 0;
   border-radius: 8px;
-  background: rgba(var(--w-rgb), 0.02);
+  background: rgba(var(--w-rgb), 0.035);
   overflow: hidden;
 }
 .td-block + .td-block {
   margin-top: 8px;
-}
-.td-block.fail {
-  border-color: rgba(var(--danger-rgb), 0.35);
 }
 .td-block-head {
   display: flex;
@@ -351,7 +469,7 @@ async function copy(s: string, ev: MouseEvent) {
   font-size: 11px;
   font-weight: 600;
   color: var(--txt);
-  border-bottom: 1px solid rgba(var(--w-rgb), 0.06);
+  border-bottom: 0;
 }
 .td-block-head .td-copy {
   margin-left: auto;

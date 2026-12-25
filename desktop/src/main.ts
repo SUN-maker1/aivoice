@@ -1,6 +1,7 @@
 import { createApp } from 'vue'
 import 'katex/dist/katex.min.css'
 import '@fontsource-variable/inter' // 内置 Inter Variable：Windows 上没有 Inter 时不再静默回退 Arial（Codex 同款观感）
+import '@fontsource-variable/jetbrains-mono' // 内置 JetBrains Mono 可变字体：代码卡/diff/终端离线也有真正的编程字体
 import './style.css'
 import './styles/shell.css' // 桌面壳层（三栏布局）：必须排在 style.css 之后覆盖手机版骨架
 import './styles/motion.css' // 动效令牌（曲线 / 时长 / 按压缩放）：组件与业务样式统一引用

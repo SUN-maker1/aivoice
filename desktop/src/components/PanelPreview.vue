@@ -7,6 +7,7 @@ import { mdToHtml } from '../lib/md'
 import { addArtifact } from '../lib/artifacts'
 import { shell, togglePreviewZoom } from '../lib/shell'
 import Icon from './Icon.vue'
+import DotMatrix16 from './DotMatrix16.vue'
 
 /** 右视图「预览」：本地 dev server / 任意 URL 直接在面板里打开；工作区 HTML/SVG/图片/MD/PDF 一键渲染。 */
 const url = ref('')
@@ -43,6 +44,8 @@ onUnmounted(() => {
   stateTimer = undefined
   if (tickTimer) window.clearInterval(tickTimer)
   tickTimer = undefined
+  if (hlTimer) window.clearTimeout(hlTimer)
+  if (actTagTimer) window.clearTimeout(actTagTimer)
 })
 watch(() => ws.value?.id, () => void loadHtmlFiles())
 watch(() => props.request?.seq, () => applyRequest())
@@ -68,7 +71,12 @@ const nowTick = ref(Date.now())
 let tickTimer: number | undefined
 /** AI 正在操作：自动驾驶脚本在跑，或最近 6 秒内收到过按键/点击/脚本动作 */
 const aiBusy = computed(() => playing || (lastAiAction.value > 0 && nowTick.value - lastAiAction.value < 6000))
-const showAgentBar = computed(() => (aiBusy.value || takenOver.value) && !!(url.value || srcDoc.value))
+const barDismissed = ref(false)
+const lastActionTag = ref('')
+let hlTimer: number | undefined
+let actTagTimer: number | undefined
+const showAgentBar = computed(() => (aiBusy.value || takenOver.value) && !!(url.value || srcDoc.value) && !barDismissed.value)
+watch(takenOver, () => { barDismissed.value = false })
 const aiElapsed = computed(() => (operateSince.value ? Math.max(0, Math.floor((nowTick.value - operateSince.value) / 1000)) : 0))
 const userElapsed = computed(() => (takeoverSince.value ? Math.max(0, Math.floor((nowTick.value - takeoverSince.value) / 1000)) : 0))
 function fmtElapsed(s: number): string {
@@ -76,28 +84,105 @@ function fmtElapsed(s: number): string {
 }
 watch(aiBusy, (busy) => { if (!busy) operateSince.value = 0 })
 function markAiAction() {
+  barDismissed.value = false
   if (!operateSince.value) operateSince.value = Date.now()
   lastAiAction.value = Date.now()
+}
+
+function markActionTag(action: string) {
+  if (action === 'key' || action === 'click' || action === 'eval' || action === 'play') {
+    lastActionTag.value = action
+    if (actTagTimer) window.clearTimeout(actTagTimer)
+    actTagTimer = window.setTimeout(() => { lastActionTag.value = '' }, 2600)
+  }
+}
+
+/** 在预览 iframe 内放置平滑移动的元素高亮框（同源页面可用；跨域自动静默跳过） */
+function ensureHighlight(w: any): HTMLElement | null {
+  try {
+    const doc = w.document as Document
+    const exist = doc.getElementById('__aivoice_ai_hl') as HTMLElement | null
+    if (exist && exist.isConnected) return exist
+    const box = doc.createElement('div')
+    box.id = '__aivoice_ai_hl'
+    box.style.cssText = [
+      'position:fixed', 'left:0', 'top:0', 'width:0', 'height:0', 'z-index:2147483646',
+      'pointer-events:none', 'opacity:0', 'box-sizing:border-box',
+      'border:2px solid #4d6bfe', 'border-radius:6px',
+      'background:rgba(77,107,254,0.10)',
+      'box-shadow:0 0 0 4px rgba(77,107,254,0.14), 0 6px 24px rgba(77,107,254,0.26)',
+      'transition:left .28s cubic-bezier(.22,1,.36,1),top .28s cubic-bezier(.22,1,.36,1),width .28s cubic-bezier(.22,1,.36,1),height .28s cubic-bezier(.22,1,.36,1),opacity .4s ease',
+    ].join(';')
+    const tag = doc.createElement('div')
+    tag.style.cssText = 'position:absolute;top:-24px;left:-2px;padding:2px 7px;border-radius:5px;background:#4d6bfe;color:#fff;font:600 11px/1.4 system-ui,-apple-system,sans-serif;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,.2)'
+    tag.textContent = 'AI'
+    box.appendChild(tag)
+    ;(doc.body || doc.documentElement).appendChild(box)
+    return box
+  } catch {
+    return null
+  }
+}
+
+function highlightElement(w: any, el: any, label: string) {
+  const box = ensureHighlight(w)
+  if (!box || !el || typeof el.getBoundingClientRect !== 'function') return
+  try {
+    el.scrollIntoView?.({ block: 'nearest', inline: 'nearest' })
+    const r = el.getBoundingClientRect()
+    const pad = 3
+    box.style.left = `${Math.round(r.left - pad)}px`
+    box.style.top = `${Math.round(r.top - pad)}px`
+    box.style.width = `${Math.round(Math.max(4, r.width + pad * 2))}px`
+    box.style.height = `${Math.round(Math.max(4, r.height + pad * 2))}px`
+    box.style.opacity = '1'
+    const tag = box.firstElementChild as HTMLElement | null
+    if (tag) tag.textContent = label
+    if (hlTimer) window.clearTimeout(hlTimer)
+    hlTimer = window.setTimeout(() => { try { box.style.opacity = '0' } catch { /* ignore */ } }, 1800)
+  } catch { /* 元素失效或跨域时忽略 */ }
+}
+
+function hideHighlight() {
+  if (hlTimer) window.clearTimeout(hlTimer)
+  try {
+    const box = previewWin()?.document?.getElementById('__aivoice_ai_hl') as HTMLElement | null
+    if (box) box.style.opacity = '0'
+  } catch { /* ignore */ }
 }
 /** 我来接管：停掉自动驾驶，告诉服务端操作权在用户手里，AI 动作先拦下 */
 function takeover() {
   stopPlaying()
   takenOver.value = true
+  barDismissed.value = false
+  lastActionTag.value = ''
   takeoverSince.value = Date.now()
   lastAiAction.value = 0
   operateSince.value = 0
+  hideHighlight()
   const w = previewWin()
   if (w) {
-    w.__aivoiceLogs = (Array.isArray(w.__aivoiceLogs) ? w.__aivoiceLogs : [])
-      .concat(t('用户已接管页面操作，AI 动作暂停')).slice(-60)
+    try {
+      w.__aivoiceLogs = (Array.isArray(w.__aivoiceLogs) ? w.__aivoiceLogs : [])
+        .concat(t('用户已接管页面操作，AI 动作暂停')).slice(-60)
+    } catch { /* 跨域时只推状态 */ }
   }
   pushState()
   toast(t('已接管：AI 的页面操作已暂停，你直接操作就行'))
+}
+/** 取消 AI 托管：停止自动驾驶并立即把页面控制权收回用户手中（后续 AI 动作全部拦截） */
+function cancelAiControl() {
+  takeover()
+  hideHighlight()
+  toast(t('已取消托管：AI 已停止操作页面，你可以直接控制'))
 }
 /** 交还给 AI：恢复自动驾驶（如果之前在跑），并通知服务端操作权归还 */
 function handBack() {
   takenOver.value = false
   takeoverSince.value = 0
+  barDismissed.value = false
+  lastActionTag.value = ''
+  hideHighlight()
   pushState()
   toast(t('已交还：AI 可以继续操作页面'))
   if (props.browser && String(props.browser.action || '') === 'play') applyBrowser(props.browser)
@@ -401,12 +486,14 @@ async function applyBrowser(req: Record<string, any>) {
   }
   // 用户已接管：只放行停止 / 截图，其余动作拦下并记日志，模型从 status 的 control=user 能看出来
   if (takenOver.value && action !== 'stop' && action !== 'screenshot') {
-    w.__aivoiceLogs = (Array.isArray(w.__aivoiceLogs) ? w.__aivoiceLogs : [])
-      .concat(t('已拦截 AI 动作 {action}：用户接管中', { action })).slice(-60)
+    try {
+      w.__aivoiceLogs = (Array.isArray(w.__aivoiceLogs) ? w.__aivoiceLogs : [])
+        .concat(t('已拦截 AI 动作 {action}：用户接管中', { action })).slice(-60)
+    } catch { /* 跨域忽略日志，状态照推 */ }
     pushState()
     return
   }
-  if (action === 'key' || action === 'click' || action === 'eval' || action === 'play') markAiAction()
+  if (action === 'key' || action === 'click' || action === 'eval' || action === 'play') { markAiAction(); markActionTag(action) }
   try {
     if (action === 'key') {
       const key = String(req.key || '')
@@ -417,10 +504,15 @@ async function applyBrowser(req: Record<string, any>) {
       const fire = (ev: string) => w.document.dispatchEvent(new KeyboardEvent(ev, opts))
       if (type === 'down' || type === 'press') fire('keydown')
       if (type === 'up' || type === 'press') fire('keyup')
+      try {
+        const ae = w.document.activeElement as Element | null
+        if (ae && ae !== w.document.body && ae !== w.document.documentElement) highlightElement(w, ae, 'AI · ' + (key || 'key'))
+      } catch { /* ignore */ }
     } else if (action === 'click') {
       const sel = String(req.selector || '')
       const el = sel ? w.document.querySelector(sel) : w.document.elementFromPoint(Number(req.x) || 0, Number(req.y) || 0)
       if (!el) throw new Error(sel ? t('找不到元素 {sel}', { sel }) : t('这个坐标上没有元素'))
+      highlightElement(w, el, 'AI · click')
       el.click()
     } else if (action === 'eval') {
       const val = w.eval(String(req.js || ''))
@@ -639,7 +731,7 @@ function openExternal() {
     </div>
     <div v-else-if="!ws" class="pv-tip">{{ t('绑定工作区后，这里会列出里面的 HTML 文件，点一下直接预览。') }}</div>
 
-    <div class="pv-stage">
+    <div class="pv-stage" :class="{ 'ai-live': aiBusy && !takenOver, 'ai-user': takenOver }">
       <img
         v-if="renderMode === 'image' && url"
         :key="frameKey"
@@ -665,13 +757,25 @@ function openExternal() {
       </div>
       <div v-if="loading" class="pv-loading">{{ t('加载中…') }}</div>
       <!-- AI 操作状态条（Kimi Code 式）：AI 操作页面时浮现，一键接管 / 交还 -->
-      <div v-if="showAgentBar" class="pv-agent" :class="{ user: takenOver }">
-        <span class="pv-agent-dot"></span>
-        <span class="pv-agent-txt">{{ takenOver ? t('已接管 · 操作权在你') : t('AI 正在操作页面') }}</span>
+      <div v-if="(aiBusy || takenOver) && (url || srcDoc)" class="pv-ai-frame" :class="{ user: takenOver }" aria-hidden="true"></div>
+      <div v-if="showAgentBar" class="pv-agent" :class="{ user: takenOver }" role="status" aria-live="polite">
+        <span v-if="!takenOver" class="pv-agent-ico"><DotMatrix16 :size="15" /></span>
+        <span v-else class="pv-agent-hand" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 12V5.5a1.5 1.5 0 0 1 3 0V11m0-4.5a1.5 1.5 0 0 1 3 0V11m0-3a1.5 1.5 0 0 1 3 0v5.5c0 3.5-2 6.5-5.5 6.5-2.5 0-4-1.2-5.2-3.2L5 13.5c-.5-.9-.2-1.8.7-2.1.6-.2 1.3 0 1.8.7l.5.7z" /></svg>
+        </span>
+        <span class="pv-agent-txt">{{ takenOver ? t('已接管 · 操作权在你') : t('AI 操控中') }}</span>
+        <span v-if="lastActionTag && !takenOver" class="pv-agent-act">{{ lastActionTag }}</span>
         <span class="pv-agent-time">{{ fmtElapsed(takenOver ? userElapsed : aiElapsed) }}</span>
         <button class="pv-agent-btn" @click="takenOver ? handBack() : takeover()">
           <Icon :name="takenOver ? 'refresh' : 'pen'" :size="12" />
           {{ takenOver ? t('交还给 AI') : t('我来接管') }}
+        </button>
+        <button v-if="!takenOver" type="button" class="pv-agent-stop" :title="t('取消托管')" @click="cancelAiControl">
+          <svg width="9" height="9" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="5" y="5" width="14" height="14" rx="2" /></svg>
+          {{ t('取消托管') }}
+        </button>
+        <button v-else type="button" class="pv-agent-x" :title="t('取消')" aria-label="close" @click="barDismissed = true">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18" /></svg>
         </button>
       </div>
       <!-- 批注层：盖在 iframe 上，拖动框选 → 写评论 → 送回会话 -->
@@ -717,7 +821,26 @@ function openExternal() {
 .pv-empty p { margin: 0; font-size: 12.5px; color: var(--txt); }
 .pv-empty span { font-size: 11px; line-height: 1.6; }
 .pv-loading { position: absolute; left: 8px; top: 8px; padding: 3px 8px; border-radius: 5px; background: var(--surface); color: var(--txt-dim); font-size: 11px; }
-/* AI 操作状态条：深色胶囊浮在预览画面底部中央（Kimi Code 式） */
+/* AI 操作状态：底部悬浮胶囊 + 预览区边缘呼吸光环（过渡平滑切换用户接管态） */
+.pv-ai-frame {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 2px rgba(var(--accent-rgb), 0.55), inset 0 0 26px rgba(var(--accent-rgb), 0.08);
+  transition: box-shadow 0.35s ease, opacity 0.35s ease;
+  animation: pv-frame-breathe 2.2s ease-in-out infinite;
+}
+.pv-ai-frame.user {
+  box-shadow: inset 0 0 0 2px rgba(107, 168, 142, 0.5), inset 0 0 18px rgba(107, 168, 142, 0.06);
+  animation: none;
+  opacity: 0.8;
+}
+@keyframes pv-frame-breathe {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
 .pv-agent {
   position: absolute;
   left: 50%;
@@ -726,51 +849,106 @@ function openExternal() {
   z-index: 8;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 7px 8px 7px 12px;
+  gap: 7px;
+  max-width: calc(100% - 18px);
+  box-sizing: border-box;
+  padding: 6px 8px 6px 12px;
   border-radius: 999px;
-  background: rgba(18, 18, 24, 0.92);
+  background: rgba(18, 18, 24, 0.93);
   border: 1px solid rgba(255, 255, 255, 0.12);
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.38), 0 0 0 1px rgba(var(--accent-rgb), 0.08);
   color: #e8e8ee;
   font-size: 12px;
   white-space: nowrap;
-  backdrop-filter: blur(6px);
+  backdrop-filter: blur(8px);
+  transition: background 0.3s ease, border-color 0.3s ease, box-shadow 0.3s ease;
 }
-.pv-agent-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: #e06c75;
-  animation: pv-agent-pulse 1.2s ease-in-out infinite;
+.pv-agent.user {
+  background: rgba(16, 27, 22, 0.94);
+  border-color: rgba(107, 168, 142, 0.38);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.35);
 }
-.pv-agent.user .pv-agent-dot {
-  background: #6BA88E;
-  animation: none;
-}
-@keyframes pv-agent-pulse {
-  0%, 100% { opacity: 1; box-shadow: 0 0 0 0 rgba(224, 108, 117, 0.5); }
-  50% { opacity: 0.55; box-shadow: 0 0 0 5px rgba(224, 108, 117, 0); }
-}
-.pv-agent-txt { font-weight: 500; }
-.pv-agent.user .pv-agent-txt { color: #9fd4b8; }
-.pv-agent-time { color: rgba(255, 255, 255, 0.55); font-variant-numeric: tabular-nums; font-size: 11.5px; }
-.pv-agent-btn {
+.pv-agent-ico {
+  flex: none;
+  width: 16px;
+  height: 16px;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 5px 12px;
-  border: 0;
+  justify-content: center;
+}
+.pv-agent-ico :deep(.d16) {
+  color: #ffffff !important;
+}
+.pv-agent-hand {
+  flex: none;
+  display: inline-flex;
+  color: #8fd4b2;
+}
+.pv-agent-txt {
+  flex: none;
+  font-weight: 500;
+}
+.pv-agent.user .pv-agent-txt { color: #9fd4b8; }
+.pv-agent-act {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: #b4c5ff;
+  background: rgba(109, 136, 255, 0.18);
+  padding: 1px 6px;
+  border-radius: 4px;
+}
+.pv-agent-time { flex: none; color: rgba(255, 255, 255, 0.55); font-variant-numeric: tabular-nums; font-size: 11px; }
+.pv-agent-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.92);
-  color: #14141a;
-  font-size: 12px;
+  background: #f2f2f5;
+  color: #15151a;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
+  transition: background 0.2s ease, color 0.2s ease;
 }
 .pv-agent-btn:hover { background: #fff; }
 .pv-agent.user .pv-agent-btn { background: rgba(107, 168, 142, 0.9); color: #0e1713; }
 .pv-agent.user .pv-agent-btn:hover { background: #6BA88E; }
+.pv-agent-stop {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 107, 107, 0.34);
+  background: rgba(224, 108, 117, 0.13);
+  color: #f3a3a8;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+}
+.pv-agent-stop:hover {
+  background: rgba(224, 108, 117, 0.24);
+  border-color: rgba(255, 107, 107, 0.55);
+  color: #ffd0d3;
+}
+.pv-agent-x {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.5);
+  cursor: pointer;
+}
+.pv-agent-x:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
 .pv-btn.on { color: var(--accent-text); border-color: var(--accent); background: rgba(var(--accent-rgb), 0.14); }
 /* 批注层：半透明蒙层能看见画面，框选用强调色描边 */
 .pv-ann { position: absolute; inset: 0; z-index: 6; cursor: crosshair; background: rgba(0, 0, 0, 0.04); touch-action: none; }

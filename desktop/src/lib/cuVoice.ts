@@ -6,6 +6,7 @@
 import { reactive } from 'vue'
 import { t } from './i18n'
 import { state, toast, saveStore } from './state'
+import { apiHeaders, withToken } from './api'
 
 const WORKLET_CODE =
   'class CuVoicePCM extends AudioWorkletProcessor{process(inputs){const ch=inputs[0]&&inputs[0][0];if(ch)this.port.postMessage(ch.slice(0));return true}}registerProcessor("cu-voice-pcm",CuVoicePCM)'
@@ -341,6 +342,7 @@ function resetUi() {
   cuVoice.phase = 'idle'
   cuVoice.phaseText = ''
   cuVoice.confirm = null
+  cuVoice.pausedTakeover = false
   st.readyReceived = false
 }
 
@@ -504,10 +506,11 @@ export async function startCuVoice(opts?: { convId?: string; model?: string; per
 }
 
 export function stopCuVoice(): void {
-  if (!st.ws && !cuVoice.active && !cuVoice.connecting) return
-  sendWs({ type: 'stop' })
   const ws = st.ws
   st.ws = null
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try { ws.send(JSON.stringify({ type: 'stop' })) } catch { /* ignore */ }
+  }
   try { ws?.close() } catch { /* ignore */ }
   cleanupAudio()
   resetUi()
@@ -522,7 +525,17 @@ export function answerCuConfirm(decision: 'once' | 'session' | 'reject'): void {
 }
 
 export function resumeCuVoice(): void {
-  sendWs({ type: 'resume' })
+  // 先本地立即撤下暂停卡，避免等待后端往返让用户以为按钮没反应
+  cuVoice.pausedTakeover = false
+  if (st.ws && st.ws.readyState === WebSocket.OPEN) {
+    sendWs({ type: 'resume' })
+    return
+  }
+  // 语音 WS 已断开（含之前点结束语音把连接关掉、但暂停卡因旧状态残留的场景）：走 HTTP 清底层接管暂停标志
+  fetch(withToken('/api/cu/resume'), { method: 'POST', headers: apiHeaders() })
+    .catch(() => {})
+  if (cuVoice.active || cuVoice.connecting) stopCuVoice()
+  toast(t('已恢复桌面操控（语音会话已断开，如需继续语音请重新点麦克风）'), 3600)
 }
 
 export function toggleCuVoiceMute(): void {

@@ -320,3 +320,145 @@ export function completionGateCheck(inp: GateInput): GateResult {
   }
   return empty
 }
+
+/** 折叠较早 assistant.tool_calls 里的大参数（写文件正文等），保留路径/键名/参数结构为合法 JSON。 */
+export function foldStaleToolCallArgs(messages: any[], keepRecentBatches = 2, maxArgChars = 1200): { folded: number; savedChars: number } {
+  const batchIdx: number[] = []
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]
+    if (m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length) batchIdx.push(i)
+  }
+  if (batchIdx.length <= keepRecentBatches) return { folded: 0, savedChars: 0 }
+  const stale = new Set(batchIdx.slice(0, -keepRecentBatches))
+  let folded = 0
+  let savedChars = 0
+  for (const i of stale) {
+    const m = messages[i]
+    let changed = false
+    const nextCalls = m.tool_calls.map((tc: any) => {
+      const raw = tc?.function?.arguments
+      if (typeof raw !== 'string' || raw.length <= maxArgChars || raw.includes('[旧参数已折叠')) return tc
+      let obj: any
+      try { obj = JSON.parse(raw) } catch { return tc }
+      if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return tc
+      const nextObj: Record<string, any> = { ...obj }
+      let touched = false
+      for (const [k, v] of Object.entries(nextObj)) {
+        if (typeof v === 'string' && v.length > 600 && k !== 'path') {
+          nextObj[k] = `${v.slice(0, 200)}…[旧参数已折叠：原 ${v.length} 字，已执行写入，勿重复执行；需核对请重读文件]`
+          touched = true
+        } else if (Array.isArray(v) && JSON.stringify(v).length > 2000) {
+          nextObj[k] = `[旧数组参数已折叠，原 ${v.length} 项]`
+          touched = true
+        }
+      }
+      if (!touched) return tc
+      const nextRaw = JSON.stringify(nextObj)
+      if (nextRaw.length >= raw.length) return tc
+      changed = true
+      folded++
+      savedChars += raw.length - nextRaw.length
+      return { ...tc, function: { ...tc.function, arguments: nextRaw } }
+    })
+    if (changed) messages[i] = { ...m, tool_calls: nextCalls }
+  }
+  return { folded, savedChars }
+}
+
+/** 跨用户轮折叠旧附件正文：最近一条带附件的用户消息保持全文，更早附件保头尾索引避免每轮全价重发。 */
+export function foldOldAttachmentText(messages: any[], keepLastAttachmentMsgs = 1): { folded: number } {
+  const idxs: number[] = []
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]
+    if (m?.role !== 'user') continue
+    const has = Array.isArray(m.content)
+      ? m.content.some((p: any) => p?.type === 'text' && String(p.text || '').includes('【附件文件：'))
+      : typeof m.content === 'string' && m.content.includes('【附件文件：')
+    if (has) idxs.push(i)
+  }
+  if (idxs.length <= keepLastAttachmentMsgs) return { folded: 0 }
+  const stale = new Set(idxs.slice(0, -keepLastAttachmentMsgs))
+  const foldText = (txt: string): string => txt.replace(/【附件文件：([^\n]+)】\n([\s\S]*?)(?=\n\n【附件文件：|$)/g, (whole, title, body: string) => {
+    if (body.length <= 900 || body.includes('（旧附件已折叠')) return whole
+    return `【附件文件：${title}】\n（旧附件已折叠，原 ${body.length} 字符，仅留首尾索引）\n${body.slice(0, 350)}\n…（旧附件正文已省略）…\n${body.slice(-200)}`
+  })
+  let folded = 0
+  for (const i of stale) {
+    const m = messages[i]
+    if (typeof m.content === 'string') {
+      const next = foldText(m.content)
+      if (next !== m.content) { messages[i] = { ...m, content: next }; folded++ }
+    } else if (Array.isArray(m.content)) {
+      let ch = false
+      const next = m.content.map((p: any) => {
+        if (p?.type !== 'text' || typeof p.text !== 'string') return p
+        const nt = foldText(p.text)
+        if (nt !== p.text) { ch = true; return { ...p, text: nt } }
+        return p
+      })
+      if (ch) { messages[i] = { ...m, content: next }; folded++ }
+    }
+  }
+  return { folded }
+}
+
+/**
+ * 按完整消息组把单轮上下文收缩到目标 token 预算内：先折叠旧工具输出与旧工具参数，
+ * 仍超预算则按「(user 或 assistant) 及其连续 tool 回执」整组从旧到新淘汰，绝不产生孤儿 tool 或半截 tool_calls。
+ */
+export function shrinkMessagesToTokenBudget(
+  messages: any[],
+  targetTokens: number,
+  measure: (m: any) => number,
+): { messages: any[]; dropped: number } {
+  let sysN = 0
+  while (sysN < messages.length && messages[sysN]?.role === 'system') sysN++
+  const sysPart = messages.slice(0, sysN)
+  const work = messages.slice(sysN).map((m) => ({ ...m }))
+  foldStaleToolOutputs(work, 1, 500)
+  foldStaleToolCallArgs(work, 1, 900)
+
+  const totalTok = (arr: any[]) => arr.reduce((n, m) => n + measure(m), 0)
+  if (sysN === work.length + sysN || totalTok(work) <= targetTokens) {
+    return { messages: [...sysPart, ...work], dropped: 0 }
+  }
+
+  const groups: any[][] = []
+  for (const m of work) {
+    if (!groups.length) { groups.push([m]); continue }
+    const prevLast = groups[groups.length - 1]![groups[groups.length - 1]!.length - 1]
+    const isToolImageUser = m.role === 'user' && Array.isArray(m.content)
+      && m.content.some((p: any) => p?.type === 'text' && String(p.text || '').startsWith('【工具图片结果】'))
+    const startsNew = m.role === 'assistant' || (m.role === 'user' && !(isToolImageUser && prevLast?.role === 'tool'))
+    if (startsNew) groups.push([m])
+    else groups[groups.length - 1]!.push(m)
+  }
+
+  let lastUserGroup = -1
+  for (let i = 0; i < groups.length; i++) {
+    if (groups[i]!.some((m) => m.role === 'user')) lastUserGroup = i
+  }
+
+  const keep = new Set<number>()
+  let acc = 0
+  for (let i = groups.length - 1; i >= 0; i--) {
+    const gTok = totalTok(groups[i]!)
+    if (keep.size > 0 && acc + gTok > targetTokens) continue
+    keep.add(i)
+    acc += gTok
+  }
+  if (lastUserGroup >= 0 && !keep.has(lastUserGroup) && groups.length <= 12) keep.add(lastUserGroup)
+
+  const keptGroups: any[] = []
+  let dropped = 0
+  for (let i = 0; i < groups.length; i++) {
+    if (keep.has(i)) keptGroups.push(...groups[i]!)
+    else dropped += groups[i]!.length
+  }
+  const out = [
+    ...sysPart,
+    { role: 'system', content: `【单轮上下文自动收缩】本轮较早的 ${dropped} 条工具/过程消息已整组移出（旧参数已先折叠），当前保留最近完整工具步骤与结果；不要重复读取或重做已完成的写入，基于最新结果推进。` },
+    ...keptGroups,
+  ]
+  return { messages: out, dropped }
+}

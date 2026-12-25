@@ -93,6 +93,7 @@ contextBridge.exposeInMainWorld('aivoiceShell', {
   skydiveIsOpen: () => ipcRenderer.invoke('skydive:is-open'),
   skydiveResize: (width, height) => ipcRenderer.send('skydive:resize', { width, height }),
   skydiveIgnoreMouse: (ignore) => ipcRenderer.send('skydive:ignore-mouse', !!ignore),
+  skydiveBlur: () => ipcRenderer.send('skydive:blur'),
   skydiveDragBegin: () => ipcRenderer.send('skydive:drag-begin'),
   skydiveDragTo: (dx, dy) => ipcRenderer.send('skydive:drag-to', { dx, dy }),
   skydiveDragEnd: () => ipcRenderer.send('skydive:drag-end'),

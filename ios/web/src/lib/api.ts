@@ -178,6 +178,7 @@ export async function saveProvider(payload: {
   base_url: string
   api_key: string
   models: string[]
+  protocol?: 'openai' | 'anthropic'
 }) {
   const { res, body } = await jsonFetch('/api/providers', {
     method: 'POST',

@@ -5,6 +5,7 @@ import { providerForModel, modelCanSee, thinkingParams } from '../../llm.js'
 import { registerProviderRequest, providerReqKey, providerSlotWait, providerRpm } from '../../failover.js'
 import { llmOnce, type Msg } from '../llm/llmonce.js'
 import { recordLatency } from './cuLatency.js'
+import { logAuxUsage } from '../llm/auxUsageLog.js'
 type Cfg = Record<string, any>
 
 export interface LocateResult {
@@ -45,7 +46,18 @@ async function askLocateModel(
     registerProviderRequest(provKey)
     let err = ''
     const text = await llmOnce(cfgStore, cfg, msgs, {
-      model, maxTokens: cap, timeoutMs, onError: (m) => { err = m },
+      model, provider: prov, maxTokens: cap, timeoutMs, onError: (m) => { err = m },
+      onUsage: (u) => {
+        logAuxUsage({
+          kind: 'cu_vision',
+          model,
+          provider: String(prov?.name || prov?.id || ''),
+          prompt: u.prompt,
+          completion: u.completion,
+          cached: u.cached,
+          status: 'ok',
+        })
+      },
       extraBody: {
         ...(withThinkOff && hasThinkOff ? thinkOff : {}),
         ...(withThinkOff ? { temperature: 0 } : {}),

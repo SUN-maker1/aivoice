@@ -49,6 +49,11 @@ describe('toolLabel：后端工具摘要本地化', () => {
       target: 'src/a.ts',
       tail: 'syntax errors',
     })
+    expect(parseToolLabel('已编辑 src/a.ts，但文件已被外部改动')).toEqual({
+      verb: 'Edited',
+      target: 'src/a.ts',
+      tail: 'file changed externally',
+    })
     expect(parseToolLabel('已读取图片 a.png（12.3 KB）')).toEqual({
       verb: 'Read image',
       target: 'a.png',
@@ -87,6 +92,12 @@ describe('toolLabel：后端工具摘要本地化', () => {
       verb: '已读取',
       target: 'src/a.ts',
       tail: '第 1-60 行，共 83 行',
+    })
+    // 「，但…」不并进文件名：目标仍是文件，原因放尾部
+    expect(parseToolLabel('已编辑 src/a.ts，但文件已被外部改动')).toEqual({
+      verb: '已编辑',
+      target: 'src/a.ts',
+      tail: '文件已被外部改动',
     })
   })
 

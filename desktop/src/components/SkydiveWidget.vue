@@ -335,7 +335,7 @@ function composeInstruction(): { modelText: string; displayText: string } | null
   if (!files.value.length) return { modelText: tRaw, displayText: tRaw }
   const lines = files.value.map((f, i) => `${i + 1}. ${f.path || f.name}（文件名 ${f.name}）`)
   const fileBlock = `【用户附加的本地文件完整路径】\n${lines.join('\n')}`
-  const routeTip = '发送本地文件用软件无关通用原语：先用 vision_click/截图确认目标接收对象的聊天窗口已在顶部标题打开（没打开就先点开会话/搜索联系人），然后用一次 batch 连续执行 key(keys="ctrl+v", files=[上述完整路径...]) + key(keys="enter")（key 带 files 会自动写系统文件剪贴板并粘贴、随后恢复原剪贴板）；若还有确认弹窗或画面未显示文件气泡，看最新画面再点发送或按 enter。若软件不支持 Ctrl+V 文件，就 vision_click 点它的「附件/回形针/上传」按钮，在系统文件对话框 type(完整路径)+key(enter)。严禁用坐标 drag 从桌面拖图标，未看到文件气泡不要说已发送。'
+  const routeTip = '发送本地文件用软件无关通用原语（对齐双模行协议）：先用 open_app 打开目标聊天软件并按当前截图坐标点开会话（确认顶部标题是目标接收人），点击输入框后用 file_paste "文件绝对路径" 粘贴文件（多个路径用分号分隔写在一个 file_paste 里即可）；file_paste 后系统会自动先给你新图，确认文件已进入输入框后，只有用户明确要求发送才 press ENTER，只让编辑/发送预览则停在这里。若软件不支持 Ctrl+V 文件，用 click 点「附件/回形针」按钮打开系统文件对话框，再 type("完整路径") 后 press ENTER。严禁坐标 drag 拖桌面图标，未在当前画面看到已发送文件气泡/卡片不要说已发送。'
   const modelText = tRaw
     ? `${tRaw}\n\n${fileBlock}\n（用户要求发文件时：${routeTip}若指令是分析文件内容则按分析需求处理。）`
     : `用户给你拖入了本地文件，请发送到聊天软件。${fileBlock}\n（若上文已明确接收对象，直接按以下方法发送：${routeTip}若未指明接收对象，先用一句话问用户要发给谁，严禁擅自发给陌生人。）`
@@ -348,6 +348,9 @@ async function submitText() {
   if (!payload) return
   text.value = ''
   files.value = []
+  // 发出后立即收起输入卡恢复成紧凑球+状态胶囊，避免展开的大输入卡一直盖在目标应用窗口上干扰用户和操控
+  toggleInputCard(false)
+  hovered.value = false
   nextTick(autoResizeText)
 
   if (cuVoice.active && sendCuVoiceText(payload.modelText, payload.displayText)) {
@@ -355,6 +358,8 @@ async function submitText() {
     return
   }
   if (props.native) {
+    // 释放悬浮窗 OS 键盘焦点，防止后续 S1 的 type/press 打进隐藏的悬浮窗输入框或焦点留在置顶球上
+    try { (window as any).aivoiceShell?.skydiveBlur?.() } catch { /* ignore */ }
     const reqId = `r_${Date.now().toString(36)}`
     postSkydive({ type: 'send-text', text: payload.modelText, convId: effectiveConvId.value, reqId })
     showTip(t('已提交到对话执行'), 3000)

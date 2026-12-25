@@ -115,6 +115,8 @@ import InboxSheet from './components/InboxSheet.vue'
 
 import RemotePage from './components/RemotePage.vue'
 
+import OfficePage from './components/OfficePage.vue'
+
 
 import FindBar from './components/FindBar.vue'
 
@@ -1079,6 +1081,15 @@ onUnmounted(() => {
 
 
       <PluginCenter class="as-fullpage page-swap-in" />
+
+
+    </template>
+
+
+    <template v-else-if="shell.page === 'office'">
+
+
+      <OfficePage class="page-swap-in" />
 
 
     </template>

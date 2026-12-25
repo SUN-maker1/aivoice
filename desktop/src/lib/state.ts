@@ -374,6 +374,8 @@ export interface Provider {
 
   base_url?: string
 
+  protocol?: 'openai' | 'anthropic'
+
   has_key?: boolean
 
   models?: string[]
@@ -811,9 +813,22 @@ export const codeView = reactive({
   path: '',
   name: '',
   text: '',
+  mtime: 0,
   loading: false,
   error: '',
   truncated: false,
+})
+
+/** IDE 编辑器光标/选区上下文桥：CodeViewer 同步选区，Composer 以 chip 展示，chat.ts 随消息附带 */
+export const editorCtx = reactive({
+  enabled: true,
+  wsId: '',
+  path: '',
+  cursorLine: 1,
+  startLine: 0,
+  endLine: 0,
+  text: '',
+  updatedAt: 0,
 })
 
 /** 全局浮层（能被中枢直接观测状态、自动推断打开的那一层）。

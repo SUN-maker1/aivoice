@@ -1,13 +1,22 @@
 // 剩余路由（对齐 ios/main.py）：pair / push / mcp / tunnel / tasks / jobs / plan / goal /
 // preview / asr / tts / images / files / fs / diag / warm / remote 等。
 import { existsSync, readFileSync, statSync, createReadStream, writeFileSync, unlinkSync, readdirSync, mkdirSync, renameSync } from 'node:fs'
-import { join, extname, resolve, sep, dirname, basename } from 'node:path'
+import { join, extname, resolve, relative, sep, dirname, basename } from 'node:path'
 import { randomBytes, randomInt, createHash } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import type { Hono } from 'hono'
 import QRCode from 'qrcode'
-import { loadConfig, saveConfig, apiRoot, authHeaders, type ConfigStore } from '../config.js'
-import { providerForModel } from '../llm.js'
+import { loadConfig, saveConfig, apiRoot, authHeaders, chatCompletionsUrl, modelsUrlFor, llmHeaders, type ConfigStore } from '../config.js'
+import { providerForModel, estimateCost, resolveThinking } from '../llm.js'
+import { buildThinkingWire } from '../lib/llm/thinkingWire.js'
+import { llmOnceDetailed } from '../lib/llm/llmonce.js'
+import { definition as lspDefinition, references as lspReferences, diagnostics as lspDiagnostics } from '../lib/tools/lspclient.js'
+import { fileOutline, workspaceSymbolSearch } from '../lib/agent/repomap.js'
+import {
+  applyLineRangeReplacement, buildInlineDiffParts, buildInlineEditPrompt,
+  cleanInlineCodeOutput, extractWordAt, findTextReferences, recordEditorFileEdit,
+} from '../lib/agent/editorContext.js'
+import { buildChatRequestBody, parseNonStreamChatResponse } from '../lib/llm/transport.js'
 import { summarizeCuLatency } from '../lib/tools/cuLatency.js'
 import { runSpeedtest } from '../lib/llm/speedtest.js'
 import { browserState, mergeBrowserState } from '../lib/tools/browserbridge.js'
@@ -23,9 +32,10 @@ import { nextRun } from '../lib/integrations/jobs.js'
 import { skillTracker } from '../lib/agent/skillauto.js'
 import { asrWsRelay, realtimeWsRelay } from '../lib/integrations/voiceRelay.js'
 import { cuVoiceWsHandler } from '../lib/tools/cuVoiceLive.js'
+import { resumeAfterHumanGate } from '../lib/tools/computerUse.js'
 import { permMode } from '../lib/agent/permissions.js'
 import { detect as toolchainDetect } from '../lib/tools/toolchain.js'
-import { wsResolve, wsGet, listAllTools, listBtasks, onBtaskChange, runTool } from '../tools.js'
+import { wsResolve, wsGet, listAllTools, listBtasks, onBtaskChange, runTool, listAgentSessions, retryAgentSession } from '../tools.js'
 import { wsBackup } from '../lib/tools/wsbackup.js'
 import * as gitpanel from '../lib/tools/gitpanel.js'
 import { tokenOk, extractToken } from '../auth.js'
@@ -157,6 +167,12 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
   app.get('/api/cu/latency', (c) => {
     const recent = Math.min(Math.max(Number(c.req.query('recent')) || 0, 0), 50)
     return c.json(summarizeCuLatency(recent), 200, NO_STORE)
+  })
+
+  // Skydive 暂停卡「恢复」兜底：语音 WS 已断开时也能经 HTTP 清掉底层人工接管暂停标志/冷却
+  app.post('/api/cu/resume', async (c) => {
+    await resumeAfterHumanGate().catch(() => {})
+    return c.json({ ok: true }, 200, NO_STORE)
   })
 
   // ============ 手机配对（v2：加入码 → 确认码 → 设备令牌，对齐 ios/main.py）============
@@ -730,27 +746,27 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     if (!prov) return c.json({ ok: false, error: `没有运营商配置了模型 ${model}` }, 200, NO_STORE)
     const t0 = Date.now()
     try {
-      const res = await fetch(`${apiRoot(prov)}/chat/completions`, {
+      const reqBody = buildChatRequestBody(prov, model, {
+        model,
+        messages: [{ role: 'user', content: 'Reply with exactly: ok' }],
+        tools: [{
+          type: 'function',
+          function: { name: 'get_current_time', description: 'Get the current server time', parameters: { type: 'object', properties: {}, required: [] } },
+        }],
+        max_tokens: 128,
+        stream: false,
+      }, { anthropicCache: false })
+      const res = await fetch(chatCompletionsUrl(prov), {
         method: 'POST',
-        headers: authHeaders(prov),
-        body: JSON.stringify({
-          model,
-          messages: [{ role: 'user', content: 'Reply with exactly: ok' }],
-          tools: [{
-            type: 'function',
-            function: { name: 'get_current_time', description: 'Get the current server time', parameters: { type: 'object', properties: {}, required: [] } },
-          }],
-          tool_choice: 'auto',
-          max_tokens: 128,
-          stream: false,
-        }),
+        headers: llmHeaders(prov, false),
+        body: JSON.stringify(reqBody),
         signal: AbortSignal.timeout(30_000),
       })
       const text = await res.text()
       const ms = Date.now() - t0
       if (!res.ok) return c.json({ ok: false, error: `上游返回 ${res.status}`, detail: text.slice(0, 240), model, ms }, 200, NO_STORE)
       let data: any = null
-      try { data = JSON.parse(text) } catch { /* 非 JSON 响应 */ }
+      try { data = parseNonStreamChatResponse(prov, JSON.parse(text)) } catch { /* 非 JSON 响应 */ }
       const msg = data?.choices?.[0]?.message || {}
       const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls.length : 0
       const content = String(msg.content || msg.reasoning_content || '').trim()
@@ -808,6 +824,9 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
       const data: any = await res.json().catch(() => ({}))
       if (!res.ok) return c.json({ ok: false, error: `识别服务返回 ${res.status}: ${JSON.stringify(data).slice(0, 300)}` }, 200, NO_STORE)
       const text = String(data.text || '').trim()
+      if (text) {
+        try { sessions.logUsage({ provider: String(prov.name || prov.id || ''), model: String(cfg.asr_model || ''), prompt: 0, completion: 0, cached: 0, cost: null, kind: 'asr' }) } catch { /* ignore */ }
+      }
       return c.json(text ? { ok: true, text } : { ok: false, error: '没有识别到语音内容' }, 200, NO_STORE)
     } catch (e: any) {
       return c.json({ ok: false, error: String(e?.message || e) }, 200, NO_STORE)
@@ -833,6 +852,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
       })
       if (!res.ok) return c.json({ ok: false, error: `合成服务返回 ${res.status}: ${(await res.text()).slice(0, 300)}` }, 200, NO_STORE)
       const buf = Buffer.from(await res.arrayBuffer())
+      try { sessions.logUsage({ provider: String(prov.name || prov.id || ''), model: String(cfg.tts_model || ''), prompt: 0, completion: 0, cached: 0, cost: null, kind: 'tts' }) } catch { /* ignore */ }
       return c.body(buf, 200, { 'Content-Type': res.headers.get('content-type') || 'audio/mpeg', 'Cache-Control': 'no-store' })
     } catch (e: any) {
       return c.json({ ok: false, error: String(e?.message || e) }, 200, NO_STORE)
@@ -843,7 +863,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     const prompt = q(b.prompt)
     if (!prompt) return c.json({ ok: false, error: '缺少画面描述' }, 400, NO_STORE)
     const cfg = loadConfig(store)
-    const result = await generateImages(cfg, prompt, q(b.model))
+    const result = await generateImages(cfg, prompt, q(b.model), (entry) => { try { sessions.logUsage(entry) } catch { /* ignore */ } })
     const { status, ...body } = result
     return c.json(body, status === 400 ? 400 : 200, NO_STORE)
   })
@@ -866,7 +886,12 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     }
     messages.push({ role: 'user', content: question })
     const model = String(b.model || cfg.model || '')
-    const answer = await llmOnce(store, cfg, messages, { maxTokens: 600, model, timeoutMs: 60000 })
+    let uAcc = { prompt: 0, completion: 0, cached: 0 }
+    const answer = await llmOnce(store, cfg, messages, { maxTokens: 600, model, timeoutMs: 60000, onUsage: (u) => { uAcc = u } })
+    if (uAcc.prompt || uAcc.completion) {
+      const [cost] = estimateCost(cfg, model, uAcc.prompt, uAcc.completion, uAcc.cached)
+      try { sessions.logUsage({ provider: String(providerForModel(cfg, model)?.name || ''), model, ...uAcc, cost, kind: 'btw' }) } catch { /* ignore */ }
+    }
     if (!answer) return c.json({ ok: false, error: lastLlmError || '模型调用失败' }, 502, NO_STORE)
     return c.json({ ok: true, answer, model }, 200, NO_STORE)
   })
@@ -1170,7 +1195,196 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     } catch {
       text = new TextDecoder('gbk').decode(raw)
     }
-    return c.json({ ok: true, path: rel, name: basename(target), size: raw.length, truncated, text }, 200, NO_STORE)
+    return c.json({ ok: true, path: rel, name: basename(target), size: raw.length, truncated, text, mtime: statSync(target).mtimeMs }, 200, NO_STORE)
+  })
+
+  // 编辑器手动保存 / 内联改写落盘：写前自动备份（可回滚）、mtime 乐观锁防覆盖外部并行改动、保留 CRLF 行尾
+  app.put('/api/ws/:wsid/file', async (c) => {
+    const b = await bodyOf(c)
+    const wsrow = wsGet(sessions, c.req.param('wsid'))
+    if (!wsrow) return c.json({ ok: false, error: '工作区不存在' }, 404, NO_STORE)
+    const rel = String(b.path || '').trim()
+    const { target, err } = wsResolve(wsrow, rel)
+    if (err || !target || resolve(target) === resolve(String(wsrow.path))) return c.json({ ok: false, error: err || '路径无效' }, 400, NO_STORE)
+    if (typeof b.content !== 'string' || b.content.includes('\u0000')) return c.json({ ok: false, error: '内容无效或为二进制' }, 400, NO_STORE)
+    if (b.content.length > 2 * 1024 * 1024) return c.json({ ok: false, error: '文件超过 2MB，编辑器内不支持保存这么大的文件' }, 400, NO_STORE)
+    const existed = existsSync(target) && statSync(target).isFile()
+    if (existed) {
+      const curMtime = statSync(target).mtimeMs
+      const clientMtime = Number(b.base_mtime)
+      if (b.force !== true && Number.isFinite(clientMtime) && clientMtime > 0 && Math.abs(curMtime - clientMtime) > 2) {
+        return c.json({ ok: false, conflict: true, mtime: curMtime, error: '文件已被其它程序修改（如 WorkBuddy / 格式化工具），为避免覆盖请先刷新合并，或确认后强制覆盖（旧版已备份可回滚）。' }, 409, NO_STORE)
+      }
+    }
+    const bak = wsBackup()
+    if (existed) bak?.save(String(wsrow.id), rel.replace(/\\/g, '/'), target)
+    let nextText = b.content.replace(/\r\n/g, '\n')
+    if (existed) {
+      try {
+        const prevRaw = readFileSync(target, 'utf-8')
+        if (prevRaw.includes('\r\n')) nextText = nextText.replace(/\n/g, '\r\n')
+      } catch { /* 按 LF 写 */ }
+    }
+    try {
+      mkdirSync(dirname(target), { recursive: true })
+      const tmp = `${target}.editor-${process.pid}-${Date.now()}.tmp`
+      writeFileSync(tmp, nextText, 'utf-8')
+      try { renameSync(tmp, target) } catch { writeFileSync(target, nextText, 'utf-8'); try { unlinkSync(tmp) } catch { /* ignore */ } }
+    } catch (e: any) {
+      return c.json({ ok: false, error: `写入失败：${e?.message || e}` }, 500, NO_STORE)
+    }
+    recordEditorFileEdit(String(wsrow.id || ''), rel.replace(/\\/g, '/'), b.source === 'inline' ? '内联 AI 改写' : '编辑器手动保存')
+    const newMtime = statSync(target).mtimeMs
+    return c.json({ ok: true, path: rel, size: Buffer.byteLength(nextText, 'utf-8'), mtime: newMtime, backed_up: existed }, 200, NO_STORE)
+  })
+
+  // 符号大纲 / 工作区符号搜索（复用工程地图缓存，毫秒级，不依赖外部语言服务器）
+  app.get('/api/ws/:wsid/outline', (c) => {
+    const wsrow = wsGet(sessions, c.req.param('wsid'))
+    if (!wsrow) return c.json({ ok: false, error: '工作区不存在' }, 404, NO_STORE)
+    const rel = String(c.req.query('path') || '').trim()
+    const { target, err } = wsResolve(wsrow, rel)
+    if (err || !target || !existsSync(target) || !statSync(target).isFile()) return c.json({ ok: false, error: err || '文件不存在' }, 404, NO_STORE)
+    const text = readFileSync(target, 'utf-8')
+    return c.json({ ok: true, items: fileOutline(text, rel) }, 200, NO_STORE)
+  })
+  app.get('/api/ws/:wsid/symbols', (c) => {
+    const wsrow = wsGet(sessions, c.req.param('wsid'))
+    if (!wsrow) return c.json({ ok: false, error: '工作区不存在' }, 404, NO_STORE)
+    const q = String(c.req.query('q') || '').trim()
+    return c.json({ ok: true, items: workspaceSymbolSearch(String(wsrow.path), q, 80) }, 200, NO_STORE)
+  })
+
+  // 定义 / 引用 / 诊断：优先走 LSP（有 language server 时语义精确），没有则自动降级符号索引或词边界文本搜索
+  app.post('/api/ws/lsp', async (c) => {
+    const b = await bodyOf(c)
+    const wsrow = wsGet(sessions, String(b.ws_id || ''))
+    if (!wsrow) return c.json({ ok: false, error: '工作区不存在' }, 404, NO_STORE)
+    const root = String(wsrow.path)
+    const rel = String(b.path || '').trim()
+    const { target, err } = wsResolve(wsrow, rel)
+    if (err || !target) return c.json({ ok: false, error: err || '路径无效' }, 400, NO_STORE)
+    const line = Math.max(1, Math.trunc(Number(b.line) || 1))
+    const character = Math.max(1, Math.trunc(Number(b.character) || 1))
+    const op = String(b.op || '').trim()
+    const symArg = String(b.symbol || '').trim()
+
+    if (op === 'definition') {
+      if (!symArg) {
+        const r = await lspDefinition(root, rel, line, character).catch(() => null)
+        if (r?.locations?.length) {
+          const rootR = resolve(root)
+          const items = r.locations.slice(0, 50).map((l: any) => {
+            const p = relative(rootR, l.path).replace(/\\/g, '/')
+            return { path: p.startsWith('..') ? String(l.path).replace(/\\/g, '/') : p, line: l.line, character: l.character }
+          })
+          return c.json({ ok: true, source: 'lsp', items }, 200, NO_STORE)
+        }
+      }
+      let sym = symArg
+      if (!sym && existsSync(target)) sym = extractWordAt(readFileSync(target, 'utf-8'), line, character)
+      const items = sym ? workspaceSymbolSearch(root, sym, 20).filter((it) => it.name === sym || it.name.toLowerCase() === sym.toLowerCase()) : []
+      const fallback = sym ? items.length ? items : workspaceSymbolSearch(root, sym, 20) : []
+      return c.json({ ok: true, source: 'index', symbol: sym, items: fallback.map((it) => ({ ...it, character: 1 })) }, 200, NO_STORE)
+    }
+    if (op === 'references') {
+      if (!symArg) {
+        const r = await lspReferences(root, rel, line, character, b.include_declaration === true).catch(() => null)
+        if (r?.locations?.length) {
+          const rootR = resolve(root)
+          const items = r.locations.slice(0, 200).map((l: any) => {
+            const p = relative(rootR, l.path).replace(/\\/g, '/')
+            const relP = p.startsWith('..') ? String(l.path).replace(/\\/g, '/') : p
+            let preview = ''
+            try { preview = (readFileSync(l.path, 'utf-8').split('\n')[l.line - 1] || '').trim().slice(0, 180) } catch { /* ignore */ }
+            return { path: relP, line: l.line, character: l.character, preview }
+          })
+          return c.json({ ok: true, source: 'lsp', items }, 200, NO_STORE)
+        }
+      }
+      let sym = symArg
+      if (!sym && existsSync(target)) sym = extractWordAt(readFileSync(target, 'utf-8'), line, character)
+      const items = sym ? findTextReferences(root, sym, 200) : []
+      return c.json({ ok: true, source: 'text', symbol: sym, items }, 200, NO_STORE)
+    }
+    if (op === 'diagnostics') {
+      const r = await lspDiagnostics(root, rel).catch(() => null)
+      if (!r) return c.json({ ok: true, available: false, items: [], note: '未检测到该语言可用的 language server（或 pyright）。可运行构建/类型检查命令验证。' }, 200, NO_STORE)
+      return c.json({ ok: true, available: true, server: r.server || '', items: (r.diagnostics || []).slice(0, 200) }, 200, NO_STORE)
+    }
+    return c.json({ ok: false, error: 'op 只能是 definition / references / diagnostics' }, 400, NO_STORE)
+  })
+
+  // 内联 AI 改写 / 解释：只带目标行范围 + 前后各 50 行上下文，单次轻调用；不改用户模型与思考档设置
+  app.post('/api/ws/inline_edit', async (c) => {
+    const b = await bodyOf(c)
+    const wsrow = wsGet(sessions, String(b.ws_id || ''))
+    if (!wsrow) return c.json({ ok: false, error: '工作区不存在' }, 404, NO_STORE)
+    if (permMode(loadConfig(store)) === 'plan') return c.json({ ok: false, error: '当前是计划模式（只读），内联改写已拦截；请退出计划模式或先让 AI 给方案。' }, 200, NO_STORE)
+    const rel = String(b.path || '').trim()
+    const { target, err } = wsResolve(wsrow, rel)
+    if (err || !target || !existsSync(target) || !statSync(target).isFile()) return c.json({ ok: false, error: err || '文件不存在' }, 404, NO_STORE)
+    const instruction = String(b.instruction || '').trim().slice(0, 2000)
+    const mode = b.mode === 'explain' ? 'explain' : 'edit'
+    if (!instruction) return c.json({ ok: false, error: '请先输入修改要求或解释问题' }, 200, NO_STORE)
+
+    const rawBuf = readFileSync(target)
+    let rawText = ''
+    try { rawText = new TextDecoder('utf-8', { fatal: true }).decode(rawBuf) } catch { rawText = new TextDecoder('gbk').decode(rawBuf) }
+    const allLines = rawText.replace(/\r\n/g, '\n').split('\n')
+    const total = allLines.length
+    const startLine = Math.max(1, Math.min(total, Math.trunc(Number(b.start_line) || 1)))
+    const endLine = Math.max(startLine, Math.min(total, Math.trunc(Number(b.end_line) || startLine)))
+    if (endLine - startLine + 1 > 400 || (endLine - startLine + 1) * 80 > 45_000) {
+      return c.json({ ok: false, error: '一次内联改写最多 400 行（且不超过约 3.6 万字符），请缩小选区或拆成几步。' }, 200, NO_STORE)
+    }
+    const targetText = allLines.slice(startLine - 1, endLine).join('\n')
+    const beforeText = allLines.slice(Math.max(0, startLine - 51), startLine - 1).join('\n').slice(0, 6000)
+    const afterText = allLines.slice(endLine, endLine + 50).join('\n').slice(0, 6000)
+
+    const cfg = loadConfig(store)
+    const model = String(cfg.inline_edit_model || cfg.model || '').trim()
+    if (!model) return c.json({ ok: false, error: '未配置模型' }, 200, NO_STORE)
+    if (/realtime/i.test(model)) return c.json({ ok: false, error: `当前模型 ${model} 是 realtime 语音专用模型，不支持内联代码改写；请换普通文本模型后再试。` }, 200, NO_STORE)
+    const prov = providerForModel(cfg, model)
+    if (!prov) return c.json({ ok: false, error: `没有运营商配置了模型 ${model}` }, 200, NO_STORE)
+    const thinkLevel = resolveThinking(cfg, model)
+    const wire = buildThinkingWire(prov, model, thinkLevel)
+    const prompt = buildInlineEditPrompt({ rel, startLine, endLine, targetText, beforeText, afterText, instruction, mode })
+    const maxTokens = Math.max(mode === 'explain' ? 1800 : Math.ceil(targetText.length * 1.2) + 1200, wire.minMaxTokens || 0)
+    let uAcc = { prompt: 0, completion: 0, cached: 0 }
+    const r = await llmOnceDetailed(store, cfg, [
+      { role: 'system', content: prompt.system },
+      { role: 'user', content: prompt.user },
+    ], {
+      model,
+      provider: prov,
+      maxTokens,
+      timeoutMs: 120_000,
+      extraBody: { temperature: 0.2, ...wire.params },
+      onUsage: (u) => { uAcc = { prompt: uAcc.prompt + u.prompt, completion: uAcc.completion + u.completion, cached: uAcc.cached + u.cached } },
+    })
+    if (uAcc.prompt || uAcc.completion) {
+      const [cost] = estimateCost(cfg, model, uAcc.prompt, uAcc.completion, uAcc.cached, String(prov.id || prov.name || ''))
+      try { sessions.logUsage({ ts: Date.now() / 1000, provider: String(prov.name || prov.id || ''), model, ...uAcc, cost, rounds: 0, conv_id: String(b.conv_id || ''), kind: 'inline_edit' }) } catch { /* 记账失败不影响 */ }
+    }
+    if (!r.text) {
+      return c.json({ ok: false, error: `内联模型调用失败：${(r.error || '返回为空').slice(0, 200)}${r.usage || uAcc.prompt ? '（本次请求已按实际 token 记账）' : ''}`, usage: uAcc }, 200, NO_STORE)
+    }
+    if (mode === 'explain') {
+      return c.json({ ok: true, mode: 'explain', answer: r.text.trim(), path: rel, start_line: startLine, end_line: endLine, usage: uAcc }, 200, NO_STORE)
+    }
+    const clean = cleanInlineCodeOutput(r.text)
+    if (!clean) return c.json({ ok: false, error: '模型返回了空替换代码，已保留原文件不动，请重试或换个说法。', usage: uAcc }, 200, NO_STORE)
+    const replaced = applyLineRangeReplacement(rawText, startLine, endLine, clean)
+    const cleanNormalized = replaced.text.split('\n').slice(startLine - 1, startLine - 1 + replaced.addedLines).join('\n')
+    return c.json({
+      ok: true, mode: 'edit', path: rel, start_line: startLine, end_line: endLine,
+      original_text: targetText, new_text: cleanNormalized,
+      parts: buildInlineDiffParts(targetText, cleanNormalized),
+      added_lines: replaced.addedLines, removed_lines: replaced.removedLines,
+      mtime: statSync(target).mtimeMs, usage: uAcc, thinking_applied: wire.appliedLevel,
+    }, 200, NO_STORE)
   })
 
   // ---------------- 文件树操作（界面里的新建/重命名/删除，VSCode 资源管理器同款） ----------------
@@ -1413,6 +1627,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
       }
     }
     const cfg = loadConfig(store)
+    let uAcc = { prompt: 0, completion: 0, cached: 0 }
     const content = await llmOnce(
       store,
       cfg,
@@ -1425,8 +1640,12 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
             `【目录结构】\n${lines.join('\n')}\n\n【关键文件节选】\n${snippets.join('\n\n') || '（无）'}`,
         },
       ],
-      { maxTokens: 1200, timeoutMs: 90_000 },
+      { maxTokens: 1200, timeoutMs: 90_000, onUsage: (u) => { uAcc = u } },
     )
+    if (uAcc.prompt || uAcc.completion) {
+      const [cost] = estimateCost(cfg, String(cfg.model || ''), uAcc.prompt, uAcc.completion, uAcc.cached)
+      try { sessions.logUsage({ provider: String(providerForModel(cfg, String(cfg.model || ''))?.name || ''), model: String(cfg.model || ''), ...uAcc, cost, kind: 'agents_doc' }) } catch { /* ignore */ }
+    }
     if (!content) return c.json({ ok: false, error: '生成失败：' + (lastLlmError || '模型没有返回内容') }, 500, NO_STORE)
     if (b.force) {
       try {
@@ -1439,36 +1658,40 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     return c.json({ ok: true, exists: false, written: false, path: guideName, content }, 200, NO_STORE)
   })
   app.get('/api/preview/:wsid/*', (c) => {
-    let wsid = c.req.param('wsid')
-    let rel = c.req.path.split(`/api/preview/${wsid}/`)[1] || ''
-    // 前端 previewUrl() 会把口令塞进第一个路径段（/api/preview/{token}/{wsid}/file，
-    // iframe 带不了 header，相对资源还会丢 query）：第一段不是工作区 id 时按口令解析。
-    let row = sessions.open().prepare('SELECT path FROM workspaces WHERE id=?').get(wsid) as any
-    if (!row) {
+    const first = c.req.param('wsid')
+    let rel = c.req.path.split(`/api/preview/${first}/`)[1] || ''
+    const findWs = (id: string) => (id ? sessions.open().prepare('SELECT path FROM workspaces WHERE id=?').get(id) as any : null)
+    let row: any = null
+    if (tokenOk(store, decodeURIComponent(first))) {
       const segs = rel.split('/')
       const maybeWs = decodeURIComponent(segs.shift() || '')
-      const row2 = maybeWs ? (sessions.open().prepare('SELECT path FROM workspaces WHERE id=?').get(maybeWs) as any) : null
-      const tok = decodeURIComponent(wsid)
-      if (row2 && (tokenOk(store, tok) || tokenOk(store, extractToken(c)))) {
-        wsid = maybeWs
-        rel = segs.join('/')
-        row = row2
-      } else {
-        return c.json({ ok: false, error: '工作区不存在' }, 404)
-      }
+      row = findWs(maybeWs)
+      rel = segs.join('/')
+      if (!row) return c.json({ ok: false, error: '工作区不存在' }, 404)
+    } else {
+      if (!tokenOk(store, extractToken(c))) return c.json({ ok: false, error: '需要访问口令' }, 401, NO_STORE)
+      row = findWs(first)
+      if (!row) return c.json({ ok: false, error: '工作区不存在' }, 404)
     }
     const base = resolve(String(row.path))
     const target = resolve(base, decodeURIComponent(rel))
     if (target !== base && !target.startsWith(base + sep)) return c.json({ ok: false, error: '路径越界' }, 403)
     if (!existsSync(target) || !statSync(target).isFile()) return c.json({ ok: false, error: '文件不存在' }, 404)
+    const ext = extname(target).toLowerCase()
     const types: Record<string, string> = { '.html': 'text/html', '.svg': 'image/svg+xml', '.css': 'text/css', '.js': 'text/javascript', '.json': 'application/json' }
-    c.header('Content-Type', types[extname(target).toLowerCase()] || 'text/plain; charset=utf-8')
+    c.header('Content-Type', types[ext] || 'text/plain; charset=utf-8')
+    c.header('X-Content-Type-Options', 'nosniff')
+    c.header('Referrer-Policy', 'no-referrer')
+    if (ext === '.html' || ext === '.svg') {
+      c.header('Content-Security-Policy', "sandbox allow-scripts allow-forms; default-src 'self' data: blob:; script-src 'unsafe-inline' 'unsafe-eval' 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'")
+    }
     return c.body(readFileSync(target, 'utf-8'))
   })
 
   // ============ 子代理 / 检查点 / 事件 / 市场 / 二维码 / 实时 ============
-  app.get('/api/agents', (c) => c.json({ ok: true, agents: [] }, 200, NO_STORE))
-  app.get('/api/agents/', (c) => c.json({ ok: true, agents: [] }, 200, NO_STORE))
+  app.get('/api/agents', (c) => c.json(listAgentSessions(), 200, NO_STORE))
+  app.get('/api/agents/', (c) => c.json(listAgentSessions(), 200, NO_STORE))
+  app.post('/api/agents/:id/retry', (c) => c.json(retryAgentSession(c.req.param('id')), 200, NO_STORE))
   // 浏览器桥：桌面端 PanelPreview 把预览页状态（分数/日志/DOM 文本/截图）推回这里合并，
   // 正在等待的 ws_browser 调用被唤醒。GET 供调试/测试读取。
   app.post('/api/browser/state', async (c) => {

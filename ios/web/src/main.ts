@@ -1,5 +1,6 @@
 import { createApp } from 'vue'
 import 'katex/dist/katex.min.css'
+import '@fontsource-variable/jetbrains-mono'
 import './style.css'
 import './lib/boot' // 必须先于 App/state 执行：扫码带来的 ?token= 要在 state 读 localStorage 之前写入
 import { startEvents } from './lib/events'

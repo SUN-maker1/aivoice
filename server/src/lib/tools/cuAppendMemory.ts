@@ -229,6 +229,27 @@ export class CuAppendMemory {
     return out
   }
 
+  pruneOldImages(keepRecentFrames = 3): number {
+    const keep = Math.max(0, Math.floor(keepRecentFrames))
+    let framesSeen = 0
+    let pruned = 0
+    for (let i = this.turns.length - 1; i >= 0; i--) {
+      const t = this.turns[i]!
+      const imgs = this.turnImages(t)
+      if (!imgs.length) continue
+      if (framesSeen < keep) {
+        framesSeen += imgs.length
+        continue
+      }
+      t.imageUrl = undefined
+      t.extraImages = undefined
+      if (!t.text.includes('[archived img')) t.text = `${t.text}\n[archived img in session archive; full screenshots persisted on disk]`
+      pruned += imgs.length
+    }
+    if (pruned) this.prefixEpoch++
+    return pruned
+  }
+
   stats(): { turns: number; estimatedTokens: number; prefixEpoch: number; evictions: number; evictedTurns: number; images: number; pinnedTurns: number } {
     return {
       turns: this.turns.length,

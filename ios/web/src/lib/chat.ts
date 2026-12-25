@@ -804,6 +804,22 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             scrollToBottom(false)
             continue
           }
+          if (obj.status === 'turn_reset') {
+            if (obj.reset !== false) {
+              full = ''
+              heldText = ''
+              speakBuf = ''
+              resetPending = true
+            }
+            continue
+          }
+          if (obj.status === 'thinking_adapted') {
+            const note = String(obj.note || '思考参数已按上游支持格式调整')
+            live.note = note
+            toast(note, 4200)
+            scrollToBottom(false)
+            continue
+          }
           if (obj.status === 'verify_nudge') {
             // reset：模型没跑验证就交了终稿，服务端已强制回炉——清掉已流出的文字，等验证后重新生成
             if (obj.reset) {

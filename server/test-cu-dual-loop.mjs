@@ -11,7 +11,8 @@ import { createCanvas } from '@napi-rs/canvas'
 import { parseCuCommandLine, CuLineStreamParser } from './src/lib/tools/cuLineProtocol.ts'
 import { formatCuTraceStepBrief } from './src/lib/tools/cuLoopBreaker.ts'
 import { CuAppendMemory } from './src/lib/tools/cuAppendMemory.ts'
-import { parseCuDualReflection, detectCuActionCycle, runCuDualLoop, mapCuFramePoint } from './src/lib/tools/cuDualLoop.ts'
+import { parseCuDualReflection, detectCuActionCycle, runCuDualLoop, mapCuFramePoint, _resetCuDualMemoryPoolForTest, buildCuDualSharedSystemPrompt } from './src/lib/tools/cuDualLoop.ts'
+import { hasNoSendConstraint, isPublishOrSendGoal, claimsPublishedOrSent, buildCuDualOutcomeQuestion } from './src/lib/tools/cuOutcomeGate.ts'
 import { runCuSafeBash, parseCuBashDirective } from './src/lib/tools/cuDualTools.ts'
 import { startServer } from './src/index.ts'
 
@@ -25,6 +26,10 @@ const tinyCanvas = createCanvas(320, 200)
 tinyCanvas.getContext('2d').fillStyle = '#224466'
 tinyCanvas.getContext('2d').fillRect(0, 0, 320, 200)
 const BASE_JPG = 'data:image/jpeg;base64,' + Buffer.from(tinyCanvas.toBuffer('image/jpeg', 80)).toString('base64')
+const tinyCanvas2 = createCanvas(320, 200)
+tinyCanvas2.getContext('2d').fillStyle = '#cc5533'
+tinyCanvas2.getContext('2d').fillRect(0, 0, 320, 200)
+const BASE_JPG_2 = 'data:image/jpeg;base64,' + Buffer.from(tinyCanvas2.toBuffer('image/jpeg', 80)).toString('base64')
 
 function sseResp(chunks, opts = {}) {
   let i = 0
@@ -179,7 +184,7 @@ console.log('== 双模循环端到端（mock SSE 流 + mock runTool） ==')
   const res = await runCuDualLoop({
     model: 'deepseek-test-model', prov: provBase, convId: 'conv_unit_a', goal: '把内容填好并处理完成',
     customInstructions: '我的长期习惯：全程先核对窗口标题再点击',
-    s2ThinkLevel: 'off', llmFetch: fakeFetch, postActionSettleMs: 0,
+    s2ThinkLevel: 'off', reflectMode: 'always', llmFetch: fakeFetch, postActionSettleMs: 0,
     sleepFn: (ms) => new Promise((r) => setTimeout(r, ms)),
     isCancelled: () => false,
     runTool: async (args) => {
@@ -231,7 +236,7 @@ console.log('== 双模循环端到端（mock SSE 流 + mock runTool） ==')
     return s2N === 1 ? jsonResp({ task_completed: false, should_continue: true, next_action_plan: 'done "补做完成"' }) : jsonResp({ task_completed: true, should_continue: false, next_action_plan: '' })
   }
   await runCuDualLoop({
-    model: 'deepseek-test-low', prov: provBase, convId: 'conv_unit_low', goal: '测试 S2 low 隔离', s2ThinkLevel: 'low', llmFetch: fakeFetch, postActionSettleMs: 0,
+    model: 'deepseek-test-low', prov: provBase, convId: 'conv_unit_low', goal: '测试 S2 low 隔离', s2ThinkLevel: 'low', reflectMode: 'always', llmFetch: fakeFetch, postActionSettleMs: 0,
     isCancelled: () => false,
     runTool: async () => ({ ok: true, summary: 'ok' }),
     captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200, hwnd: 1 }),
@@ -330,7 +335,7 @@ console.log('== 双模循环端到端（mock SSE 流 + mock runTool） ==')
   const tmp = mkdtempSync(join(tmpdir(), 'aivoice-cu-dual-hist-'))
   try {
     const res = await runCuDualLoop({
-      model: 'deepseek-test-recall', prov: provBase, convId: 'conv_unit_recall', goal: '测试历史回放', dataDir: tmp, llmFetch: fakeFetch2, postActionSettleMs: 0,
+      model: 'deepseek-test-recall', prov: provBase, convId: 'conv_unit_recall', goal: '测试历史回放', dataDir: tmp, llmFetch: fakeFetch2, postActionSettleMs: 0, reflectMode: 'always',
       isCancelled: () => false,
       runTool: async () => ({ ok: true, summary: 'ok' }),
       captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200, hwnd: 1 }),
@@ -401,13 +406,13 @@ console.log('== Custom instructions 与现场指导（无后台经验卡） ==')
     return jsonResp({ task_completed: true, should_continue: false, next_action_plan: '' })
   }
   await runCuDualLoop({
-    model: 'deepseek-test-paper-default', prov: provBase, convId: 'conv_paper_def', goal: '测试默认对照论文档位', llmFetch: fakeFetch, postActionSettleMs: 0,
+    model: 'deepseek-test-paper-default', prov: provBase, convId: 'conv_paper_def', goal: '测试默认对照论文档位', llmFetch: fakeFetch, postActionSettleMs: 0, reflectMode: 'always',
     isCancelled: () => false, runTool: async () => ({ ok: true, summary: 'ok' }),
     captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200 }), emit: () => {},
   })
   const s1s = bodies.filter((b) => b.stream)
   const s2s = bodies.filter((b) => !b.stream)
-  check('未显式传 s2ThinkLevel 时默认严格对照论文：S1 off(none,max768) + S2 low(low,max6144)', s2s.length >= 1 && s2s[0].reasoning_effort === 'low' && s2s[0].max_tokens === 6144 && s1s.every((b) => b.reasoning_effort === 'none' && b.max_tokens === 768), JSON.stringify({ s1: s1s.map((b) => [b.reasoning_effort, b.max_tokens]), s2: s2s.map((b) => [b.reasoning_effort, b.max_tokens]) }))
+  check('默认档位：S1 off(none,max768) + S2 low(low,max_tokens 默认收敛到 2048，可通过 s2MaxTokens 覆盖)', s2s.length >= 1 && s2s[0].reasoning_effort === 'low' && s2s[0].max_tokens === 2048 && s1s.every((b) => b.reasoning_effort === 'none' && b.max_tokens === 768), JSON.stringify({ s1: s1s.map((b) => [b.reasoning_effort, b.max_tokens]), s2: s2s.map((b) => [b.reasoning_effort, b.max_tokens]) }))
 }
 
 console.log('== 原版对齐专项：物理坐标映射 / 闭环节奏 / run_bash / 思考耗尽兜底 / 128K 记忆 ==')
@@ -419,7 +424,7 @@ console.log('== 原版对齐专项：物理坐标映射 / 闭环节奏 / run_bas
   const runArgsSeen = []
   let s1N = 0, s2Calls = 0, s2BeforeS1Second = -1
   await runCuDualLoop({
-    model: 'deepseek-map-test', prov: provBase, convId: 'conv_map_phys', goal: '点一下目标',
+    model: 'deepseek-map-test', prov: provBase, convId: 'conv_map_phys', goal: '点一下目标', reflectMode: 'always',
     llmFetch: async (u, init) => {
       const b = JSON.parse(String(init.body))
       if (b.stream) {
@@ -438,6 +443,59 @@ console.log('== 原版对齐专项：物理坐标映射 / 闭环节奏 / run_bas
   })
   check('runTool 收到的是按固定物理矩形换算好的坐标（relative 省略、不受 LastShot 干扰）', runArgsSeen[0]?.x === p.fx && runArgsSeen[0]?.y === p.fy && runArgsSeen[0]?.relative === undefined, JSON.stringify(runArgsSeen[0]))
   check('官方 fast 闭环：不同动作签名连续两回合不中途叫 S2，done 后由 S2 核验一次', s2BeforeS1Second === 0 && s2Calls === 1, JSON.stringify({ s2BeforeS1Second, s2Calls }))
+
+  // 假周期防护：两次同坐标点击中间隔了一个 say 非 GUI 步，不得拼成 cycleLen=1 假循环叫 S2
+  let s1RoundC = 0, s2CallsC = 0
+  await runCuDualLoop({
+    model: 'deepseek-fake-cycle', prov: provBase, convId: 'conv_fake_cycle', goal: '隔步点击测试',
+    llmFetch: async (u, init) => {
+      const b = JSON.parse(String(init.body))
+      if (!b.stream) { s2CallsC++; return jsonResp({ task_completed: true, should_continue: false, next_action_plan: '' }) }
+      s1RoundC++
+      if (s1RoundC === 1) return sseResp(['click 10 10\n'])
+      if (s1RoundC === 2) return sseResp(['say "稍等"\n'])
+      if (s1RoundC === 3) return sseResp(['click 10 10\n'])
+      return sseResp(['done "已完成"\n'])
+    },
+    isCancelled: () => false, postActionSettleMs: 0, reflectMode: 'smart',
+    runTool: async () => ({ ok: true, summary: 'ok' }),
+    captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200 }),
+    emit: () => {},
+  })
+  check('两次同坐标点击被 say 非 GUI 步隔开时不误判为 1 步周期重复（smart 下 0 次多余 S2）', s2CallsC === 0, `s2Calls=${s2CallsC}`)
+
+  // 越界坐标拒绝：不调用 runTool、不夹紧到边缘盲点
+  const oobCalls = []
+  const oobBodies = []
+  await runCuDualLoop({
+    model: 'deepseek-oob-reject', prov: provBase, convId: 'conv_oob_rej', goal: '测试越界拒绝',
+    llmFetch: async (u, init) => {
+      const b = JSON.parse(String(init.body)); oobBodies.push(b)
+      if (!b.stream) return jsonResp({ task_completed: true, should_continue: false, next_action_plan: '' })
+      return sseResp([b.messages.length <= 2 ? 'click 1190 68\n' : 'done "已纠正"\n'])
+    },
+    isCancelled: () => false, postActionSettleMs: 0,
+    runTool: async (args) => { oobCalls.push(args); return { ok: true, summary: 'ok' } },
+    captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200 }),
+    emit: () => {},
+  })
+  check('超出当前附图 W×H 的坐标被拒绝且不触发 runTool（不夹到边缘盲点）', oobCalls.length === 0 && oobBodies.some((b) => JSON.stringify(b.messages).includes('坐标超出')), JSON.stringify(oobCalls))
+
+  // 点击成功但弹出非预期对话框/切窗时：截停本段剩余队列动作，保住试错现场
+  const burstCalls = []
+  await runCuDualLoop({
+    model: 'deepseek-dlg-guard', prov: provBase, convId: 'conv_dlg_guard', goal: '测试弹窗截停',
+    llmFetch: async (u, init) => {
+      const b = JSON.parse(String(init.body))
+      if (!b.stream) return jsonResp({ task_completed: true, should_continue: false, next_action_plan: '' })
+      return sseResp([b.messages.length <= 2 ? 'click 10 20\ntype "不该输入"\n' : 'done "结束"\n'])
+    },
+    isCancelled: () => false, postActionSettleMs: 0,
+    runTool: async (args) => { burstCalls.push(args); return { ok: true, summary: 'ok', fg_changed: true, after_is_dialog: true, window_line: '「选择文件」' } },
+    captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200 }),
+    emit: () => {},
+  })
+  check('点击后弹出对话框/切窗立即截停同轮剩余动作（后续 type 未执行）', burstCalls.length === 1 && burstCalls[0].action === 'click', JSON.stringify(burstCalls))
 
   // 帧矩形变化（如窗口切到副屏）时，第 2 次点击必须按第 2 轮附加图的物理矩形换算，不沿用第 1 帧矩形
   const framesSeq = [
@@ -503,14 +561,18 @@ console.log('== 原版对齐专项：物理坐标映射 / 闭环节奏 / run_bas
 }
 
 {
-  // S2 low 思考吃光 max_tokens 正文为空：不发额外 off 保底请求，直接本地兜底计划写入共享记忆并交回 S1
+  // 官方 client.py 对齐：S2 low 思考吃光预算正文为空 → 一次关思考 JSON rescue（max_tokens 512）把计划救回来交给 S1
   const bodies = []
   let s2Idx = 0
   await runCuDualLoop({
-    model: 'deepseek-think-empty', prov: provBase, convId: 'conv_think_empty', goal: '测试思考耗尽兜底',
-    llmFetch: async (u, init) => {
+    model: 'deepseek-think-empty-rescue', prov: provBase, convId: 'conv_think_empty_rescue', goal: '测试思考耗尽 rescue', reflectMode: 'always', llmFetch: async (u, init) => {
       const b = JSON.parse(String(init.body)); bodies.push(b)
-      if (b.stream) return sseResp([b.messages.length > 4 ? 'done "后续已完成"\n' : 'click 2 3\n'])
+      if (b.stream) {
+        return sseResp([b.messages.some((m) => JSON.stringify(m.content).includes('rescued_plan_marker')) ? 'done "后续已完成"\n' : 'click 2 3\n'])
+      }
+      if (b.max_tokens === 512 && b.reasoning_effort === 'none') {
+        return jsonResp({ task_completed: false, should_continue: true, next_action_plan: 'rescued_plan_marker: click 30 40' }, { reasoning: '' })
+      }
       s2Idx++
       if (s2Idx === 1) return jsonResp('', { reasoning: '很长很长的思考把预算吃光了' })
       return jsonResp({ task_completed: true, should_continue: false, next_action_plan: '' })
@@ -520,10 +582,28 @@ console.log('== 原版对齐专项：物理坐标映射 / 闭环节奏 / run_bas
     captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200 }),
     emit: () => {},
   })
-  const s2Calls = bodies.filter((b) => !b.stream)
-  check('S2 正文为空时零额外保底 LLM 调用（S2 只调了预期次数且档位不偷偷改 off）', s2Calls.length === 2 && s2Calls.every((b) => b.reasoning_effort === 'low' && b.max_tokens === 6144), JSON.stringify(s2Calls.map((b) => [b.reasoning_effort, b.max_tokens])))
-  const fallbackSeenInS1 = bodies.filter((b) => b.stream).some((b) => JSON.stringify(b.messages).includes('Inspect the latest live screenshot directly and execute the immediate next action now.'))
-  check('S2 思考耗尽兜底计划已作为 assistant JSON 写入共享上下文供下一轮 S1 读取', fallbackSeenInS1)
+  const s2LowCalls = bodies.filter((b) => !b.stream && b.max_tokens === 2048)
+  const rescues = bodies.filter((b) => !b.stream && b.max_tokens === 512 && b.reasoning_effort === 'none')
+  check('S2 思考耗尽触发一次关思考 rescue（S2 本体仍全部 low/2048，不被改档）', rescues.length === 1 && s2LowCalls.every((b) => b.reasoning_effort === 'low' && b.max_tokens === 2048), JSON.stringify(bodies.map((b) => [b.stream, b.max_tokens, b.reasoning_effort])))
+  const rescueSeenInS1 = bodies.filter((b) => b.stream).some((b) => JSON.stringify(b.messages).includes('rescued_plan_marker'))
+  check('rescue 救回的 JSON 作为 assistant 回复写入共享记忆并被下一轮 S1 执行', rescueSeenInS1)
+
+  // rescue 也失败且连续坏 JSON：本地干净中文暂停文案交还用户，不把 Planner returned invalid reflection JSON 抛给用户
+  const bodies2 = []
+  let s1Second = 0
+  const res2 = await runCuDualLoop({
+    model: 'deepseek-think-double-bad', prov: provBase, convId: 'conv_think_double_bad', goal: '测试坏 JSON 双重兜底', reflectMode: 'always',
+    llmFetch: async (u, init) => {
+      const b = JSON.parse(String(init.body)); bodies2.push(b)
+      if (b.stream) { s1Second++; return sseResp([s1Second === 1 ? 'click 2 3\n' : 'done "再试"\n']) }
+      return jsonResp('not a json at all', { reasoning: 'still thinking' })
+    },
+    isCancelled: () => false, postActionSettleMs: 0,
+    runTool: async () => ({ ok: true, summary: 'ok' }),
+    captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200 }),
+    emit: () => {},
+  })
+  check('S2 连续坏 JSON 且 rescue 失败时暂停并给干净中文提示（不泄露原始异常文案）', res2.status === 'paused' && res2.text.includes('无法解析') && !res2.text.includes('Planner returned'), JSON.stringify({ status: res2.status, text: res2.text }))
 }
 
 {
@@ -668,5 +748,225 @@ if (process.platform === 'win32') {
   }
 }
 
+console.log('== 本轮加固专项：行协议/禁发判定/groupable 断队列/invalid 免 S2/wait 上限/人工闸门/跨轮记忆/物理准星 ==')
+{
+  const tFree = parseCuCommandLine('type hello world')
+  check('type 不带引号含空格时拼接完整文本不再截首词', tFree?.kind === 'action' && tFree.toolArgs.text === 'hello world', JSON.stringify(tFree))
+  const fp = parseCuCommandLine('file_paste "C:\\a.txt; C:\\b.png"')
+  check('file_paste 映射 key(ctrl+v, files, paste_wait_ms) 且 groupable=false', fp?.kind === 'action' && fp.groupable === false && fp.toolArgs.action === 'key' && fp.toolArgs.keys === 'ctrl+v' && Array.isArray(fp.toolArgs.files) && fp.toolArgs.files.length === 2, JSON.stringify(fp))
+
+  check('禁发约束识别（不要发送/不要发表/只编辑）', hasNoSendConstraint('帮我编辑一条朋友圈说你好，然后不要发送') && hasNoSendConstraint('只编辑文字，不要发表') && !hasNoSendConstraint('帮我把你好发送到我的手机'))
+  check('发表/发送意图排除禁发场景（「不要发送」绝不走催发核验）', !isPublishOrSendGoal('编辑朋友圈你好世界 但是不要发送') && isPublishOrSendGoal('帮我给文件传输助手发送你好') && isPublishOrSendGoal('发表一条朋友圈'))
+  check('已发送/已发表声称识别不误伤「已输入未点击发表」', claimsPublishedOrSent('已成功发表朋友圈：你好') && !claimsPublishedOrSent('已在编辑框输入「你好世界」，未点击发表'))
+  const qNoSend = buildCuDualOutcomeQuestion('编辑文案不要发送', '已发送')
+  check('禁发场景核验问题聚焦确认仍在草稿且未发出', qNoSend.includes('不要发送') && qNoSend.includes('没有出现在已发送'))
+  check('带附件路由提示时按用户原文截断再判禁发不误判', (() => {
+    const full = '把文件发给文件传输助手\n\n【用户附加的本地文件完整路径】\n1. C:\\a.pdf\n（用户要求：未看到文件气泡不要说已发送）'
+    const rawGoal = full.split('\n\n【用户附加')[0]
+    return !hasNoSendConstraint(rawGoal) && isPublishOrSendGoal(rawGoal)
+  })())
+
+  const sysP = buildCuDualSharedSystemPrompt()
+  check('共享提示词保留极简规模（<3900 字符）且含编辑≠发表/Windows 通用习惯/file_paste/人工升级规则', sysP.length < 3900 && sysP.includes('open_app "名称"') && sysP.includes('file_paste') && sysP.includes('严禁把点击发送/发表按钮写进 next_action_plan') && sysP.includes('escalate "需要人工：具体原因"'), String(sysP.length))
+
+  // groupable:false 强制断队列 + 只把真实执行过的行写回 assistant 历史
+  _resetCuDualMemoryPoolForTest()
+  const gBodies = []
+  const gTools = []
+  let gS1 = 0
+  await runCuDualLoop({
+    model: 'deepseek-group-test', prov: provBase, convId: 'conv_group_break', goal: '测试 groupable 断队列',
+    llmFetch: async (u, init) => {
+      const b = JSON.parse(String(init.body)); gBodies.push(b)
+      if (b.stream) { gS1++; return sseResp([gS1 === 1 ? 'open_app "记事本"\nclick 99 99\n' : 'done "完成"\n']) }
+      return jsonResp({ task_completed: true, should_continue: false, next_action_plan: '' })
+    },
+    isCancelled: () => false, postActionSettleMs: 0,
+    runTool: async (args) => { gTools.push(args); return { ok: true, summary: '已聚焦', window_line: '「记事本」 hwnd=9' } },
+    captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200, hwnd: 9 }),
+    emit: () => {},
+  })
+  const secondG1Msgs = gBodies.filter((b) => b.stream)[1]?.messages || []
+  const assistantInG = secondG1Msgs.filter((m) => m.role === 'assistant').map((m) => String(m.content)).join('\n')
+  check('open_app(groupable=false) 后同轮 click 被截停不执行', gTools.length === 1 && gTools[0].action === 'focus_app', JSON.stringify(gTools))
+  check('被 groupable 截停的行不写进 assistant 历史冒充已执行（含未执行原因提示）', !assistantInG.includes('click 99 99') && assistantInG.includes('open_app') && JSON.stringify(secondG1Msgs[secondG1Msgs.length - 1]).includes('未执行'), JSON.stringify(assistantInG))
+
+  // invalid 命令本地反馈重试免 S2
+  _resetCuDualMemoryPoolForTest()
+  const iBodies = []
+  const iTools = []
+  let iS1 = 0, iS2BeforeRetry = 0, iS2Total = 0
+  await runCuDualLoop({
+    model: 'deepseek-invalid-retry', prov: provBase, convId: 'conv_invalid_retry', goal: '测试非法命令反馈',
+    llmFetch: async (u, init) => {
+      const b = JSON.parse(String(init.body)); iBodies.push(b)
+      if (b.stream) {
+        iS1++
+        if (iS1 === 1) return sseResp(['screenshot\n'])
+        if (iS1 === 2) { iS2BeforeRetry = iS2Total; return sseResp(['click 10 20\n']) }
+        return sseResp(['done "已完成"\n'])
+      }
+      iS2Total++
+      return jsonResp({ task_completed: true, should_continue: false, next_action_plan: '' })
+    },
+    isCancelled: () => false, postActionSettleMs: 0,
+    runTool: async (args) => { iTools.push(args); return { ok: true, summary: 'ok' } },
+    captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200, hwnd: 1 }),
+    emit: () => {},
+  })
+  const secondIS1Msgs = iBodies.filter((b) => b.stream)[1]?.messages || []
+  const lastIUser = JSON.stringify(secondIS1Msgs[secondIS1Msgs.length - 1])
+  check('非法命令（screenshot）0 工具执行并在 S1 层反馈错误原地重试，不惊动 S2', iTools.length === 1 && iTools[0].action === 'click' && iS2BeforeRetry === 0 && lastIUser.includes('未执行命令反馈') && lastIUser.includes('不支持的原语'), lastIUser.slice(-300))
+
+  // 纯 wait 连续 2 次即触发 S2（而非 8 次空转），且纯 wait 不算 GUI 动作
+  _resetCuDualMemoryPoolForTest()
+  let wS1 = 0, wS2 = 0
+  await runCuDualLoop({
+    model: 'deepseek-wait-cap', prov: provBase, convId: 'conv_wait_cap', goal: '测试等待上限',
+    llmFetch: async (u, init) => {
+      const b = JSON.parse(String(init.body))
+      if (b.stream) { wS1++; return sseResp(wS1 <= 2 ? ['wait 100\n'] : ['done "结束"\n']) }
+      wS2++
+      return wS2 === 1 ? jsonResp({ task_completed: false, should_continue: true, next_action_plan: '停止空等，直接给结论' }) : jsonResp({ task_completed: true, should_continue: false, next_action_plan: '' })
+    },
+    isCancelled: () => false, postActionSettleMs: 0,
+    runTool: async () => ({ ok: true }),
+    captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200 }),
+    emit: () => {},
+  })
+  check('纯 wait 连续第 2 次即停 fast 交 S2 判断（不再空转 8 轮）', wS2 >= 1 && wS1 <= 3, JSON.stringify({ wS1, wS2 }))
+
+  // 人工闸门 escalate 本地直接交还人类（0 S2 调用，明确告知如何继续）
+  _resetCuDualMemoryPoolForTest()
+  let gateLlmCalls = 0
+  const gateRes = await runCuDualLoop({
+    model: 'deepseek-gate-esc', prov: provBase, convId: 'conv_gate_esc', goal: '给 QQ 发消息',
+    llmFetch: async () => { gateLlmCalls++; return sseResp(['escalate "需要人工：请在手机QQ上确认登录"\n']) },
+    isCancelled: () => false, postActionSettleMs: 0,
+    runTool: async () => ({ ok: true }),
+    captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200 }),
+    emit: () => {},
+  })
+  check('人工闸门 escalate 免 S2 直接暂停并明确告诉用户操作步骤与「继续」口令', gateLlmCalls === 1 && gateRes.s2Steps === 0 && gateRes.status === 'paused' && gateRes.text.includes('手机QQ上确认登录') && gateRes.text.includes('继续'), gateRes.text)
+
+  // S2 多次无新进展自动熔断防空转
+  _resetCuDualMemoryPoolForTest()
+  let npS2 = 0
+  const npRes = await runCuDualLoop({
+    model: 'deepseek-np-break', prov: provBase, convId: 'conv_np_break', goal: '反复空转任务', maxS1Steps: 40,
+    llmFetch: async (u, init) => {
+      const b = JSON.parse(String(init.body))
+      if (b.stream) return sseResp([b.messages.some((m) => String(m.content || '').includes('Execute the planner')) ? 'say "我再看看"\n' : 'click 1 1\n'])
+      npS2++
+      return jsonResp({ task_completed: false, should_continue: true, next_action_plan: '继续点某处' })
+    },
+    isCancelled: () => false, postActionSettleMs: 0,
+    runTool: async () => ({ ok: true, summary: 'ok' }),
+    captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200 }),
+    emit: () => {},
+  })
+  check('S2 计划连续 3 次无新 GUI 进展自动暂停熔断（不再烧到 36 步上限）', npRes.status === 'paused' && npRes.text.includes('空转') && npRes.s2Steps <= 4 && npRes.s1Steps <= 16, JSON.stringify({ s1: npRes.s1Steps, s2: npRes.s2Steps, status: npRes.status }))
+
+  // 跨任务持久记忆池：同 conv 第 2 轮保留第 1 轮文本与目标、旧图裁剪到最多保留 3 帧（外加本轮起始帧）
+  _resetCuDualMemoryPoolForTest()
+  let r2FirstMsgs = null
+  let t1S1 = 0
+  const makePersistFetch = (goalTag) => async (u, init) => {
+    const b = JSON.parse(String(init.body))
+    if (b.stream) {
+      t1S1++
+      return sseResp([goalTag === 'task1' ? (t1S1 === 1 ? 'click 11 22\n' : 'done "第一轮做完了"\n') : 'done "第二轮收到继续"\n'])
+    }
+    return jsonResp({ task_completed: true, should_continue: false, next_action_plan: '' })
+  }
+  await runCuDualLoop({
+    model: 'deepseek-pool-test', prov: provBase, convId: 'conv_pool_share', goal: '第一轮独特目标标记ALPHA',
+    llmFetch: makePersistFetch('task1'), isCancelled: () => false, postActionSettleMs: 0,
+    runTool: async () => ({ ok: true, summary: 'ok' }),
+    captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200 }),
+    emit: () => {},
+  })
+  t1S1 = 0
+  const capBodies = []
+  await runCuDualLoop({
+    model: 'deepseek-pool-test', prov: provBase, convId: 'conv_pool_share', goal: '继续',
+    historyBrief: '这行摘要不应在复用持久记忆时重复注入',
+    llmFetch: async (u, init) => { const b = JSON.parse(String(init.body)); capBodies.push(b); if (!r2FirstMsgs && b.stream) r2FirstMsgs = b.messages; return makePersistFetch('task2')(u, init) },
+    isCancelled: () => false, postActionSettleMs: 0,
+    runTool: async () => ({ ok: true, summary: 'ok' }),
+    captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200 }),
+    emit: () => {},
+  })
+  const r2Imgs = (r2FirstMsgs || []).filter((m) => Array.isArray(m.content)).flatMap((m) => m.content.filter((p) => p.type === 'image_url'))
+  const r2HasDupBrief = (r2FirstMsgs || []).some((m) => JSON.stringify(m.content).includes('这行摘要不应在复用持久记忆时重复注入'))
+  check('同会话第 2 轮复用共享记忆（可见第 1 轮目标与执行记录、不重复注入旧 historyBrief）', !!r2FirstMsgs && JSON.stringify(r2FirstMsgs).includes('第一轮独特目标标记ALPHA') && !r2HasDupBrief)
+  check('跨任务持久记忆旧图已裁剪（保留最近帧 + 当前起始帧，不无限堆图）', r2Imgs.length > 0 && r2Imgs.length <= 4, JSON.stringify({ imgs: r2Imgs.length }))
+  _resetCuDualMemoryPoolForTest()
+
+  // crosshair 按物理落点跨分辨率换算到新图坐标（不从旧图坐标直接 clamp，也不把图外落点夹到边缘）
+  const crossF1 = { url: BASE_JPG, width: 1000, height: 500, originX: 100, originY: 200, physW: 2000, physH: 1000 }
+  const crossF2 = { url: BASE_JPG_2, width: 500, height: 250, originX: 100, originY: 200, physW: 2000, physH: 1000 }
+  _resetCuDualMemoryPoolForTest()
+  const crossBodies = []
+  let crossS1 = 0, crossS2 = 0
+  await runCuDualLoop({
+    model: 'deepseek-crosshair-phys', prov: provBase, convId: 'conv_cross_phys', goal: '准星跨尺寸',
+    llmFetch: async (u, init) => {
+      const b = JSON.parse(String(init.body)); crossBodies.push(b)
+      if (b.stream) { crossS1++; return sseResp([crossS1 === 1 ? 'click 500 250\n' : 'done "好"\n']) }
+      crossS2++
+      return crossS2 === 1 ? jsonResp({ task_completed: false, should_continue: true, next_action_plan: '继续下一步' }) : jsonResp({ task_completed: true, should_continue: false, next_action_plan: '' })
+    },
+    isCancelled: () => false, postActionSettleMs: 0,
+    runTool: async () => ({ ok: true, summary: 'ok' }),
+    captureFrame: (() => { let n = 0; return async () => (++n <= 2 ? crossF1 : crossF2) })(),
+    emit: () => {},
+  })
+  const s1SecondCrossImgs = (crossBodies.filter((b) => b.stream)[1]?.messages || []).slice(-1).flatMap((m) => Array.isArray(m.content) ? m.content.filter((p) => p.type === 'image_url').map((p) => p.image_url.url) : [])
+  check('跨分辨率新图按物理矩形重绘十字准星（生成新标注图而非照抄旧像素或贴旧 URL）', s1SecondCrossImgs.length === 1 && s1SecondCrossImgs[0] !== BASE_JPG && s1SecondCrossImgs[0] !== BASE_JPG_2 && s1SecondCrossImgs[0].startsWith('data:image/jpeg'), JSON.stringify(s1SecondCrossImgs.map((u) => u.slice(0, 30))))
+  _resetCuDualMemoryPoolForTest()
+}
+
+{
+  // smart 默认：干净 done 不串行再跑 S2（0 额外 LLM 轮直接交付）
+  _resetCuDualMemoryPoolForTest()
+  let llmN = 0
+  const rSmart = await runCuDualLoop({
+    model: 'deepseek-smart-fast', prov: provBase, convId: 'conv_smart_fast_done', goal: '在页面里填好并保存草稿', reflectMode: 'smart',
+    llmFetch: async () => { llmN++; return sseResp(['click 10 20\ntype "hi"\nclick 30 40\ndone "已填入并保存草稿"\n']) },
+    isCancelled: () => false, postActionSettleMs: 0,
+    runTool: async () => ({ ok: true, summary: 'ok' }),
+    captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200 }),
+    emit: () => {},
+  })
+  check('smart 默认干净 done 免 S2：单次 S1 往返连做 3 动作并直接交付（总 LLM 调用=1）', llmN === 1 && rSmart.s2Steps === 0 && rSmart.status === 'completed' && rSmart.text === '已填入并保存草稿' && rSmart.actionsExecuted === 3, JSON.stringify({ llmN, s2: rSmart.s2Steps, text: rSmart.text }))
+
+  // smart + 发送类目标：只走一次快判核验；核验不过就地交回 S1 补做（不调 S2），第二次核验通过交付
+  _resetCuDualMemoryPoolForTest()
+  let s1N = 0, s2N = 0, vN = 0
+  const vBodies = []
+  const rSend = await runCuDualLoop({
+    model: 'deepseek-smart-send', prov: provBase, convId: 'conv_smart_send_verify', goal: '给文件传输助手发送「hello」', reflectMode: 'smart',
+    llmFetch: async (u, init) => {
+      const b = JSON.parse(String(init.body)); vBodies.push(b)
+      if (!b.stream) { s2N++; return jsonResp({ task_completed: true }) }
+      s1N++
+      return sseResp([s1N === 1 ? 'type "hello"\ndone "已发送 hello"\n' : 'press ENTER\ndone "已发送 hello"\n'])
+    },
+    verifyOutcome: async () => {
+      vN++
+      return vN === 1 ? { hold: true, verified: false, reason: '输入框草稿仍在底部，消息区无气泡', error: '' } : { hold: false, verified: true, reason: '消息气泡可见', error: '' }
+    },
+    isCancelled: () => false, postActionSettleMs: 0,
+    runTool: async () => ({ ok: true, summary: 'ok' }),
+    captureFrame: async () => ({ url: BASE_JPG, width: 320, height: 200 }),
+    emit: () => {},
+  })
+  check('发送类目标 smart 核验未通过就地交回 S1 补做（s2Steps=0、共 2 次核验、最终 verified）', rSend.status === 'completed' && rSend.s2Steps === 0 && s1N === 2 && vN === 2 && rSend.outcomeChecked === true && rSend.outcomeVerified === true, JSON.stringify({ s1N, s2N, vN, status: rSend.status }))
+  check('S1 补做轮收到了核验未通过的判据反馈', JSON.stringify(vBodies.filter((b) => b.stream)[1]?.messages || []).includes('最新画面独立核验未通过'))
+
+  // 同一 prompt 中 agent 目标从不回写主档检查（回归）
+  _resetCuDualMemoryPoolForTest()
+}
 console.log(`\n=== CU 双模循环离线测试：${pass} 通过 / ${fail} 失败 ===`)
 process.exit(fail ? 1 : 0)

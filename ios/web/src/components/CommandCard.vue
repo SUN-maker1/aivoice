@@ -1,0 +1,85 @@
+<script setup lang="ts">
+/** 手机端命令详情卡：与单条命令行、命令折叠组子项共用，底色走纯中性灰变量。 */
+import { computed } from 'vue'
+import { buildCommandOutputPreview } from '../lib/codePreview'
+
+const props = defineProps<{ cmd?: string; out?: string; ok?: boolean }>()
+
+const info = computed(() => buildCommandOutputPreview(props.cmd || '', props.out || ''))
+</script>
+
+<template>
+  <div class="cmd-card" :class="{ fail: ok === false }">
+    <div class="cmd-head"><span class="cmd-title">命令</span></div>
+    <div v-if="cmd" class="cmd-strip">{{ cmd }}</div>
+    <div class="cmd-sec">输出</div>
+    <div class="cmd-pre-body code-surface" :class="{ 'is-code': info.isCode }">
+      <template v-if="info.isCode">
+        <div v-for="(h, li) in info.htmlLines" :key="li" class="cmd-m-ln has-no"><span class="cmd-m-no">{{ li + 1 }}</span><span class="cmd-m-code" v-html="h || ' '"></span></div>
+      </template>
+      <template v-else>
+        <div v-if="!info.rawLines.length" class="cmd-m-plain">{{ out || '（无输出）' }}</div>
+        <div v-else v-for="(ln, li) in info.rawLines" :key="li" class="cmd-m-plain">{{ ln || ' ' }}</div>
+      </template>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.cmd-card {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  border: 1px solid var(--code-border);
+  border-radius: 10px;
+  background: var(--code-bg-card, var(--panel));
+  overflow: hidden;
+}
+.cmd-card.fail {
+  border-color: rgba(var(--danger-rgb, 255, 107, 107), 0.4);
+}
+.cmd-head {
+  padding: 7px 11px;
+  background: var(--code-bg-head);
+  border-bottom: 1px solid var(--code-border);
+}
+.cmd-title { font-size: 12px; font-weight: 600; color: var(--txt); }
+.cmd-strip {
+  margin: 9px 11px 0;
+  padding: 8px 10px;
+  border: 1px solid var(--code-border);
+  border-radius: 7px;
+  background: var(--code-bg-head);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--code-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.cmd-sec { padding: 10px 12px 4px; font-size: 12px; font-weight: 600; color: var(--txt-dim); }
+.cmd-pre-body {
+  margin: 0 12px 11px;
+  padding: 6px 0 8px;
+  border: 1px solid var(--code-border);
+  border-radius: 8px;
+  background: var(--code-bg);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 20px;
+  color: var(--code-text);
+  white-space: pre;
+  overflow-wrap: normal;
+  max-height: 300px;
+  overflow: auto;
+}
+.cmd-pre-body.is-code { white-space: pre; overflow-wrap: normal; }
+.cmd-m-ln.has-no { display: flex; width: max-content; min-width: 100%; min-height: 20px; white-space: pre; }
+.cmd-m-no {
+  position: sticky; left: 0; z-index: 1; flex: none; width: 44px; padding-right: 10px;
+  text-align: right; font-size: 11px; line-height: 20px; color: var(--code-no);
+  background: var(--code-bg); user-select: none; font-variant-numeric: tabular-nums;
+}
+.cmd-m-code { flex: none; padding-right: 16px; font: inherit; line-height: inherit; color: var(--code-text); white-space: pre; }
+.cmd-m-plain { min-width: 100%; min-height: 20px; padding: 0 12px; width: max-content; white-space: pre; }
+</style>

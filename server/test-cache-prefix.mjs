@@ -105,7 +105,7 @@ async function main() {
     check('A1 缓存键格式 aivoice-<conv>-<model>', r1.prompt_cache_key === 'aivoice-conv_pa-mock-model', String(r1.prompt_cache_key))
     check('A1 system 是字符串且不含概览', typeof r1.messages[0].content === 'string' && !r1.messages[0].content.includes('目录结构'), String(r1.messages[0].content || '').slice(0, 120))
     check('A1 概览在尾部（首绑注入）', lastUser1.includes('工作区目录结构'), lastUser1.slice(-200))
-    check('A1 默认 15 个核心工具（含精简 cu_desktop）', Array.isArray(r1.tools) && r1.tools.length === 15, String(r1.tools?.length))
+    check('A1 默认 16 个核心工具（含精简 cu_desktop 与 show_widget）', Array.isArray(r1.tools) && r1.tools.length === 16, String(r1.tools?.length))
 
     await chat(base, H, {
       conv_id: 'conv_pa', ws_id: ws.id,
@@ -200,6 +200,9 @@ function out(id,result){process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,re
 
     // ================= D. 缓存参数按运营商剥离，failover 换家重试 =================
     console.log('\n== D. 缓存参数剥离按运营商记账 ==')
+    // 锁模型下新契约不自动 failover；D 专测「未锁定自动模式」下换家重试时缓存键不跨家连坐，这里显式解锁
+    const un = await fetch(`${base}/api/config`, { method: 'POST', headers: H, body: JSON.stringify({ routing: { model_locked: false } }) })
+    check('D 前置显式解锁 model_locked 成功', (await un.json()).ok === true)
     captured.length = 0
     const evsD = await chat(base, H, { conv_id: 'conv_pd', ws_id: ws.id, model: 'mock-model-strict', messages: [{ role: 'user', content: 'D轮：走严格站' }] })
     const strictReqs = captured.filter((c) => c.url.startsWith('/v1/'))

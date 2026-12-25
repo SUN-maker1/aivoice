@@ -1560,6 +1560,65 @@ function Save-JpegFrame([string]$tag, [int]$maxW = 1280, [int]$quality = 70, [in
   return @{ path = $out; b64 = $b64; width = $dstW; height = $dstH; origin_x = $b.X; origin_y = $b.Y; mime = 'image/jpeg' }
 }
 
+# PrintWindow 直抓目标窗口自身位图（不受置顶悬浮球/其它遮挡窗口覆盖影响，也不按 VirtualScreen 夹紧而裁掉顶部标题栏）。
+# 返回 $null 时调用方回退普通屏幕像素截图。
+function Save-WindowPrintJpeg([long]$hwnd, [int]$maxW = 1280, [int]$quality = 68) {
+  Ensure-Drawing
+  if ($hwnd -le 0) { return $null }
+  try {
+    if (-not ('CuPwCap' -as [type])) {
+      Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CuPwCap {
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hwnd);
+}
+'@
+    }
+    if ([CuPwCap]::IsIconic([IntPtr]$hwnd)) { return $null }
+    $wr = Get-VisibleWindowRect $hwnd
+    $fw = [int]($wr.R - $wr.L); $fh = [int]($wr.B - $wr.T)
+    if ($fw -lt 40 -or $fh -lt 40) { return $null }
+    $src = New-Object System.Drawing.Bitmap($fw, $fh)
+    $g = [System.Drawing.Graphics]::FromImage($src)
+    $hdc = $g.GetHdc()
+    $ok = [CuPwCap]::PrintWindow([IntPtr]$hwnd, $hdc, 2)
+    if (-not $ok) { $ok = [CuPwCap]::PrintWindow([IntPtr]$hwnd, $hdc, 0) }
+    $g.ReleaseHdc($hdc)
+    $g.Dispose()
+    if (-not $ok) { $src.Dispose(); return $null }
+    $c0 = $src.GetPixel([int]($fw / 2), [int]($fh / 2))
+    $sameAll = $true
+    foreach ($py in @(0.1, 0.3, 0.5, 0.7, 0.9)) {
+      foreach ($px in @(0.1, 0.3, 0.5, 0.7, 0.9)) {
+        $c = $src.GetPixel([int]($fw * $px), [int]($fh * $py))
+        if ($c.R -ne $c0.R -or $c.G -ne $c0.G -or $c.B -ne $c0.B) { $sameAll = $false; break }
+      }
+      if (-not $sameAll) { break }
+    }
+    if ($sameAll) { $src.Dispose(); return $null }
+    $dstW = [Math]::Min($maxW, $fw)
+    $dstH = [int][Math]::Max(1, [Math]::Round($fh * ($dstW / $fw)))
+    $dst = $src
+    $dstBmp = $null
+    if ($dstW -ne $fw -or $dstH -ne $fh) {
+      $dstBmp = New-Object System.Drawing.Bitmap($dstW, $dstH)
+      $gd = [System.Drawing.Graphics]::FromImage($dstBmp)
+      $gd.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
+      $gd.DrawImage($src, 0, 0, $dstW, $dstH)
+      $gd.Dispose()
+      $dst = $dstBmp
+    }
+    if (-not $script:JpegCodec) { $script:JpegCodec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1 }
+    $ep = New-Object System.Drawing.Imaging.EncoderParameters(1)
+    $ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]$quality)
+    $ms = New-Object System.IO.MemoryStream
+    try { $dst.Save($ms, $script:JpegCodec, $ep); $bytes = $ms.ToArray() } finally { $ms.Dispose(); $ep.Dispose(); if ($dstBmp) { $dstBmp.Dispose() }; $src.Dispose() }
+    return @{ b64 = [Convert]::ToBase64String($bytes); width = $dstW; height = $dstH; phys_w = $fw; phys_h = $fh; origin_x = [int]$wr.L; origin_y = [int]$wr.T }
+  } catch { return $null }
+}
+
 # 任务目标窗口锁定（跨显示器防串屏，通用不写死软件）：focus_app/launch/activate 成功时记录目标 hwnd。
 # 后续默认观察/截图锁定目标窗口所在屏幕与矩形，即使前台被另一台显示器上的窗口抢走也不串屏；
 # 但若前台切到的是目标同一进程的新窗口/弹窗（模态对话框、设置窗）或归属目标 root owner 的弹窗，则跟随弹窗（不裁掉应用新弹窗）。
@@ -2069,6 +2128,24 @@ function Invoke-CUActionCore([string]$a, $p) {
       $rtModelQ = [int](PV $p 'modelq' 0); if ($rtModelQ -le 0) { $rtModelQ = 72 }
       $forceModel = ($rtModelW -ne 1280) -or ($rtModelQ -ne 72)
       if ($modelOnly) {
+        if ([bool](PV $p 'print_window' $false)) {
+          $pwh = if ($shotHwnd -gt 0) { [long]$shotHwnd } else { [long](Resolve-TargetCaptureHwnd $phwnd $pscope) }
+          $pwR = Save-WindowPrintJpeg $pwh $rtModelW $rtModelQ
+          if ($pwR -ne $null) {
+            $script:LastShotOriginX = [int]$pwR.origin_x; $script:LastShotOriginY = [int]$pwR.origin_y
+            $script:LastShotScaleX = [double]$pwR.phys_w / [double]$pwR.width
+            $script:LastShotScaleY = [double]$pwR.phys_h / [double]$pwR.height
+            $script:LastShotModelW = $pwR.width; $script:LastShotModelH = $pwR.height
+            $script:LastShotHwnd = [long]$pwh
+            return @{
+              ok = $true; action = 'screen'; model_only = $true; path = $null; model_path = $null; model_b64 = $pwR.b64
+              width = $pwR.phys_w; height = $pwR.phys_h; hwnd = $pwh
+              model_width = $pwR.width; model_height = $pwR.height
+              scale_x = [Math]::Round($script:LastShotScaleX, 6); scale_y = [Math]::Round($script:LastShotScaleY, 6)
+              origin_x = $pwR.origin_x; origin_y = $pwR.origin_y; via_print_window = $true
+            }
+          }
+        }
         # 模型帧只编码一次进内存 base64 直出，不落盘（省磁盘读写 + Node readFileSync）
         $mframeOnly = Save-JpegFrame 'screen_model' $rtModelW $rtModelQ $px $py $pw $ph $false
         if (-not $previewOnly) {

@@ -3,8 +3,10 @@
 //   第 2 次（暖，前缀逐字相同）：测缓存命中后的首字延迟与缓存命中 token 数（cached/prompt）。
 // 只发 max_tokens=128 的小请求，成本可忽略；不改配置、不写 usage_log（避免污染费用统计）。
 import { randomBytes } from 'node:crypto'
-import { apiRoot, authHeaders, type Cfg } from '../../config.js'
+import { chatCompletionsUrl, llmHeaders, providerProtocol, type Cfg } from '../../config.js'
 import { thinkingParams } from '../../llm.js'
+import { buildChatRequestBody, parseNonStreamChatResponse, AnthropicStreamTranslator } from './transport.js'
+import { buildThinkingWire } from './thinkingWire.js'
 
 const FILLER_PARAS = [
   '在分布式系统中，提示词缓存通过复用相同前缀的键值缓存来减少重复计算，从而降低首字延迟和输入成本。缓存命中率取决于前缀的稳定性、长度以及服务端的路由策略。',
@@ -56,14 +58,28 @@ function pickUsage(obj: any): { prompt: number; completion: number; cached: numb
   return { prompt, completion, cached: Number.isFinite(cached) && cached >= 0 ? cached : 0, known: rawCached != null }
 }
 
-async function streamOnce(root: string, headers: Record<string, string>, payload: Cfg, timeoutMs: number): Promise<SpeedProbe> {
+async function streamOnce(prov: Cfg, model: string, payload: Cfg, timeoutMs: number): Promise<SpeedProbe> {
   const t0 = Date.now()
+  const anth = providerProtocol(prov) === 'anthropic'
+  const wire = buildThinkingWire(prov, model, payload.__thinkLevel || 'auto')
+  delete payload.__thinkLevel
+  let reqBody: Cfg
+  try {
+    reqBody = buildChatRequestBody(prov, model, { ...payload, ...wire.params }, {
+      anthropicCache: true,
+      maxCompletionTokens: wire.maxCompletionTokens,
+    })
+    if (wire.omitTemperature) delete reqBody.temperature
+    if (wire.minMaxTokens && Number(reqBody.max_tokens || 0) < wire.minMaxTokens) reqBody.max_tokens = wire.minMaxTokens
+  } catch (e: any) {
+    return emptyProbe(0, 0, { error: `接口地址无效：${e?.message || e}` })
+  }
   let res: Response
   try {
-    res = await fetch(`${root}/chat/completions`, {
+    res = await fetch(chatCompletionsUrl(prov), {
       method: 'POST',
-      headers,
-      body: JSON.stringify(payload),
+      headers: llmHeaders(prov, true),
+      body: JSON.stringify(reqBody),
       signal: AbortSignal.timeout(timeoutMs),
     })
   } catch (e: any) {
@@ -80,7 +96,7 @@ async function streamOnce(root: string, headers: Record<string, string>, payload
   if (!res.body || (ct.includes('application/json') && !ct.includes('event-stream'))) {
     try {
       const text = await res.text()
-      const obj = JSON.parse(text)
+      const obj = parseNonStreamChatResponse(prov, JSON.parse(text))
       if (obj?.error) return emptyProbe(200, Date.now() - t0, { error: '上游返回错误', detail: JSON.stringify(obj.error).slice(0, 300) })
       const content = String(obj?.choices?.[0]?.message?.content || obj?.choices?.[0]?.message?.reasoning_content || '')
       const u = pickUsage(obj)
@@ -100,6 +116,7 @@ async function streamOnce(root: string, headers: Record<string, string>, payload
 
   const reader = res.body.getReader()
   const decoder = new TextDecoder()
+  const translator = anth ? new AnthropicStreamTranslator() : null
   let buf = ''
   let ttft = 0
   let outputChars = 0
@@ -123,13 +140,16 @@ async function streamOnce(root: string, headers: Record<string, string>, payload
             const msg = typeof obj.error === 'string' ? obj.error : (obj.error?.message || JSON.stringify(obj.error))
             return emptyProbe(200, Date.now() - t0, { error: '上游流内报错', detail: String(msg).slice(0, 300), ttft_ms: ttft, output_chars: outputChars })
           }
-          const delta = obj?.choices?.[0]?.delta || {}
-          const piece = delta.content ?? delta.reasoning_content ?? delta.reasoning
-          const hasTool = Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0
-          if (!ttft && (piece || hasTool)) ttft = Date.now() - t0
-          if (typeof piece === 'string') outputChars += piece.length
-          const u = pickUsage(obj)
-          if (u) usage = u
+          const objs = translator ? translator.feed(obj) : [obj]
+          for (const item of objs) {
+            const delta = item?.choices?.[0]?.delta || {}
+            const piece = delta.content ?? delta.reasoning_content ?? delta.reasoning
+            const hasTool = Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0
+            if (!ttft && (piece || hasTool)) ttft = Date.now() - t0
+            if (typeof piece === 'string') outputChars += piece.length
+            const u = pickUsage(item)
+            if (u) usage = u
+          }
         }
       }
     }
@@ -186,15 +206,13 @@ const THINK_LEVELS = ['auto', 'off', 'low', 'medium', 'high']
 export async function runSpeedtest(prov: Cfg, model: string, opts: { thinking?: string; timeoutMs?: number; maxTokens?: number } = {}): Promise<SpeedtestResult> {
   const provider = String(prov?.name || prov?.id || '')
   const base = { model: String(model || ''), provider }
-  let root = ''
   try {
-    root = apiRoot(prov)
+    chatCompletionsUrl(prov)
   } catch (e: any) {
     return { ok: false, ...base, thinking: 'auto', error: String(e?.message || e) }
   }
   if (!String(model || '').trim()) return { ok: false, ...base, thinking: 'auto', error: '没有指定模型' }
   const thinking = THINK_LEVELS.includes(String(opts.thinking || '')) ? String(opts.thinking) : 'auto'
-  const headers = authHeaders(prov)
   const timeoutMs = Math.max(5_000, Math.min(180_000, Number(opts.timeoutMs) || 60_000))
   const maxTokens = Math.max(8, Math.min(1024, Number(opts.maxTokens) || 256))
   // 每次测速换一个随机尾标：保证第 1 次是冷请求（不会命中上一次测速的缓存），第 2 次前缀逐字相同必命中
@@ -208,12 +226,12 @@ export async function runSpeedtest(prov: Cfg, model: string, opts: { thinking?: 
     model,
     messages,
     stream: true,
-    stream_options: { include_usage: true },
+    ...(providerProtocol(prov) === 'anthropic' ? {} : { stream_options: { include_usage: true } }),
     max_tokens: maxTokens,
-    ...thinkingParams(model, thinking),
+    __thinkLevel: thinking,
   }
   const tAll = Date.now()
-  const cold = await streamOnce(root, headers, payload, timeoutMs)
+  const cold = await streamOnce(prov, model, { ...payload }, timeoutMs)
   if (!cold.ok) {
     return {
       ok: false, ...base, thinking, stage: 'cold',
@@ -221,7 +239,7 @@ export async function runSpeedtest(prov: Cfg, model: string, opts: { thinking?: 
       ms: Date.now() - tAll, cold,
     }
   }
-  const warm = await streamOnce(root, headers, payload, timeoutMs)
+  const warm = await streamOnce(prov, model, { ...payload }, timeoutMs)
   const pct = (cached: number, prompt: number, known: boolean): number | null =>
     known && prompt > 0 ? Math.round((Math.min(cached, prompt) / prompt) * 1000) / 10 : null
   return {

@@ -175,6 +175,7 @@ export interface Provider {
   id: string
   name?: string
   base_url?: string
+  protocol?: 'openai' | 'anthropic'
   has_key?: boolean
   models?: string[]
   model_meta?: Record<string, ModelMeta>

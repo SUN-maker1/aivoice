@@ -20,7 +20,7 @@ const REQUIRED = [
   'continue', 'tool_limit', 'verify_nudge', 'tool_prep', 'retry_5xx',
   'resumed_after_restart', 'stream_stalled', 'empty_reply_retry', 'retry_temp',
   'retry_ctx', 'first_token_timeout', 'stream_disconnected', 'cache_param_stripped',
-  'completion_gate',
+  'completion_gate', 'turn_reset', 'thinking_adapted',
 ]
 let pass = 0
 let fail = 0
@@ -32,7 +32,7 @@ const check = (label, cond, detail = '') => {
 console.log('\n== 服务端确实发出这些状态 ==')
 for (const k of ['reasoning', 'commentary', 'round_usage', 'failover', 'tools_unsupported',
   'resumed_after_restart', 'stream_stalled', 'empty_reply_retry', 'retry_temp', 'retry_ctx',
-  'first_token_timeout', 'stream_disconnected', 'cache_param_stripped', 'completion_gate', 'tool_loop']) {
+  'first_token_timeout', 'stream_disconnected', 'cache_param_stripped', 'completion_gate', 'tool_loop', 'turn_reset', 'thinking_adapted']) {
   check(`chat.ts 发出 ${k}`, chatSrc.includes(`status: '${k}'`))
 }
 

@@ -36,18 +36,21 @@ const ctxDraft = ref('')
 const form = reactive({
   name: '',
   base_url: '',
+  protocol: 'openai' as 'openai' | 'anthropic',
   api_key: '',
   initialModel: '',
 })
 
 // 带网址的占位符要从脚本传：模板里组件属性值含 // 时，vue-tsc 生成的类型检查代码会被当成注释而报错
 const BASE_URL_PH = 'https://api.example.com/v1'
+const ANTH_URL_PH = 'https://api.anthropic.com'
 
 const presets = computed(() => [
-  { name: 'OpenAI', url: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
-  { name: 'DeepSeek', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
-  { name: t('阶跃星辰'), url: 'https://api.stepfun.com/v1', model: 'step-5-preview' },
-  { name: t('阿里云百炼'), url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+  { name: 'OpenAI', url: 'https://api.openai.com/v1', model: 'gpt-4o-mini', protocol: 'openai' as const },
+  { name: 'Anthropic', url: 'https://api.anthropic.com', model: '', protocol: 'anthropic' as const },
+  { name: 'DeepSeek', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat', protocol: 'openai' as const },
+  { name: t('阶跃星辰'), url: 'https://api.stepfun.com/v1', model: 'step-5-preview', protocol: 'openai' as const },
+  { name: t('阿里云百炼'), url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', protocol: 'openai' as const },
 ])
 
 const totalModels = computed(() => state.providers.reduce((n, p) => n + (p.models || []).length, 0))
@@ -92,6 +95,7 @@ function startAdd() {
   state.editingProvider = null
   form.name = ''
   form.base_url = ''
+  form.protocol = 'openai'
   form.api_key = ''
   form.initialModel = ''
   keyVisible.value = false
@@ -102,6 +106,7 @@ function startEdit(prov: any) {
   state.editingProvider = prov.id
   form.name = prov.name || ''
   form.base_url = prov.base_url || ''
+  form.protocol = prov.protocol === 'anthropic' ? 'anthropic' : 'openai'
   form.api_key = ''
   form.initialModel = ''
   keyVisible.value = false
@@ -111,6 +116,7 @@ function startEdit(prov: any) {
 function applyPreset(p: (typeof presets.value)[number]) {
   form.name = p.name
   form.base_url = p.url
+  form.protocol = p.protocol
   form.initialModel = p.model
 }
 
@@ -255,6 +261,7 @@ async function submitForm() {
       id: editingId || undefined,
       name,
       base_url: baseUrl,
+      protocol: form.protocol,
       api_key: key && key.indexOf('•') < 0 ? key : '',
       models,
     })
@@ -467,8 +474,15 @@ function backToList() {
 
         <div class="form-step">
           <div class="form-step-title"><b>{{ t('连接信息') }}</b></div>
+          <UiField :label="t('接口协议')">
+            <select v-model="form.protocol" class="proto-select">
+              <option value="openai">{{ t('OpenAI Chat Completions（兼容中转站）') }}</option>
+              <option value="anthropic">{{ t('Anthropic Messages（原生 /v1/messages）') }}</option>
+            </select>
+            <div class="field-hint proto-hint">{{ form.protocol === 'anthropic' ? t('将请求 /v1/messages 并使用 x-api-key / anthropic-version，适合 Anthropic 官方或 Anthropic 兼容端点。') : t('将请求 /chat/completions，适合绝大多数 OpenAI 兼容中转站与官方兼容端点。') }}</div>
+          </UiField>
           <UiField :label="t('API 地址（Base URL）')">
-            <UiInput v-model="form.base_url" :placeholder="BASE_URL_PH" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" />
+            <UiInput v-model="form.base_url" :placeholder="form.protocol === 'anthropic' ? ANTH_URL_PH : BASE_URL_PH" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false" />
           </UiField>
           <UiField :label="t('API Key')">
             <div class="key-field">

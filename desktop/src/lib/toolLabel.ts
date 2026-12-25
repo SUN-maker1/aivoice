@@ -43,6 +43,14 @@ function splitZh(label: string): ToolLabelParts {
     if (m) {
       rest = (m[1] || '').trim()
       tail = m[2] || ''
+    } else {
+      // 「已编辑 a.ts，但有语法错误」「已编辑 a.ts，但文件已被外部改动」：把「，但…」拆到尾部说明，
+      // 否则整句会被当成文件名显示（Edited 文件已被外部改动）
+      const b = /^(.*?)，但(.+)$/.exec(rest)
+      if (b) {
+        rest = (b[1] || '').trim()
+        tail = b[2] || ''
+      }
     }
     return { verb: p, target: rest, tail }
   }
@@ -310,6 +318,14 @@ const RULES: Rule[] = [
   (s) => {
     const m = /^(.+?)\s+是二进制文件$/.exec(s)
     return m ? p('Skipped binary', m[1] || '') : null
+  },
+  (s) => {
+    const m = /^已写入\s+(.+?)，但文件已被外部改动$/.exec(s)
+    return m ? p('Wrote', m[1] || '', 'file changed externally') : null
+  },
+  (s) => {
+    const m = /^已编辑\s+(.+?)，但文件已被外部改动$/.exec(s)
+    return m ? p('Edited', m[1] || '', 'file changed externally') : null
   },
   (s) => {
     const m = /^已写入\s+(.+?)，但有语法错误$/.exec(s)

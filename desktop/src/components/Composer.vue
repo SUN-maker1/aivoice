@@ -1,6 +1,7 @@
 <script setup lang="ts">
+import PixelBuddy from './PixelBuddy.vue'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
-import { state, ui, activeConv, toast, sendQueue, saveStore, liveFor, setFocus, setTheme, theme, undoLastPrompt } from '../lib/state'
+import { state, ui, activeConv, toast, sendQueue, saveStore, liveFor, setFocus, setTheme, theme, undoLastPrompt, editorCtx } from '../lib/state'
 import { sendMessage, scrollToBottom } from '../lib/chat'
 import { setPanelTab } from '../lib/shell'
 import { cancelChat, injectChatMessage, runShell, exportConversationMd, loadAgents, retryAgentApi, saveModelMeta, setPermMode, initGuide, openCodeViewer, openWsSheet, openKbSheet, openSkills, openInbox, openSettings, refreshProvider, loadSkills, type AgentRow } from '../lib/api'
@@ -17,6 +18,14 @@ import { localizeToolLabel } from '../lib/toolLabel'
 import Icon from './Icon.vue'
 import UiButton from './ui/UiButton.vue'
 import UiIconButton from './ui/UiIconButton.vue'
+
+const props = withDefaults(
+  defineProps<{
+    petVariant?: 'star4' | 'burst8'
+    petTone?: 'gemini' | 'claude'
+  }>(),
+  { petVariant: 'star4', petTone: 'gemini' },
+)
 import UiPopover from './ui/UiPopover.vue'
 import ModelPickPop from './ModelPickPop.vue'
 import ThinkSlider from './ThinkSlider.vue'
@@ -1446,13 +1455,16 @@ watch(
     <div
       ref="cardEl"
       class="cp-card"
-      :class="{ empty: isEmpty, dragover: dragOver, joined: isEmpty && !plusOpen }"
+      :class="{ empty: isEmpty, dragover: dragOver, joined: isEmpty && !plusOpen, 'ai-streaming': state.streaming }"
       :data-drop-tip="t('松开即可添加附件（图片或文档）')"
       @pointerdown="closePops"
       @dragover="onDragOver"
       @dragleave="onDragLeave"
       @drop="onDrop"
     >
+      <PixelBuddy :streaming="state.streaming" :text="text" :variant="props.petVariant" :tone="props.petTone" />
+      <i class="cp-ai-glow" aria-hidden="true"></i>
+      <i class="cp-ai-line" aria-hidden="true"></i>
       <!-- 附件条 -->
       <div v-if="state.pendingImages.length" class="cp-attach">
         <div v-for="(src, i) in state.pendingImages" :key="i" class="cp-thumb">
@@ -1474,6 +1486,20 @@ watch(
           <span class="rf-label">{{ state.pendingSkill.kind === 'plugin' ? t('插件') : t('技能') }}</span>
           <span class="n">{{ state.pendingSkill.name }}</span>
           <button :aria-label="t('移除引用')" @click.stop="state.pendingSkill = null"><Icon name="close" :size="12" /></button>
+        </span>
+      </div>
+
+      <!-- IDE 编辑器光标/选区上下文 chip -->
+      <div v-if="editorCtx.enabled && editorCtx.path" class="cp-attach">
+        <span class="cp-filechip refchip" :title="t('附带当前编辑器光标/选区给 AI，点右侧 × 移除')">
+          <span class="rf-ico">⌘</span>
+          <span class="n">{{ editorCtx.path.split('/').pop() || editorCtx.path }}{{ editorCtx.startLine ? ` · L${editorCtx.startLine}${editorCtx.endLine !== editorCtx.startLine ? '–' + editorCtx.endLine : ''}` : ` · L${editorCtx.cursorLine}` }}</span>
+          <button :aria-label="t('移除')" @click.stop="editorCtx.enabled = false"><Icon name="close" :size="12" /></button>
+        </span>
+      </div>
+      <div v-else-if="!editorCtx.enabled && editorCtx.path" class="cp-attach">
+        <span class="cp-filechip refchip offchip" :title="t('点击重新附带编辑器选区给 AI')" @click.stop="editorCtx.enabled = true">
+          <span class="n">{{ t('编辑器上下文') }}: {{ editorCtx.path.split('/').pop() }}</span>
         </span>
       </div>
 
@@ -2066,6 +2092,84 @@ watch(
 .cp-card:focus-within {
   border-color: rgba(var(--w-rgb), 0.14);
 }
+
+/* Gemini 式输入框顶部光效（柔和低饱和版）：冷蓝→淡紫细线慢速漂移 + 宽模糊柔雾微呼吸，不刺眼 */
+.cp-ai-line {
+  position: absolute;
+  left: 26px;
+  right: 26px;
+  top: -1px;
+  height: 2px;
+  border-radius: 999px;
+  pointer-events: none;
+  z-index: 3;
+  background: linear-gradient(90deg, #5b8def 0%, #7d86f2 34%, #a57ee6 68%, #5b8def 100%);
+  background-size: 260% 100%;
+  background-position: 0% 50%;
+  -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 14%, #000 86%, transparent 100%);
+  mask-image: linear-gradient(90deg, transparent 0, #000 14%, #000 86%, transparent 100%);
+  opacity: 0.34;
+  transition: opacity 0.45s ease;
+  animation: cp-ai-line-flow 10s ease-in-out infinite alternate;
+}
+.cp-ai-glow {
+  position: absolute;
+  left: 12%;
+  right: 12%;
+  top: -8px;
+  height: 34px;
+  border-radius: 999px;
+  pointer-events: none;
+  z-index: -1;
+  background: linear-gradient(90deg, rgba(91, 141, 239, 0.55), rgba(125, 134, 242, 0.52), rgba(165, 126, 230, 0.5), rgba(91, 141, 239, 0.55));
+  background-size: 240% 100%;
+  filter: blur(26px);
+  opacity: 0.1;
+  transform: scaleY(1);
+  transition: opacity 0.6s ease, transform 0.6s ease;
+  animation: cp-ai-aura-drift 12s ease-in-out infinite alternate;
+}
+.cp-card:focus-within .cp-ai-line {
+  opacity: 0.6;
+  animation-duration: 8s;
+}
+.cp-card:focus-within .cp-ai-glow {
+  opacity: 0.2;
+  transform: scaleY(1.18);
+}
+.cp-card.ai-streaming .cp-ai-line {
+  opacity: 0.72;
+  animation: cp-ai-line-flow 5s ease-in-out infinite alternate;
+  background-size: 240% 100%;
+}
+.cp-card.ai-streaming .cp-ai-glow {
+  opacity: 0.28;
+  transform: scaleY(1.3);
+  animation: cp-ai-aura-softpulse 5s ease-in-out infinite, cp-ai-aura-drift 9s linear infinite alternate;
+}
+[data-theme='light'] .cp-ai-line { opacity: 0.4; }
+[data-theme='light'] .cp-card:focus-within .cp-ai-line { opacity: 0.65; }
+[data-theme='light'] .cp-ai-glow { opacity: 0.12; }
+[data-theme='light'] .cp-card:focus-within .cp-ai-glow { opacity: 0.2; }
+[data-theme='light'] .cp-card.ai-streaming .cp-ai-glow { opacity: 0.26; }
+@keyframes cp-ai-line-flow {
+  from { background-position: 0% 50%; }
+  to { background-position: 100% 50%; }
+}
+@keyframes cp-ai-aura-drift {
+  from { background-position: 0% 50%; }
+  to { background-position: 100% 50%; }
+}
+@keyframes cp-ai-aura-softpulse {
+  0%, 100% { opacity: 0.22; transform: scaleY(1.12); }
+  50% { opacity: 0.32; transform: scaleY(1.35); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .cp-ai-line,
+  .cp-ai-glow {
+    animation: none !important;
+  }
+}
 /* Codex 式发送键：灰圆底 + 白箭头（--send-bg），流式中的红色停止态不变 */
 .cp-send {
   --ui-btn-bg: var(--send-bg);
@@ -2208,6 +2312,13 @@ watch(
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.cp-filechip.offchip {
+  opacity: .7;
+  cursor: pointer;
+}
+.cp-filechip.offchip:hover {
+  opacity: 1;
 }
 .cp-filechip .c {
   flex: none;
@@ -2833,9 +2944,13 @@ watch(
   display: flex;
   align-items: center;
   gap: 7px;
-  /* 宽度封顶；能摆几个摆几个，放不下的由 measureStrip 折叠进「更多」，不靠裁切 */
+  /* 宽度封顶；能摆几个摆几个，放不下的由 measureStrip 折叠进「更多」，不靠裁切。
+     左右各内收 12px，让胶囊不顶在最外沿（不动 .task-wrap 浮层锚点） */
+  width: 100%;
+  box-sizing: border-box;
   max-width: 100%;
   min-width: 0;
+  padding: 0 12px;
   flex-wrap: nowrap;
 }
 .strip-item { flex: none; }

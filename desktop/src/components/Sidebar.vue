@@ -4,7 +4,7 @@ import { state, saveStore, newConv, startNewChat, toast, ui, removeJobsByConv, s
 import { openSettings, openWsSheet, openInbox, loadWorkspaces, pairDevices, apiHeaders, withToken, loadAgents, cancelChat, type AgentRow } from '../lib/api'
 import { abortStream } from '../lib/chat'
 import { removeArtifactsByConv } from '../lib/artifacts'
-import { shell, toggleRemotePage, togglePluginsPage, setSbW, SB_W_DEFAULT } from '../lib/shell'
+import { shell, toggleRemotePage, togglePluginsPage, toggleOfficePage, setSbW, SB_W_DEFAULT, persistShell } from '../lib/shell'
 import { inboxVisibleCount } from '../lib/inbox'
 import { t } from '../lib/i18n'
 import Icon from './Icon.vue'
@@ -348,12 +348,14 @@ function pick(id: string) {
   // 侧栏在 scrim 之上是有意的（点入口直接切换而不是只关弹层），所以这里要主动收弹层，
   // 否则切了会话，设置/工作区表单等还盖在新会话上面。
   if (id !== state.activeId) setFocus('')
+  if (shell.page !== 'chat') { shell.page = 'chat'; persistShell() }
   state.activeId = id
   saveStore()
 }
 
 function newChat() {
   setFocus('')
+  if (shell.page !== 'chat') { shell.page = 'chat'; persistShell() }
   startNewChat(state.folderFilter)
 }
 
@@ -396,6 +398,11 @@ function onPlugins() {
   ui.skills = going
   togglePluginsPage()
 }
+
+function onOffice() {
+  ui.skills = false
+  toggleOfficePage()
+}
 </script>
 
 <template>
@@ -405,6 +412,10 @@ function onPlugins() {
       <button class="sb-nav-item" :title="t('nav.newChatTip')" @click="newChat">
         <Icon name="plus" :size="16" />
         <span>{{ t('nav.newChat') }}</span>
+      </button>
+      <button class="sb-nav-item sb-office-entry" :class="{ on: shell.page === 'office' }" title="AI 角色办公室：自己的团队、工位与协同办公" @click="onOffice">
+        <Icon name="office" :size="16" />
+        <span>AI 办公室</span>
       </button>
       <button class="sb-nav-item" :class="{ on: shell.page === 'plugins' }" :title="t('nav.pluginsTip')" @click="onPlugins">
         <Icon name="layers" :size="16" />
@@ -783,6 +794,8 @@ function onPlugins() {
   background: rgba(var(--w-rgb), 0.09);
   color: var(--accent-text);
 }
+.sb-office-entry .ico { color: #e07a5f; }
+.sb-office-entry.on { background: rgba(224, 122, 95, 0.12); color: #e07a5f; }
 .sb-nav-item .dot {
   flex: none;
   width: 7px;

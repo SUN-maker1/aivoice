@@ -204,6 +204,7 @@ export async function saveProvider(payload: {
   base_url: string
   api_key: string
   models: string[]
+  protocol?: 'openai' | 'anthropic'
 }) {
   const { res, body } = await jsonFetch('/api/providers', {
     method: 'POST',
@@ -760,7 +761,48 @@ export async function wsFile(wsid: string, path: string) {
     '/api/ws/' + encodeURIComponent(wsid) + '/file?path=' + encodeURIComponent(path),
   )
   if (!res.ok || !body?.ok) throw new Error(body?.error || t('读取失败'))
-  return body as { path: string; name: string; size: number; truncated: boolean; text: string }
+  return body as { path: string; name: string; size: number; truncated: boolean; text: string; mtime?: number }
+}
+
+/** 编辑器手动保存 / 内联接受后落盘（带 mtime 冲突保护与自动备份） */
+export async function wsSaveFile(wsid: string, path: string, content: string, baseMtime: number, opts: { force?: boolean; source?: string } = {}) {
+  const { res, body } = await jsonFetch('/api/ws/' + encodeURIComponent(wsid) + '/file', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path, content, base_mtime: baseMtime, force: opts.force === true, source: opts.source || 'manual' }),
+  })
+  return { status: res.status, ...(body as any) } as { status: number; ok: boolean; conflict?: boolean; error?: string; mtime?: number }
+}
+
+export async function wsLspQuery(wsid: string, body: Record<string, any>) {
+  const { res, body: j } = await jsonFetch('/api/ws/lsp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ws_id: wsid, ...body }),
+  })
+  if (!res.ok || !j?.ok) throw new Error(j?.error || t('语义查询失败'))
+  return j
+}
+
+export async function wsFileOutline(wsid: string, path: string): Promise<{ name: string; line: number }[]> {
+  const { res, body } = await jsonFetch('/api/ws/' + encodeURIComponent(wsid) + '/outline?path=' + encodeURIComponent(path))
+  if (!res.ok || !body?.ok) return []
+  return (body.items || []) as { name: string; line: number }[]
+}
+
+export async function wsSymbolSearch(wsid: string, q: string): Promise<{ name: string; path: string; line: number }[]> {
+  const { res, body } = await jsonFetch('/api/ws/' + encodeURIComponent(wsid) + '/symbols?q=' + encodeURIComponent(q))
+  if (!res.ok || !body?.ok) return []
+  return (body.items || []) as { name: string; path: string; line: number }[]
+}
+
+export async function wsInlineEdit(wsid: string, body: Record<string, any>) {
+  const { body: j } = await jsonFetch('/api/ws/inline_edit', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ws_id: wsid, ...body }),
+  })
+  return (j || { ok: false, error: '网络错误' }) as any
 }
 
 /** 打开 IDE 风格代码阅读器（只读），withTree=true 同时展开左侧文件树；path 为空 = 浏览模式（只开文件树） */
@@ -782,6 +824,7 @@ export async function openCodeViewer(wsid: string, path: string, withTree = fals
   try {
     const f = await wsFile(wsid, path)
     codeView.text = f.text
+    codeView.mtime = f.mtime || 0
     codeView.truncated = f.truncated
     codeView.name = f.name
   } catch (e: any) {
@@ -1548,7 +1591,8 @@ export interface AgentRow {
 export async function loadAgents(): Promise<AgentRow[]> {
   try {
     const { body } = await jsonFetch('/api/agents')
-    return Array.isArray(body) ? (body as AgentRow[]) : []
+    if (Array.isArray(body)) return body as AgentRow[]
+    return Array.isArray(body?.agents) ? (body.agents as AgentRow[]) : []
   } catch {
     return []
   }

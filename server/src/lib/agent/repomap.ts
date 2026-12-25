@@ -99,7 +99,7 @@ function loadDocs(root: string, files: string[]): Doc[] {
   if (cache.size > seen.size * 2) for (const r of [...cache.keys()]) if (!seen.has(r)) cache.delete(r)
   return docs
 }
-function symbols(text: string, k: string): [number, string][] {
+function symbols(text: string, k: string, limit = 14): [number, string][] {
   const pats: RegExp[] = defPatterns[k] || cPats
   const hits: [number, number, string][] = []
   for (const pat of pats) {
@@ -118,7 +118,71 @@ function symbols(text: string, k: string): [number, string][] {
     if (seen.has(name) || stop.has(name.toLowerCase())) continue
     seen.add(name)
     uniq.push([line, name])
-    if (uniq.length >= 14) break
+    if (uniq.length >= limit) break
+  }
+  return uniq
+}
+
+const JS_OUTLINE_EXTRA: RegExp[] = [
+  /^(?:export\s+)?(?:const|let)\s+([A-Za-z_$][\w$]*)\s*[=:]/gm,
+  /^\s*(?:export\s+)?(?:interface|type|enum)\s+([A-Za-z_$][\w$]*)/gm,
+]
+const OUTLINE_EXTRA: Record<string, RegExp[]> = {}
+for (const ek of ['ts', 'tsx', 'js', 'jsx', 'vue', 'mjs', 'cjs']) OUTLINE_EXTRA[ek] = JS_OUTLINE_EXTRA
+function outlineSyms(text: string, path: string, limit: number): [number, string][] {
+  const k = kind(path)
+  const base = symbols(text, k, limit)
+  const extraPats = OUTLINE_EXTRA[k]
+  if (!extraPats) return base
+  const all: [number, number, string][] = base.map(([line, name], idx) => [line, idx, name])
+  for (const pat of extraPats) {
+    pat.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = pat.exec(text)) !== null) {
+      const line = text.slice(0, m.index).split('\n').length
+      all.push([line, 100000 + m.index, m[1] || ''])
+    }
+  }
+  all.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]))
+  const seen = new Set<string>()
+  const out: [number, string][] = []
+  for (const [line, , name] of all) {
+    if (!name || seen.has(name)) continue
+    seen.add(name)
+    out.push([line, name])
+    if (out.length >= limit) break
+  }
+  return out
+}
+
+/** 编辑器符号大纲：当前文件内最多 400 个顶层定义（函数/类/常量/interface/type，按行号升序） */
+export function fileOutline(text: string, path: string): { name: string; line: number }[] {
+  return outlineSyms(String(text || ''), path, 400).map(([line, name]) => ({ name, line })).sort((a, b) => a.line - b.line)
+}
+
+/** 工作区符号名检索（复用 mtime 缓存文档，精确 > 前缀 > 子串） */
+export function workspaceSymbolSearch(root: string, query: string, limit = 60): { name: string; path: string; line: number }[] {
+  const q = String(query || '').trim().toLowerCase()
+  if (!q) return []
+  const docs = loadDocs(root, sourceFiles(root))
+  const out: { name: string; path: string; line: number; score: number }[] = []
+  for (const d of docs) {
+    for (const [line, name] of outlineSyms(d.text, d.rel, 100)) {
+      const nl = name.toLowerCase()
+      if (!nl.includes(q)) continue
+      const score = (nl === q ? 100 : nl.startsWith(q) ? 60 : 20) - Math.min(10, d.rel.split('/').length)
+      out.push({ name, path: d.rel, line, score })
+    }
+  }
+  out.sort((a, b) => (b.score - a.score) || a.path.localeCompare(b.path) || a.line - b.line)
+  const seen = new Set<string>()
+  const uniq: { name: string; path: string; line: number }[] = []
+  for (const it of out) {
+    const k = `${it.name}|${it.path}|${it.line}`
+    if (seen.has(k)) continue
+    seen.add(k)
+    uniq.push({ name: it.name, path: it.path, line: it.line })
+    if (uniq.length >= Math.max(1, Math.min(200, limit))) break
   }
   return uniq
 }

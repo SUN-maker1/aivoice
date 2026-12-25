@@ -6,8 +6,9 @@ import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import type { Hono } from 'hono'
 import {
-  loadConfig, saveConfig, normalizeConfig, publicConfig, apiRoot, applyUpstreamModelMeta, probeMissingModelMeta, type ConfigStore,
+  loadConfig, saveConfig, normalizeConfig, publicConfig, modelsUrlFor, llmHeaders, applyUpstreamModelMeta, probeMissingModelMeta, type ConfigStore,
 } from '../config.js'
+import { isMasterRequest } from '../auth.js'
 import type { SessionStore } from '../store.js'
 import { saveHook, normHooks, saveCommand, normCommands } from '../lib/integrations/extensions.js'
 import { MemorySystem, KINDS, SCOPES } from '../lib/agent/memory.js'
@@ -25,13 +26,16 @@ const q = (v: any) => String(v ?? '').trim()
 
 export function registerResourceRoutes(app: Hono, opts: Opts): void {
   const { store, sessions } = opts
+  const masterOnly = (c: any) => isMasterRequest(store, c)
 
-  // ============ 配置导入/导出 ============
+  // ============ 配置导入/导出（含全部明文 API Key，仅主口令可用） ============
   app.get('/api/config/export', (c) => {
+    if (!masterOnly(c)) return c.json({ ok: false, error: '导出完整配置需要主口令' }, 403, NO_STORE)
     const cfg = loadConfig(store)
     return c.json({ ok: true, config: cfg }, 200, NO_STORE)
   })
   app.post('/api/config/import', async (c) => {
+    if (!masterOnly(c)) return c.json({ ok: false, error: '导入完整配置需要主口令' }, 403, NO_STORE)
     const b = await bodyOf(c)
     const incoming = b.config && typeof b.config === 'object' ? b.config : b
     try {
@@ -53,20 +57,32 @@ export function registerResourceRoutes(app: Hono, opts: Opts): void {
     const providers: any[] = Array.isArray(cfg.providers) ? cfg.providers : []
     const id = q(b.id) || ('p' + Date.now().toString(36))
     const idx = providers.findIndex((p) => p.id === id)
-    const prevModels: string[] = idx >= 0 && Array.isArray(providers[idx].models) ? providers[idx].models.map(String) : []
+    const prev = idx >= 0 ? providers[idx] : null
+    const prevKey = String(prev?.api_key || '')
+    const rawKey = q(b.api_key)
+    const isMaskedKey = rawKey.includes('•') || rawKey === '***'
+    const nextKey = b.clear_api_key === true ? '' : (rawKey && !isMaskedKey ? rawKey : prevKey)
+    const nextBaseUrl = q(b.base_url) || String(prev?.base_url || '')
+    const baseChanged = !!prev && nextBaseUrl !== String(prev.base_url || '')
+    const protocolChanged = (b.protocol === 'anthropic' || b.protocol === 'openai') && b.protocol !== (prev?.protocol === 'anthropic' ? 'anthropic' : 'openai')
+    if (!masterOnly(c) && (idx < 0 || baseChanged || protocolChanged || (rawKey && !isMaskedKey && rawKey !== prevKey) || b.clear_api_key === true)) {
+      return c.json({ ok: false, error: '新增运营商或修改协议 / 接口地址 / API Key 需要主口令' }, 403, NO_STORE)
+    }
+    const prevModels: string[] = idx >= 0 && Array.isArray(prev.models) ? prev.models.map(String) : []
     const nextModels: string[] = Array.isArray(b.models) ? [...new Set<string>(b.models.map(String))] : prevModels
-    const prevManual: string[] = idx >= 0 && Array.isArray(providers[idx].manual_models) ? providers[idx].manual_models.map(String) : []
+    const prevManual: string[] = idx >= 0 && Array.isArray(prev.manual_models) ? prev.manual_models.map(String) : []
     // 手动新增/删除的模型记入 manual_models，防止 /refresh 用上游 /models 全量覆盖时冲掉手动添加项
     const addedManual = Array.isArray(b.models) ? nextModels.filter((m) => !prevModels.includes(m)) : []
     const removed = prevModels.filter((m) => !nextModels.includes(m))
     const manualModels = [...new Set([...prevManual.filter((m) => !removed.includes(m)), ...addedManual])]
     const entry = {
-      ...(idx >= 0 ? providers[idx] : {}),
+      ...(prev || {}),
       id,
-      name: q(b.name) || (idx >= 0 ? providers[idx].name : '') || id,
-      // 局部更新（如只加模型 ID）时未带的字段要保留原值，不能被清空
-      base_url: q(b.base_url) || (idx >= 0 ? providers[idx].base_url : ''),
-      api_key: q(b.api_key) || (idx >= 0 ? providers[idx].api_key : ''),
+      name: q(b.name) || (prev ? prev.name : '') || id,
+      // 局部更新（如只加模型 ID）时未带的字段要保留原值，不能被清空；掩码回显绝不写回磁盘
+      base_url: nextBaseUrl,
+      api_key: nextKey,
+      protocol: b.protocol === 'anthropic' || b.protocol === 'openai' ? b.protocol : (prev?.protocol === 'anthropic' ? 'anthropic' : 'openai'),
       models: nextModels,
       manual_models: manualModels,
       enabled: b.enabled !== false,
@@ -78,8 +94,22 @@ export function registerResourceRoutes(app: Hono, opts: Opts): void {
     return c.json({ ok: true, provider: publicProvider(entry) }, 200, NO_STORE)
   })
   app.delete('/api/providers/:id', (c) => {
+    if (!masterOnly(c)) return c.json({ ok: false, error: '删除运营商需要主口令' }, 403, NO_STORE)
     const cfg = loadConfig(store)
-    cfg.providers = (cfg.providers || []).filter((p: any) => p.id !== c.req.param('id'))
+    const removedId = c.req.param('id')
+    cfg.providers = (cfg.providers || []).filter((p: any) => p.id !== removedId)
+    if (!cfg.providers.length) {
+      cfg.base_url = ''
+      cfg.api_key = ''
+      cfg.model = ''
+      cfg.active = { provider: '', model: '' }
+    } else if (cfg.active?.provider === removedId || !(cfg.providers || []).some((p: any) => p.id === cfg.active?.provider)) {
+      const first = cfg.providers[0]
+      cfg.active = { provider: first.id, model: first.models?.[0] || '' }
+      cfg.base_url = String(first.base_url || '')
+      cfg.api_key = String(first.api_key || '')
+      cfg.model = cfg.active.model
+    }
     saveConfig(store, cfg)
     return c.json({ ok: true }, 200, NO_STORE)
   })
@@ -91,7 +121,34 @@ export function registerResourceRoutes(app: Hono, opts: Opts): void {
     const meta = { ...(p.model_meta || {}) }
     const model = q(b.model)
     if (!model) return c.json({ ok: false, error: '缺少 model' }, 400)
-    meta[model] = { ...(meta[model] || {}), ...b }
+    const nextMeta: Record<string, any> = { ...(meta[model] || {}) }
+    // 白名单字段更新：不允许外部直接塞 thinking_wire/caps_source 等内部学习字段
+    if ('thinking' in b) {
+      const THINK_SET = new Set(['auto', 'off', 'low', 'medium', 'high', 'xhigh', 'persistent'])
+      if (!THINK_SET.has(String(b.thinking))) return c.json({ ok: false, error: '非法思考档位' }, 400)
+      nextMeta.thinking = String(b.thinking)
+    }
+    if ('caps' in b) {
+      if (Array.isArray(b.caps)) {
+        nextMeta.caps = b.caps.filter((x: any) => ['vision', 'image', 'audio', 'video', 'reasoning', 'realtime'].includes(String(x)))
+        nextMeta.caps_source = 'manual'
+      } else if (b.caps === null) {
+        delete nextMeta.caps
+        delete nextMeta.caps_source
+      }
+    }
+    if ('ctx' in b) {
+      if (b.ctx === null || b.ctx === '') {
+        delete nextMeta.ctx
+        delete nextMeta.ctx_source
+      } else if (typeof b.ctx === 'number' && Number.isFinite(b.ctx) && b.ctx >= 1000 && b.ctx <= 10_000_000) {
+        nextMeta.ctx = Math.trunc(b.ctx)
+        nextMeta.ctx_source = 'manual'
+      } else {
+        return c.json({ ok: false, error: '上下文窗口需在 1000 ~ 10,000,000 之间' }, 400)
+      }
+    }
+    meta[model] = nextMeta
     p.model_meta = meta
     saveConfig(store, cfg)
     return c.json({ ok: true }, 200, NO_STORE)
@@ -101,11 +158,10 @@ export function registerResourceRoutes(app: Hono, opts: Opts): void {
     const p = (cfg.providers || []).find((x: any) => x.id === c.req.param('id'))
     if (!p) return c.json({ ok: false, error: '运营商不存在' }, 404)
     try {
-      const key = String(p.api_key || '')
-      const res = await fetch(`${apiRoot(p)}/models`, { headers: key ? { Authorization: `Bearer ${key}` } : {}, signal: AbortSignal.timeout(15000) })
+      const res = await fetch(modelsUrlFor(p), { headers: llmHeaders(p), signal: AbortSignal.timeout(15000) })
       if (!res.ok) return c.json({ ok: false, error: `HTTP ${res.status}` }, 200, NO_STORE)
       const data: any = await res.json()
-      const items = Array.isArray(data) ? data : (data.data || [])
+      const items = Array.isArray(data) ? data : (data.data || data.models || [])
       const models = items.map((m: any) => String(m.id || m.name || '')).filter(Boolean)
       if (models.length) {
         const manual = new Set<string>(Array.isArray(p.manual_models) ? p.manual_models.map(String) : [])
@@ -146,7 +202,7 @@ export function registerResourceRoutes(app: Hono, opts: Opts): void {
     routing.model_locked = true
     cfg.routing = routing
     saveConfig(store, cfg)
-    return c.json({ ok: true, model: cfg.model, model_locked: true, config: publicConfig(cfg) }, 200, NO_STORE)
+    return c.json({ ok: true, model: cfg.model, model_locked: true, config: publicConfig(cfg, masterOnly(c)) }, 200, NO_STORE)
   })
   app.post('/api/perm-mode', async (c) => {
     const b = await bodyOf(c)
@@ -353,14 +409,31 @@ export function registerResourceRoutes(app: Hono, opts: Opts): void {
 
   // ============ 计费/单价 ============
   app.get('/api/billing/balance', (c) => c.json({ ok: true, balance: null, note: 'TS 后端不查询运营商余额' }, 200, NO_STORE))
-  app.get('/api/billing/prices', (c) => c.json(loadConfig(store).prices || {}, 200, NO_STORE))
+  app.get('/api/billing/prices', (c) => {
+    const pk = q(c.req.query('provider'))
+    if (pk) {
+      const cfg = loadConfig(store)
+      return c.json({ provider: pk, prices: cfg.provider_prices?.[pk] || {}, global_prices: cfg.prices || {} }, 200, NO_STORE)
+    }
+    return c.json(loadConfig(store).prices || {}, 200, NO_STORE)
+  })
   app.post('/api/billing/prices', async (c) => {
     const b = await bodyOf(c)
     const cfg = loadConfig(store)
-    const prices = { ...(cfg.prices || {}) }
-    if (b.clear) delete prices[q(b.model)]
-    else prices[q(b.model)] = { in: Number(b.in) || 0, cached_in: Number(b.cached_in) || 0, out: Number(b.out) || 0, source: q(b.source) || '自定义单价' }
-    cfg.prices = prices
+    const pk = q(b.provider)
+    if (pk) {
+      const provider_prices = { ...(cfg.provider_prices || {}) }
+      const table = { ...(provider_prices[pk] || {}) }
+      if (b.clear) delete table[q(b.model)]
+      else table[q(b.model)] = { in: Number(b.in) || 0, cached_in: Number(b.cached_in) || 0, out: Number(b.out) || 0, source: q(b.source) || `运营商 ${pk} 自定义单价` }
+      provider_prices[pk] = table
+      cfg.provider_prices = provider_prices
+    } else {
+      const prices = { ...(cfg.prices || {}) }
+      if (b.clear) delete prices[q(b.model)]
+      else prices[q(b.model)] = { in: Number(b.in) || 0, cached_in: Number(b.cached_in) || 0, out: Number(b.out) || 0, source: q(b.source) || '自定义单价' }
+      cfg.prices = prices
+    }
     saveConfig(store, cfg)
     return c.json({ ok: true }, 200, NO_STORE)
   })

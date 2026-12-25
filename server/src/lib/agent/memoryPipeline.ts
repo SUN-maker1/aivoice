@@ -4,6 +4,8 @@ import { loadConfig, type ConfigStore } from '../../config.js'
 import { estimateCost, providerForModel } from '../../llm.js'
 import type { SessionStore } from '../../store.js'
 import { llmOnce, lastLlmError } from '../llm/llmonce.js'
+import { buildThinkingWire } from '../llm/thinkingWire.js'
+import { isQuotaExhausted } from '../../failover.js'
 import { parseJsonObject } from '../common/jsonmode.js'
 
 const timers = new Map<string, NodeJS.Timeout>()
@@ -39,14 +41,19 @@ function serializeRollout(messages: any[]): string {
 
 async function callJson(store: ConfigStore, sessions: SessionStore, cfg: any, messages: Array<{ role: string; content: string }>, maxTokens: number): Promise<any | null> {
   const model = String(cfg.memory_model || cfg.routing?.summary_model || cfg.model || '').trim()
+  const targetProv = providerForModel(cfg, model) || cfg
+  // JSON 结构化提取属机械小任务：单次调用显式关思考（不改用户思考档），避免思考吃掉小 maxTokens 预算导致空正文重试
+  const offWire = buildThinkingWire(targetProv, model, 'off')
   let usage = { prompt: 0, completion: 0, cached: 0 }
   const answer = await llmOnce(store, cfg, messages, {
     model, maxTokens, timeoutMs: 120_000,
+    provider: providerForModel(cfg, model) || undefined,
+    extraBody: offWire.params,
     onUsage: (u) => { usage = u },
   })
   if (usage.prompt || usage.completion) {
     const prov = providerForModel(cfg, model) || cfg
-    const [cost] = estimateCost(cfg, model, usage.prompt, usage.completion, usage.cached)
+    const [cost] = estimateCost(cfg, model, usage.prompt, usage.completion, usage.cached, String(prov.id || prov.name || ''))
     sessions.logUsage({
       ts: Date.now() / 1000, provider: String(prov.name || prov.id || ''), model,
       prompt: usage.prompt, completion: usage.completion, cached: usage.cached,
@@ -109,10 +116,12 @@ async function extractRollout(store: ConfigStore, sessions: SessionStore, conv: 
       generated_at: Date.now(), error: '', retries: 0,
     })
   } catch (e: any) {
+    const msg = String(e?.message || e)
+    const quotaStop = isQuotaExhausted(0, msg) || /余额不足|额度不足|insufficient[_ ]?(?:quota|balance)/i.test(msg)
     const prev = db.prepare('SELECT retries FROM memory_rollouts WHERE conv_id=?').get(conv.id) as any
     saveRollout(db, conv.id, {
-      status: 'failed', error: String(e?.message || e).slice(0, 300),
-      retries: Number(prev?.retries || 0) + 1,
+      status: 'failed', error: msg.slice(0, 300),
+      retries: quotaStop ? 3 : Number(prev?.retries || 0) + 1, // 没额度就停止自动重试（retry>=3 不再自动重跑）
     })
   }
 }

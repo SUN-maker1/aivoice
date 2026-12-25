@@ -56,4 +56,12 @@ describe('ToolDetail reqres 明细（截断回归）', () => {
     expect(w.findAll('.td-codeblk').length).toBe(0)
     expect(w.find('.td-pre').text()).toContain('plain text args')
   })
+
+  it('read 片段把后端数字行号拆到 gutter，HTML 内嵌 JS 也有高亮', () => {
+    const detail = { t: 'read', path: 'a.html', from: 111, to: 112, total: 130, snippet: '111\tvar x = 1;\n112\tif (x > 0) x++;' } as any
+    const w = mount(ToolDetail, { props: { detail } })
+    expect(w.findAll('.td-rc-no').map((n) => n.text())).toEqual(['111', '112'])
+    expect(w.find('.td-rc-code').text()).toBe('var x = 1;')
+    expect(w.findAll('.td-rc-code')[1].html()).toContain('tk-k')
+  })
 })

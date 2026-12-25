@@ -19,6 +19,8 @@ import {
   removeResumeTask,
   hasResumeTask,
   resumableTasks,
+  editorCtx,
+  codeView,
   type Msg,
   type Conv,
   type Source,
@@ -27,7 +29,7 @@ import {
 } from './state'
 import { mdToHtml, extractCodeBlocks } from './md'
 import { enqueueServerAudio, enqueueSpeechChunk, stopSpeaking, waitTtsIdle } from './tts'
-import { openSettings, apiHeaders, withToken, notifyOS } from './api'
+import { openSettings, apiHeaders, withToken, notifyOS, injectChatMessage } from './api'
 import { playDoneSound, playErrorSound } from './sound'
 import { shrinkDataUrl } from './images'
 import { activeModel, activeModelMeta, modelMeta } from './models'
@@ -327,6 +329,21 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     // 这时用户再发消息会被静默丢掉（表现就是「AI 不回我」）。没有 abort 句柄 = 已经没人
     // 在真正生成，直接自愈清掉；还在生成才提示等待。
     if (!aborts[conv.id]) {
+      endStream(conv.id)
+    } else if (opts.cuMode) {
+      // Skydive 桌面任务执行中再发文字：主窗口此时处于最小化，toast 提示看不到等于静默丢任务。
+      // 改为把文字注入正在运行的双模循环任务（drainSteer 现场指导，下一轮 S1 立即看到并停掉旧队列）。
+      const taskId = conv.resumeTasks?.find((rt) => rt.status === 'running' || rt.status === 'reconnecting')?.taskId || ''
+      if (taskId && content) {
+        const ok = await injectChatMessage(taskId, content).catch(() => false)
+        if (ok) {
+          conv.messages.push({ role: 'user', content, ts: Date.now() })
+          if (conv.title === '新对话') conv.title = content.slice(0, 18) + (content.length > 18 ? '…' : '')
+          saveStore(true)
+          toast(t('已作为现场指导注入正在执行的任务'))
+          return
+        }
+      }
       endStream(conv.id)
     } else {
       toast(t('这个对话还在生成，等它结束或点停止后再发'))
@@ -630,8 +647,18 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     const effThinking = baseThinking !== 'auto'
       ? baseThinking
       : effRunMode === 'fast' ? 'low' : effRunMode === 'plan' ? 'high' : baseThinking
+    // IDE 编辑器现场：当前打开的代码文件光标/选区随本轮带给后端（不写入历史，不同工作区不串带）
+    const editorPayload = editorCtx.enabled && editorCtx.path && (!conv.ws || conv.ws === editorCtx.wsId)
+      ? {
+          path: editorCtx.path,
+          cursor_line: editorCtx.cursorLine || 1,
+          ...(editorCtx.startLine ? { start_line: editorCtx.startLine, end_line: editorCtx.endLine || editorCtx.startLine } : {}),
+          ...(editorCtx.text ? { text: editorCtx.text.slice(0, 6000) } : {}),
+        }
+      : undefined
     const payload = {
       search: 'auto',
+      editor_context: editorPayload,
       // 运行模式：plan=先规划后执行（后端注入只读 plan 提示），fast=快出结果
       run_mode: effRunMode,
       voice: !!ui.voiceOpen,
@@ -669,7 +696,12 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           return { role: m.role, content: text }
         }),
     }
-
+    if (editorPayload && !codeView.open) {
+      editorCtx.path = ''
+      editorCtx.text = ''
+      editorCtx.startLine = 0
+      editorCtx.endLine = 0
+    }
     // 续传走 GET，正常发送走 POST（建任务 + 收流合在一个请求里，少一次往返）
     if (opts.taskId) {
       currentTaskId = opts.taskId
@@ -973,6 +1005,24 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             // 工具轮次到上限，服务端会输出交接清单
             live.thinking = false
             live.note = t('步骤较多，正在整理进度与下一步…')
+            scrollToBottom(false)
+            continue
+          }
+          if (obj.status === 'turn_reset') {
+            // 断流重试/被拦截草稿/伪工具标记重试：清掉本轮已流出的草稿，等下一段新正文整体替换（不拼接）
+            if (obj.reset !== false) {
+              full = ''
+              heldText = ''
+              speakBuf = ''
+              resetPending = true
+            }
+            continue
+          }
+          if (obj.status === 'thinking_adapted') {
+            // 思考参数按上游真实支持格式调整/档位收敛提示：明确展示实际上游生效的思考档
+            const note = String(obj.note || t('思考参数已按上游支持格式调整'))
+            live.note = note
+            toast(note, 4200)
             scrollToBottom(false)
             continue
           }

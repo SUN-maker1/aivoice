@@ -201,7 +201,20 @@ export function cuVoiceWsHandler(deps: { store: ConfigStore; sessions: SessionSt
                         { type: 'image_url', image_url: { url: `data:image/jpeg;base64,${f.b64}` } },
                       ] }] as any
                       const t0v = Date.now()
-                      desc = String((await llmOnce(deps.store, vcfg, msgs, { model: picked.model, maxTokens: 140, timeoutMs: 7000 })) || '').trim()
+                      desc = String((await llmOnce(deps.store, vcfg, msgs, {
+                        model: picked.model,
+                        provider: picked.prov || undefined,
+                        maxTokens: 140,
+                        timeoutMs: 7000,
+                        onUsage: (u) => {
+                          try {
+                            deps.sessions?.logUsage({
+                              provider: String(picked.prov?.name || picked.prov?.id || ''), model: picked.model,
+                              prompt: u.prompt, completion: u.completion, cached: u.cached, cost: null, kind: 'cu_vision',
+                            })
+                          } catch { /* ignore */ }
+                        },
+                      })) || '').trim()
                       recordLatency({ kind: 'cu_locate', action: 'describe_screen', model: picked.model, elapsed_ms: Date.now() - t0v, ok: !!desc })
                     }
                   }

@@ -1,68 +1,183 @@
-// 一次性 LLM 调用（对齐 main.py 的 _llm_once）：给 /api/btw、任务 AI 播报这类
-// 「带最近几条历史、不带工具、拿一段正文就走」的场景用，不走对话主循环。
-import { loadConfig, apiRoot, authHeaders, type ConfigStore } from '../../config.js'
-import { providerForModel } from '../../llm.js'
+// 一次性 LLM 调用：供 /api/btw、记忆提取、任务播报、cuDecide、视觉定位、子代理与摘要压缩使用。
+// 支持运营商级 protocol（openai / anthropic），通过统一 transport 做协议转换。
+import { loadConfig, providerProtocol, chatCompletionsUrl, llmHeaders, type ConfigStore } from '../../config.js'
+import { providerForModel, usageOf } from '../../llm.js'
+import { isQuotaExhausted } from '../../failover.js'
+import { buildChatRequestBody, extraBodyForAnthropic, parseNonStreamChatResponse } from './transport.js'
+import { isOpenAiOfficialReasoningModel, isThinkingParamError, nextThinkingCandidates } from './thinkingWire.js'
 
 export let lastLlmError = ''
 
 export type Msg = { role: string; content: string | any[] }
 type Cfg = Record<string, any>
 
-export async function llmOnce(
+export interface OnceUsage {
+  prompt: number
+  completion: number
+  cached: number
+}
+
+export interface OnceDetailedResult {
+  text: string | null
+  message: Cfg | null
+  usage: OnceUsage | null
+  status: number
+  finishReason: string
+  error: string
+}
+
+export interface OnceOptions {
+  maxTokens?: number
+  model?: string
+  timeoutMs?: number
+  provider?: Cfg
+  tools?: any[]
+  extraBody?: Cfg
+  onUsage?: (usage: OnceUsage) => void
+  onError?: (message: string) => void
+}
+
+export async function llmOnceDetailed(
   store: ConfigStore,
   cfg: any,
   messages: Msg[],
-  opts: {
-    maxTokens?: number; model?: string; timeoutMs?: number;
-    /** 单次请求附加的 payload 字段（如临时关思考：thinking/enable_thinking/reasoning_effort），不回写用户配置 */
-    extraBody?: Cfg;
-    onUsage?: (usage: { prompt: number; completion: number; cached: number }) => void;
-    /** 本次调用的独立错误回调（并发调用时不会读到别的请求的 lastLlmError） */
-    onError?: (message: string) => void;
-  } = {},
-): Promise<string | null> {
-  const fail = (msg: string): null => {
+  opts: OnceOptions = {},
+): Promise<OnceDetailedResult> {
+  const fail = (msg: string, status = 0, usage: OnceUsage | null = null): OnceDetailedResult => {
     lastLlmError = msg
     opts.onError?.(msg)
-    return null
+    return { text: null, message: null, usage, status, finishReason: '', error: msg }
   }
   lastLlmError = ''
   const model = (opts.model || cfg.model || '').trim()
   if (!model) return fail('没有可用模型')
-  const prov = providerForModel(cfg, model) || null
+  const prov = opts.provider || providerForModel(cfg, model) || null
   if (!prov) return fail(`没有运营商配置了模型 ${model}`)
-  // 必须走 apiRoot 归一化：用户可能把运营商 base_url 填成完整端点（如 https://host/v1/chat/completions），
-  // 直接拼 /chat/completions 会变成 …/chat/completions/chat/completions → 404，CU 的视觉定位/快速判定全军覆没。
-  let root = ''
-  try { root = apiRoot(prov) } catch (e: any) { return fail(`运营商 base_url 无效：${e?.message || e}`) }
-  const key = (prov.api_key || '').trim()
-  try {
-    const res = await fetch(`${root}/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) },
-      body: JSON.stringify({ model, messages, max_tokens: opts.maxTokens ?? 600, stream: false, ...(opts.extraBody || {}) }),
-      signal: AbortSignal.timeout(opts.timeoutMs ?? 60000),
-    })
-    if (!res.ok) return fail(`上游返回 ${res.status}: ${(await res.text()).slice(0, 200)}`)
-    const data: any = await res.json()
-    const u = data?.usage || {}
-    // 与 src/llm.ts usageOf 保持同一套字段，避免 DeepSeek/Anthropic/Gemini 命中被记成 0
-    const rawCached = u.prompt_tokens_details?.cached_tokens
-      ?? u.prompt_cache_hit_tokens
-      ?? u.cache_read_input_tokens
-      ?? u.cached_content_token_count
-      ?? u.cached_tokens
-      ?? 0
-    const usage = {
-      prompt: Number(u.prompt_tokens ?? u.input_tokens ?? 0) || 0,
-      completion: Number(u.completion_tokens ?? u.output_tokens ?? 0) || 0,
-      cached: Number(rawCached) || 0,
+
+  const baseMaxTokens = Math.max(1, Math.trunc(Number(opts.maxTokens ?? 600)) || 600)
+  const makeBody = (extraIn: Cfg, maxTok: number): Cfg => {
+    if (providerProtocol(prov) === 'anthropic') {
+      const anthExtra = extraBodyForAnthropic(extraIn)
+      const thinking = anthExtra.thinking
+      const minMax = thinking?.type === 'enabled' ? Math.trunc(Number(thinking.budget_tokens)) + 1024 : 0
+      return buildChatRequestBody(prov, model, {
+        model,
+        messages,
+        max_tokens: Math.max(maxTok, minMax),
+        stream: false,
+        ...anthExtra,
+        ...(opts.tools?.length ? { tools: opts.tools } : {}),
+      }, { anthropicCache: false })
     }
-    if (usage.prompt || usage.completion) opts.onUsage?.(usage)
-    const content = String(data?.choices?.[0]?.message?.content ?? '')
-    if (content.trim()) return content.trim()
-    return fail('上游返回 200 但正文为空（可能是 realtime 专用模型或思考吃光 token）')
-  } catch (exc: any) {
-    return fail(`${exc?.name || 'Error'}: ${exc?.message || exc}`)
+    const extra = { ...extraIn }
+    const officialReasoning = isOpenAiOfficialReasoningModel(prov, model)
+    if (officialReasoning && 'temperature' in extra && Number(extra.temperature) !== 1) delete extra.temperature
+    return {
+      model,
+      messages,
+      ...(officialReasoning ? { max_completion_tokens: Math.max(maxTok, 1024) } : { max_tokens: maxTok }),
+      stream: false,
+      ...(opts.tools?.length ? { tools: opts.tools } : {}),
+      ...extra,
+    }
   }
+
+  let currentExtra: Cfg = { ...(opts.extraBody || {}) }
+  let curMaxTokens = baseMaxTokens
+  const THINK_EXTRA_KEYS = ['thinking', 'reasoning_effort', 'enable_thinking', 'thinking_budget']
+  const stripThinkExtra = (obj: Cfg): Cfg => {
+    const out = { ...obj }
+    for (const k of THINK_EXTRA_KEYS) delete out[k]
+    return out
+  }
+  const origThinkExtra = { ...currentExtra }
+  for (const k of THINK_EXTRA_KEYS) if (!(k in origThinkExtra)) delete origThinkExtra[k]
+  const hasThinkParams = Object.keys(origThinkExtra).length > 0
+  const origEffort = String(currentExtra.reasoning_effort || '')
+  const levelHint = currentExtra.enable_thinking === false || origEffort === 'none' || currentExtra.thinking?.type === 'disabled'
+    ? 'off'
+    : (['off', 'low', 'medium', 'high', 'xhigh', 'persistent'].includes(origEffort) ? origEffort : 'low')
+  const triedThinkJson = new Set<string>([JSON.stringify(origThinkExtra)])
+  let thinkAdaptCount = 0
+  const totalAttemptsMax = 4 // 首次 + 最多 3 次思考参数编码自适配
+
+  for (let attempt = 0; attempt < totalAttemptsMax; attempt++) {
+    let body: Cfg
+    try {
+      body = makeBody(currentExtra, curMaxTokens)
+    } catch (e: any) {
+      return fail(`运营商接口地址无效：${e?.message || e}`)
+    }
+
+    let res: Response
+    try {
+      res = await fetch(chatCompletionsUrl(prov), {
+        method: 'POST',
+        headers: llmHeaders(prov, false),
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(opts.timeoutMs ?? 60000),
+      })
+    } catch (exc: any) {
+      return fail(`${exc?.name || 'Error'}: ${exc?.message || exc}`)
+    }
+
+    if (!res.ok) {
+      const detail = (await res.text().catch(() => '')).slice(0, 300)
+      // 余额/额度耗尽绝不重试、绝不换参绕试
+      if (isQuotaExhausted(res.status, detail)) return fail(`上游返回 ${res.status}: ${detail}`, res.status)
+      if (hasThinkParams && thinkAdaptCount < 3 && isThinkingParamError(res.status, detail)) {
+        const cands = nextThinkingCandidates(prov, model, levelHint, triedThinkJson, 1)
+        const next = cands[0]
+        if (next) {
+          thinkAdaptCount++
+          currentExtra = { ...stripThinkExtra(currentExtra), ...next.params }
+          const minNeed = Number((next.params.thinking as any)?.budget_tokens || next.params.thinking_budget || 0) + 1024
+          if (minNeed > 1024) curMaxTokens = Math.max(curMaxTokens, minNeed)
+          continue
+        }
+      }
+      return fail(`上游返回 ${res.status}: ${detail}`, res.status)
+    }
+
+    let raw: any
+    try {
+      raw = await res.json()
+    } catch (exc: any) {
+      return fail(`上游返回非 JSON：${exc?.message || exc}`, 200)
+    }
+    if (raw?.error && typeof raw.error === 'object' && !Array.isArray(raw.choices)) {
+      const msg = String(raw.error.message || '').slice(0, 240)
+      return fail(`上游错误 ${raw.error.code || raw.error.type || ''}: ${msg}`, 200)
+    }
+    const data: Cfg = parseNonStreamChatResponse(prov, raw)
+    const u = usageOf(data)
+    const usage = u ? { prompt: u.prompt, completion: u.completion, cached: u.cached } : null
+    if (usage && (usage.prompt || usage.completion)) opts.onUsage?.(usage)
+    const choice = data?.choices?.[0]
+    const message: Cfg | null = choice?.message && typeof choice.message === 'object' ? choice.message : null
+    const content = String(message?.content ?? '').trim()
+    const hasToolCalls = Array.isArray(message?.tool_calls) && message.tool_calls.length > 0
+    if (!message || (!content && !hasToolCalls)) {
+      return fail('上游返回 200 但正文为空（可能是 realtime 专用模型或思考吃光 token）', 200, usage)
+    }
+    return {
+      text: content || null,
+      message,
+      usage,
+      status: 200,
+      finishReason: String(choice?.finish_reason || ''),
+      error: '',
+    }
+  }
+  return fail('上游请求重试次数已用尽')
+}
+
+export async function llmOnce(
+  store: ConfigStore,
+  cfg: any,
+  messages: Msg[],
+  opts: OnceOptions = {},
+): Promise<string | null> {
+  const r = await llmOnceDetailed(store, cfg, messages, opts)
+  return r.text
 }
