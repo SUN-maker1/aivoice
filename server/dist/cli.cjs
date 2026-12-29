@@ -376972,7 +376972,9 @@ async function handleBrowserTool(args, convId, emit, ctx) {
       cdpArgs.url = `/api/preview/${ticket}/${wsId}/${raw2.replace(/^\/+/, "")}`;
     }
   }
-  let st2 = await runCdpBrowserAction(convId, cdpArgs);
+  const snap0 = getConvPreviewSnapshot(convId);
+  const hasKnownPage = !!String(cdpArgs.url || "").trim() || !!snap0.url || !!(ticket && snap0.lastHtmlRel);
+  let st2 = hasKnownPage ? await runCdpBrowserAction(convId, cdpArgs) : null;
   if (!st2) {
     const bridgeId = `br_${(0, import_node_crypto16.randomBytes)(8).toString("hex")}`;
     emit({ browser: { ...args, conv_id: convId, bridge_id: bridgeId } });

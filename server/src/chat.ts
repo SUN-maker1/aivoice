@@ -4604,7 +4604,10 @@ async function handleBrowserTool(args: Cfg, convId: string, emit: (ev: any) => v
     }
   }
 
-  let st = await runCdpBrowserAction(convId, cdpArgs)
+  const snap0 = getConvPreviewSnapshot(convId)
+  const hasKnownPage = !!String(cdpArgs.url || '').trim() || !!snap0.url || !!(ticket && snap0.lastHtmlRel)
+  // 没有已知目标页面时不截 about:blank 空白页：直接回落右侧 UI 预览桥截当前预览面板
+  let st = hasKnownPage ? await runCdpBrowserAction(convId, cdpArgs) : null
   if (!st) {
     const bridgeId = `br_${randomBytes(8).toString('hex')}`
     emit({ browser: { ...args, conv_id: convId, bridge_id: bridgeId } })
