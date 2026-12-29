@@ -1332,7 +1332,7 @@ watch(
                 <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 9l4 4-4 4" /><path d="M11 15h6" /><rect x="2" y="4" width="20" height="16" rx="3" /></svg>
               </span>
               <span class="tp-label">{{ t('pill.bash') }}</span>
-              <span v-if="bashRunning" class="bash-run"><i class="pulse"></i>{{ activeBtasks.length ? t('后台 {n} 项', { n: String(activeBtasks.length) }) : t('pill.running') }}</span>
+              <span v-if="bashRunning" class="bash-run bash-run-dot" :title="t('pill.running')"><i class="pulse"></i></span>
               <svg class="tp-chev" :class="{ open: bashOpen }" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
             </button>
             <Transition name="task">
@@ -2922,6 +2922,7 @@ watch(
   position: relative;
   width: 100%;
   max-width: 100%;
+  --strip-inset: 12px;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -2931,12 +2932,12 @@ watch(
   align-items: center;
   gap: 7px;
   /* 宽度封顶；能摆几个摆几个，放不下的由 measureStrip 折叠进「更多」，不靠裁切。
-     左右各内收 12px，让胶囊不顶在最外沿（不动 .task-wrap 浮层锚点） */
+     左右各内收 12px，让胶囊不顶在最外沿；向上展开的浮层共用同一内收量，不比胶囊更宽 */
   width: 100%;
   box-sizing: border-box;
   max-width: 100%;
   min-width: 0;
-  padding: 0 12px;
+  padding: 0 var(--strip-inset);
   flex-wrap: nowrap;
 }
 .strip-item { flex: none; }
@@ -3069,11 +3070,12 @@ watch(
 .task-list {
   position: absolute;
   /* 向上展开（Kimi Code 式）：面板出现在胶囊行上方，不再盖住输入框。
-     left:0 + 100% 宽：与输入卡左边缘对齐、同宽（图3/图4的效果）。 */
+     左右与 .strip-row 共用 --strip-inset 内收，和胶囊左右边缘对齐、不顶到输入卡外沿。 */
   bottom: calc(100% + 8px);
-  left: 0;
+  left: var(--strip-inset);
+  right: var(--strip-inset);
   z-index: var(--z-strip);
-  width: 100%;
+  width: auto;
   padding: 7px 10px;
   border-radius: 13px;
   background: var(--surface);
@@ -3083,9 +3085,9 @@ watch(
   flex-direction: column;
   gap: 2px;
 }
-/* 命令列表：与输入卡同宽（随 .task-list 的 100%），等宽字体展示命令原文 */
+/* 命令列表：沿用 .task-list 的内收宽度，等宽字体展示命令原文 */
 .bash-list {
-  width: 100%;
+  width: auto;
 }
 .bash-list .tr-text.mono {
   font-family: var(--font-mono);
@@ -3120,6 +3122,10 @@ watch(
   gap: 5px;
   font-size: 11.5px;
   color: var(--accent);
+}
+.bash-run.bash-run-dot {
+  gap: 0;
+  margin-left: -2px;
 }
 .bash-run .pulse {
   width: 6px;
@@ -3189,9 +3195,9 @@ watch(
   background: var(--accent);
   animation: bashpulse 1.1s ease-in-out infinite;
 }
-/* Agent 列表：复用 .task-list 的 100% 宽；每行紧凑单行，点行 → 右视图「子代理」面板 */
+/* Agent 列表：沿用 .task-list 的内收宽度；每行紧凑单行，点行 → 右视图「子代理」面板 */
 .agent-list {
-  width: 100%;
+  width: auto;
 }
 .agent-list .task-row.ag-item {
   cursor: pointer;

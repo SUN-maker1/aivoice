@@ -9,6 +9,9 @@ import { formatScopeText, parseScopeText } from '../lib/officeCollab'
 import { buildCharacterRecipe, safeRecipeFilename, OFFICE_DEPT_PRESETS } from '../lib/officePhase3'
 import OfficeAvatarPreview from './OfficeAvatarPreview.vue'
 import OfficeAvatarBadge from './OfficeAvatarBadge.vue'
+import OfficeFaceMaker from './OfficeFaceMaker.vue'
+import type { SpriteMood } from '../lib/officeSprites'
+import { defaultFaceParams, normalizeOfficeAvatar, randomFaceParams, randomHairParams } from '../lib/officeAvatarParts'
 
 const props = defineProps<{
   mode: 'create' | 'edit'
@@ -16,6 +19,8 @@ const props = defineProps<{
   defaultDesk?: number | null
   meta: OfficeMeta
   existing: OfficeCharacter[]
+  initialStep?: number
+  initialLookTab?: 'face' | 'outfit' | 'info'
 }>()
 
 const emit = defineEmits<{
@@ -35,43 +40,22 @@ const PALETTES = [
 ]
 
 const SPECIES_LIST = [
-  { key: 'human', label: '人类同事', sub: '发型肤色穿搭自由组合' },
-  { key: 'robot', label: '机器人', sub: '金属外壳 LED 面罩' },
-  { key: 'cat', label: '猫咪', sub: '尖耳胡须翘尾巴' },
-  { key: 'dog', label: '柴犬', sub: '奶油嘴筒卷尾巴' },
-  { key: 'penguin', label: '企鹅', sub: '圆滚滚白肚皮橙喙' },
-  { key: 'fox', label: '小狐狸', sub: '尖耳白腮蓬蓬尾' },
+  { key: 'human', label: '人类同事' },
+  { key: 'robot', label: '机器人' },
+  { key: 'cat', label: '猫咪' },
+  { key: 'dog', label: '柴犬' },
+  { key: 'penguin', label: '企鹅' },
+  { key: 'fox', label: '小狐狸' },
 ] as const
 
-const FUR_PRESETS: Record<string, { skin: string; shirt: string; accent: string }> = {
-  cat: { skin: '#f2b36d', shirt: '#4f86c6', accent: '#ffd166' },
-  dog: { skin: '#d99a4e', shirt: '#3fa77a', accent: '#f06b53' },
-  penguin: { skin: '#263248', shirt: '#e06d53', accent: '#ffd166' },
-  fox: { skin: '#e8793f', shirt: '#4f86c6', accent: '#9ad1ff' },
-}
+const AVATAR_PRESET_POOL = [
+  { hair: 0, hairColor: '#3a2b28', shirt: '#4f86c6', accent: '#ffd166', outfit: 0, skin: '#f9dcc2' },
+  { hair: 15, hairColor: '#563b2e', shirt: '#e06d53', accent: '#ffd166', outfit: 6, skin: '#fde8d7' },
+  { hair: 13, hairColor: '#a3322f', shirt: '#e05d8f', accent: '#ffd166', outfit: 4, skin: '#f9dcc2' },
+  { hair: 1, hairColor: '#26222a', shirt: '#3b4458', accent: '#4db6a3', outfit: 3, skin: '#f4cda6' },
+  { hair: 19, hairColor: '#c79252', shirt: '#f2a65a', accent: '#ff8fab', outfit: 7, skin: '#fde8d7' },
+]
 
-function currentSpecies(): string {
-  return form.avatar.species || (form.avatar.robot ? 'robot' : 'human')
-}
-
-function speciesLabel(): string {
-  return SPECIES_LIST.find((x) => x.key === currentSpecies())?.label || '像素角色'
-}
-
-function setSpecies(key: string) {
-  form.avatar.species = key as any
-  form.avatar.robot = key === 'robot'
-  const preset = FUR_PRESETS[key]
-  if (preset) {
-    form.avatar.skin = preset.skin
-    form.avatar.shirt = preset.shirt
-    form.avatar.accent = preset.accent
-  }
-}
-
-const HAIRS = ['清爽短发', '齐耳波波头', '元气丸子头', '柔顺长发', '刺猬短发', '活力棒球帽']
-const OUTFITS = ['休闲帽衫', '利落西装', '条纹毛衣', '机能工装', '背带马甲']
-const ACCS = ['无配饰', '圆框眼镜', '无线耳机', '蝴蝶发夹']
 const THINKS = [
   { id: 'auto', label: '自动', desc: '跟模型默认' },
   { id: 'off', label: 'Off', desc: '最快最省' },
@@ -95,23 +79,64 @@ function cloneInit(): Record<string, any> {
     contextSources: { persona: true, bulletin: true, history: true, taskPacket: true, memories: true },
     permission: 'auto', capabilities: ['files_read'], customTools: [], wsId: '', department: '', maxRounds: 16,
     deskIndex: props.defaultDesk ?? null,
-    avatar: { robot: false, species: 'human', hair: 0, outfit: 0, skin: '#f3cdb0', hairColor: '#3b2f35', shirt: '#5b8def', accent: '#ffd166', accessory: 0 },
+    avatar: normalizeOfficeAvatar({}),
     social: { chatty: 0.4, sociable: 0.55 },
   }
   const init = props.initial
   if (!init) return JSON.parse(JSON.stringify(base))
   const merged = { ...base, ...JSON.parse(JSON.stringify(init)) }
   merged.contextSources = { ...base.contextSources, ...(init.contextSources || {}) }
-  merged.avatar = { ...base.avatar, ...(init.avatar || {}) }
-  merged.avatar.species = merged.avatar.species || (merged.avatar.robot ? 'robot' : 'human')
-  merged.avatar.robot = merged.avatar.species === 'robot'
+  merged.avatar = normalizeOfficeAvatar(init.avatar || undefined)
   merged.social = { ...base.social, ...(init.social || {}) }
   return merged
 }
 
 const form = reactive(cloneInit())
-const step = ref(props.mode === 'edit' ? 2 : 0)
-const steps = ['外观与工位', '灵魂与性格', '大脑模型', '能力与权限']
+const step = ref(Math.min(3, Math.max(0, props.initialStep ?? 0)))
+const faceMakerTab = ref<string>(props.initialLookTab === 'outfit' ? 'hair' : 'face')
+const previewMode = ref<'front' | 'face' | 'desk'>(props.initialLookTab === 'outfit' ? 'front' : 'face')
+const moodDemo = ref<'idle' | 'happy' | 'thinking'>('idle')
+const hideGlassesPreview = ref(false)
+const autoRotatePreview = ref(false)
+const steps = ['捏脸与外观', '灵魂与性格', '大脑模型', '能力与权限']
+
+const wearingGlasses = computed(() => (form.avatar.glasses || 0) > 0)
+const speciesLabel = computed(() => SPECIES_LIST.find((x) => x.key === form.avatar.species)?.label || '人类同事')
+const previewMood = computed<SpriteMood>(() => {
+  if (previewMode.value === 'desk') return 'work'
+  return moodDemo.value === 'thinking' ? 'idle' : moodDemo.value
+})
+
+function onFaceMakerTabChange(k: string) {
+  const faceTabs = ['face', 'brows', 'eyes', 'nose', 'mouth', 'blush', 'glasses', 'beard']
+  previewMode.value = faceTabs.includes(k) ? 'face' : 'front'
+}
+
+function randomFaceOnly() {
+  Object.assign(form.avatar, randomFaceParams(), { species: 'human', robot: false })
+  form.avatar = normalizeOfficeAvatar({ ...form.avatar })
+}
+
+function randomLook() {
+  const pool = ['human', 'human', 'human', 'robot', 'cat', 'dog', 'penguin', 'fox']
+  const sp = pool[Math.floor(Math.random() * pool.length)]!
+  if (sp === 'human') {
+    const preset = AVATAR_PRESET_POOL[Math.floor(Math.random() * AVATAR_PRESET_POOL.length)]!
+    Object.assign(form.avatar, preset, randomHairParams(), { species: 'human', robot: false })
+  } else {
+    form.avatar.species = sp as any
+    form.avatar.robot = sp === 'robot'
+    const p = PALETTES[Math.floor(Math.random() * PALETTES.length)]!
+    form.avatar.shirt = p.shirt
+    form.avatar.accent = p.accent
+  }
+  form.avatar = normalizeOfficeAvatar({ ...form.avatar })
+}
+
+function resetFaceDefault() {
+  form.avatar = normalizeOfficeAvatar({ ...form.avatar, ...defaultFaceParams() })
+}
+
 const saving = ref(false)
 const errMsg = ref('')
 const customToolsText = ref<string>(Array.isArray(form.customTools) ? form.customTools.join(', ') : '')
@@ -134,30 +159,6 @@ const estSegments = computed(() => {
   ]
 })
 const estTotal = computed(() => estSegments.value.reduce((s, x) => s + x.tokens, 0))
-
-function applyPalette(p: (typeof PALETTES)[number]) {
-  Object.assign(form.avatar, p)
-}
-
-function randomLook() {
-  const pool = ['human', 'human', 'robot', 'cat', 'dog', 'penguin', 'fox']
-  const sp = pool[Math.floor(Math.random() * pool.length)]!
-  setSpecies(sp)
-  if (sp === 'human') applyPalette(PALETTES[Math.floor(Math.random() * PALETTES.length)]!)
-  else if (sp === 'robot') {
-    form.avatar.skin = '#c9d6e8'
-    form.avatar.shirt = PALETTES[Math.floor(Math.random() * PALETTES.length)]!.shirt
-    form.avatar.accent = PALETTES[Math.floor(Math.random() * PALETTES.length)]!.accent
-  } else {
-    // 动物角色随机小背心与围巾配色，保留自然毛色
-    const p = PALETTES[Math.floor(Math.random() * PALETTES.length)]!
-    form.avatar.shirt = p.shirt
-    form.avatar.accent = p.accent
-  }
-  form.avatar.hair = Math.floor(Math.random() * 6)
-  form.avatar.outfit = sp === 'robot' ? 3 : Math.floor(Math.random() * 5)
-  form.avatar.accessory = Math.floor(Math.random() * 4)
-}
 
 function pickDesk(d: number) {
   form.deskIndex = form.deskIndex === d ? null : d
@@ -208,7 +209,7 @@ function exportCurrentRecipe() {
 async function submit() {
   errMsg.value = ''
   if (!String(form.name).trim()) {
-    errMsg.value = '请给成员起个名字'
+    errMsg.value = '请给成员起个名字（上方名字输入框）'
     step.value = 0
     return
   }
@@ -231,7 +232,7 @@ async function submit() {
       permission: form.permission, capabilities: [...form.capabilities], customTools,
       wsId: form.wsId || '', department: String(form.department || '').trim(), writeScopes: parseScopeText(writeScopesText.value), maxRounds: Number(form.maxRounds) || 16,
       deskIndex: form.deskIndex === null || form.deskIndex === undefined || form.deskIndex === '' ? null : Number(form.deskIndex),
-      avatar: { ...form.avatar },
+      avatar: normalizeOfficeAvatar({ ...form.avatar }),
       social: { ...form.social },
     }
     const char = props.mode === 'create' ? await createOfficeCharacter(payload) : await updateOfficeCharacter(form.id, payload)
@@ -252,8 +253,8 @@ async function submit() {
         <div class="ocm-title">
           <span class="ocm-logo"><Icon :name="mode === 'create' ? 'sparkle' : 'brain'" :size="18" /></span>
           <div>
-            <h3>{{ mode === 'create' ? '招募新同事 · 角色工坊' : `角色工坊 · ${initial?.name}` }}</h3>
-            <p>外观、灵魂、模型大脑与能力边界都由你定制</p>
+            <h3>{{ mode === 'create' ? '招募新同事 · 角色工坊（人森捏脸）' : `角色工坊 · 人森捏脸 · ${initial?.name}` }}</h3>
+            <p>像人森一样捏五官、挑发型发色，实时预览正面特写与电脑前背影</p>
           </div>
         </div>
         <button class="ocm-x" @click="emit('close')"><Icon name="close" :size="16" /></button>
@@ -263,28 +264,31 @@ async function submit() {
         <!-- 左侧实时预览 -->
         <aside class="ocm-preview">
           <div class="ocm-stage-card">
-            <div class="ocm-preview-tag">{{ speciesLabel() }} · 实时预览</div>
-            <OfficeAvatarPreview :avatar="form.avatar" :mood="step === 2 ? 'thinking' : 'idle'" />
+            <div class="ocm-preview-tag">{{ speciesLabel }} · {{ previewMode === 'face' ? '3D 脸部特写' : previewMode === 'desk' ? '电脑前背影（含屏幕）' : '3D 全身造型' }}</div>
+            <OfficeAvatarPreview :avatar="form.avatar" :mode="previewMode" :mood="previewMood" :hide-glasses="hideGlassesPreview" :auto-rotate="autoRotatePreview" />
+            <div class="ocm-pv-switch">
+              <button type="button" :class="{ on: previewMode === 'front' }" @click="previewMode = 'front'">正面全身</button>
+              <button type="button" :class="{ on: previewMode === 'face' }" @click="previewMode = 'face'">脸部特写</button>
+              <button type="button" :class="{ on: previewMode === 'desk' }" @click="previewMode = 'desk'">电脑前背影</button>
+            </div>
+            <div v-if="previewMode !== 'desk'" class="ocm-mood-row">
+              <button type="button" :class="{ on: moodDemo === 'idle' }" @click="moodDemo = 'idle'">自然</button>
+              <button type="button" :class="{ on: moodDemo === 'happy' }" @click="moodDemo = 'happy'">开心</button>
+            </div>
+            <div class="ocm-mood-row">
+              <button v-if="wearingGlasses" type="button" :class="{ on: hideGlassesPreview }" @click="hideGlassesPreview = !hideGlassesPreview">{{ hideGlassesPreview ? '戴上眼镜' : '摘下眼镜' }}</button>
+              <button type="button" :class="{ on: autoRotatePreview }" @click="autoRotatePreview = !autoRotatePreview">自动旋转</button>
+            </div>
             <div class="ocm-pv-name">{{ form.name || '未命名成员' }}</div>
             <div class="ocm-pv-role">{{ form.role || '团队成员' }}</div>
           </div>
 
           <div class="ocm-quick-row">
-            <button class="ocm-mini-btn" @click="randomLook"><Icon name="refresh" :size="13" /> 随机搭配</button>
-            <button class="ocm-mini-btn" @click="randomLook">
-              换个物种试试
-            </button>
+            <button class="ocm-mini-btn" title="随机换一套完整造型" @click="randomLook"><Icon name="refresh" :size="12" /> 随机整套</button>
+            <button class="ocm-mini-btn" title="只随机五官，保留发型衣服" @click="randomFaceOnly">随机五官</button>
           </div>
-
-          <div class="ocm-p-label">一键色板</div>
-          <div class="ocm-palettes">
-            <button
-              v-for="(p, i) in PALETTES" :key="i"
-              class="ocm-pal" :class="{ on: form.avatar.shirt === p.shirt }"
-              :style="{ background: `linear-gradient(135deg, ${p.shirt} 0 52%, ${p.accent} 52% 100%)` }"
-              :title="'配色 ' + (i + 1)"
-              @click="applyPalette(p)"
-            />
+          <div class="ocm-quick-row" style="margin-top:6px">
+            <button class="ocm-mini-btn" style="flex:1" title="还原标准五官比例" @click="resetFaceDefault">还原默认五官</button>
           </div>
 
           <div class="ocm-p-label">选择工位（点已占工位会互换）</div>
@@ -316,45 +320,14 @@ async function submit() {
             </button>
           </nav>
 
-          <!-- Step 1 -->
+          <!-- Step 1：人森 3D 捏脸与外观 -->
           <div v-if="step === 0" class="ocm-pane">
-            <div class="ocm-two">
-              <label class="ocm-field"><span>名字</span><input v-model="form.name" maxlength="24" placeholder="例如：林夕" /></label>
-              <label class="ocm-field"><span>职务 / 头衔</span><input v-model="form.role" maxlength="40" placeholder="例如：UI 视觉设计" /></label>
+            <div class="ocm-id-strip">
+              <label class="ocm-id-field"><span>名字 *</span><input v-model="form.name" maxlength="24" placeholder="给 TA 起个名字" /></label>
+              <label class="ocm-id-field"><span>职务 / 头衔</span><input v-model="form.role" maxlength="40" placeholder="例如：视觉设计师" /></label>
+              <label class="ocm-id-field"><span>部门</span><input v-model="form.department" list="ocm-dept-list" maxlength="20" placeholder="研发部" /><datalist id="ocm-dept-list"><option v-for="d in OFFICE_DEPT_PRESETS" :key="d" :value="d" /></datalist></label>
             </div>
-            <label class="ocm-field"><span>所属部门（方便按部门筛选与批量派活，可自定义）</span><input v-model="form.department" list="ocm-dept-list" maxlength="20" placeholder="如：研发部（留空按职务自动归类）" /><datalist id="ocm-dept-list"><option v-for="d in OFFICE_DEPT_PRESETS" :key="d" :value="d" /></datalist></label>
-            <div class="ocm-field">
-              <span>物种形态（人类、机器人、萌宠任选）</span>
-              <div class="ocm-species-grid">
-                <button v-for="sp in SPECIES_LIST" :key="sp.key" type="button" :class="{ on: currentSpecies() === sp.key }" @click="setSpecies(sp.key)">
-                  <b>{{ sp.label }}</b><small>{{ sp.sub }}</small>
-                </button>
-              </div>
-            </div>
-            <div v-if="currentSpecies() === 'human'" class="ocm-field">
-              <span>发型</span>
-              <div class="ocm-chip-grid">
-                <button v-for="(h, i) in HAIRS" :key="h" :class="{ on: form.avatar.hair === i }" @click="form.avatar.hair = i">{{ h }}</button>
-              </div>
-            </div>
-            <div v-if="currentSpecies() === 'human'" class="ocm-field">
-              <span>服装</span>
-              <div class="ocm-chip-grid five">
-                <button v-for="(o, i) in OUTFITS" :key="o" :class="{ on: form.avatar.outfit === i }" @click="form.avatar.outfit = i">{{ o }}</button>
-              </div>
-            </div>
-            <div class="ocm-field">
-              <span>小配饰</span>
-              <div class="ocm-chip-grid four">
-                <button v-for="(a, i) in ACCS" :key="a" :class="{ on: (form.avatar.accessory || 0) === i }" @click="form.avatar.accessory = i">{{ a }}</button>
-              </div>
-            </div>
-            <div class="ocm-colors">
-              <label v-if="currentSpecies() === 'human'"><span>发色</span><input v-model="form.avatar.hairColor" type="color" /></label>
-              <label><span>{{ currentSpecies() === 'human' ? '肤色' : currentSpecies() === 'robot' ? '外壳色' : '毛色' }}</span><input v-model="form.avatar.skin" type="color" :disabled="currentSpecies() === 'penguin'" /></label>
-              <label><span>{{ currentSpecies() === 'human' ? '上衣主色' : currentSpecies() === 'robot' ? '机身配色' : '小背心颜色' }}</span><input v-model="form.avatar.shirt" type="color" /></label>
-              <label><span>点缀 / 围巾色</span><input v-model="form.avatar.accent" type="color" /></label>
-            </div>
+            <OfficeFaceMaker v-model:avatar="form.avatar" :initial-tab="faceMakerTab" @tab-change="onFaceMakerTabChange" />
           </div>
 
           <!-- Step 2 -->
@@ -501,7 +474,10 @@ async function submit() {
         <div class="ocm-foot-r">
           <button class="ocm-btn ghost" @click="emit('close')">取消</button>
           <button v-if="mode === 'edit'" class="ocm-btn ghost" type="button" title="把当前设定导出为 .json 角色配方文件" @click="exportCurrentRecipe">导出配方</button>
-          <button v-if="step < 3" class="ocm-btn primary" @click="step++">下一步 · {{ steps[step + 1] }}</button>
+          <button v-if="mode === 'edit' && step < 3" class="ocm-btn save-now" type="button" :disabled="saving" @click="submit">
+            {{ saving ? '保存中…' : '立即保存修改' }}
+          </button>
+          <button v-if="step < 3" class="ocm-btn" :class="{ primary: mode === 'create' }" type="button" @click="step++">下一步 · {{ steps[step + 1] }}</button>
           <button v-else class="ocm-btn primary" :disabled="saving" @click="submit">
             {{ saving ? '保存中…' : mode === 'create' ? '创建并入驻工位' : '保存全部设定' }}
           </button>
@@ -519,8 +495,8 @@ async function submit() {
   background: rgba(10, 13, 24, 0.64);
 }
 .ocm-card {
-  width: min(920px, 95vw);
-  height: min(700px, 92vh);
+  width: min(1080px, 97vw);
+  height: min(800px, 95vh);
   display: flex; flex-direction: column;
   border-radius: 20px;
   background: var(--bg);
@@ -562,9 +538,21 @@ async function submit() {
   padding: 10px 10px 12px;
   text-align: center;
 }
-.ocm-preview-tag { font-size: 10px; color: var(--txt-dim); text-align: left; }
-.ocm-pv-name { font-size: 16px; font-weight: 700; margin-top: -4px; }
+.ocm-preview-tag { font-size: 10.5px; color: var(--txt-dim); text-align: left; margin-bottom: 2px; }
+.ocm-pv-switch { display: inline-flex; gap: 3px; padding: 3px; border-radius: 9px; background: var(--surface); border: 1px solid var(--line); margin: 4px 0 4px; }
+.ocm-pv-switch button { border: 0; background: transparent; color: var(--txt-dim); font-size: 11px; padding: 5px 9px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+.ocm-pv-switch button.on { background: var(--accent); color: #fff; font-weight: 600; }
+.ocm-mood-row { display: inline-flex; gap: 4px; margin: 0 0 6px; }
+.ocm-mood-row button { border: 1px solid var(--line); background: transparent; color: var(--txt-dim); font-size: 10.5px; padding: 2px 9px; border-radius: 999px; cursor: pointer; }
+.ocm-mood-row button.on { border-color: var(--accent); color: var(--accent); background: rgba(var(--accent-rgb), 0.08); }
+.ocm-pv-name { font-size: 16px; font-weight: 700; margin-top: 2px; }
 .ocm-pv-role { font-size: 11.5px; color: var(--txt-dim); margin-top: 2px; }
+.ocm-face-box { display: flex; flex-direction: column; gap: 7px; padding: 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); }
+.ocm-face-box > span { font-size: 11.5px; color: var(--txt); font-weight: 600; }
+.ocm-eye-row { display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--txt-dim); }
+.ocm-eye-dot { width: 18px; height: 18px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; padding: 0; }
+.ocm-eye-dot.on { border-color: var(--txt); box-shadow: 0 0 0 2px var(--bg); }
+.ocm-eye-row input[type="color"] { width: 24px; height: 20px; padding: 0; border: 0; background: transparent; cursor: pointer; }
 .ocm-quick-row { display: flex; gap: 6px; margin-top: 10px; }
 .ocm-quick-row .ocm-mini-btn { flex: 1; justify-content: center; font-size: 11px; padding: 6px 4px; }
 .ocm-p-label { font-size: 11px; color: var(--txt-dim); margin: 14px 0 8px; font-weight: 600; }
@@ -601,7 +589,40 @@ async function submit() {
 .ocm-steps button.on { background: rgba(var(--accent-rgb), 0.1); border-color: rgba(var(--accent-rgb), 0.3); color: var(--txt); font-weight: 600; }
 .ocm-steps button.on i { background: var(--accent); color: #fff; }
 
-.ocm-pane { flex: 1; overflow-y: auto; padding: 18px 22px; }
+.ocm-pane { flex: 1; overflow-y: auto; padding: 16px 22px 18px; }
+
+.ocm-id-strip { display: grid; grid-template-columns: 1.2fr 1.4fr 1fr; gap: 10px; margin-bottom: 14px; padding: 10px 12px; border-radius: 12px; background: var(--surface); border: 1px solid var(--line); }
+.ocm-id-field { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.ocm-id-field span { font-size: 11.5px; color: var(--txt-dim); font-weight: 600; white-space: nowrap; }
+.ocm-id-field input { flex: 1; min-width: 0; width: 100%; padding: 6px 9px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--txt); font-size: 12px; outline: none; }
+.ocm-id-field input:focus { border-color: var(--accent); }
+.ocm-preview .ocm-pv-switch { flex-wrap: wrap; justify-content: center; }
+
+.ocm-look-tabs {
+  display: inline-flex; align-self: flex-start; gap: 4px; padding: 4px; margin-bottom: 14px;
+  border-radius: 12px; background: var(--surface); border: 1px solid var(--line);
+}
+.ocm-look-pane { display: flex; flex-direction: column; align-items: stretch; }
+.ocm-look-tabs button {
+  border: none; background: transparent; color: var(--txt-dim); font-size: 12.5px; font-weight: 500;
+  padding: 7px 18px; border-radius: 9px; cursor: pointer;
+}
+.ocm-look-tabs button.on { background: var(--accent); color: #fff; font-weight: 600; }
+.ocm-outfit-pane, .ocm-info-pane { display: flex; flex-direction: column; }
+.ocm-hair-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; }
+.ocm-hair-card {
+  display: flex; flex-direction: column; align-items: center; gap: 3px;
+  padding: 6px 3px; border-radius: 11px; border: 1.5px solid var(--line); background: var(--surface); color: var(--txt-dim); cursor: pointer;
+}
+.ocm-hair-card small { font-size: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.ocm-hair-card.on { border-color: var(--accent); background: rgba(var(--accent-rgb), 0.1); color: var(--txt); }
+.ocm-swatch-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.ocm-sw { position: relative; width: 26px; height: 26px; border-radius: 50%; border: 2px solid rgba(0,0,0,0.1); padding: 0; cursor: pointer; }
+.ocm-sw.on { box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--accent); }
+.ocm-sw-custom { display: inline-flex; align-items: center; justify-content: center; background: conic-gradient(#ff8fab, #ffd166, #6bcb77, #9ad1ff, #c7b8ff, #ff8fab); color: #fff; font-weight: 700; }
+.ocm-sw-custom input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
+.ocm-btn.save-now { background: rgba(var(--accent-rgb), 0.12); border-color: rgba(var(--accent-rgb), 0.45); color: var(--accent); }
+.ocm-btn.save-now:hover { background: rgba(var(--accent-rgb), 0.18); }
 .ocm-field { display: block; margin-bottom: 15px; }
 .ocm-field > span { display: block; font-size: 12px; font-weight: 600; color: var(--txt-dim); margin-bottom: 7px; }
 .ocm-val { font-style: normal; color: var(--accent); margin-left: 4px; }

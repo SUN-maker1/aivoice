@@ -166,10 +166,13 @@ export function openOfficePage() {
 
 /* ---------------- 侧栏宽度（可拖拽） ---------------- */
 /** 当前页实际生效的面板宽度（存的值可能来自旧窗口尺寸，这里按当前窗口再夹一次） */
+let dragPanelW: number | null = null
+let dragSbW: number | null = null
+
 function panelWidth(tab: PanelTab = shell.tab): number {
   // 预览只有在用户主动放大后才用宽视口；切到预览页本身与其它页签一样沿用 panelW，不再改变大小。
   const zoomed = tab === 'preview' && shell.previewZoom
-  const want = zoomed ? shell.previewW : tab === 'computer' ? Math.max(shell.panelW, 420) : shell.panelW
+  const want = dragPanelW ?? (zoomed ? shell.previewW : tab === 'computer' ? Math.max(shell.panelW, 420) : shell.panelW)
   return Math.min(Math.max(want, 320), panelMax(zoomed))
 }
 /** 侧栏最多占多少：给中栏留 ≥480px，右面板开着时再把它的宽度扣掉 */
@@ -178,17 +181,24 @@ function sbMax() {
   return Math.max(SB_W_MIN, Math.min(SB_W_MAX, window.innerWidth - panel - 520))
 }
 function applySbW() {
-  const w = Math.min(shell.sbW, sbMax())
+  const w = Math.min(dragSbW ?? shell.sbW, sbMax())
   document.documentElement.style.setProperty('--sb-w', w + 'px')
 }
 applySbW()
 
 /** 拖拽/复位侧栏宽度：208–380px，且永远给中栏留够可读宽度。
- *  persist=false 用于拖拽过程（每帧只改布局，松手才落盘） */
+ *  persist=false 用于拖拽过程（只改 CSS 变量，不写响应式字段也不落盘，避免每帧触发组件重渲染） */
 export function setSbW(w: number, persist = true) {
-  shell.sbW = Math.round(Math.min(Math.max(w, SB_W_MIN), sbMax()))
+  const v = Math.round(Math.min(Math.max(w, SB_W_MIN), sbMax()))
+  if (!persist) {
+    dragSbW = v
+    applySbW()
+    return
+  }
+  dragSbW = null
+  shell.sbW = v
   applySbW()
-  if (persist) persistShell()
+  persistShell()
 }
 
 /* 面板宽度：写进 CSS 变量立即生效。窄窗口（≤1180）撤掉内联值，交给媒体查询收紧，避免挤压聊天区 */
@@ -230,6 +240,13 @@ window.addEventListener('resize', () => {
 export function setPanelW(w: number, persist = true) {
   const zoomed = shell.tab === 'preview' && shell.previewZoom
   const v = Math.round(Math.min(Math.max(w, 320), panelMax(zoomed)))
+  if (!persist) {
+    dragPanelW = v
+    applyPanelW()
+    applySbW()
+    return
+  }
+  dragPanelW = null
   if (zoomed) {
     shell.previewW = v
     // 放大态下拖窄到上限以下就退出放大，回到统一的 panelW 体系

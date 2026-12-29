@@ -2,7 +2,7 @@ export interface ScrollTarget {
   scrollTop: number
   scrollHeight: number
   clientHeight: number
-  scrollTo?: (opts: { top: number; behavior?: 'auto' | 'smooth' }) => void
+  scrollTo?: (opts: { top: number; behavior?: 'auto' | 'smooth' | 'instant' }) => void
 }
 
 export function bottomGap(m: { scrollTop: number; scrollHeight: number; clientHeight: number }): number {
@@ -15,13 +15,23 @@ export function shouldAutoScroll(stick: boolean, force = false): boolean {
 }
 
 /**
- * 外层滚动事件对 stick 的更新：非用户手势（程序化滚动、布局抖动、内容回缩）一律不改 stick；
- * 用户手势中哪怕只向上走了 0.5px 也立刻停跟随；用户主动向下滚回底部（≤20px）才恢复。
+ * 外层滚动事件对 stick 的更新：
+ * - 非用户手势（程序化滚动、布局抖动、内容回缩）一律不改 stick；
+ * - 用户手势中向上走超过 0.5px 立刻停跟随；
+ * - 恢复跟随必须是「明确的向下意图」（向下滚轮/下拉回底部，downIntent=true）且不在上滚冷却期（blockResume=false）
+ *   且滚回底部（≤20px）。杜绝 700ms 手势窗口内轻微下飘/触控板回弹把 stick 误打开造成来回抽搐。
  */
-export function nextStickAfterScroll(opts: { stick: boolean; gap: number; delta: number; userGesture: boolean }): boolean {
+export function nextStickAfterScroll(opts: {
+  stick: boolean
+  gap: number
+  delta: number
+  userGesture: boolean
+  downIntent?: boolean
+  blockResume?: boolean
+}): boolean {
   if (!opts.userGesture) return opts.stick
   if (opts.delta < -0.5) return false
-  if (opts.gap <= 20 && opts.delta > 0) return true
+  if (!opts.blockResume && opts.downIntent && opts.gap <= 20 && opts.delta > 0) return true
   return opts.stick
 }
 
@@ -46,8 +56,10 @@ export function createScrollFollow(host: {
   const requestFrame = host.requestFrame || ((cb: () => void) => requestAnimationFrame(cb))
   const cancelFrame = host.cancelFrame || ((id: number) => cancelAnimationFrame(id))
   let raf: number | null = null
+  let pinRaf: number | null = null
   let forcePending = false
   let smoothPending = false
+  let smoothUntil = 0
   let progUntil = 0
 
   function markProgrammatic(ms = 160): void {
@@ -58,14 +70,34 @@ export function createScrollFollow(host: {
     return now() < progUntil
   }
 
-  /** 取消尚未执行的滚动帧与 smooth 标记；返回是否确实有未执行的帧被取消。 */
-  function stop(): void {
+  /**
+   * 取消尚未执行的滚动帧与 smooth 标记。
+   * 注意：不再无条件 scrollTo 当前 scrollTop —— 那会打断合成器线程正在进行的原生平滑滚轮，
+   * 把画面拽回主线程滞后的旧坐标造成抽搐。仅当确实有 smooth 跟随滚动在跑时才用 instant 中止它。
+   */
+  function stop(sc?: ScrollTarget | null): void {
     if (raf !== null) {
       cancelFrame(raf)
       raf = null
     }
+    if (pinRaf !== null) {
+      cancelFrame(pinRaf)
+      pinRaf = null
+    }
     forcePending = false
     smoothPending = false
+    if (smoothUntil > now()) {
+      smoothUntil = 0
+      if (sc) {
+        if (typeof sc.scrollTo === 'function') {
+          try { sc.scrollTo({ top: sc.scrollTop, behavior: 'instant' }) } catch { sc.scrollTop = sc.scrollTop }
+        } else {
+          sc.scrollTop = sc.scrollTop
+        }
+      }
+    } else {
+      smoothUntil = 0
+    }
   }
 
   function applyScroll(sc: ScrollTarget, behavior: 'auto' | 'smooth'): void {
@@ -93,9 +125,11 @@ export function createScrollFollow(host: {
       smoothPending = false
       // 帧已排队后用户仍可能上滚：执行前必须重新读最新 stick
       if (!forced && !opts.getStick()) return
+      smoothUntil = animated ? now() + 600 : 0
       applyScroll(sc, animated ? 'smooth' : 'auto')
 
-      requestFrame(() => {
+      pinRaf = requestFrame(() => {
+        pinRaf = null
         if (animated || !opts.getStick()) return
         if (bottomGap(sc) > 1) applyScroll(sc, 'auto')
       })

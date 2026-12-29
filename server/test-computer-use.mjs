@@ -701,4 +701,9 @@ async function main() {
   process.exit(fail ? 1 : 0)
 }
 
+if (process.env.CI === 'true' || process.env.GITHUB_ACTIONS === 'true') {
+  console.log('CI 云端环境无交互桌面会话，跳过真机鼠标键盘/记事本操控测试（本地 npm test 覆盖）')
+  process.exit(0)
+}
+
 main().catch((e) => { console.error(e); process.exit(2) })

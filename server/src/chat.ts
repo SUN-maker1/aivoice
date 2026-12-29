@@ -53,6 +53,7 @@ import {
 } from './llm.js'
 import type { SessionStore } from './store.js'
 import { AGENT_SYSTEM } from './lib/agent/agentPrompt.js'
+import { taskRhythmCard, classifyTaskRhythm, visualEvidenceGateCheck } from './lib/agent/taskRhythm.js'
 import { skillTracker } from './lib/agent/skillauto.js'
 import { discoverProjectSkills, findSkill, mergeSkills, metaPrompt, refPrompt } from './lib/agent/skills.js'
 import { workspaceOverview } from './lib/agent/workspaceContext.js'
@@ -61,11 +62,9 @@ import {
   fullToolSpec,
   isCardResolved,
   isComputerUseDangerous,
-  BTASK_TIMEOUT_MS,
   consumeBtasksForConv,
   getBgTask,
   listBtasks,
-  markBtaskConsumed,
   onBtaskChange,
   onBgChoiceAnswered,
   registerBgChoice,
@@ -119,9 +118,12 @@ import {
   resolveStreamBudgetMs,
   type ThinkingWire,
 } from './lib/llm/thinkingWire.js'
+import { buildToolPrepInfo } from './lib/agent/toolPrep.js'
 import { buildChatRequestBody, parseNonStreamChatResponse, AnthropicStreamTranslator } from './lib/llm/transport.js'
 import { applyCacheControl, useExplicitCache } from './lib/llm/promptcache.js'
-import { requestBrowserState } from './lib/tools/browserbridge.js'
+import { requestBrowserState, noteLocalServerHost, markPreviewDirty, getConvPreviewSnapshot, notePreviewOpened } from './lib/tools/browserbridge.js'
+import { runCdpBrowserAction } from './lib/tools/cdpBrowser.js'
+import { previewTicketFor } from './lib/tools/previewPage.js'
 import {
   buildProgressNudge,
   budgetToolResult,
@@ -140,7 +142,7 @@ import {
   verifyCommandKind,
   completionGateCheck,
 } from './lib/agent/longtask.js'
-import { isScratchWritePath, extractReadContentLines, isNovelReadProgress, hashText } from './lib/agent/loopProgress.js'
+import { isScratchWritePath, extractReadContentLines, isNovelReadProgress, isScratchShellWrite, isFileSliceShellCommand, hashText } from './lib/agent/loopProgress.js'
 import { eventsBroadcast } from './routes/misc.js'
 import { runHooks } from './lib/integrations/extensions.js'
 import { discoverAgentFiles, applyAgentTools, type AgentFile } from './lib/agent/agentFiles.js'
@@ -191,12 +193,8 @@ const TOOL_REQ_DETAIL_MAX = 120_000
 const MAX_TOOL_ROUNDS = 30
 // persistent 不按普通 30 轮停，但设 120 轮默认步数硬保险丝（显式 body.max_rounds 最高 500 可放宽），防换名切片类死循环跑到千万 token
 const PERSISTENT_DEFAULT_MAX_ROUNDS = 120
-// 单轮累计输入 token 预算。比轮数更贴近真实成本：每轮都要重发系统提示 + 工具 schema，
-// 所以「轮数 × 每轮固定开销」才是账单主体。软闸只收尾不再开新工具轮，硬闸直接停。
-// 真实日志 p90 单轮累计约 52 万、峰值 290 万；软闸 60 万砍的就是这条长尾，
-// 普通任务（eval 里 2~9 轮 / 2.5~4.4 万）完全不受影响。可用 body.token_soft / token_hard 覆盖。
-const TURN_TOKEN_SOFT = 600_000
-const TURN_TOKEN_HARD = 1_200_000
+// 非 persistent 不按「多轮重发累计输入 token」设默认软/硬预算闸（多轮重发含大量缓存命中与上下文重读，按累计量停任务会误伤正常创作）。
+// 默认只靠步数上限 maxRounds、无进展熔断与按上下文窗口触发的压缩保护；累计输入 token 闸仅在调用方显式传 body.token_soft / body.token_hard 时生效。
 // 连续多少轮没有任何进展信号（写盘 / 命令输出变化 / 用户拍板）就判定为原地打转。
 // 只读工具带新签名算探索进展，所以连续 5 轮真打转才熔断，不会误伤「先读 10 个文件再改」的正常流程。
 const STALL_ROUNDS = 5
@@ -204,7 +202,7 @@ const STALL_ROUNDS = 5
 // 否则模型「换个参数读同一个文件」永远算有进展，正是 119 轮那种死循环的成因。
 const PROGRESS_TOOLS = new Set([
   'ws_write_file', 'ws_edit_file', 'ws_replace_in_files', 'ws_notebook_edit',
-  'ws_artifact', 'generate_image', 'ws_preview', 'ws_browser', 'ask_choice',
+  'ws_artifact', 'generate_image', 'ask_choice',
   // 注意：ws_run_command 不在此列——同一条命令反复跑出相同输出不算进展，由下方输出变化判定。
 ])
 const PARALLEL_READ_TOOLS = new Set([
@@ -280,7 +278,7 @@ function newTask(id: string): ChatTask {
 /**
  * Kimi Code 式空闲自动续跑：后台任务进入终态、且该会话没有活跃回合时，服务端自动起一轮，
  * 把结果作为新消息喂给模型，无需用户手动回「继续」。
- * 与回合内 pendingBg 回收严格互斥：同一结果只会被消费一次；同会话并发由 AUTO_RESUME_PENDING 去重。
+ * 与当前进行中的同会话回合互斥（回合忙时每 1s 复查直到空闲）：同一结果只消费一次，并发由 AUTO_RESUME_PENDING 去重。
  */
 const AUTO_RESUME_PENDING = new Set<string>()
 let btaskContinuationWired = false
@@ -290,24 +288,43 @@ let btaskContinuationWired = false
 export function startContinuationTurn(convId: string, text: string, stores: ChatStores, extra?: Cfg): string | null {
   if (!convId || !text.trim()) return null
   try {
+    // 回合正常结束时服务端会删除 turn_checkpoints 行，因此优先用内存里最近一轮 CHAT_TASKS 的 body/最终正文兜底
+    let latestTask: any = null
+    for (const [, t] of CHAT_TASKS) {
+      if (String(t.body?.conv_id || '') === convId && (!latestTask || t.created > latestTask.created)) latestTask = t
+    }
     const cp = stores.sessions.open().prepare('SELECT body FROM turn_checkpoints WHERE conv_id=? ORDER BY updated DESC LIMIT 1').get(convId) as any
-    let body: Cfg | null = null
-    try { body = cp?.body ? JSON.parse(cp.body) : null } catch { /* ignore */ }
-    if (!body) return null
+    let cpBody: Cfg | null = null
+    try { cpBody = cp?.body ? JSON.parse(cp.body) : null } catch { /* ignore */ }
+    const body: Cfg = (latestTask?.body && typeof latestTask.body === 'object' ? latestTask.body : cpBody) || { conv_id: convId, model: loadConfig(stores.cfg).model }
+    const cleanHistory = (arr: any[]): any[] => (Array.isArray(arr) ? arr : [])
+      .filter((m) => m && (m.role === 'user' || m.role === 'assistant'))
+      .map((m) => ({ role: m.role, content: typeof m.content === 'string' ? m.content : contentText(m.content) }))
+      .filter((m) => m.content && !m.content.startsWith('[system placeholder'))
     let history: any[] = []
     try {
       const row = stores.sessions.open().prepare('SELECT messages FROM convs WHERE id=?').get(convId) as any
       const msgs = typeof row?.messages === 'string' ? JSON.parse(row.messages) : row?.messages
-      if (Array.isArray(msgs) && msgs.length) history = msgs
+      if (Array.isArray(msgs) && msgs.length) history = cleanHistory(msgs)
     } catch { /* ignore */ }
-    if (!history.length && Array.isArray(body.messages)) history = body.messages
-    if (!history.length) return null
+    if (!history.length && Array.isArray(body.messages)) history = cleanHistory(body.messages)
+    const lastFinal = String(latestTask?.finalAnswerText || '').trim()
+    if (!history.length) {
+      if (!lastFinal) return null
+      history.push({ role: 'user', content: '（上一轮任务）' }, { role: 'assistant', content: lastFinal })
+    } else if (history[history.length - 1].role !== 'assistant') {
+      // 前端尚未把刚生成的回复同步进 SQLite 时，用服务端本轮正文补齐，保证 user→assistant 严格交替
+      history.push({ role: 'assistant', content: lastFinal || '[system placeholder: previous turn finished]' })
+    } else if (lastFinal && history[history.length - 1].content !== lastFinal) {
+      history[history.length - 1].content = lastFinal
+    }
     const taskId = randomBytes(16).toString('hex')
     const task = newTask(taskId)
     CHAT_TASKS.set(taskId, task)
     eventsBroadcast({ type: 'btask_resume', task_id: taskId, conv_id: convId })
     const nextBody: Cfg = {
       ...body, ...(extra || {}),
+      conv_id: convId,
       messages: [...history, { role: 'user', content: text }],
     }
     void runChatTask(taskId, nextBody, stores).catch((e) => {
@@ -320,27 +337,35 @@ export function startContinuationTurn(convId: string, text: string, stores: Chat
 export function wireBtaskAutoContinuation(stores: ChatStores): void {
   if (btaskContinuationWired) return
   btaskContinuationWired = true
-  onBtaskChange((info) => {
-    if (!info.done || info.consumed || !info.conv_id || AUTO_RESUME_PENDING.has(info.conv_id)) return
-    const cid = info.conv_id
-    AUTO_RESUME_PENDING.add(cid)
-    // 给正在启动的同会话回合一个窗口：若已有活跃回合，结果由该回合自行回收，不另起一轮
+  // 会话仍忙时每 1s 复查一次（最多 20 分钟）：后台任务在当前回合结束前完成时绝不丢回调
+  const scheduleIdleCheck = (cid: string, attempt: number) => {
     const timer = setTimeout(() => {
-      AUTO_RESUME_PENDING.delete(cid)
+      if (!AUTO_RESUME_PENDING.has(cid)) return
       try {
-        if (getBgTask(info.id)?.consumed) return
-        for (const [, t] of CHAT_TASKS) {
-          if (!t.done && String(t.body?.conv_id || '') === cid) return
+        const active = [...CHAT_TASKS.values()].some((t) => !t.done && String(t.body?.conv_id || '') === cid)
+        if (active) {
+          if (attempt < 1200) scheduleIdleCheck(cid, attempt + 1)
+          else AUTO_RESUME_PENDING.delete(cid)
+          return
         }
+        AUTO_RESUME_PENDING.delete(cid)
         const finished = takeUnconsumedBtasksForConv(cid)
         if (!finished.length) return
         const resultText = finished.map((t) =>
           `- 任务 ${t.id}：${t.cmd}\n  退出码 ${t.exit ?? '未知'}\n  输出：\n${readBgTaskResult(t.id, 5000) || '（无输出）'}`,
         ).join('\n\n')
         startContinuationTurn(cid, `【后台任务结果】之前放到后台的任务已结束，请据此继续完成未完成的工作并给出结论：\n${resultText}`, stores)
-      } catch { /* 自动续跑失败不影响主服务 */ }
-    }, 400)
+      } catch {
+        AUTO_RESUME_PENDING.delete(cid)
+      }
+    }, attempt === 0 ? 700 : 1000)
     timer.unref?.()
+  }
+  onBtaskChange((info) => {
+    if (!info.done || info.consumed || !info.conv_id || AUTO_RESUME_PENDING.has(info.conv_id)) return
+    const cid = info.conv_id
+    AUTO_RESUME_PENDING.add(cid)
+    scheduleIdleCheck(cid, 0)
   })
 }
 
@@ -610,15 +635,20 @@ interface AccumulatedCall {
   argsText: string
 }
 
-function parseToolCalls(raw: AccumulatedCall[]): { id: string; name: string; args: Cfg }[] {
-  const out: { id: string; name: string; args: Cfg }[] = []
+function parseToolCalls(raw: AccumulatedCall[]): { id: string; name: string; args: Cfg; argInvalid?: boolean }[] {
+  const out: { id: string; name: string; args: Cfg; argInvalid?: boolean }[] = []
   for (const slot of raw) {
     const name = String(slot.name || '')
     if (!name) continue
     let args: Cfg = {}
-    const parsed = loadsLenient(slot.argsText || '')
-    if (parsed && typeof parsed === 'object') args = parsed
-    out.push({ id: String(slot.id || `call_${out.length}`), name, args })
+    const rawText = String(slot.argsText || '').trim()
+    let argInvalid = false
+    if (rawText) {
+      const parsed = loadsLenient(rawText)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed
+      else argInvalid = true
+    }
+    out.push({ id: String(slot.id || `call_${out.length}`), name, args, ...(argInvalid ? { argInvalid: true } : {}) })
   }
   return out
 }
@@ -956,17 +986,7 @@ export function filterFreeModeCuTool(t: any, modelCanViewImages: boolean): any {
 }
 
 // 内部思考档位路由（对齐 Kimi Code 的 secondary_model / WorkBuddy 的子代理 effort）：
-// 「读/看/查」类工具的结论是从外部取回的事实，消化它们不需要深度推理；
-// 这类工具调用后的那一轮临时降到 low（只改 sendPayload 副本，用户设置的档位与 UI 全程不变）。
-// 写文件/执行命令/计划等需要主推理质量的轮次不降档。
-const DIGEST_TOOLS = new Set([
-  'ws_read_file', 'ws_read_media', 'ws_pdf_page', 'ws_sheet_query',
-  'ws_grep', 'ws_glob', 'ws_list_dir', 'ws_symbols', 'ws_find',
-  'ws_definition', 'ws_references', 'ws_diagnostics', 'ws_git',
-  'search_knowledge', 'web_search', 'agent_search', 'read_url', 'ws_tool_search',
-  'ws_task_output', 'ws_task_list', 'ws_usage', 'ws_recall',
-  'current_time', 'calculator', 'weather', 'unit_convert', 'translate', 'ip_lookup', 'whois', 'market', 'deep_research',
-])
+// 非 CU 工具循环不暗改用户思考档（已取消「只读消化轮自动降 low」：DeepSeek low 仍会思考上万字，反而撞 12k 思考闸）。
 // 推理硬闸：reasoning 累计字符超过此值仍未吐出正文 → 掐断本次流、降档续答。
 // 高思考模型（Hy4-flash high 实测烧 2900+ token / 245s 仍空正文）会把输出额度全花在思考上，
 // 靠上游自己收尾太慢；这里在客户端提前截断，省时间也省 token。
@@ -1382,6 +1402,13 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
     }
     if (hookRes.additionalContext) volParts.push(`【环境信息（hook 注入）】${hookRes.additionalContext}`)
   } catch { /* hook 异常不影响主流程 */ }
+  // 本轮行动节奏卡：只约束「一次写多大、何时先调工具验证」，绝不改用户思考档；进 volParts 一次注入、整轮字节固定
+  if (!cuRequested && !body._plan_active && !resumeState) {
+    try {
+      const rhythmCard = taskRhythmCard(lastUserTextForCu, !!body.ws_id)
+      if (rhythmCard) volParts.push(rhythmCard)
+    } catch { /* 节奏分类失败不影响主流程 */ }
+  }
   if (volParts.length) appendToTail(messages, volParts.join('\n\n'))
   if (body.ws_id) {
     try {
@@ -1566,8 +1593,10 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
   let emptyReplyRetried = false // 高思考烧光输出额度导致空正文时，一次性关思考(off)续答兜底（DeepSeek low/medium 实测仍想上万字）
   let lastEmptyReasoningChars = 0 // 最近一次空正文轮上游实际已吐出的思考字符数（报错如实区分「想太多没写完」与「真空输出」）
   let emptyReplyBoostTried = false // high/xhigh 空正文先同档抬高 max_tokens 续答一次（像 ChatGPT 保持思考档不降级）
-  // 上一轮是否只调用了「读/看/查」类工具（用于消化轮降档：只读工具的结论不需要深度推理）
-  let prevRoundDigestOnly = false
+  // DeepSeek/Kimi 式 Preserved Thinking：本轮回传工具轮思考链，让模型接着上一轮思路改而不是失忆重想。
+  // 只存在请求发送副本上，不写进 payload.messages 快照，避免撑大本地 checkpoint/DB。
+  const turnAssistantReasoning = new Map<string, string>()
+  let dropReasoningPassback = false
   let prevRoundCuLevel: string | null = null
   let prevRoundHadTools = false
   let cuStallNudges = 0
@@ -1587,16 +1616,15 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
     const n = Math.trunc(Number(v))
     return Number.isFinite(n) && n > 0 ? Math.min(hi, Math.max(lo, n)) : def
   }
-  // 难任务自动放宽：计划模式（plan）本身就是「用户主动声明这是个大任务」的信号，
-  // 自动把预算抬到与显式 body.max_rounds=80 / token_hard 相同的档位；普通问答仍用收紧默认值，
-  // 省钱与做难事两不误。显式传参始终优先（clampInt 只在没传时用 def）。
-  // 放宽不会跑飞：ToolLoopGuard（连续/交替/窗口高频）+ NoGainGuard（同结果空转）+ Completion gate 三层照常兜底。
+  // 计划模式（_plan_active）放宽步数与无进展轮数；累计输入 token 闸默认关闭（0=关），仅显式 body.token_soft/token_hard 传入时生效。
   const deepTask = body._plan_active === true
   const maxRoundsExplicit = Number(body.max_rounds) > 0
   const tokenHardExplicit = Number(body.token_hard) > 0
-  const maxRounds = clampInt(body.max_rounds, deepTask ? 80 : MAX_TOOL_ROUNDS, 5, persistentLongTask ? 500 : 80)
-  const tokenSoft = clampInt(body.token_soft, deepTask ? 1_800_000 : TURN_TOKEN_SOFT, 50_000, 3_000_000)
-  const tokenHard = clampInt(body.token_hard, deepTask ? 3_000_000 : TURN_TOKEN_HARD, 100_000, persistentLongTask ? 100_000_000 : 5_000_000)
+  const tokenSoftExplicit = Number(body.token_soft) > 0
+  const defaultMaxRounds = deepTask ? 80 : (!cuRequested && classifyTaskRhythm(lastUserTextForCu, !!body.ws_id) === 'visual' ? 40 : MAX_TOOL_ROUNDS)
+  const maxRounds = clampInt(body.max_rounds, defaultMaxRounds, 5, persistentLongTask ? 500 : 80)
+  const tokenSoft = tokenSoftExplicit ? clampInt(body.token_soft, 50_000, 50_000, 50_000_000) : 0
+  const tokenHard = tokenHardExplicit ? clampInt(body.token_hard, 100_000, 100_000, 100_000_000) : 0
   const stallRounds = clampInt(body.stall_rounds, persistentLongTask ? persistentPolicy.stallRounds : deepTask ? 8 : STALL_ROUNDS, 2, persistentLongTask ? 60 : 20)
   // 窗口占用看「最后一次请求」的 prompt；genMsTotal 累计每轮模型请求墙钟（含 TTFT，剔除工具执行），decodeMsTotal 累计首字后解码耗时
   let lastPromptTokens = 0
@@ -1761,6 +1789,16 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
   for (const f of modifiedFiles) modifiedSet.add(f)
   let lastWriteRound = Number(resumeState?.lastWriteRound ?? -1)
   let lastVerifyRound = Number(resumeState?.lastVerifyRound ?? -1)
+  const visualRhythmKind = !cuRequested && !body._plan_active ? classifyTaskRhythm(lastUserTextForCu, !!body.ws_id) : null
+  let lastWriteTs = Number(resumeState?.lastWriteTs || 0)
+  let lastVisualVerifyTs = 0
+  let visualPreviewUsed = false
+  let visualScreenshotCount = 0
+  let lastVisualPageErrors: string[] = []
+  let lastVisualErrorTs = 0
+  let visualGateNudges = 0
+  let visualBudgetWarned = false
+  let visualCapGraceGranted = false
   let lastVerifyOk: boolean | null = resumeState?.lastVerifyOk ?? null
   // Completion gate 状态：改动后跑过的验证类别（写盘后清空重计）+ 已拦截次数（防死循环）
   let verifyKinds: Set<string> = new Set(Array.isArray(resumeState?.verifyKinds) ? resumeState.verifyKinds : [])
@@ -1803,83 +1841,20 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
 
   const pushEvent = (ev: any) => publish(task, ev)
 
-  // —— Kimi Code 式后台任务自动续跑（回合内挂起）：
-  // 后台命令超过前台等待时间后进程不死，模型先输出正文，服务端 await 进程退出事件
-  // （不占模型轮次、不烧 token），再把输出+退出码补成 tool 消息继续 while(true)。
-  type PendingBg = { callId: string; tid: string; cmd: string }
-  let pendingBg: PendingBg[] = []
-  let pendingCommentary = ''
-  let preludedBody = ''
-  const flushCommentary = (asBody: boolean) => {
-    if (!pendingCommentary) return
-    if (asBody) {
-      // 这段文字已经由流式 delta 逐字到过前端，保持正文即可；只记入归档，
-      // 绝不能重复发 delta（正文会重复一遍），也不要发 commentary（会把正文撤回过程说明）。
-      preludedBody = preludedBody ? `${preludedBody}\n\n${pendingCommentary}` : pendingCommentary
-    } else {
-      pushEvent({ status: 'commentary', text: pendingCommentary })
-    }
-    pendingCommentary = ''
+  // 后台命令非阻塞交付：超过前台等待时间的进程转后台独立运行，当前回合不原地卡等（旧版阻塞回收最长 600s 且重发同 id tool 事件）。
+  // 回合结束后由 wireBtaskAutoContinuation 在会话空闲时自动起续跑轮把结果喂回模型；用户点停止则 consumeBtasksForConv 禁止续跑。
+  const bgAsyncIds: string[] = []
+  let bgAsyncNotified = false
+  const notifyBgAsyncOnce = () => {
+    if (bgAsyncNotified || !bgAsyncIds.length) return
+    bgAsyncNotified = true
+    pushEvent({ status: 'bg_waiting', count: bgAsyncIds.length, ids: bgAsyncIds.slice(), async: true })
   }
-  const reclaimBgTasks = async (): Promise<boolean> => {
-    if (!pendingBg.length) return true
-    const items = pendingBg
-    pendingBg = []
-    pushEvent({ status: 'bg_waiting', count: items.length, ids: items.map((x) => x.tid) })
-    for (const item of items) {
-      // 600s 上限对齐 Kimi Code bash_task_timeout_s；用户点停止立即中断
-      const r = await waitBgTaskDone(item.tid, BTASK_TIMEOUT_MS, () => task.cancelled)
-      if (task.cancelled) {
-        markBtaskConsumed(item.tid)
-        return false
-      }
-      const view = getBgTask(item.tid)
-      const out = readBgTaskResult(item.tid, 5000)
-      const exit = view?.exit ?? null
-      const timedOut = r === 'timeout'
-      if (r !== 'done' && !timedOut) {
-        // 任务丢失/已被清理：改写原有 tool 结果，避免同 id 两条消息或 tool_call 悬空
-        const lostMsg = { role: 'tool', tool_call_id: item.callId, content: budgetToolResult(`后台任务 ${item.tid} 已不可用（${r}），未能取得输出。请核对工作区当前状态。`) }
-        const lostIdx = payload.messages.findIndex((m: any) => m?.role === 'tool' && m?.tool_call_id === item.callId)
-        if (lostIdx >= 0) payload.messages[lostIdx] = lostMsg
-        else payload.messages.push(lostMsg)
-        pushEvent({ status: 'bg_resumed', id: item.tid, exit: null, lost: true })
-        continue
-      }
-      markBtaskConsumed(item.tid)
-      const ok = exit === 0
-      // 验证对账：后台测试/构建的退出码必须计入，否则 completionGateCheck 会误判「未验证」
-      const vk = verifyCommandKind(item.cmd)
-      if (vk && exit != null) {
-        lastVerifyRound = toolRounds
-        lastVerifyOk = ok
-        verifyKinds.add(vk)
-      }
-      const toolText = timedOut
-        ? `后台任务 ${item.tid} 运行超过 ${Math.round(BTASK_TIMEOUT_MS / 1000)} 秒仍未结束，当前输出：\n${out || '（暂无输出）'}\n它继续在后台运行，请如实告知用户仍在跑，不要假装已完成。`
-        : `后台任务 ${item.tid} 已结束，退出码 ${exit}${ok ? '' : '（未通过）'}。输出：\n${out || '（无输出）'}\n（完整输出可用 ws_task_output(id="${item.tid}", full=true) 查看）`
-      // 转后台时已推过一条「已转后台」tool 结果，这里必须**替换同一条**而不是追加：
-      // OpenAI 协议要求一个 tool_call_id 只对应一条 tool 消息，追加会让最终输出被前一条遮蔽。
-      const existing = payload.messages.findIndex((m: any) => m?.role === 'tool' && m?.tool_call_id === item.callId)
-      const toolMsg = { role: 'tool', tool_call_id: item.callId, content: budgetToolResult(toolText) }
-      if (existing >= 0) payload.messages[existing] = toolMsg
-      else payload.messages.push(toolMsg)
-      pushEvent({
-        tool: {
-          ok: timedOut ? true : ok,
-          name: 'ws_run_command',
-          label: '工作区 › 后台命令',
-          status: 'done',
-          summary: timedOut ? `后台任务仍在运行（${item.tid}）` : ok ? `后台任务完成（${item.tid}，退出码 0）` : `后台任务失败（${item.tid}，退出码 ${exit}）`,
-          cmd: item.cmd,
-          output: out,
-          exit,
-          bg_task_id: item.tid,
-        },
-      })
-      pushEvent({ status: 'bg_resumed', id: item.tid, exit, timeout: timedOut })
-    }
-    return !task.cancelled
+  let pendingCommentary = ''
+  const flushCommentary = () => {
+    if (!pendingCommentary) return
+    pushEvent({ status: 'commentary', text: pendingCommentary })
+    pendingCommentary = ''
   }
 
   /** 失败原因的人话描述（错误链还原用）：把 HTTP 状态/特征翻译成用户能行动的话 */
@@ -1889,6 +1864,9 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
     if (status === 401 || status === 403) return '鉴权失败（Key 无效或没有该模型权限）'
     if (status === 404) return '模型不存在（可能已下架）'
     if (status >= 500) return `上游服务器故障（${status}）`
+    if (status === 0 && detail === 'reasoning_cap') {
+      return `推理触发了本地思考长度保护（累计已思考约 ${lastEmptyReasoningChars || 12000} 字）仍未写出正文`
+    }
     if (status === 0 && detail === 'empty_body') {
       return lastEmptyReasoningChars > 0
         ? `模型连续只思考未写出正文（累计已思考约 ${lastEmptyReasoningChars} 字，输出额度被推理耗尽或上游未给正文）`
@@ -1945,6 +1923,12 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
       return 'abort'
     }
     // 400/422 思考参数自学习、max_tokens 兼容与 stream_options 剥离优先于一切删工具/剥缓存分支
+    if ((status === 400 || status === 422) && !dropReasoningPassback && turnAssistantReasoning.size > 0
+      && /(?:reasoning_content.*(?:unknown|unsupported|not support|unexpected|extra field|invalid)|(?:unknown|unexpected|extra field)[^\n]{0,40}reasoning_content)/i.test(detail || '')) {
+      dropReasoningPassback = true
+      noteRetry('reasoning_passback')
+      return 'retry'
+    }
     if (adapt?.thinking && adapt.thinking()) return 'retry'
     if (adapt?.maxTokens && adapt.maxTokens()) return 'retry'
     if (adapt?.streamOptions && adapt.streamOptions()) return 'retry'
@@ -2165,7 +2149,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
         err = `上游首字超时（${Math.round(currentFirstTokenTimeoutMs / 1000)} 秒未响应）（${who}）`
       } else if (detail === 'stream_eof_no_finish') {
         err = `上游流提前中断：只有思考、未返回正文和结束标记（${who}）。请重试，或把思考档调低/切到关闭思考（off）。`
-      } else if (detail === 'empty_body') {
+      } else if (detail === 'empty_body' || detail === 'reasoning_cap') {
         err = lastEmptyReasoningChars > 0
           ? `模型「${usedModel}」连续两轮只思考未写出正文（${usedProvider || '未知运营商'}，累计思考约 ${lastEmptyReasoningChars} 字）：该模型思考消耗极大（部分模型 low/medium 档也会思考上万字），建议把思考档切到「关闭思考 / off」直接生成，或更换模型。`
           : `模型「${usedModel}」连续两轮没有任何输出（${usedProvider || '未知运营商'}）：可能是模型端点只回空壳（如误选 realtime 专用模型），请换普通文本模型或切换思考档后重试。`
@@ -2566,11 +2550,12 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
           }
         }
       } else {
-        if (usageTotal.prompt >= tokenHard) {
+        // 累计输入硬闸仅在显式传 body.token_hard 时生效（默认 0 关闭，不按累计重发量停正常任务）
+        if (tokenHard > 0 && usageTotal.prompt >= tokenHard) {
           turnStatus = 'limit'
           yield {
             status: 'done',
-            summary: `本轮累计输入 ${Math.round(usageTotal.prompt / 10000)} 万 tokens，已达硬上限，自动停止`,
+            summary: `本轮累计输入 ${Math.round(usageTotal.prompt / 10000)} 万 tokens，已达显式硬上限，自动停止`,
             delta: '\n\n[系统] 这一轮消耗已经很大，我先停在这里。回一句「继续」我就接着做剩下的。',
           }
           return
@@ -2578,13 +2563,36 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
         if (!forcedFinal) {
           let why = ''
           const effStallLimit = (cuTurnActive && isCuFreeMode()) ? Math.min(stallRounds, 4) : stallRounds
-          if (toolRounds >= maxRounds) why = `工具轮数达到上限 ${maxRounds}`
+          const baseMaxRounds = Math.min(80, maxRounds + (visualGateNudges > 0 ? 3 : 0))
+          let effectiveMaxRounds = baseMaxRounds
+          if (visualRhythmKind === 'visual') {
+            const appendTailNote = (txt: string) => {
+              const last = payload.messages[payload.messages.length - 1]
+              if (!last) payload.messages.push({ role: 'user', content: txt })
+              else if (typeof last.content === 'string') last.content += `\n\n${txt}`
+              else if (Array.isArray(last.content)) last.content = [...last.content, { type: 'text', text: txt }]
+              else payload.messages.push({ role: 'user', content: txt })
+            }
+            if (!visualCapGraceGranted && toolRounds >= baseMaxRounds && lastWriteTs > lastVisualVerifyTs) {
+              visualCapGraceGranted = true
+              effectiveMaxRounds = Math.min(85, baseMaxRounds + 5)
+              appendTailNote('（系统宽限 · 只做验证收尾）原定工具轮数已到，但你在最后一次截图后又改了文件。特批最多 5 轮验证宽限：请立即用 ws_browser screenshot 复检刚改过的最新画面（动画场景可先 eval 固定时刻再截图）；画面正常就直接写最终交付正文，若确有要紧小瑕疵最多再改 1 次并复检。严禁再开启新一轮美化或大改。）')
+              pushEvent({ status: 'visual_step_grace', rounds: 5 })
+            } else {
+              if (visualCapGraceGranted) effectiveMaxRounds = Math.min(85, baseMaxRounds + 5)
+              if (!visualBudgetWarned && toolRounds >= Math.max(8, effectiveMaxRounds - 7)) {
+                visualBudgetWarned = true
+                appendTailNote(`（系统预算提醒）距离本轮工具步数上限约剩 ${effectiveMaxRounds - toolRounds} 轮。请收拢改动：把多个文件的独立小修改合并到同一轮并行调用、同文件多处改动合并进一个 edits 数组；至少给最后一次修改留出 1 次 ws_browser screenshot 复检预算，不要在最后一步改完代码就直接撞上限。`)
+              }
+            }
+          }
+          if (toolRounds >= effectiveMaxRounds) why = `工具轮数达到上限 ${effectiveMaxRounds}`
           else if (noProgressRounds >= effStallLimit) {
             why = cuTurnActive
               ? `连续 ${noProgressRounds} 轮桌面操作未带来可见画面或窗口推进，判定在原地打转（已停止继续盲试）`
               : `连续 ${noProgressRounds} 轮没有产生新的文件改动或新的命令输出，判定在原地打转`
-          } else if (usageTotal.prompt >= tokenSoft) {
-            why = `本轮累计输入已到 ${Math.round(usageTotal.prompt / 10000)} 万 tokens`
+          } else if (tokenSoft > 0 && usageTotal.prompt >= tokenSoft) {
+            why = `显式输入预算 token_soft 已到 ${Math.round(usageTotal.prompt / 10000)} 万 tokens`
           }
           if (why) {
             forcedFinal = true
@@ -2592,7 +2600,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
             delete payload.tools
             payload.messages.push({
               role: 'user',
-              content: `（系统提示：${why}，接下来不能再调用工具。请先用一段话总结「已完成什么、结果如何」，再列出「未完成 / 下一步」清单（含关键文件路径、已排除的方案），让用户能直接回「继续」接着做。）`,
+              content: `（系统提示：${why}，接下来不能再调用工具。请基于已有成果给出完整交付说明（已完成什么、产物路径、验证结果如何）；只有当产物确实未写完或不可用时才列出下一步建议并提示可回「继续」，如果核心产物已可用不要硬凑「未完成 / 下一步」标题。）`,
             })
             yield { status: 'tool_limit', reason: why }
             continue
@@ -2708,6 +2716,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
       let lastAttemptPromptEst = 0
       let lastSentWire: ThinkingWire = buildThinkingWire(chatCfg, usedModel, currentThinkLevel)
       let effectiveRoundLevel = currentThinkLevel
+      let roundOneShotLevel: string | null = null
       let pendingWire: ThinkingWire | null = null
       let triedWireJson = new Set<string>()
       let wireRetryCount = 0
@@ -2766,9 +2775,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
         }
 
         // 只在发送副本上按当前有效思考档构建协议/上游专用编码：用户 thinkLevel 与磁盘配置绝不改动
-        const skipDigestDown = currentThinkLevel === 'low' || currentThinkLevel === 'off'
         effectiveRoundLevel = currentThinkLevel
-        if (prevRoundDigestOnly && usedModel && !skipDigestDown) effectiveRoundLevel = 'low'
         const restoreAfterFirstCuRound = toolRounds > 0 && !!(cuFirstLevel && cuFirstLevel !== thinkLevel)
         const nextEffectiveCuLevel = prevRoundCuLevel || (restoreAfterFirstCuRound ? thinkLevel : null)
         if (nextEffectiveCuLevel && usedModel && (thinkLevel !== nextEffectiveCuLevel || restoreAfterFirstCuRound)) {
@@ -2776,6 +2783,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
         }
         // 一次性恢复降档（仅空正文/思考硬闸后的当次请求生效，本轮成功后立即恢复用户主档）
         if (oneShotThinkLevel) effectiveRoundLevel = oneShotThinkLevel
+        roundOneShotLevel = oneShotThinkLevel
 
         const wire = pendingWire || buildThinkingWire(chatCfg, usedModel, effectiveRoundLevel)
         pendingWire = null
@@ -2822,6 +2830,16 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
           } else if (convId) {
             sendPayload.prompt_cache_key = `aivoice-${convId}-${usedModel}`
           }
+        }
+
+        // DeepSeek 官方思考+工具循环要求回传历史 reasoning_content（Preserved Thinking）：模型接着前轮推理继续，而非每轮失忆重想。
+        // 仅在 OpenAI 兼容协议的 DeepSeek 系模型启用（已实测蚂蚁网关兼容）；不支持该字段的严格网关 400 会自动剥离重试。
+        if (!nativeAnthropic && !dropReasoningPassback && turnAssistantReasoning.size > 0 && usedModel.toLowerCase().includes('deepseek')) {
+          sendPayload.messages = (sendPayload.messages as any[]).map((m: any) => {
+            const key = m?.role === 'assistant' && Array.isArray(m?.tool_calls) && m.tool_calls.length ? String(m.tool_calls[0]?.id || '') : ''
+            const r = key ? turnAssistantReasoning.get(key) : undefined
+            return r && key ? { ...m, reasoning_content: r } : m
+          })
         }
 
         const maxCompTokens = maxTokenKeyOverride !== null ? maxTokenKeyOverride : (wire.maxCompletionTokens || isOpenAiOfficialReasoningModel(chatCfg, usedModel))
@@ -2945,6 +2963,8 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
       const rawToolCalls: AccumulatedCall[] = []
       // 仅 CU 轮次且已获桌面执行授权时，为 cu_desktop(batch) 挂载流式边生成边执行器；普通工具轮恒为空 Map
       const cuStreamRunners = new Map<number, CuStreamBatchRunner>()
+      const toolPrepLastAt = new Map<number, number>()
+      let toolPreambleFlushed = ''
       const cuStreamFilmFrames = new Map<number, Array<{ url: string; label: string }>>()
       const cuSingleRunners = new Map<number, CuStreamSingleRunner>()
       // 非 RT 帧代际栅栏：模型规划依据的是上一轮工具返回的观察帧，执行前对账前台窗口 hwnd+矩形；不一致拒执行并当场补新画面
@@ -3055,7 +3075,9 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
           }
           reasoningChars += String(reasonPiece).length
           const capOverride = Number(body.reasoning_hard_cap) > 0 ? Number(body.reasoning_hard_cap) : 0
-          const reasoningCapChars = capOverride || (persistentLongTask ? persistentPolicy.reasoningHardCapChars : reasoningCapForLevel(effectiveRoundLevel))
+          // 一次性恢复请求常因上游不支持关思考而实际仍在低档思考：给 32k 字符余量，避免刚恢复又在 12k 被掐断
+          const baseCap = reasoningCapForLevel(effectiveRoundLevel)
+          const reasoningCapChars = capOverride || (persistentLongTask ? persistentPolicy.reasoningHardCapChars : roundOneShotLevel ? Math.max(32_000, baseCap) : baseCap)
           if (reasoningChars > reasoningCapChars && !roundContent.join('').trim() && !reasoningCapped) {
             reasoningCapped = true
             pushEvent({ status: 'reasoning_capped', chars: reasoningChars })
@@ -3085,6 +3107,19 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
             if (fn.name) slot.name += String(fn.name)
             if (tc.__replaceArgs || fn.__replaceArgs) slot.argsText = String(fn.arguments ?? '')
             else if (fn.arguments) slot.argsText += String(fn.arguments)
+            // 工具参数开始流出时，开头的过渡句立即归档为「过程说明」并从正文撤回，不再挂几分钟正文最后又挪走；
+            // 大文件写入参数生成期同步发 tool_prep（400ms 节流），前端实时显示文件名/行数/代码尾巴打字机。
+            if (!cuTurnActive && !task.cancelled) {
+              if (!toolPreambleFlushed && roundContent.join('').trim()) {
+                toolPreambleFlushed = roundContent.join('').trim()
+                pushEvent({ status: 'commentary', text: toolPreambleFlushed })
+              }
+              const nowMs = Date.now()
+              if (nowMs - (toolPrepLastAt.get(i) || 0) >= 400) {
+                const info = buildToolPrepInfo(slot.name, slot.argsText)
+                if (info) { toolPrepLastAt.set(i, nowMs); pushEvent({ status: 'tool_prep', ...info }) }
+              }
+            }
             if (cuTurnActive && slot.name === 'cu_desktop' && slot.argsText && !reasoningCapped) {
               const cuAuthed = !desktopNeedsConfirm(cfg, convId, { action: 'batch', steps: [{ action: 'click' }] }, String(toolCtx?.cfgStore?.dataDir || ''))
               if (i === 0 && cuAuthed) {
@@ -3296,6 +3331,10 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
       }
       const roundText = roundContent.join('')
       const toolCalls = parseToolCalls(rawToolCalls)
+      if (toolCalls.some((t) => t.argInvalid)) {
+        // 工具参数被 max_tokens 截断：不执行残缺 JSON；下一次请求临时抬高输出预算，并提示拆小写入
+        oneShotMaxTokens = Math.min(65_536, Math.max(49_152, Math.trunc(Number(payload.max_tokens || 0) * 1.5)))
+      }
       appendWire(wireDataDir, wireConvId, 'llm_response', {
         turn: wireTurnId, toolRounds, model: usedModel, finishReason,
         contentChars: roundText.length,
@@ -3307,10 +3346,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
       if (!forcedFinal) turnMachine.transition(toolCalls.length ? 'tools' : 'verify', toolCalls.length ? 'tool_calls_emitted' : 'text_reply')
       toolCtx.currentModel = usedModel
       toolCtx.currentProviderId = String(chatCfg.id || pid || '')
-      // 记录本轮工具形态，供下一轮决定是否走"消化轮低档"。
-      // 只有本轮确实调了工具、且全部是只读/检索类时才标记；混入任何写操作/执行命令就不降档。
       prevRoundHadTools = toolCalls.length > 0
-      prevRoundDigestOnly = prevRoundHadTools && toolCalls.every((call) => DIGEST_TOOLS.has(call.name))
       prevRoundCuLevel = resolveCuNextThinkLevel(toolCalls, (cuFirstLevel && cuFirstLevel !== thinkLevel) ? cuFirstLevel : thinkLevel, explicitThink)
       if (!toolCalls.length) {
         // 弱模型（实测 MiniCPM5-2B）偶发把 <function name="use_skill"> 这类伪工具标记当正文输出：
@@ -3385,7 +3421,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
           break
         }
         // Codex 式验证闭环：本轮改过文件但改完后没跑验证，或验证失败（退出码非 0）就想收工，拦截一次。
-        if (!forcedFinal && !verifyNudged && modifiedFiles.length) {
+        if (!forcedFinal && !verifyNudged && modifiedFiles.length && visualRhythmKind !== 'visual') {
           const unverified = needsVerificationNudge(modifiedFiles, lastWriteRound, lastVerifyRound)
           const redVerify = lastVerifyRound >= lastWriteRound && lastVerifyOk === false
           if (unverified || redVerify) {
@@ -3396,6 +3432,31 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
               : `（系统提示：你刚才运行的验证命令退出码非 0（未通过）。请先根据报错修复并重新运行验证；如果确认是既有问题或环境限制无法修复，请在汇报里如实说明失败项与原因。）`
             payload.messages.push({ role: 'user', content: tip })
             pushEvent({ status: 'verify_nudge', files: modifiedFiles.slice(-5), failed: redVerify, reset: true })
+            continue
+          }
+        }
+        // 视觉交付证据门禁：改过网页/动画后必须重新亲眼截图（且页面无运行报错）才准收尾，最多拦 2 次。
+        if (roundText.trim() && !forcedFinal && visualRhythmKind === 'visual' && !task.cancelled && modelCanSee(cfg, usedModel, String(chatCfg.id || pid || ''))) {
+          const vg = visualEvidenceGateCheck({
+            kind: visualRhythmKind,
+            enabled: true,
+            lastWriteTs,
+            lastVisualVerifyTs,
+            previewUsed: visualPreviewUsed,
+            screenshotCount: visualScreenshotCount,
+            pageErrors: lastVisualPageErrors,
+            pageErrorTs: lastVisualErrorTs,
+            text: roundText,
+            nudgesUsed: visualGateNudges,
+            maxNudges: 2,
+          })
+          if (vg.block) {
+            visualGateNudges += 1
+            pushEvent({ status: 'commentary', text: roundText })
+            pushEvent({ status: 'turn_reset', reset: true })
+            pushEvent({ status: 'completion_gate', reason: vg.reason, detail: vg.tip.slice(0, 200) })
+            payload.messages.push({ role: 'assistant', content: roundText })
+            payload.messages.push({ role: 'user', content: vg.tip })
             continue
           }
         }
@@ -3457,19 +3518,14 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
             }
           }
         }
-        if (pendingBg.length) {
-          // 防御：仍有未回收的后台任务时，先出正文再回收，结果回来继续下一轮
-          flushCommentary(true)
-          const reclaimed = await reclaimBgTasks()
-          if (reclaimed) continue
-        }
-        flushCommentary(false)
+        notifyBgAsyncOnce()
+        flushCommentary()
         if (outcomeFinalOverride) {
           pushEvent({ status: 'commentary', text: roundText })
           pushEvent({ delta: outcomeFinalOverride })
           finalAnswerText = outcomeFinalOverride
         } else {
-          finalAnswerText = preludedBody ? `${preludedBody}\n\n${roundText}` : roundText
+          finalAnswerText = roundText
         }
         break
       }
@@ -3481,13 +3537,13 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
           for (const k of THINKING_KEYS) delete payload[k]
           payload.messages.push({
             role: 'user',
-            content: '（系统提示：这是收尾轮，工具已禁用，请不要再调用任何工具；请直接用一段话总结「已完成什么、验证结果、未完成 / 下一步」，让用户能回复「继续」接着做。）',
+            content: '（系统提示：这是收尾轮，工具已禁用，请不要再调用任何工具；请直接给出完整交付说明（已完成什么、产物路径、验证结果如何）。核心产物已可用就不要硬凑「未完成 / 下一步」；只有确实未写完或不可用的部分才列为下一步建议，可提示回「继续」。）',
           })
-          flushCommentary(false)
+          flushCommentary()
           pushEvent({ status: 'turn_reset', reset: true })
           continue
         }
-        flushCommentary(false)
+        flushCommentary()
         const fallback = buildForcedFinalFallback()
         pushEvent({ delta: fallback })
         finalAnswerText = fallback
@@ -3497,12 +3553,14 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
       // 工具轮里的过渡旁白（「我先读取源代码…」「开始修复…」）不混进最终回答：
       // 前端把它从正文尾部摘下，归档到操作时间线的「过程说明」。
       // 但若本轮发起了后台任务，这段文字改为正文先出（Kimi Code：先答正文，后台继续转）。
-      pendingCommentary = roundText.trim() ? roundText : ''
+      pendingCommentary = toolPreambleFlushed && roundText.startsWith(toolPreambleFlushed)
+        ? roundText.slice(toolPreambleFlushed.length).trim()
+        : roundText.trim()
       // CU 工具轮的旁白必须在工具执行前先归档：若等工具跑完才撤回，前端工具事件的 tl 会记到旁白长度上，
       // 撤回后旧 tl 就会把最终正文切碎、穿插进工具列表；同时旁白时间戳也错误地排在它所引导的工具之后。
-      if (cuTurnActive || toolCalls.some((c) => c.name === 'cu_desktop')) flushCommentary(false)
+      if (cuTurnActive || toolCalls.some((c) => c.name === 'cu_desktop')) flushCommentary()
 
-      payload.messages.push({
+      const assistantToolMsg: Cfg = {
         role: 'assistant',
         content: roundText || null,
         tool_calls: toolCalls.map((t) => ({
@@ -3510,9 +3568,19 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
           type: 'function',
           function: { name: t.name, arguments: JSON.stringify(t.args || {}) },
         })),
-      })
+      }
+      if (roundReasoning.trim() && toolCalls[0]?.id) turnAssistantReasoning.set(String(toolCalls[0].id), roundReasoning)
+      payload.messages.push(assistantToolMsg)
 
       const executeCallInner = async (rawCall: any, callIndex = -1): Promise<Cfg> => {
+        if (rawCall?.argInvalid) {
+          return {
+            ok: false,
+            summary: `参数超长被截断，${rawCall.name} 未执行`,
+            for_model: `工具 ${rawCall.name} 的参数 JSON 未完整闭合（通常是一次性写入文件过大、输出达到 max_tokens 上限被截断），本次已在本地拦截，文件未被改动。请直接继续完成：不要重复一次输出超大全文，先写文件主体再用 ws_edit_file 小块局部补齐（或大文件分段续写小块），确保每次工具调用的 JSON 参数在单次输出预算内完整闭合。`,
+            label: '工作区 › 参数被截断未执行',
+          }
+        }
         const officeGate = officeToolGate(body, String(rawCall?.name || ''), rawCall?.args || {})
         if (!officeGate.ok) {
           return { ok: false, summary: '角色权限拦截', for_model: officeGate.reason }
@@ -3537,6 +3605,8 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
             id: String(call.id || ''),
             name: call.name,
             summary: String(call.args?.path || call.args?.command || call.args?.query || call.args?.pattern || '').slice(0, 180),
+            // 命令开始执行时下发完整命令文本（summary 只截前 180 字，长命令执行阶段不能一直显示半截 prep.tail）
+            ...(call.name === 'ws_run_command' ? { cmd: String(call.args?.command || '').slice(0, 20000) } : {}),
             path: typeof call.args?.path === 'string' ? call.args.path : undefined,
             ts: Date.now(),
           },
@@ -3588,7 +3658,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
           return { ok: true, summary: title || message.slice(0, 40), for_model: `进展已展示给用户：${title || message.slice(0, 40)}。继续当前任务。`, label: '进展播报' }
         }
         if (call.name === 'ask_choice') return handleAskChoice(call.args, convId, pushEvent)
-        if (call.name === 'ws_browser') return handleBrowserTool(call.args, convId, pushEvent)
+        if (call.name === 'ws_browser') return handleBrowserTool(call.args, convId, pushEvent, { wsId: String(body.ws_id || ''), cfgStore: toolCtx.cfgStore })
         if (call.name === 'cu_desktop') {
           if (!cuTurnActive) {
             return { ok: false, quiet: true, summary: '普通对话未开启桌面操控', for_model: '当前是普通对话，用户未从 Skydive 入口发起桌面操控。禁止调用 cu_desktop 操作鼠标键盘或桌面软件；请直接用文字/代码/渲染内容回答用户，如需桌面操控请提示用户点击左下角 Skydive 图标。' }
@@ -3836,13 +3906,16 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
             lastWriteRound = toolRounds
             lastVerifyOk = null
             verifyKinds.clear()
+            lastWriteTs = Date.now()
+            const htmlRel = paths.find((p) => /\.html?$/i.test(String(p)))
+            markPreviewDirty(convId, htmlRel ? String(htmlRel).replace(/\\/g, '/') : undefined)
           }
         }
         if (call.name === 'ws_run_command') {
           const tid = String(result.bg_task_id || '')
           if (tid && result.running) {
             // 登记待回收：进程超时转后台后不杀，正文先出，回收完成再自动续跑
-            pendingBg.push({ callId: call.id, tid, cmd: String(result.cmd || call.args?.command || '') })
+            if (!bgAsyncIds.includes(tid)) bgAsyncIds.push(tid)
           } else {
             const vk = verifyCommandKind(String(call.args?.command || ''))
             if (vk && typeof result.exit === 'number') {
@@ -3850,6 +3923,8 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
               lastVerifyOk = result.exit === 0
               verifyKinds.add(vk)
             }
+            const cmdStr = String(call.args?.command || '')
+            if (result.exit === 0 && /(?:^|[\s;&|])(copy|xcopy|robocopy|move|mv|cp|mkdir|ren|touch|Set-Content|Out-File|New-Item)\b|>>?/i.test(cmdStr)) markPreviewDirty(convId)
           }
         }
         // 进展信号按「结果内容是否真新」判定：写 tmp 切片文件、换文件名/微调行号重读同一内容、写回同内容旧版本都不算进展。
@@ -3870,12 +3945,27 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
         } else if (call.name === 'ws_git' && /commit/i.test(String((call.args || {}).action || ''))) {
           roundProgress = true
         } else if (call.name === 'ws_run_command') {
+          const cmdText = String(call.args?.command || call.args?.cmd || '')
           const out = String(result.output ?? result.for_model ?? '').trim()
-          if (out && out !== lastCmdOutput) {
+          const prevCmdOut = lastCmdOutput
+          lastCmdOutput = out || lastCmdOutput
+          if (result.ok !== false && isScratchShellWrite(cmdText)) {
+            roundScratchWriteCount++
+          } else if (result.ok !== false && isFileSliceShellCommand(cmdText)) {
+            const lines = out.split(/\r?\n/).map((l: string) => l.trim()).filter(Boolean)
+            if (lines.length && isNovelReadProgress(lines, turnSeenLineHashes)) roundProgress = true
+            else roundDupReadCount++
+          } else if (result.ok !== false && out && out !== prevCmdOut) {
             roundProgress = true
-            lastCmdOutput = out
-          } else {
-            lastCmdOutput = out || lastCmdOutput
+          }
+        } else if (call.name === 'ws_preview' || call.name === 'ws_browser') {
+          // 开关预览/查状态本身不是实质推进：同一地址重复打开、同内容状态重复查询不再重置无进展计数
+          if (result.ok !== false) {
+            const keyP = call.name === 'ws_preview'
+              ? 'pv:' + String((call.args || {}).url || '') + '|' + String(result.summary || '')
+              : 'bw:' + hashText(String(result.for_model || ''))
+            if (!turnSeenOutcomeHashes.has(keyP)) { turnSeenOutcomeHashes.add(keyP); roundProgress = true }
+            else roundDupReadCount++
           }
         } else if (call.name === 'ws_read_file') {
           if (result.ok !== false) {
@@ -3891,8 +3981,20 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
             } else roundDupReadCount++
           }
         }
+        if (call.name === 'ws_preview' && result.ok !== false) visualPreviewUsed = true
+        if (call.name === 'ws_browser' && Array.isArray(result.page_errors)) {
+          lastVisualPageErrors = result.page_errors.map((x: unknown) => String(x)).filter(Boolean).slice(0, 10)
+          lastVisualErrorTs = lastVisualPageErrors.length ? Date.now() : 0
+        }
         // 视觉自检拿到与上一张不同的新画面也是有效信息推进，不因截图参数相同误判为原地打转
         if (result.ok !== false && Array.isArray(result.model_images) && result.model_images.length) {
+          if (call.name === 'ws_browser' || call.name === 'ws_read_media') {
+            lastVisualVerifyTs = Date.now()
+            lastVerifyRound = toolRounds
+            lastVerifyOk = true
+            verifyKinds.add('check')
+            if (call.name === 'ws_browser') visualScreenshotCount += 1
+          }
           const fsig = createHash('md5').update(String(result.model_images[result.model_images.length - 1]?.url || '')).digest('hex')
           if (fsig && fsig !== lastProgressImgSig) {
             lastProgressImgSig = fsig
@@ -3963,7 +4065,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
         }
       }
       if (cuFatalLoopUserMessage) {
-        flushCommentary(false)
+        flushCommentary()
         pushEvent({ delta: cuFatalLoopUserMessage })
         finalAnswerText = cuFatalLoopUserMessage
         turnStatus = 'limit'
@@ -3985,7 +4087,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
       }
       if (cuTakeoverStopText) {
         // 人工接管本地收口：不再多发一轮 LLM 写长篇暂停报告，直接一句清晰说明收尾（已完成步骤与当前截图保留在历史供「继续」接续）
-        flushCommentary(false)
+        flushCommentary()
         pushEvent({ delta: cuTakeoverStopText })
         finalAnswerText = cuTakeoverStopText
         turnStatus = 'stopped'
@@ -3998,25 +4100,24 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
       const onlyCuToolRound = cuTurnActive && toolCalls.length > 0 && toolCalls.every((c) => c.name === 'cu_desktop')
       // CU 专用工具轮不再按「坐标参数每次不同」算假进展（换几个像素点乱试曾让 noProgressRounds 永远归零、熔断失效）；只看真实画面/窗口推进
       if (onlyCuToolRound) roundProgress = roundCuProgress
-      // 非进展轮在已有 tool 结果尾部追加一条纠偏提醒（不新增 user 消息，避免角色错位）
-      if (!onlyCuToolRound && !roundProgress && (roundDupReadCount > 0 || roundScratchWriteCount > 0 || roundChurnWriteCount > 0)) {
+      // 非进展轮在已有 tool 结果尾部追加纠偏提醒；临近熔断阈值时提前一轮明确警告（防模型被突然拔工具只能回继续）
+      if (!onlyCuToolRound && !roundProgress) {
+        const stallCapLocal = (cuTurnActive && isCuFreeMode()) ? Math.min(stallRounds, 4) : stallRounds
+        const nextStallCount = noProgressRounds + 1
+        const nearFuse = nextStallCount >= Math.max(2, stallCapLocal - 1)
+        const dupHint = (roundDupReadCount > 0 || roundScratchWriteCount > 0 || roundChurnWriteCount > 0)
+          ? '本轮重复读取了已给过的代码 / 写了临时切片文件 / 写回重复版本内容，未计为进展。'
+          : '本轮工具执行失败或未带来新结果，未计为进展。'
         for (let mi = payload.messages.length - 1; mi >= 0; mi--) {
           const m = payload.messages[mi]
           if (m?.role === 'tool' && typeof m.content === 'string') {
-            m.content += '\n（系统提醒：本轮重复读取了已给过的代码 / 写了临时切片文件 / 写回重复版本内容，未计为进展。请停止换文件名或微调行号反复读同一段，直接基于已有上下文用 ws_edit_file 修改或验证。）'
+            m.content += `\n（系统提醒：${dupHint}${nearFuse ? `警告：已连续 ${nextStallCount} 轮无进展，再出现 1 轮无进展将强制停止全部工具并结束任务！请立即停止失败的截图/下载/环境探测；直接用已写入且语法可检查的文件整理最终交付说明，或在这一轮内执行一次确定能生效的小步修改。` : '请停止重复无效的尝试，直接基于已有信息修改或交付。'}）`
             break
           }
         }
       }
-      // Kimi Code 式后台续跑：本轮有后台任务时，先把模型这段文字作为正文交付给用户，
-      // 再挂起等进程结束事件（不烧模型轮次），结果回填后继续 while(true) 自动作答。
-      const bgActive = pendingBg.length > 0
-      flushCommentary(bgActive)
-      if (bgActive) {
-        const reclaimed = await reclaimBgTasks()
-        if (reclaimed) roundProgress = true
-        if (!reclaimed || task.cancelled) break
-      }
+      flushCommentary()
+      notifyBgAsyncOnce()
       toolRounds += 1
       // 手动 type(enter=true) / 打字后紧跟回车已提交发送：先用快速视觉判定模型（cu_aux_model）小图核一次气泡，
       // 确认已出现在消息区即走 verifiedCuReply 直接交付结束，不再让主模型带全量上下文多跑一轮收尾（实测该收尾轮在蚂蚁上游卡 45s 首字超时误报 error）。
@@ -4044,7 +4145,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
       }
       // 已核验即停：wechat_send / send_message 等技能已在本地核对到发送结果，直接交付，不再消耗一轮规划模型
       if (cuTurnActive && verifiedCuReply && !forcedFinal && toolCalls.every((c) => c.name === 'cu_desktop')) {
-        flushCommentary(false)
+        flushCommentary()
         payload.messages.push({ role: 'assistant', content: verifiedCuReply })
         pushEvent({ delta: verifiedCuReply })
         finalAnswerText = verifiedCuReply
@@ -4066,7 +4167,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
         ])
         if (early?.done) {
           const reply = `已完成：${early.reason || lastCuWriteSummary.trim().split('\n').pop() || '桌面操作已核对完成'}。`
-          flushCommentary(false)
+          flushCommentary()
           payload.messages.push({ role: 'assistant', content: reply })
           pushEvent({ status: 'cu_early_done', reason: early.reason })
           pushEvent({ delta: reply })
@@ -4079,11 +4180,12 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
       retries5xxThisRound = 0
       stallWaited = false
       rlWaited = false
+      // 每成功完成一轮工具，空正文/思考截断恢复配额随模型回复轮独立重置（此前仅 persistent 重置，非 persistent 整次任务只给一次，第二次截断直接报 empty_body）
+      emptyReplyRetried = false
+      emptyReplyBoostTried = false
       if (persistentLongTask) {
         persistStallRetries = 0
         ctxShrinks = 0
-        emptyReplyRetried = false
-        emptyReplyBoostTried = false
       }
       // 阶段进度提醒：非 persistent 到 15/30 轮引导模型验证收尾；persistent 每 25 轮同步一次 Task Board，提醒对齐目标但不催收尾。
       if (persistentLongTask) {
@@ -4098,24 +4200,27 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
           if (lastTool) lastTool.content = String(lastTool.content || '') + nudge
         }
       }
-      // 历史工具输出瘦身（Codex 式尽早折叠）：**每轮结束**就把更早的工具输出折成首尾短摘要，
-      // 只留最近 2 条全文——agent 每轮都要重发全部历史，越早折后面每轮省得越多；
-      // 接近可用窗口 70% 时摘要压到 500 字符，防止长任务轮内把上下文滚出上限。
+      // 工具输出折叠：源码读写（ws_read_file 结果、ws_write_file/ws_edit_file 参数）是模型改代码的记忆，
+      // 非 CU 任务绝不在窗口宽裕时掐头去尾（剪断后模型只能 grep 常量/重读，还会打断前缀缓存）。
+      // 只有接近窗口触发线才折叠非代码类冗长输出，真正超预算再走整组收缩或 LLM 摘要。
       {
-        const inTurnTok = payload.messages.reduce((n: number, m: any) => n + messageTokens(m), 0)
-        if (isCuFreeMode() && cuTurnActive) foldStaleToolOutputs(payload.messages, 2, inTurnTok > usable * 0.6 ? 180 : 280)
-        else if (inTurnTok > usable * 0.7) foldStaleToolOutputs(payload.messages, 2, 500)
-        else foldStaleToolOutputs(payload.messages, 2, 800)
-        foldStaleToolCallArgs(payload.messages, 2, 1200)
-        foldStaleToolImages(payload.messages, isCuFreeMode() ? 1 : 2)
-        // 主动预算守卫：按请求真实估算（含工具 schema 与 tool_calls 参数）超窗口可用预算时整组收缩旧工具轮，
-        // 不等上游 400 再把上下文粗暴砍到只剩 6 条。
-        // persistent 下此线对齐 LLM 轮内压缩触发线（th.triggerAt），避免还没轮到 LLM 摘要就被裸收缩提前砍历史。
         const reqTokEst = estimateOpenAiRequestTokens(payload.messages, payload.tools)
         const pRsvOpt = body.compact_reserved_tokens ?? cfg.compact_reserved_tokens
         const turnWindowBudget = persistentLongTask
           ? computeCompactThresholds(ctxTokens, { triggerRatio: body.compact_trigger_ratio ?? cfg.compact_trigger_ratio, reservedTokens: Math.max(Number(pRsvOpt) || 0, outReserve) }).triggerAt
           : Math.max(8000, Math.floor((ctxTokens - outReserve) * 0.85))
+        const pressure = Math.max(reqTokEst, lastPromptTokens || 0) / Math.max(1, turnWindowBudget)
+        if (isCuFreeMode() && cuTurnActive) {
+          foldStaleToolOutputs(payload.messages, 2, pressure > 0.6 ? 180 : 280)
+          foldStaleToolCallArgs(payload.messages, 2, 1200)
+        } else if (pressure > 0.92) {
+          foldStaleToolOutputs(payload.messages, 12, 3000, { protectCodeReads: true })
+          foldStaleToolCallArgs(payload.messages, 14, 12000, { protectWriteCode: true })
+        } else if (pressure > 0.8) {
+          foldStaleToolOutputs(payload.messages, 16, 8000, { protectCodeReads: true })
+          foldStaleToolCallArgs(payload.messages, 20, 16000, { protectWriteCode: true })
+        }
+        foldStaleToolImages(payload.messages, isCuFreeMode() ? 1 : 2)
         if (reqTokEst > turnWindowBudget) {
           const shrunk = shrinkMessagesToTokenBudget(payload.messages, Math.floor(turnWindowBudget * 0.8), messageTokens)
           if (shrunk.dropped > 0) {
@@ -4232,6 +4337,8 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
     }
   }
 
+  ;(task as any).finalAnswerText = finalAnswerText
+
   // —— 回合末压缩（Codex post-turn compaction）：回答已交付、连接还热，若下一轮会因预算裁掉历史，
   // 趁现在后台预生成摘要——下一条提问命中缓存零等待。被取消/无正文/续跑的回合不做。
   if (!task.cancelled && convId && finalAnswerText.trim() && !resumeState?.messages?.length) {
@@ -4258,7 +4365,7 @@ async function handleWriteTool(name: string, args: Cfg, convId: string, ctx: any
   } else {
     const r = wsApplyEdits(wsrow, args)
     if (r.err || r.content === null) {
-      return { summary: '编辑未生效', for_model: r.err || '编辑失败。', label: '工作区 › 编辑 ' + (r.rel || '?'), ok: false }
+      return { summary: '编辑未生效', for_model: r.err || '编辑失败。', label: '工作区 › 编辑 ' + (r.rel || '?'), ok: false, quiet: true }
     }
     content = r.content
     rel = rel || r.rel
@@ -4468,25 +4575,51 @@ async function handleDesktopTool(args: Cfg, convId: string, toolCtx: any, emit: 
   return execDesktopWithGateWatch(args, convId, toolCtx, emit, thinkLevel)
 }
 
-// ws_browser 浏览器桥：动作事件**立即**推给桌面端预览面板执行（PanelPreview 在预览 iframe 里
-// 发按键/点击/注入脚本），前端把状态 POST 回 /api/browser/state 后这里解析返回给模型。
-// 必须走 chat 循环特判：等 runTool 返回再推事件，前端永远收不到动作 → 死锁。
-async function handleBrowserTool(args: Cfg, convId: string, emit: (ev: any) => void): Promise<Cfg> {
+// ws_browser：优先在服务端独立无头 Chrome 的同一页面会话里执行 eval/click/key 与截图（不依赖桌面窗口可见性）；
+// Chrome 不可用时回落桌面右侧「预览」面板 postMessage 桥（动作事件立即经 SSE 推给 PanelPreview，再 POST 回 /api/browser/state）。
+async function handleBrowserTool(args: Cfg, convId: string, emit: (ev: any) => void, ctx?: { wsId?: string; cfgStore?: any }): Promise<Cfg> {
   const action = String(args.action || 'status').trim().toLowerCase()
   const ACT = new Set(['key', 'click', 'eval', 'play', 'stop', 'status', 'screenshot', 'view'])
   if (!ACT.has(action)) {
     return { summary: '未知动作', for_model: `ws_browser 动作「${action}」不存在。可用：key / click / eval / play / stop / status / screenshot / view。`, ok: false }
   }
-  const bridgeId = `br_${randomBytes(8).toString('hex')}`
-  emit({ browser: { ...args, conv_id: convId, bridge_id: bridgeId } })
-  // screenshot/view 等前端 html2canvas 截图，超时放宽
-  const timeoutMs = action === 'screenshot' || action === 'view' ? 30000 : 8000
-  const st = await requestBrowserState(convId, timeoutMs, bridgeId, action === 'screenshot' || action === 'view')
+  const shotAct = action === 'screenshot' || action === 'view'
+  const cdpArgs: Cfg = { ...args }
+  const wsId = String(ctx?.wsId || '')
+  const ticket = wsId && ctx?.cfgStore ? previewTicketFor(ctx.cfgStore, wsId) : ''
+  if (!String(cdpArgs.url || '').trim()) {
+    const snap = getConvPreviewSnapshot(convId)
+    if (ticket && snap.lastHtmlRel) {
+      const u = `/api/preview/${ticket}/${wsId}/${snap.lastHtmlRel}`
+      const curPath = (snap.url.startsWith('http') ? (() => { try { return new URL(snap.url).pathname } catch { return '' } })() : snap.url).split('?')[0] || ''
+      if (!curPath.endsWith('/' + snap.lastHtmlRel.replace(/^\/+/, ''))) {
+        notePreviewOpened(convId, u)
+        cdpArgs.url = u
+      }
+    }
+  } else {
+    const raw = String(cdpArgs.url).trim().replace(/\\/g, '/')
+    if (!/^https?:\/\//i.test(raw) && !raw.startsWith('/') && ticket) {
+      cdpArgs.url = `/api/preview/${ticket}/${wsId}/${raw.replace(/^\/+/, '')}`
+    }
+  }
+
+  let st = await runCdpBrowserAction(convId, cdpArgs)
   if (!st) {
-    return {
-      summary: '预览面板无响应',
-      for_model: '右侧「预览」面板没有回传状态：预览页没打开、页面跨域无法注入、或前端不在线。先用 ws_preview 打开工作区里的页面再操作；只读外部网址用 read_url；需要交互就请用户手动操作。',
-      ok: false,
+    const bridgeId = `br_${randomBytes(8).toString('hex')}`
+    emit({ browser: { ...args, conv_id: convId, bridge_id: bridgeId } })
+    const timeoutMs = shotAct ? 15000 : 8000
+    st = await requestBrowserState(convId, timeoutMs, bridgeId, shotAct)
+    if (!st) {
+      return {
+        summary: '自检浏览器与预览桥均未回传',
+        page_errors: [],
+        for_model: `本次没有拿到浏览器自检回执（不代表用户看不到页面，右侧预览可能仍在正常展示）。不要连续刷相同失败截图空转；若刚改过代码或页面状态可稍后重试一次 ws_browser ${action}。也不要运行 npm install puppeteer/playwright、探测 Program Files 或自写脚本下载浏览器。若多次环境性失败仍无回执，直接交付当前文件并如实说明截图验证缺口，请用户看右侧预览效果。`,
+        ok: false,
+      }
+    }
+    if (!st.page_errors && Array.isArray(st.log)) {
+      st.page_errors = st.log.filter((l) => /ONERROR|REJECT|^ERROR /.test(String(l))).map(String).slice(-10)
     }
   }
   const lines: string[] = []
@@ -4495,24 +4628,27 @@ async function handleBrowserTool(args: Cfg, convId: string, emit: (ev: any) => v
   }
   if (st.url) lines.push(`页面：${st.url}`)
   if (typeof st.score === 'number') lines.push(`分数/状态值：${st.score}`)
-  if (st.focused === false) lines.push('页面未聚焦（游戏可能已自动暂停：先发一次 key 或用 play 重新聚焦）')
-  if (st.error) lines.push(`错误：${st.error}`)
+  if (st.title) lines.push(`标题：${st.title}`)
+  if (st.eval_result !== undefined) lines.push(`eval 结果：${String(st.eval_result).slice(0, 2000)}`)
+  if (st.error) lines.push(`动作错误：${st.error}`)
+  if (Array.isArray(st.page_errors) && st.page_errors.length) lines.push(`页面运行报错（需修复）：${st.page_errors.slice(0, 8).join(' | ')}`)
   if (Array.isArray(st.log) && st.log.length) lines.push(`运行日志（末 20 条）：\n${st.log.slice(-20).join('\n')}`)
   if (st.text) lines.push(`页面文本：${st.text.slice(0, 800)}`)
   const out: Cfg = {
     summary: `浏览器 ${action}${typeof st.score === 'number' ? ' · 分数 ' + st.score : ''}`,
-    for_model: `【预览面板】action=${action} 已下发。${lines.join('\n')}`,
+    for_model: `【自检浏览器】action=${action} ${st.error ? '未完成' : '已执行'}。\n${lines.join('\n')}`,
     ok: !st.error,
+    page_errors: st.page_errors || [],
     label: '预览 › ' + action,
   }
-  // view / screenshot：单次调用即把最新截图作为图片结果喂给模型（无需 screenshot 后再调 view）
-  if (action === 'view' || action === 'screenshot') {
+  if (shotAct) {
     if (st.screenshot) {
+      out.ok = true
       out.model_images = [{ url: st.screenshot }]
-      out.for_model = `${out.for_model}\n已附本次动作后的最新渲染截图：请直接观察构图、材质细节、配色、图形/文字是否重叠或被裁切。如需检查动画其它时刻，先用 action=eval 执行 JS 改变进度或场景状态，再发一次 action=screenshot 看图。`
+      out.for_model = `【自检浏览器】已附最新渲染截图（含 Canvas/WebGL 与页面 UI 合成画面，下方附页面文本与报错）。\n${lines.join('\n')}\n请直接对照检查：①主体完整入镜且构图突出（不被边缘切掉或前景遮挡）；②曝光不过曝发白洗平、不死黑；③材质细节清晰有层次；④文字与背景对比度足够且不被裁切。要检查动画其它时刻/机位，先 action=eval 改变场景状态（同一会话保留该状态），再发一次 action=screenshot 看图。${/正在加载|正在唤醒|加载中/.test(String(st.text || '')) ? '\n注意：页面文本仍含加载中字样，若画面看着像加载层可稍后传 settle_ms=3000 再截一次确认。' : ''}`
     } else {
       out.ok = false
-      out.for_model = `预览截图未成功（${st.error || '预览面板未就绪/页面跨域/渲染截图异常'}）。不要反复重试 ws_browser；可先用 ws_preview 确认同源页面已打开后最多再试一次，或直接用 ws_run_command 写无头浏览器脚本截图后用 ws_read_media 读图（脚本结束务必 browser.close() 并关闭本地 http server，避免进程挂住）。`
+      out.for_model = `预览截图本次未成功（${st.error || '截图通道未返回图像'}）。\n${lines.join('\n')}\n不要连续刷相同失败截图空转；若刚修改了文件（会自动重载最新代码）或刚修复了上方报错，可以再截图复检。不要运行 npm install puppeteer/playwright、探测 Program Files 或自写脚本下载浏览器。若多次尝试仍拿不到截图，直接交付现有文件给用户看右侧预览，并如实说明未拿到自检截图。`
     }
   }
   return out
@@ -4632,6 +4768,7 @@ export function registerChatRoutes(app: Hono, stores: ChatStores): void {
   })
 
   app.post('/api/chat/start', (c) => {
+    noteLocalServerHost(c.req.header('host'))
     return (async () => {
       let body: Cfg
       try {

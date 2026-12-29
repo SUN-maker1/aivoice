@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { createConfigStore, saveConfig, loadConfig } from './src/config.ts'
 import { SessionStore } from './src/store.ts'
 import { startServer } from './src/index.ts'
-import { OfficeRuntime } from './src/lib/office/runtime.ts'
+import { OfficeRuntime, sanitizeOfficeCharacterInput } from './src/lib/office/runtime.ts'
 import {
   officeToolGate, resolveCapabilityTools, normalizeOfficePlan, selectOfficeHistory, extractJsonObject,
 } from './src/lib/office/policy.ts'
@@ -51,6 +51,26 @@ console.log('\n== Office 策略层纯函数 ==')
   const hist = Array.from({ length: 10 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `第${i}条` + '字'.repeat(200) }))
   const sel = selectOfficeHistory(hist, 2, 600, (s) => String(s).length)
   check('上下文轮数与 token 预算双重裁剪', sel.selected.length <= 4 && sel.selected.length > 0 && sel.selected.every((m) => hist.includes(m)))
+
+  // 人森 3D 深度捏脸扩展字段：合法值保留、越界夹紧、局部更新继承旧值、旧眼镜迁移
+  const fullAv = {
+    avVer: 2, species: 'human', hair: 14, outfit: 7, face: 6, eyes: 4, brows: 4, nose: 3, mouth: 4, blush: 3, beard: 5, mole: 3,
+    glasses: 5, accessory: 2, headW: 62, chinSharp: 80, eyeSize: 65, eyeTilt: 68, browThick: 72, noseTone: 35, mouthY: 44,
+    bodyW: 60, shoulderW: 58, pantsColor: '#2f374d', browColor: '#3f2e27', beardColor: '', blushColor: '#ff9aa8', mouthColor: '#c4606b', glassesColor: '#b58b45',
+  }
+  const avSaved = sanitizeOfficeCharacterInput({ name: '捏脸测试', avatar: fullAv }).avatar
+  check('人森 3D 深度捏脸五官/发型/体型/40+滑杆与扩展色板全部保留',
+    avSaved.hair === 14 && avSaved.outfit === 7 && avSaved.eyes === 4 && avSaved.brows === 4 && avSaved.nose === 3 && avSaved.mouth === 4 &&
+    avSaved.beard === 5 && avSaved.glasses === 5 && avSaved.accessory === 2 && avSaved.headW === 62 && avSaved.chinSharp === 80 &&
+    avSaved.eyeTilt === 68 && avSaved.bodyW === 60 && avSaved.pantsColor === '#2f374d' && avSaved.browColor === '#3f2e27' && avSaved.beardColor === '')
+  const avClamp = sanitizeOfficeCharacterInput({ name: '越界测试', avatar: { ...fullAv, eyeGap: 120, headW: -5, hair: 42, glasses: 99, eyeTilt: 999 } }).avatar
+  check('越界深度捏脸滑杆与部件参数按新上限夹紧', avClamp.eyeGap === 100 && avClamp.headW === 0 && avClamp.hair === 19 && avClamp.glasses === 11 && avClamp.eyeTilt === 100)
+  const avPatch = sanitizeOfficeCharacterInput({ avatar: { eyes: 4 } }, { name: '旧角色', avatar: fullAv }).avatar
+  check('局部更新 eyes 时继承旧有细调滑杆与颜色参数', avPatch.eyes === 4 && avPatch.nose === 3 && avPatch.headW === 62 && avPatch.glasses === 5 && avPatch.pantsColor === '#2f374d')
+  const legacyGlasses = sanitizeOfficeCharacterInput({ name: '旧眼镜角色' }, { name: '旧', avatar: { avVer: 2, accessory: 1, hair: 2 } }).avatar
+  check('旧版 accessory=1 圆框眼镜自动迁移到 glasses=1 并释放头饰位', legacyGlasses.glasses === 1 && legacyGlasses.accessory === 0 && legacyGlasses.hair === 2)
+  const legacyParts = sanitizeOfficeCharacterInput({ name: '旧部件角色', avatar: { hair: 31, eyes: 3, mouth: 3 } }).avatar
+  check('旧版非人部件序号（爆炸头/豆豆眼/猫嘴）迁移为自然人类部件', legacyParts.avVer === 2 && legacyParts.hair === 6 && legacyParts.eyes === 0 && legacyParts.mouth === 0)
 }
 
 console.log('\n== Office 调度与协同运行时（Mock 执行器） ==')

@@ -146,11 +146,20 @@ async function submitToken() {
 
 let lastScrollTop = 0
 let userGestureUntil = 0
+let wheelDownUntil = 0
+let touchDownUntil = 0
+let blockResumeUntil = 0
 let scrollbarDragging = false
 let touchY: number | null = null
 
 function markUserGesture(ms = 700) { userGestureUntil = Date.now() + ms }
 function hasUserGesture() { return scrollbarDragging || Date.now() < userGestureUntil }
+function markScrollUpIntent() {
+  const now = Date.now()
+  blockResumeUntil = now + 800
+  wheelDownUntil = 0
+  touchDownUntil = 0
+}
 function stopOuterFollow() {
   pauseFollowBottom()
   lastScrollTop = document.getElementById('scroller')?.scrollTop ?? lastScrollTop
@@ -162,11 +171,14 @@ function onScroll(e: Event) {
   if (!sc) return
   const top = sc.scrollTop
   const delta = top - lastScrollTop
+  const now = Date.now()
   const next = nextStickAfterScroll({
     stick: ui.stick,
     gap: bottomGap({ scrollTop: top, scrollHeight: sc.scrollHeight, clientHeight: sc.clientHeight }),
     delta,
     userGesture: hasUserGesture(),
+    downIntent: now < wheelDownUntil || now < touchDownUntil || scrollbarDragging,
+    blockResume: now < blockResumeUntil,
   })
   if (next !== ui.stick) {
     if (!next) pauseFollowBottom()
@@ -180,11 +192,16 @@ function onScroll(e: Event) {
 function onWheel(e: WheelEvent) {
   markUserGesture()
   cancelDisclosureScroll()
-  if (e.deltaY >= 0) return
+  if (e.deltaY === 0) return
   const sc = document.getElementById('scroller')
-  // 内层滚动区（代码块 / 思考详情 / 命令输出）还能向上滚时交给内层，不解除外层贴底；内层到顶才交还外层
+  // 内层滚动区（代码块 / 思考详情 / 命令输出）还能朝该方向滚时交给内层；内层到头才交还外层
   if (innerScrollConsumesWheel(e.target, sc, e.deltaY)) return
-  stopOuterFollow()
+  if (e.deltaY < 0) {
+    markScrollUpIntent()
+    stopOuterFollow()
+  } else {
+    wheelDownUntil = Date.now() + 350
+  }
 }
 
 /** 点开/收起操作明细时的视口规则（桌面与手机一致）：
@@ -216,16 +233,29 @@ function onScrollerTouchMove(e: TouchEvent) {
   const y = e.touches[0]?.clientY
   if (y === undefined || touchY === null) return
   markUserGesture(1000)
-  if (y - touchY > 4) stopOuterFollow()
+  if (y - touchY > 4) {
+    markScrollUpIntent()
+    stopOuterFollow()
+  } else if (y - touchY < -4) {
+    touchDownUntil = Date.now() + 450
+  }
   touchY = y
 }
 function onFollowKeydown(e: KeyboardEvent) {
   cancelDisclosureScroll()
   if (e.ctrlKey || e.metaKey || e.altKey) return
   const editable = !!((e.target as HTMLElement | null)?.closest?.('input,textarea,select,[contenteditable=true]'))
-  if (editable || !isScrollUpKey(e.key, e.shiftKey)) return
-  markUserGesture(1000)
-  stopOuterFollow()
+  if (editable) return
+  if (isScrollUpKey(e.key, e.shiftKey)) {
+    markUserGesture(1000)
+    markScrollUpIntent()
+    stopOuterFollow()
+    return
+  }
+  if (e.key === 'PageDown' || e.key === 'End' || e.key === 'ArrowDown' || e.key === ' ') {
+    markUserGesture(1000)
+    wheelDownUntil = Date.now() + 400
+  }
 }
 
 watch(

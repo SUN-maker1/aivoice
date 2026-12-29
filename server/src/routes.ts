@@ -24,6 +24,7 @@ const NO_STORE = { 'Cache-Control': 'no-store' }
 import { registerResourceRoutes } from './routes/resources.js'
 import { registerMiscRoutes } from './routes/misc.js'
 import { setCuFreeMode } from './lib/tools/computerUse.js'
+import { previewTicketFor } from './lib/tools/previewPage.js'
 import type { NodeWebSocket } from '@hono/node-ws'
 import type { SessionStore } from './store.js'
 
@@ -230,6 +231,7 @@ export function registerRoutes(
             perm: wsPerm(r),
             grp: String(r.grp || ''),
             rules,
+            preview_ticket: previewTicketFor(store, String(r.id)),
           })
         }
       } finally {
@@ -319,7 +321,7 @@ export function registerRoutes(
         grpIn || null,
       )
     }
-    return c.json({ ok: true, id: wsid, name, path: p, perm: outPerm, grp: grpIn })
+    return c.json({ ok: true, id: wsid, name, path: p, perm: outPerm, grp: grpIn, preview_ticket: previewTicketFor(store, wsid) })
   })
 
   // main.py:16631 — 解除登记，不动磁盘上的文件

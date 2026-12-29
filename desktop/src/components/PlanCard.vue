@@ -456,13 +456,14 @@ async function decide(action: 'approve' | 'reject') {
 .pc-mini-chev { flex: none; color: var(--txt-faint); transition: transform 0.18s var(--ease); }
 .pc-mini-chev.open { transform: rotate(180deg); }
 
-/* 向上浮层：与 Composer 的 .task-list 同款定位，展开不占正文、不盖输入框 */
+/* 向上浮层：与 Composer 的 .task-list 同款内收定位，展开不占正文、不盖输入框 */
 .pc-pop {
   position: absolute;
   bottom: calc(100% + 8px);
-  left: 0;
+  left: var(--strip-inset, 12px);
+  right: var(--strip-inset, 12px);
   z-index: var(--z-strip);
-  width: 100%;
+  width: auto;
   box-sizing: border-box;
   padding: 9px 11px 10px;
   border-radius: 13px;

@@ -4,7 +4,10 @@
 // 正在等待的 ws_browser 调用据此解析。模块级单例：路由与 chat 循环跨模块共享。
 export interface BrowserState {
   url?: string
+  title?: string
+  eval_result?: string
   error?: string
+  page_errors?: string[]
   control?: string // user=用户已接管 / ai=AI 操作中 / idle
   score?: number
   text?: string
@@ -17,6 +20,40 @@ export interface BrowserState {
 }
 
 const STATES = new Map<string, BrowserState>()
+const PREVIEW_URL = new Map<string, string>()
+const PREVIEW_EPOCH = new Map<string, number>()
+const LAST_HTML_REL = new Map<string, string>()
+let localServerOrigin = ''
+
+export function noteLocalServerHost(host?: string | null): void {
+  const h = String(host || '').trim()
+  if (!h) return
+  const m = /^(?:localhost|127\.0\.0\.1|\[[^\]]+\]|[^:\s]+)(:\d+)?$/.exec(h)
+  if (m) localServerOrigin = `http://127.0.0.1${m[1] || ''}`
+}
+
+export function getLocalServerOrigin(): string {
+  return localServerOrigin
+}
+
+export function notePreviewOpened(convId: string, url: string): void {
+  const cid = String(convId || '')
+  if (!cid || !url) return
+  PREVIEW_URL.set(cid, String(url))
+  PREVIEW_EPOCH.set(cid, (PREVIEW_EPOCH.get(cid) || 0) + 1)
+}
+
+export function markPreviewDirty(convId: string, htmlRelPath?: string): void {
+  const cid = String(convId || '')
+  if (!cid) return
+  PREVIEW_EPOCH.set(cid, (PREVIEW_EPOCH.get(cid) || 0) + 1)
+  if (htmlRelPath) LAST_HTML_REL.set(cid, String(htmlRelPath).replace(/\\/g, '/'))
+}
+
+export function getConvPreviewSnapshot(convId: string): { url: string; epoch: number; lastHtmlRel: string } {
+  const cid = String(convId || '')
+  return { url: PREVIEW_URL.get(cid) || '', epoch: PREVIEW_EPOCH.get(cid) || 0, lastHtmlRel: LAST_HTML_REL.get(cid) || '' }
+}
 const PENDING = new Map<string, { resolve: (s: BrowserState) => void; timer: NodeJS.Timeout; bridgeId?: string; wantScreenshot?: boolean }>()
 
 /** 合并前端推回的状态（部分推送：截图推送只带 screenshot，要保留其余字段） */

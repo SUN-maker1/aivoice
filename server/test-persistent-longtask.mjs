@@ -322,7 +322,7 @@ async function main() {
     })
     const wireB = readWireEvents(dataDir, 'conv_p_np', 500)
     const endB = wireB.filter((e) => e.type === 'turn_end').pop()
-    check('非 persistent（high）在默认 30 轮/60 万软闸命中时走 tool_limit 收尾，不跑满 40 轮',
+    check('非 persistent（high）不按默认累计 token 软闸提前停，跑满 30 轮默认步数上限走 tool_limit 收尾且 <40 轮',
       evsB.some((e) => e.status === 'tool_limit') && Number(endB?.toolRounds || 0) < 40 && evsB.some((e) => e.delta === '普通模式收尾摘要'),
       JSON.stringify({ toolRounds: endB?.toolRounds, limits: evsB.filter((e) => e.status === 'tool_limit').length }))
 

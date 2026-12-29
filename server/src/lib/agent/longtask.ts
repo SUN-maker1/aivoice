@@ -78,20 +78,27 @@ function msgChars(m: any): number {
  * 保留最近 keepRecentToolMsgs 条工具结果原样给模型看；更早的长输出只留头尾摘要，
  * 防止 20 轮工具调用把每轮输入滚到几十万 token。
  */
-export function foldStaleToolOutputs(messages: any[], keepRecentToolMsgs = 4, maxToolChars = 2400): { folded: number; savedChars: number } {
+export function foldStaleToolOutputs(messages: any[], keepRecentToolMsgs = 4, maxToolChars = 2400, opts?: { protectCodeReads?: boolean }): { folded: number; savedChars: number } {
   const toolIdx: number[] = []
   for (let i = 0; i < messages.length; i++) if (messages[i]?.role === 'tool') toolIdx.push(i)
   if (toolIdx.length <= keepRecentToolMsgs) return { folded: 0, savedChars: 0 }
-  const stale = new Set(toolIdx.slice(0, -keepRecentToolMsgs))
+  const stale = new Set(keepRecentToolMsgs > 0 ? toolIdx.slice(0, -keepRecentToolMsgs) : [])
+  let lastBatchIdx = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m?.role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) { lastBatchIdx = i; break }
+  }
+  if (lastBatchIdx >= 0) for (const i of [...stale]) if (i > lastBatchIdx) stale.delete(i)
   let folded = 0
   let savedChars = 0
   for (const i of stale) {
     const m = messages[i]
     if (typeof m.content !== 'string' || m.content.length <= maxToolChars || m.content.startsWith(FOLD_MARK)) continue
+    if (opts?.protectCodeReads && m.content.startsWith('【工作区文件 ')) continue
     const orig = m.content.length
     const head = Math.floor(maxToolChars * 0.55)
     const tail = maxToolChars - head - 140
-    m.content = `${FOLD_MARK}原长 ${orig} 字符，仅保留首尾，需要细节请重新调用工具读取：\n${m.content.slice(0, head)}\n…（省略 ${orig - head - tail} 字符）…\n${m.content.slice(-tail)}`
+    m.content = `${FOLD_MARK}原长 ${orig} 字符，仅首尾；勿反复重读：\n${m.content.slice(0, head)}\n…（省略 ${orig - head - tail} 字符）…\n${m.content.slice(-tail)}`
     folded++
     savedChars += orig - m.content.length
   }
@@ -322,7 +329,7 @@ export function completionGateCheck(inp: GateInput): GateResult {
 }
 
 /** 折叠较早 assistant.tool_calls 里的大参数（写文件正文等），保留路径/键名/参数结构为合法 JSON。 */
-export function foldStaleToolCallArgs(messages: any[], keepRecentBatches = 2, maxArgChars = 1200): { folded: number; savedChars: number } {
+export function foldStaleToolCallArgs(messages: any[], keepRecentBatches = 2, maxArgChars = 1200, opts?: { protectWriteCode?: boolean }): { folded: number; savedChars: number } {
   const batchIdx: number[] = []
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i]
@@ -338,6 +345,7 @@ export function foldStaleToolCallArgs(messages: any[], keepRecentBatches = 2, ma
     const nextCalls = m.tool_calls.map((tc: any) => {
       const raw = tc?.function?.arguments
       if (typeof raw !== 'string' || raw.length <= maxArgChars || raw.includes('[旧参数已折叠')) return tc
+      if (opts?.protectWriteCode && (tc.function?.name === 'ws_write_file' || tc.function?.name === 'ws_edit_file')) return tc
       let obj: any
       try { obj = JSON.parse(raw) } catch { return tc }
       if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return tc

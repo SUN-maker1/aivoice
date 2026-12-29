@@ -472,5 +472,11 @@ async function copy(s: string, ev: MouseEvent) {
 .td-codeblk-head em { font-style: normal; color: var(--txt-faint); font-family: var(--font-mono); }
 .td-codeblk .td-code { max-height: 340px; padding: 8px 9px; }
 .td-codeblk .td-code code { display: block; }
-.td-codeblk .td-cl { display: block; white-space: pre; }
+.td-codeblk .td-cl {
+  display: block;
+  white-space: pre;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 1.65em;
+}
+.td-match { content-visibility: auto; contain-intrinsic-block-size: auto 22px; }
 </style>

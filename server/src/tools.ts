@@ -19,12 +19,14 @@ import { awaitProviderSlot, isQuotaExhausted, providerRpm } from './failover.js'
 import { clipHeadTail, foldStaleToolOutputs, budgetToolResult } from './lib/agent/longtask.js'
 import { extractErrorLine } from './lib/agent/workMemory.js'
 import { discoverProjectSkills, findSkill, mergeSkills, skillDetail } from './lib/agent/skills.js'
-import { checkCommandSandbox, scrubEnv } from './lib/tools/cmdSandbox.js'
+import { checkCommandSandbox, checkHeavyBrowserInstall, scrubEnv } from './lib/tools/cmdSandbox.js'
 import { permMode, allows } from './lib/agent/permissions.js'
 import { buildMap, find as repoFind } from './lib/agent/repomap.js'
 import { definition, references, diagnostics } from './lib/tools/lspclient.js'
 import { MemorySystem } from './lib/agent/memory.js'
 import { buildContext, extractText, wantsNews, buildAgentContext } from './lib/integrations/websearch.js'
+import { notePreviewOpened } from './lib/tools/browserbridge.js'
+import { previewTicketFor } from './lib/tools/previewPage.js'
 import { calc } from './lib/common/calculator.js'
 import { currentTime } from './lib/common/datetime.js'
 import { unitConvert } from './lib/common/units.js'
@@ -266,14 +268,12 @@ function readStateKey(rel: string): string {
 // 同参数复读短路（Codex 对齐）：同一对话里用相同参数反复读同一文件的同一段，
 // 第三次起直接跳过——模型卡壳复读时一轮能烧掉整份文件内容的 token。
 // 签名带 mtime：文件被改过后重读不受限。
-const REREAD_COUNT = new Map<string, { sig: string; n: number }>()
+const REREAD_COUNT = new Map<string, number>()
 function rereadGuard(convId: string, rel: string, offset: number, limit: number, mtimeMs: number): number {
-  const key = String(convId || 'anon')
-  const sig = `${readStateKey(rel)}|${offset}|${limit}|${mtimeMs}`
-  const cur = REREAD_COUNT.get(key)
-  const n = cur && cur.sig === sig ? cur.n + 1 : 1
-  REREAD_COUNT.set(key, { sig, n })
-  if (REREAD_COUNT.size > 500) for (const k of [...REREAD_COUNT.keys()].slice(0, 100)) REREAD_COUNT.delete(k)
+  const key = `${String(convId || 'anon')}|${readStateKey(rel)}|${offset}|${limit}|${mtimeMs}`
+  const n = (REREAD_COUNT.get(key) || 0) + 1
+  REREAD_COUNT.set(key, n)
+  if (REREAD_COUNT.size > 2000) for (const k of [...REREAD_COUNT.keys()].slice(0, 400)) REREAD_COUNT.delete(k)
   return n
 }
 function globSimple(name: string, pattern: string): boolean {
@@ -450,20 +450,30 @@ function wsWriteWithDiff(wsrow: any, rel: string, content: string, verb: string,
 }
 
 // —— ws_edit_file 核心（_ws_apply_edits 对齐：唯一匹配 + 行尾空白模糊兜底）——
-/** 在文件里找「和要替换的片段最像」的几行（行号），用于编辑失败时给模型可执行的定位线索。 */
-function nearestMatchLines(content: string, old: string, max = 3): number[] {
-  const first = old.replace(/\r\n/g, '\n').split('\n').map((l) => l.trim()).find((l) => l.length >= 4)
-  if (!first) return []
-  const key = first.slice(0, Math.min(40, first.length))
-  const out: number[] = []
-  const lines = content.split('\n')
-  for (let i = 0; i < lines.length; i++) {
-    if (lines[i]!.includes(key)) {
-      out.push(i + 1)
-      if (out.length >= max) break
-    }
+/** 在文件里找和 old 重叠度最高的真实代码窗口：编辑失败时直接附给模型原文，省去再 read 一轮。 */
+function nearestMatchSnippet(content: string, old: string, maxLines = 16): { startLine: number; score: number; text: string } | null {
+  const cl = content.split('\n')
+  const targetLines = [...new Set(old.split('\n').map((l) => l.trim()).filter(Boolean))]
+  if (!cl.length || !targetLines.length) return null
+  const tSet = new Set(targetLines)
+  const winSize = Math.min(cl.length, Math.max(targetLines.length + 3, Math.min(maxLines, 24)))
+  let bestScore = 0
+  let bestIdx = -1
+  const maxStart = Math.min(cl.length - 1, 50000)
+  for (let i = 0; i <= maxStart; i++) {
+    if (!cl[i]!.trim() && i > 0) continue
+    const set = new Set<string>()
+    const end = Math.min(cl.length, i + winSize)
+    for (let j = i; j < end; j++) { const t = cl[j]!.trim(); if (t) set.add(t) }
+    let hits = 0
+    for (const t of tSet) if (set.has(t)) hits++
+    const score = hits / tSet.size
+    if (score > bestScore) { bestScore = score; bestIdx = i }
   }
-  return out
+  if (bestIdx < 0 || bestScore < 0.15) return null
+  const lineCount = Math.min(cl.length - bestIdx, Math.max(8, Math.min(maxLines, old.split('\n').length + 4)))
+  const text = cl.slice(bestIdx, bestIdx + lineCount).map((ln, k) => `${bestIdx + k + 1}\t${ln}`).join('\n')
+  return { startLine: bestIdx + 1, score: bestScore, text }
 }
 /** 精确匹配的每一处起始行号（用于「出现多次」时告诉模型分别在哪几行）。 */
 function occurrenceLines(content: string, old: string, max = 5): number[] {
@@ -477,7 +487,7 @@ function occurrenceLines(content: string, old: string, max = 5): number[] {
   }
   return out
 }
-function wsApplyEdits(wsrow: any, args: Cfg): { content: string | null; err: string | null; rel: string } {
+function wsApplyEdits(wsrow: any, args: Cfg): { content: string | null; err: string | null; rel: string; partialNotes?: string[]; appliedCount?: number; totalCount?: number } {
   const rel = String(args.path || '')
   if (!rel) return { content: null, err: 'ws_edit_file 需要 path 参数（相对工作区根目录的文件路径）。', rel }
   const { target, err } = wsResolve(wsrow, rel)
@@ -500,54 +510,93 @@ function wsApplyEdits(wsrow: any, args: Cfg): { content: string | null; err: str
   }
   const newline = rawText.includes('\r\n') ? '\r\n' : '\n'
   let content = rawText.replace(/\r\n/g, '\n')
-  for (let i = 0; i < edits.length; i++) {
-    const e = edits[i]
+  const applyOne = (src: string, i: number, e: any): { next?: string; err?: string } => {
+    const tag = `第 ${i + 1} 段`
     if (!e || typeof e !== 'object' || typeof e.old !== 'string' || typeof e.new !== 'string') {
-      return { content: null, err: `第 ${i + 1} 段编辑格式不对：每段需要 old（原文）和 new（新文）两个字符串。`, rel }
+      return { err: `${tag}格式不对：每段需要 old（原文）和 new（新文）两个字符串。` }
     }
     const old = e.old.replace(/\r\n/g, '\n')
     const newText = e.new.replace(/\r\n/g, '\n')
-    if (!old) return { content: null, err: `第 ${i + 1} 段编辑的 old 不能为空。`, rel }
-    const n = content.split(old).length - 1
-    if (n === 0) {
-      // 模糊兜底：逐行去行尾空白后相等也算命中（模型常带错缩进/行尾空格）
-      const oldLines = old.split('\n').map((ln: string) => ln.replace(/\s+$/, ''))
-      const cl = content.split('\n')
-      const hits: number[] = []
-      for (let k = 0; k <= cl.length - oldLines.length; k++) {
-        if (cl.slice(k, k + oldLines.length).map((ln: string) => ln.replace(/\s+$/, '')).join('\n') === oldLines.join('\n')) hits.push(k)
-      }
-      if (hits.length === 1) {
-        cl.splice(hits[0]!, oldLines.length, ...newText.split('\n'))
-        content = cl.join('\n')
-        continue
-      }
-      if (hits.length > 1) {
-        return {
-          content: null,
-          err: `第 ${i + 1} 段编辑的 old 在文件里近似匹配到 ${hits.length} 处（第 ${hits.slice(0, 5).map((h) => h + 1).join('、')} 行附近），无法确定改哪一处。请扩大 old 的范围（多带几行上下文）让它唯一。`,
-          rel,
-        }
-      }
-      const near = nearestMatchLines(content, old)
-      return {
-        content: null,
-        err: `第 ${i + 1} 段编辑的 old 在文件里找不到（必须和原文件逐字符一致，含缩进和换行）。${near.length ? `最相近的内容在第 ${near.join('、')} 行附近，` : ''}请先用 ws_read_file 读那几行再原样复制要替换的片段。`,
-        rel,
-      }
-    }
+    if (!old) return { err: `${tag}的 old 不能为空。` }
+    const n = src.split(old).length - 1
     if (n > 1) {
-      const at = occurrenceLines(content, old)
-      return {
-        content: null,
-        err: `第 ${i + 1} 段编辑的 old 在文件里出现了 ${n} 次${at.length ? `（第 ${at.join('、')} 行）` : ''}，无法确定改哪一处。请扩大 old 的范围（多带几行上下文）让它唯一。`,
-        rel,
+      const at = occurrenceLines(src, old)
+      return { err: `${tag}的 old 出现了 ${n} 次${at.length ? `（第 ${at.join('、')} 行）` : ''}，不唯一未写入；请扩大 old 上下文后单独补发。` }
+    }
+    if (n === 1) return { next: src.replace(old, newText) }
+    const rawOldLines = old.split('\n')
+    const trailNorm = rawOldLines.map((ln: string) => ln.replace(/\s+$/, ''))
+    const cl = src.split('\n')
+    const hitTrail: number[] = []
+    for (let k = 0; k <= cl.length - trailNorm.length; k++) {
+      if (cl.slice(k, k + trailNorm.length).map((ln: string) => ln.replace(/\s+$/, '')).join('\n') === trailNorm.join('\n')) hitTrail.push(k)
+    }
+    if (hitTrail.length === 1) {
+      const copy = cl.slice()
+      copy.splice(hitTrail[0]!, trailNorm.length, ...newText.split('\n'))
+      return { next: copy.join('\n') }
+    }
+    if (hitTrail.length > 1) {
+      return { err: `${tag}的 old 近似匹配到 ${hitTrail.length} 处（第 ${hitTrail.slice(0, 5).map((h) => h + 1).join('、')} 行附近），不唯一未写入；请多带几行上下文。` }
+    }
+    let b0 = 0
+    while (b0 < rawOldLines.length && !rawOldLines[b0]!.trim()) b0++
+    let b1 = rawOldLines.length
+    while (b1 > b0 && !rawOldLines[b1 - 1]!.trim()) b1--
+    const coreRaw = rawOldLines.slice(b0, b1)
+    const coreNorm = coreRaw.map((ln: string) => ln.trim())
+    const hitTrim: number[] = []
+    if (coreNorm.length && coreNorm.some(Boolean)) {
+      for (let k = 0; k <= cl.length - coreNorm.length; k++) {
+        if (cl[k]!.trim() !== coreNorm[0]) continue
+        let okAll = true
+        for (let j = 1; j < coreNorm.length; j++) {
+          if (cl[k + j]!.trim() !== coreNorm[j]) { okAll = false; break }
+        }
+        if (okAll) hitTrim.push(k)
       }
     }
-    content = content.replace(old, newText)
+    if (hitTrim.length === 1) {
+      const s = hitTrim[0]!
+      const fi = coreRaw.findIndex((ln: string) => !!ln.trim())
+      const oldPrefix = (coreRaw[fi]!.match(/^\s*/) || [''])[0]!
+      const filePrefix = (cl[s + fi]!.match(/^\s*/) || [''])[0]!
+      const newLines = String(newText).split('\n').map((ln: string) => {
+        if (!ln.trim()) return ''
+        const lw = (ln.match(/^\s*/) || [''])[0]!
+        const rest = lw.startsWith(oldPrefix) ? lw.slice(oldPrefix.length) : lw
+        return filePrefix + rest + ln.slice(lw.length)
+      })
+      const copy = cl.slice()
+      copy.splice(s, coreNorm.length, ...newLines)
+      return { next: copy.join('\n') }
+    }
+    if (hitTrim.length > 1) {
+      return { err: `${tag}的 old 忽略缩进后匹配到 ${hitTrim.length} 处（第 ${hitTrim.slice(0, 5).map((h) => h + 1).join('、')} 行附近），不唯一未写入；请多带几行上下文。` }
+    }
+    const near = nearestMatchSnippet(src, old, 10)
+    return {
+      err: `${tag}的 old 找不到（已尝试缩进/空行容错仍无唯一命中）。${near ? `最相近的真实原文在第 ${near.startLine} 行附近（带行号如下）：\n${near.text}\n请照此修正 old 后只补发这一段。` : '请用 ws_read_file 读目标行后再改。'}`,
+    }
   }
-  if (newline !== '\n') content = content.replace(/\n/g, newline)
-  return { content, err: null, rel }
+  const failedNotes: string[] = []
+  let appliedCount = 0
+  for (let i = 0; i < edits.length; i++) {
+    const r = applyOne(content, i, edits[i])
+    if (r.err) failedNotes.push(r.err)
+    else if (typeof r.next === 'string') { content = r.next; appliedCount++ }
+  }
+  if (appliedCount === 0) {
+    const detail = failedNotes.slice(0, 4).join('\n\n') + (failedNotes.length > 4 ? `\n…另有 ${failedNotes.length - 4} 段同样未生效` : '')
+    return { content: null, err: `${detail}\n（本次 0 段落盘，文件保持原样未改动，不是已改了一半。）`, rel }
+  }
+  const outContent = newline !== '\n' ? content.replace(/\n/g, newline) : content
+  return {
+    content: outContent,
+    err: null,
+    rel,
+    ...(failedNotes.length ? { partialNotes: failedNotes, appliedCount, totalCount: edits.length } : {}),
+  }
 }
 
 // —— 目录遍历（ws_grep/ws_glob 同规矩：跳过隐藏/依赖/产物目录）——
@@ -1391,7 +1440,8 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
           label: '工作区 › 十六进制 ' + rel,
         }
       }
-      if (head.includes(0)) {
+      const hasUtf16Bom = (head[0] === 0xff && head[1] === 0xfe) || (head[0] === 0xfe && head[1] === 0xff)
+      if (head.includes(0) && !hasUtf16Bom) {
         // 二进制：不整读、不拒绝——告诉模型它是什么、怎么继续用本机工具分析
         const tools = reTools()
         const have = Object.entries(tools).filter(([, p]) => !!p).map(([n]) => n)
@@ -1489,26 +1539,33 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         return { summary: '参数不全', for_model: 'ws_write_file 需要 path 和 content 两个参数（append=true 时 content 是本次追加片段，否则是完整文件内容）。' }
       }
       const append = args.append === true || String(args.append || '').toLowerCase() === 'true'
-      const stale = staleWriteGuard(wsrow, rel, readState, append ? '追加' : '写入')
+      const stale = staleWriteGuard(wsrow, rel, readState, '写入')
       if (stale) return stale
       const { target } = wsResolve(wsrow, rel)
       const existed = !!target && existsSync(target) && statSync(target).isFile()
       const finalContent = append && existed ? wsReadText(target) + content : content
-      const r = wsWriteWithDiff(wsrow, rel, finalContent, append && existed ? '追加' : '写入', append ? { nonBlockingSyntax: true } : undefined)
+      const r = wsWriteWithDiff(wsrow, rel, finalContent, existed ? '修改' : '写入', append ? { nonBlockingSyntax: true } : undefined)
       refreshReadState(wsrow, rel, readState, r)
       return r
     }
 
     case 'ws_edit_file': {
       if (!wsrow) return NO_WORKSPACE
-      const { content, err, rel } = wsApplyEdits(wsrow, args)
+      const { content, err, rel, partialNotes, appliedCount, totalCount } = wsApplyEdits(wsrow, args)
       if (err || content === null) {
-        return { summary: '编辑未生效', for_model: err || '编辑失败。', label: '工作区 › 编辑 ' + (rel || '?'), ok: false }
+        // quiet：old 未命中/不唯一属于模型可自行修正重试的内部过程，for_model 附相近原文帮它一次改对；
+        // 界面不弹红色失败行（双端 skipRow 识别 quiet），也不计入底部文件改动卡。
+        return { summary: '编辑未生效', for_model: err || '编辑失败。', label: '工作区 › 编辑 ' + (rel || '?'), ok: false, quiet: true }
       }
       const stale = staleWriteGuard(wsrow, rel, readState, '编辑')
       if (stale) return stale
-      const r = wsWriteWithDiff(wsrow, rel, content, '编辑')
+      const r: Cfg = wsWriteWithDiff(wsrow, rel, content, '编辑')
       refreshReadState(wsrow, rel, readState, r)
+      if (partialNotes?.length && appliedCount != null && totalCount != null) {
+        r.partial = true
+        const shown = partialNotes.slice(0, 4).map((t, k) => (k === 0 ? t : t.replace(/^第 \d+ 段/, '另一段')))
+        r.for_model = `${r.for_model || ''}\n【部分生效：${appliedCount}/${totalCount} 段已写入落盘】其中 ${partialNotes.length} 段未匹配未写入。只补发下列未生效段落即可，已写入的 ${appliedCount} 段千万不要重复改：\n${shown.join('\n\n')}${partialNotes.length > 4 ? `\n（其余 ${partialNotes.length - 4} 段也未匹配，同样请单独补发）` : ''}`
+      }
       return r
     }
 
@@ -1630,6 +1687,10 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       const kind = String(args.kind || 'cmd').trim().toLowerCase()
       const command = String(args.command || '').trim()
       if (!command) return { summary: '缺少命令', for_model: 'ws_run_command 需要 command 参数（要执行的命令文本）。' }
+      const heavyBrowser = checkHeavyBrowserInstall(command)
+      if (heavyBrowser.blocked) {
+        return { ok: false, summary: '已拦截整包浏览器下载（防大流量卡死）', for_model: heavyBrowser.reason, label: '工作区 › 拦截浏览器下载' }
+      }
       const base = String(wsrow.path)
       const low = command.toLowerCase()
       if (/format [a-z]:|shutdown|wmic.*delete|del\s+\/[sfq].*c:\\($|\s)|rd\s+\/s\s+\/q\s+c:\\($|\s)/.test(low)) {
@@ -1757,7 +1818,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         notifyBtask(t)
         return {
           summary: `命令超过 ${Math.round(waitMs / 1000)} 秒，已转后台继续（${tid}）`,
-          for_model: `命令没有失败，只是超过前台 ${Math.round(waitMs / 1000)} 秒，已自动转到后台继续执行（任务 ID：${tid}），进程没有被终止。你可以先向用户说明改动并输出正文，不必轮询 ws_task_output、也不要告诉用户命令超时或让他手动编译；任务结束后系统会把输出和退出码自动送回，由你据此继续回答。`,
+          for_model: `命令超过前台 ${Math.round(waitMs / 1000)} 秒未结束，已转到后台独立运行（任务 ID：${tid}），进程没有被终止。当前对话不会原地卡等它：你可以直接继续做其它工作或向用户交付当前已有成果，不必轮询 ws_task_output；任务结束后系统会自动把输出和退出码送回并触发续跑。`,
           label: '工作区 › 后台命令',
           cmd: command,
           output: '',
@@ -1875,14 +1936,25 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         const { target: p, err } = wsResolve(wsrow, target)
         if (err || !p) return { summary: '路径无效', for_model: `ws_preview 路径无效：${err || '无法解析'}。请用工作区内的相对路径。`, ok: false }
         if (!existsSync(p) || !statSync(p).isFile()) {
-          return { summary: '文件不存在', for_model: `工作区里没有 ${target}。先确认文件真的写出来了，再预览。`, ok: false }
+          return { summary: '文件不存在', for_model: `工作区里没有 ${target}。先确认文件真的写出来了，再预览。`, ok: false, quiet: true }
+        }
+        const fileText = readFileSync(p, 'utf-8').slice(0, 500_000)
+        if (/\/\*_?\s*PART[_\d-]*\s*\*\/|\/\/\s*PART_\d+|__PART_\d+__|<!--\s*PART_\d+\s*-->/i.test(fileText)) {
+          return {
+            ok: false,
+            summary: '代码尚未写完，暂不预览',
+            for_model: `文件 ${target} 里还有未替换的分段占位标记（如 /*_PART2__*/），现在预览只会看到半成品。请先用 ws_edit_file 把所有占位段替换为完整代码、确认无占位残留且标签/脚本闭合后，再调用 ws_preview 预览。`,
+          }
         }
         const rel = target.trim().replace(/\\/g, '/').replace(/^\/+/, '')
         target = `/api/preview/${wsid}/${rel}`
+        const ticket = cfgStore ? previewTicketFor(cfgStore, wsid) : ''
+        notePreviewOpened(String(body.conv_id || ''), ticket ? `/api/preview/${ticket}/${wsid}/${rel}` : target)
       }
+      if (/^https?:\/\//i.test(target)) notePreviewOpened(String(body.conv_id || ''), target)
       return {
         summary: '已在右侧预览打开：' + target.slice(0, 60),
-        for_model: `已把 ${target} 送到右视图「预览」面板给用户看（用户就在软件里看，不用开系统浏览器）。不要再用命令启动浏览器；等用户反馈效果。`,
+        for_model: `已把 ${target} 送到右视图「预览」面板给用户看。随后直接调 ws_browser action=screenshot 看真实画面自检（同一自检页面会话执行，代码改过会自动重载最新文件，改后可直接再截图复检）。`,
         label: '预览 › ' + target.slice(0, 40),
         preview: { url: target, conv_id: String(body.conv_id || '') },
         ok: true,
@@ -2298,7 +2370,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       const rel = String(args.path || '').trim()
       const { target, err } = wsResolve(wsrow, rel)
       if (err || !target) return { summary: '路径无效', for_model: err || '', ok: false }
-      if (!existsSync(target) || !statSync(target).isFile()) return { summary: '文件不存在', for_model: `工作区里没有 ${rel}。`, ok: false }
+      if (!existsSync(target) || !statSync(target).isFile()) return { summary: '文件不存在', for_model: `工作区里没有 ${rel}。`, ok: false, quiet: true }
       const ext = extname(target).toLowerCase()
       if (!['.png', '.jpg', '.jpeg', '.gif', '.webp'].includes(ext)) {
         return { summary: '不是支持的图片', for_model: `${rel} 不是支持的视觉图片格式。请提供 PNG/JPEG/GIF/WebP；SVG 请提供源码或用 ws_read_file 读取，PDF 请先转换为图片。`, ok: false }

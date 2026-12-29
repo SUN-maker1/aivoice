@@ -158,17 +158,26 @@ function snapshotCodeScroll() {
 }
 function restoreCodeScroll() {
   const bodies = assistantEl.value?.querySelectorAll<HTMLElement>('.code-body')
-  if (!bodies) return
+  if (!bodies || !codeScrollState) return
   restoreScroll(Array.from(bodies), codeScrollState)
 }
-onBeforeUpdate(snapshotCodeScroll)
+let lastRenderedContent = props.content
+onBeforeUpdate(() => {
+  if (lastRenderedContent === props.content) { codeScrollState = null; return }
+  lastRenderedContent = props.content
+  snapshotCodeScroll()
+})
 onUpdated(() => {
-  restoreCodeScroll()
-  mountInlineWidgets()
+  if (codeScrollState) restoreCodeScroll()
+  if (!props.streaming) mountInlineWidgets()
 })
 /* 时间线里每段「思考过程」展开自己的那段文本；老数据没有分段文本时回退整份思考链。
    过程行：内容只是标签复述时视为无详情——展开也只是一句重复话，不给箭头（与桌面端同步改） */
+const thinkLinesCache = new Map<string, string[]>()
 function thinkSegLines(row: { segText?: string; kind?: string }) {
+  const cacheKey = `${row.kind || ''}|${row.segText != null ? row.segText : props.reasoning || ''}`
+  const cached = thinkLinesCache.get(cacheKey)
+  if (cached) return cached
   const src = cleanReasoning(row.segText != null ? row.segText : props.reasoning || '')
   const lines = src
     .split('\n')
@@ -184,6 +193,8 @@ function thinkSegLines(row: { segText?: string; kind?: string }) {
       return n !== '过程说明' && n !== 'processnotes' && n.length > 0
     })
   }
+  if (thinkLinesCache.size > 40) thinkLinesCache.clear()
+  thinkLinesCache.set(cacheKey, lines)
   return lines
 }
 /* 思考详情自动跟随状态机（与桌面端一致）：
@@ -193,6 +204,8 @@ const thinkLastTop = new WeakMap<HTMLElement, number>()
 function onThinkBoxScroll(e: Event) {
   const el = e.currentTarget as HTMLElement
   if (!el) return
+  const parentRow = el.closest('.op-row')
+  if (parentRow && !parentRow.classList.contains('think')) return
   const prev = thinkLastTop.get(el) ?? el.scrollTop
   thinkLastTop.set(el, el.scrollTop)
   const gap = el.scrollHeight - el.scrollTop - el.clientHeight
@@ -230,19 +243,16 @@ watch(
 /* 行有没有可展开的内容：没有就只是状态行（不再展开出一句重复的话） */
 /* 运行中的写入行：第一次出现时自动展开看实时内容；用户手动收起后就不再自动顶开
    （每次 prep 更新都重设 open=true 的话，用户刚收起又被弹开，也是一种「跳」） */
-const autoOpenedRows = ref(new Set<string | number>())
 function rowOpenAttr(row: OpsRow): Record<string, boolean> {
-  // Kimi Code 式：失败行不自动展开（行内只留尾部红状态图标，点开才看原因/输出）
-  if (!(row.running && props.prep && props.prep.tail)) return {}
-  if (autoOpenedRows.value.has(row.at)) return {}
-  autoOpenedRows.value.add(row.at)
+  const prepMatch = row.kind === '命令' ? props.prep?.kind === 'cmd' : props.prep?.kind !== 'cmd'
+  if (!(row.running && props.prep && props.prep.tail && prepMatch)) return {}
   return { open: true }
 }
 
 function hasDetail(row: OpsRow): boolean {
   if (row.commandGroup && row.commandGroup.length) return true
-  // 正在生成的写入：详情就是实时内容预览（写完自动换成红绿 diff）
-  if (row.running && props.prep && props.prep.tail) return true
+  const prepMatch = row.kind === '命令' ? props.prep?.kind === 'cmd' : props.prep?.kind !== 'cmd'
+  if (row.running && props.prep && props.prep.tail && prepMatch) return true
   if (row.kind === '命令' || row.kind === '进展') return !!(row.cmd || row.out)
   // 失败行的原因收进展开体（Kimi Code 式：行内只留动作 + 文件名 + 尾部红状态图标）
   if (row.ok === false && row.meta) return true
@@ -312,7 +322,7 @@ const EMPTY_RESULT_RE = /^找到\s*0\s*个(?:文件|工具|处相关片段|条�
 const opsRows = computed<OpsRow[]>(() => {
   // 引用 liveSec（流式中每秒 +1）：让本 computed 每秒重算，
   // 否则没有事件进来的间隙里各行时长会冻结在最后一帧（看起来像卡死）
-  void props.liveSec
+  if (props.streaming) void props.liveSec
   const rows: OpsRow[] = []
   for (const a of props.activity || []) {
     if (a.kind === '清单') continue
@@ -493,28 +503,31 @@ function renderChunk(text: string, key: string): string {
   }
   return html
 }
-/* AutoClaw 式修改卡：整段一次高亮（保住跨行注释/字符串状态），按内容缓存避免每秒重算 */
-const hlCache = new Map<string, string[]>()
 /* 大 diff 默认只渲染前 1000 行，点「展开全部」就地展开 UI 明细里的完整行（不进模型上下文） */
 const diffExpanded = ref(new Set<string>())
-function activeDiffLines(row: OpsRow): OpsRow['diff'] {
+function activeDiffLines(row: OpsRow): NonNullable<OpsRow['diff']> {
   return diffExpanded.value.has(row.target) && row.diffFull?.length ? row.diffFull : (row.diff || [])
+}
+type DiffLinePair = { t: string; sign: string; html: string }
+const diffPairsCache = new WeakMap<object, DiffLinePair[]>()
+function activeDiffPairs(row: OpsRow): DiffLinePair[] {
+  const lines = activeDiffLines(row)
+  const hit = diffPairsCache.get(lines)
+  if (hit) return hit
+  const html = highlightLines(lines.map((d) => d.s || ' ').join('\n'), langOf(row.target || ''))
+  const pairs: DiffLinePair[] = lines.map((ln, i) => ({
+    t: ln.t || ' ',
+    sign: ln.t === '-' ? '-' : ln.t === '+' ? '+' : '',
+    html: html[i] || '',
+  }))
+  diffPairsCache.set(lines, pairs)
+  return pairs
 }
 function toggleDiffExpand(row: OpsRow) {
   const next = new Set(diffExpanded.value)
   if (next.has(row.target)) next.delete(row.target)
   else next.add(row.target)
   diffExpanded.value = next
-}
-function diffHl(row: OpsRow, lines?: OpsRow['diff']): string[] {
-  const diff = lines || row.diff || []
-  const key = `${langOf(row.target || '')}|${row.target}|${diff.length}|${diff[0]?.s || ''}|${diff[diff.length - 1]?.s || ''}`
-  const hit = hlCache.get(key)
-  if (hit) return hit
-  const html = highlightLines(diff.map((d) => d.s || ' ').join('\n'), langOf(row.target || ''))
-  if (hlCache.size > 60) hlCache.clear()
-  hlCache.set(key, html)
-  return html
 }
 function diffPathParts(p: string): { dir: string; file: string } {
   const s = p || ''
@@ -582,27 +595,31 @@ const blocks = computed<MsgBlock[]>(() => {
   }
   // 正在执行的工具：追加到末尾操作组（Kimi 式蓝点慢闪运行行）
   const SHOW_TOOL_STATUS = false  // 工具执行过程不展示给用户（内部记录即可）
-  if (SHOW_TOOL_STATUS && props.streaming && props.runningTool) {  // 工具执行过程不展示给用户（内部记录即可）
-    const r: OpsRow = {
-      kind: props.runningTool.kind,
-      verb: '',
-      target: props.runningTool.label,
-      label: props.runningTool.label,
-      meta: '',
-      // 写入进行中也用红绿 +A -R 表达进度（不再显示「N 行 · M 字」）
-      added: props.prep && props.prep.kind !== 'cmd' && props.prep.lines ? props.prep.lines : undefined,
-      removed: props.prep && props.prep.kind !== 'cmd' && props.prep.lines ? 0 : undefined,
-      dur: 0,
-      at: Date.now(),
-      running: true,
-    }
-    const last = out[out.length - 1]
-    if (last && last.kind === 'ops') {
-      last.rows.push(r)
-      last.summary = summarize(last.rows)
-      last.active = true // 这组正在干活 → summary 文字扫光，高亮就落在这条操作上
-    } else {
-      out.push({ kind: 'ops', rows: [r], summary: summarize([r]), active: true })
+  if (SHOW_TOOL_STATUS && props.streaming && props.runningTool) {
+    const runKind = props.runningTool.kind
+    const runCmd = runKind === '命令' && props.prep?.kind === 'cmd' ? props.prep.tail : undefined
+    if (runKind !== '命令' || String(runCmd || '').trim()) {
+      const r: OpsRow = {
+        kind: runKind,
+        verb: '',
+        target: props.runningTool.label,
+        label: props.runningTool.label,
+        cmd: runCmd,
+        meta: '',
+        added: props.prep && props.prep.kind === 'file' && props.prep.lines ? props.prep.lines : undefined,
+        removed: props.prep && props.prep.kind === 'file' && props.prep.lines ? 0 : undefined,
+        dur: 0,
+        at: props.runningTool.at || Date.now(),
+        running: true,
+      }
+      const last = out[out.length - 1]
+      if (last && last.kind === 'ops') {
+        last.rows.push(r)
+        last.summary = summarize(last.rows)
+        last.active = true
+      } else {
+        out.push({ kind: 'ops', rows: [r], summary: summarize([r]), active: true })
+      }
     }
   } else if (
     props.streaming &&
@@ -862,6 +879,7 @@ const ACT_PREFIXES = [
   '任务清单已更新',
   '已读取',
   '已写入',
+  '已修改',
   '已编辑',
   '已列出',
   '已执行',
@@ -1376,6 +1394,14 @@ const usageTitle = computed(() => {
                 <template v-if="row.kind === '进展'">
                   <div v-for="(ln, li) in thinkSegLines(row)" :key="li" class="progress-line">{{ ln }}</div>
                 </template>
+                <template v-else-if="row.running && prep && prep.tail && prep.kind === 'cmd'">
+                  <div class="ac-diff">
+                    <div class="ac-diff-head">
+                      <span class="ac-path">命令</span>
+                    </div>
+                    <pre ref="prepBody" class="wp-body"><code>{{ prepTail }}</code></pre>
+                  </div>
+                </template>
                 <template v-else-if="row.kind === '命令'">
                   <CommandCard :cmd="row.cmd || row.target" :out="row.out" :ok="!cmdItemFailed(row)" />
                 </template>
@@ -1385,16 +1411,11 @@ const usageTitle = computed(() => {
                 <template v-else-if="row.ok === false && row.meta">
                   <div class="od-err">{{ row.meta }}</div>
                 </template>
-                <template v-else-if="row.running && prep && prep.tail">
+                <template v-else-if="row.running && prep && prep.tail && prep.kind !== 'cmd'">
                   <div class="ac-diff">
                     <div class="ac-diff-head">
-                      <template v-if="prep.kind === 'cmd'">
-                        <span class="ac-path">命令</span>
-                      </template>
-                      <template v-else>
-                        <span class="ac-path" :title="prep.path || '新文件'">{{ prep.path || '新文件' }}</span>
-                        <span class="op-diff"><i class="d-add">+{{ prep.lines || 0 }}</i><i class="d-rem">-0</i></span>
-                      </template>
+                      <span class="ac-path" :title="prep.path || '新文件'">{{ prep.path || '新文件' }}</span>
+                      <span class="op-diff"><i class="d-add">+{{ prep.lines || 0 }}</i><i class="d-rem">-0</i></span>
                     </div>
                     <pre ref="prepBody" class="wp-body"><code>{{ prepTail }}</code></pre>
                   </div>
@@ -1408,10 +1429,10 @@ const usageTitle = computed(() => {
                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg>
                       </button>
                     </div>
-                    <div class="ac-lines code-surface">
-                      <div v-for="(ln, j) in activeDiffLines(row)" :key="j" class="dl" :class="{ add: ln.t === '+', del: ln.t === '-', ctx: ln.t === ' ' }">
-                        <span class="dl-sign">{{ ln.t === '-' ? '-' : ln.t === '+' ? '+' : '' }}</span>
-                        <span class="dl-code" v-html="diffHl(row, activeDiffLines(row))[j]"></span>
+                    <div class="ac-lines code-surface" v-memo="[row.target, row.diff, row.diffFull, diffExpanded]">
+                      <div v-for="(d, j) in activeDiffPairs(row)" :key="j" v-memo="[d]" class="dl" :class="{ add: d.t === '+', del: d.t === '-', ctx: d.t === ' ' }">
+                        <span class="dl-sign">{{ d.sign }}</span>
+                        <span class="dl-code" v-html="d.html"></span>
                       </div>
                       <div v-if="row.diffTruncated || row.diffFullTruncated || diffExpanded.has(row.target)" class="dl more">
                         <button v-if="row.diffTruncated" type="button" class="dl-expand" @click.stop.prevent="toggleDiffExpand(row)">
@@ -1667,6 +1688,8 @@ const usageTitle = computed(() => {
   font-size: 12px;
   line-height: 1.65;
   color: var(--txt-dim);
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 20px;
 }
 .tt-pre {
   margin: 0;
@@ -2191,6 +2214,8 @@ const usageTitle = computed(() => {
   min-height: 21px;
   line-height: 21px;
   white-space: pre;
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 21px;
 }
 .ac-lines .dl-sign {
   flex: none;

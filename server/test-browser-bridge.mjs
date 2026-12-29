@@ -69,6 +69,17 @@ mergeBrowserState('cfail', { bridge_id: 'shot-err', shot_done: true, error: '预
 const gotFail = await pFail
 check('截图失败回执带 shot_done 立即唤醒并返回错误原因', gotFail?.shot_done === true && gotFail?.error === '预览页还没加载')
 
+mergeBrowserState('cerr', { error: '预览页还没加载，或处于跨域沙箱无法注入脚本（页面本身可能已在右侧正常显示）', text: '' })
+const clearedErr = mergeBrowserState('cerr', { bridge_id: 'b-ok', error: '', eval_result: '42' })
+check('桥成功回执显式带 error 空串能清掉轮询残留的旧错误（eval 不再被误判 ok=false）', clearedErr.error === '' && clearedErr.eval_result === '42')
+
+const { decoratePreviewHtml } = await import('./src/lib/tools/previewPage.ts')
+const decorated = decoratePreviewHtml('<!doctype html><html><head></head><body>hi</body></html>', '/api/preview/t/ws/')
+check('预览桥默认携带空 error 字段且内置截图兜底', decorated.includes("control: 'idle', error: ''") && decorated.includes("action === 'screenshot'") && decorated.includes('toDataURL'))
+mergeBrowserState('shotclear', { error: '旧截图报错', bridge_id: 'old' })
+const shotCleared = mergeBrowserState('shotclear', { bridge_id: 'new-shot', screenshot: 'data:image/jpeg;base64,abc', error: '', shot_done: true })
+check('新截图回执携带非空 screenshot + 空 error 时清掉旧报错', shotCleared.error === '' && shotCleared.screenshot === 'data:image/jpeg;base64,abc')
+
 const { foldTurnImagesToLatest } = await import('./src/lib/tools/browserbridge.ts')
 const msgs = [1, 2, 3].map((n) => ({ role: 'user', content: [{ type: 'text', text: `s${n}` }, { type: 'image_url', image_url: { url: `data:image/png;base64,${n}` } }] }))
 foldTurnImagesToLatest(msgs, 2)

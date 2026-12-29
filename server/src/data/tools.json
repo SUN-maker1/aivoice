@@ -1531,7 +1531,7 @@
    "type": "function",
    "function": {
     "name": "ws_edit_file",
-    "description": "局部修改已有文件（首选）：edits=[{old,new}] 精确替换。old 必须与原文逐字符一致（含缩进换行）且在文件中唯一，不唯一就多带几行上下文；一次可传多段。比整文件重写省输出、不被截断。写操作：默认弹确认卡，批准后落盘。",
+    "description": "局部修改已有文件（首选）：edits=[{old,new}] 精确替换。同一文件的多处小改动务必合并进一个 edits 数组一次提交（按顺序应用），不要拆成多轮每次只改一处。old 必须与当前文件内容一致且在文件中唯一（工具支持缩进与首尾空行容错；不唯一就多带几行上下文），比整文件重写省输出、不被截断。",
     "parameters": {
      "type": "object",
      "properties": {
@@ -1612,7 +1612,7 @@
    "type": "function",
    "function": {
     "name": "ws_run_command",
-    "description": "在工作区目录执行命令（cmd/powershell），返回输出。用于构建/测试/装依赖/查信息；写文件优先 ws_write_file。破坏性命令与工作区外写入会被沙箱拦截。同步默认等 60 秒，构建/测试可传 timeout_ms 延长到 180 秒一次跑完；超时不杀进程，自动转后台，结果自动送回、不必轮询。长任务传 background=true 转后台；需要交互输入传 interactive=true 拿 session_id，再用 ws_write_stdin 喂输入。输出很大（反汇编/日志等）时用 > 工作区文件 重定向，再用 ws_grep / ws_read_file 分段读，不要直接看 stdout。",
+    "description": "在工作区目录执行命令（cmd/powershell），返回输出。用于构建/测试/装依赖/查信息；写文件优先 ws_write_file。破坏性命令与工作区外写入会被沙箱拦截。同步默认等 60 秒，构建/测试可传 timeout_ms 延长到 180 秒一次跑完；超时不杀进程，自动转后台，结果自动送回、不必轮询。长任务传 background=true 转后台；需要交互输入传 interactive=true 拿 session_id，再用 ws_write_stdin 喂输入。输出很大（反汇编/日志等）时用 > 工作区文件 重定向，再用 ws_grep / ws_read_file 分段读，不要直接看 stdout。 禁止安装完整版 puppeteer 或执行 playwright install 下载浏览器（会被本地拦截防数百 MB 下载卡死），离线截图用系统 Chrome 加 --remote-debugging-port 走 CDP 无需装包；转后台后当前回合不原地卡等，后台完成后系统自动续跑送回结果，勿反复轮询。",
     "parameters": {
      "type": "object",
      "properties": {
@@ -2212,7 +2212,7 @@
    "type": "function",
    "function": {
     "name": "ws_preview",
-    "description": "在用户软件的右视图「预览」面板里打开网页。写网页/动画/HTML 时打开后应继续用 ws_browser（action=screenshot 或 view）亲自截图看图自检并打磨，而不是只靠语法检查就声称效果完美；也可用于用户明确要求的「在右侧预览/给我看页面」。不要用 ws_run_command 调 start/explorer/chrome 打开系统浏览器。传 http(s) 地址（如 http://localhost:5173）或工作区内 HTML 相对路径（如 index.html）。",
+    "description": "在用户软件的右视图「预览」面板里打开网页。写网页/动画/HTML 时打开后应继续用 ws_browser（action=screenshot 或 view）亲自截图看图自检并打磨，而不是只靠语法检查就声称效果完美；也可用于用户明确要求的「在右侧预览/给我看页面」。不要用 ws_run_command 调 start/explorer/chrome 打开系统浏览器。传 http(s) 地址（如 http://localhost:5173）或工作区内 HTML 相对路径（如 index.html）。 随后直接调 ws_browser screenshot 自检即可；代码修改后再截图会自动重载最新文件。",
     "parameters": {
      "type": "object",
      "properties": {
@@ -2231,7 +2231,7 @@
    "type": "function",
    "function": {
     "name": "ws_browser",
-    "description": "查看并驱动右侧预览面板里的网页，做视觉自检与交互验证（先用 ws_preview 打开页面）。写完网页/动画/Canvas/3D/HTML 后：用 action=screenshot（或 action=view，两者都会直接附一张最新渲染截图返回给模型，调一次即可，不用成对调用）亲眼看画面；用 action=eval 执行页面内 JS 推进动画进度/切换昼夜或相机/读取状态后再截图，检查多个关键时刻；用 click/key 测交互、status 读页面错误与文本。也可以按用户要求帮他玩/点网页（action=play 注入自动驾驶逻辑）。**例外：用户要求本地训练/后台自进化通关时严禁逐帧手操，改用后台进程。** 若模型不支持图片输入会返回文字说明（请改用 eval/status 断言 DOM 与画布状态）。",
+    "description": "在独立自检页面会话中查看并驱动网页做视觉自检（与右侧预览同一工作区页面，不受用户桌面窗口最小化/遮挡影响；先用 ws_preview 打开给用户看，再直接用本工具截图）。写网页/动画/Canvas/3D/HTML 后：action=screenshot（或 view）亲眼看图，返回里的 page_errors 是真实页面报错；action=eval 在同一页面会话改时间/相机/场景后紧接着 screenshot 截到的就是该状态；代码改完后再 screenshot 会自动重载最新文件，可直接复检，不要因曾失败而自我禁言，也不要 npm install puppeteer/playwright 或探测系统目录。action=click/key 测交互、status 读状态。RGB 均值只用于排查黑屏，不能替代看图。",
     "parameters": {
      "type": "object",
      "properties": {
@@ -2277,6 +2277,14 @@
       "js": {
        "type": "string",
        "description": "action=eval/play：要在预览页面里执行的 JavaScript；play 会注入自动驾驶循环"
+      },
+      "url": {
+       "type": "string",
+       "description": "可选：要检查的页面地址；不传则用本会话最近 ws_preview 或最近写入的 HTML 页面"
+      },
+      "reload": {
+       "type": "boolean",
+       "description": "可选：传 true 强制忽略缓存重载页面后再执行动作/截图"
       }
      },
      "required": [

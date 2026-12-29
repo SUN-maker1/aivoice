@@ -229,6 +229,9 @@ export interface Workspace {
 
   rules?: { tool: string; pattern: string; action: 'allow' | 'ask' | 'deny' }[]
 
+  /** 仅允许读取该工作区预览文件的 HMAC 票据（替代把主口令放进预览 URL） */
+  preview_ticket?: string
+
 }
 
 
@@ -1065,7 +1068,7 @@ export interface LiveState {
 
   /** 正在执行中的工具（时间线末尾的「蓝点慢闪」运行行）；at = 开始时间（tool_prep 刷新 label 时保持不动） */
 
-  runningTool: { kind: string; label: string; at?: number } | null
+  runningTool: { kind: string; label: string; at?: number; phase?: string } | null
 
   /** 长文件写入的实时预览：模型正在生成 content 参数，边生成边显示（path/lines/chars/tail/cps） */
 

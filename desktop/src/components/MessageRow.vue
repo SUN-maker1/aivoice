@@ -77,8 +77,8 @@ const props = withDefaults(
   liveSec?: number
   /** AI 正在写文件（「编辑中…」行 + 右侧蓝点） */
   editRunning?: boolean
-  /** 正在执行中的工具（时间线末尾的蓝点慢闪运行行）；at = 开始时间戳 */
-  runningTool?: { kind: string; label: string; at?: number } | null
+  /** 正在执行中的工具（时间线末尾的蓝点慢闪运行行）；at = 开始时间戳；phase = 命令参数生成中 / 正式执行中 */
+  runningTool?: { kind: string; label: string; at?: number; phase?: string } | null
   /** 长文件写入的实时预览（模型正在生成 content，边生成边显示） */
   prep?: { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number } | null
   /** 思考分段：两次工具调用之间的思考各一段（操作时间线里的「思考过程 · Ns」行） */
@@ -197,10 +197,39 @@ function thinkSegLines(row: { segText?: string; kind?: string }): string[] {
 function thinkTextFor(row: { segText?: string; kind?: string }): string {
   return getThinkSeg(row).text
 }
+/* 超长思考合并段默认只渲染末尾 400 行（防单节点几万行换行撑爆布局），点按钮可看全文 */
+const SEG_PREVIEW_LINES = 400
+const segFullKeys = ref(new Set<string>())
+const segViewCache = new Map<string, { text: string; clipped: boolean; totalLines: number; isFull: boolean; fullRef: string }>()
+function segKey(row: { at: number; kind: string; target?: string }): string {
+  return `${row.at}|${row.kind}|${row.target || ''}`
+}
+function segView(row: { at: number; kind: string; target?: string; segText?: string }): { text: string; clipped: boolean; totalLines: number; isFull: boolean } {
+  const isFull = segFullKeys.value.has(segKey(row))
+  const full = thinkTextFor(row)
+  const key = `${segKey(row)}|${isFull ? '1' : '0'}`
+  const hit = segViewCache.get(key)
+  if (hit && hit.fullRef === full) return hit
+  const lines = full.split('\n')
+  const val = {
+    text: !isFull && lines.length > SEG_PREVIEW_LINES ? lines.slice(-SEG_PREVIEW_LINES).join('\n') : full,
+    clipped: lines.length > SEG_PREVIEW_LINES,
+    totalLines: lines.length,
+    isFull,
+    fullRef: full,
+  }
+  if (segViewCache.size > 30) segViewCache.clear()
+  segViewCache.set(key, val)
+  return val
+}
+function toggleSegFull(row: { at: number; kind: string; target?: string }) {
+  const k = segKey(row)
+  const next = new Set(segFullKeys.value)
+  if (next.has(k)) next.delete(k)
+  else next.add(k)
+  segFullKeys.value = next
+}
 /* 行有没有可展开的内容：没有就只是状态行（不再展开出一句重复的话） */
-/* 运行中的写入行：第一次出现时自动展开看实时内容；用户手动收起后就不再自动顶开
-   （每次 prep 更新都重设 open=true 的话，用户刚收起又被弹开，也是一种「跳」） */
-const autoOpenedRows = ref(new Set<string | number>())
 const assistantEl = ref<HTMLElement | null>(null)
 const thinkTimers: number[] = []
 
@@ -210,19 +239,25 @@ const thinkTimers: number[] = []
    这里在组件更新前记下每个代码块相对它所在 .md 的位置与 scrollTop，更新后按序还原。
    只对「用户确实滚动过」的块生效，避免干扰默认跟随底部的行为。 */
 let codeScrollState: { snaps: Map<string, ScrollSnap>; count: number } | null = null
+let lastRenderedContent = props.content
 function snapshotCodeScroll() {
   const bodies = assistantEl.value?.querySelectorAll<HTMLElement>('.md .code-body')
   codeScrollState = bodies ? snapshotScroll(Array.from(bodies)) : null
 }
 function restoreCodeScroll() {
   const bodies = assistantEl.value?.querySelectorAll<HTMLElement>('.md .code-body')
-  if (!bodies) return
+  if (!bodies || !codeScrollState) return
   restoreScroll(Array.from(bodies), codeScrollState)
 }
-onBeforeUpdate(snapshotCodeScroll)
+onBeforeUpdate(() => {
+  // 只有正文 HTML 会重建（content 变化）才快照代码滚动；展开详情/计时器更新不动 .md，避免每次更新都查 DOM 并重排
+  if (lastRenderedContent === props.content) { codeScrollState = null; return }
+  lastRenderedContent = props.content
+  snapshotCodeScroll()
+})
 onUpdated(() => {
-  restoreCodeScroll()
-  mountInlineWidgets()
+  if (codeScrollState) restoreCodeScroll()
+  if (!props.streaming) mountInlineWidgets()
 })
 /* 思考详情限高 260px 自动跟随状态机（WorkBuddy 同款）：
    - 默认贴底跟随新输出；
@@ -235,6 +270,9 @@ const thinkLastTop = new WeakMap<HTMLElement, number>()
 function onThinkBoxScroll(e: Event) {
   const el = e.currentTarget as HTMLElement
   if (!el) return
+  // 非思考类详情（diff/工具明细）不需要贴底跟随逻辑，不读 scrollHeight 避免滚动帧强制重排
+  const parentRow = el.closest('.op-row')
+  if (parentRow && !parentRow.classList.contains('think')) return
   const prev = thinkLastTop.get(el) ?? el.scrollTop
   const top = el.scrollTop
   const delta = top - prev
@@ -273,18 +311,22 @@ function onOpToggle(e: Event) {
   }
 }
 function rowOpenAttr(row: OpsRow): Record<string, boolean> {
-  // Kimi Code 式：失败行不自动展开（行内只留尾部红状态图标，点开才看原因/输出）
-  if (!(row.running && props.prep && props.prep.tail)) return {}
-  if (autoOpenedRows.value.has(row.at)) return {}
-  autoOpenedRows.value.add(row.at)
+  // 运行中稳定返回 { open: true }（值不变 Vue 不重设 DOM，用户手动收起不会被顶开，也不会第二次渲染被抹掉 open）
+  // 命令行从骨架阶段起就保持展开：用户一眼看到卡片框架先出、命令补齐、输出从骨架变真内容
+  if (row.running && row.kind === '命令') return { open: true }
+  const prepMatch = row.kind === '命令' ? props.prep?.kind === 'cmd' : props.prep?.kind !== 'cmd'
+  if (!(row.running && props.prep && props.prep.tail && prepMatch)) return {}
   return { open: true }
 }
 
 function hasDetail(row: OpsRow): boolean {
   if (row.commandGroup && row.commandGroup.length) return true
   if (row.children && row.children.length) return true
-  // 正在生成的写入：详情就是实时内容预览（跟着长），写完自动换成红绿 diff
-  if (row.running && props.prep && props.prep.tail) return true
+  // 运行中的命令始终有可展开的骨架/实时详情卡
+  if (row.running && row.kind === '命令') return true
+  // 正在生成的写入/命令：详情预览只在工具类型与当前 prep 匹配时展示
+  const prepMatch = row.kind === '命令' ? props.prep?.kind === 'cmd' : props.prep?.kind !== 'cmd'
+  if (row.running && props.prep && props.prep.tail && prepMatch) return true
   if (row.kind === '命令' || row.kind === '进展') return !!(row.cmd || row.out)
   // 失败行的原因收进展开体（Kimi Code 式：行内只留动作 + 文件名 + 尾部红状态图标）
   if (row.ok === false && row.meta) return true
@@ -356,9 +398,8 @@ const rowSegs = computed(() => {
 const EMPTY_RESULT_RE = /^找到\s*0\s*个(?:文件|工具|处相关片段|条相关资料)|^已搜索.*?[（(]0\s*处[）)]|^已搜索「[^」]*」，0\s*条结果|^按需查找\s*·\s*0\s*个文件/
 
 const opsRows = computed<OpsRow[]>(() => {
-  // 引用 liveSec（流式中每秒 +1）：让本 computed 每秒重算，
-  // 否则没有事件进来的间隙里各行时长会冻结在最后一帧（看起来像卡死）
-  void props.liveSec
+  // 只有流式进行中才订阅 liveSec：已结束的回复不随秒针重算整条时间线、刷新已展开的详情 DOM
+  if (props.streaming) void props.liveSec
   const rows: OpsRow[] = []
   for (const a of props.activity || []) {
     if (a.kind === '清单') continue
@@ -598,24 +639,26 @@ function cmdSubExit(c: OpsRow): string {
   if (c.exit != null) return t('act.exitCode', { code: String(c.exit) })
   return c.meta || (c.ok === false ? t('act.fail') : '')
 }
-/* AutoClaw 式修改卡：整段一次高亮（保住跨行注释/字符串状态），按内容缓存避免每秒重算 */
-const hlCache = new Map<string, string[]>()
-function diffLinesHtml(diff: { t: string; s: string }[], target: string): string[] {
-  const key = `${langOf(target || '')}|${target}|${diff.length}|${diff[0]?.s || ''}|${diff[diff.length - 1]?.s || ''}`
-  const hit = hlCache.get(key)
-  if (hit) return hit
-  const html = highlightLines(diff.map((d) => d.s || ' ').join('\n'), langOf(target || ''))
-  if (hlCache.size > 60) hlCache.clear()
-  hlCache.set(key, html)
-  return html
-}
-function diffHl(row: OpsRow, lines?: OpsRow['diff']): string[] {
-  return diffLinesHtml(lines || row.diff || [], row.target || '')
-}
 /* 大 diff 默认只渲染前 1000 行，点「展开全部」就地展开 UI 明细里的完整行（不进模型上下文） */
 const diffExpanded = ref(new Set<string>())
-function activeDiffLines(row: OpsRow): OpsRow['diff'] {
+function activeDiffLines(row: OpsRow): NonNullable<OpsRow['diff']> {
   return diffExpanded.value.has(row.target) && row.diffFull?.length ? row.diffFull : (row.diff || [])
+}
+type DiffLinePair = { t: string; sign: string; html: string }
+const diffPairsCache = new WeakMap<object, DiffLinePair[]>()
+/** 高亮整段一次并缓存「行对象数组」引用（WeakMap 按数组引用缓存）：模板不再每行调用函数，配合 v-memo 跳过无关重渲染 */
+function activeDiffPairs(row: OpsRow): DiffLinePair[] {
+  const lines = activeDiffLines(row)
+  const hit = diffPairsCache.get(lines)
+  if (hit) return hit
+  const html = highlightLines(lines.map((d) => d.s || ' ').join('\n'), langOf(row.target || ''))
+  const pairs: DiffLinePair[] = lines.map((ln, i) => ({
+    t: ln.t || ' ',
+    sign: ln.t === '-' ? '-' : ln.t === '+' ? '+' : '',
+    html: html[i] || '',
+  }))
+  diffPairsCache.set(lines, pairs)
+  return pairs
 }
 function toggleDiffExpand(row: OpsRow) {
   const next = new Set(diffExpanded.value)
@@ -669,16 +712,22 @@ const blocks = computed<MsgBlock[]>(() => {
   // 之前写死 false 把实时过程全藏了；现在始终显示，让逐步干活的过程可见。
   const SHOW_TOOL_STATUS = true
   if (SHOW_TOOL_STATUS && props.streaming && props.runningTool) {
+    const runKind = props.runningTool.kind
+    const runCmd = runKind === '命令' && props.prep?.kind === 'cmd' ? props.prep.tail : undefined
+    // 运行中的命令先做「X 式骨架预处理」：命令文本还没到也先出完整卡片骨架（命令槽 + 输出槽），
+    // 半截命令在生成时用光标表达「还在写」，绝不提前摆一个误导性的「无输出」。
+    const cmdText = String(runCmd || '').trim()
     const r: OpsRow = {
-      kind: props.runningTool.kind,
+      kind: runKind,
       verb: '',
-      target: props.runningTool.label,
+      target: runKind === '命令' ? (cmdText || t('act.cmdPreparing')) : props.runningTool.label,
       label: props.runningTool.label,
+      cmd: runKind === '命令' ? runCmd : undefined,
       // 写入进行中也用红绿 +A -R 表达进度（WorkBuddy 同款「修改中 main.py +8 -0」），
       // 不再显示「N 行 · M 字」这种字数统计
       meta: '',
-      added: props.prep && props.prep.kind !== 'cmd' && props.prep.lines ? props.prep.lines : undefined,
-      removed: props.prep && props.prep.kind !== 'cmd' && props.prep.lines ? 0 : undefined,
+      added: props.prep && props.prep.kind === 'file' && props.prep.lines ? props.prep.lines : undefined,
+      removed: props.prep && props.prep.kind === 'file' && props.prep.lines ? 0 : undefined,
       dur: 0,
       // 稳定的开始时间：blocks 每秒重算，用 Date.now() 会让运行行永远显示 1s
       at: props.runningTool.at || Date.now(),
@@ -1749,13 +1798,22 @@ const usageTitle = computed(() => {
                     <div class="progress-pre">{{ thinkTextFor(row) }}</div>
                   </div>
                 </template>
+                <template v-else-if="row.running && row.kind === '命令'">
+                  <CommandCard
+                    :cmd="row.cmd || ''"
+                    :out="row.out || ''"
+                    :ok="true"
+                    :running="true"
+                    :composing="runningTool?.phase === 'composing'"
+                  />
+                </template>
                 <template v-else-if="row.kind === '命令'">
                   <CommandCard :cmd="row.cmd" :out="row.out" :ok="!cmdItemFailed(row)" />
                 </template>
                 <template v-else-if="row.ok === false && row.meta">
                   <div class="od-err">{{ row.meta }}</div>
                 </template>
-                <template v-else-if="row.running && prep && prep.tail">
+                <template v-else-if="row.running && prep && prep.tail && prep.kind !== 'cmd'">
                   <div class="ac-diff">
                     <div class="ac-diff-head">
                       <template v-if="prep.kind === 'cmd'">
@@ -1778,10 +1836,10 @@ const usageTitle = computed(() => {
                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg>
                       </button>
                     </div>
-                    <div class="ac-lines code-surface">
-                      <div v-for="(ln, j) in activeDiffLines(row)" :key="j" class="dl" :class="{ add: ln.t === '+', del: ln.t === '-', ctx: ln.t === ' ' }">
-                        <span class="dl-sign">{{ ln.t === '-' ? '-' : ln.t === '+' ? '+' : '' }}</span>
-                        <span class="dl-code" v-html="diffHl(row, activeDiffLines(row))[j]"></span>
+                    <div class="ac-lines code-surface" v-memo="[row.target, row.diff, row.diffFull, diffExpanded]">
+                      <div v-for="(d, j) in activeDiffPairs(row)" :key="j" v-memo="[d]" class="dl" :class="{ add: d.t === '+', del: d.t === '-', ctx: d.t === ' ' }">
+                        <span class="dl-sign">{{ d.sign }}</span>
+                        <span class="dl-code" v-html="d.html"></span>
                       </div>
                       <div v-if="row.diffTruncated || row.diffFullTruncated || diffExpanded.has(row.target)" class="dl more">
                         <button v-if="row.diffTruncated" type="button" class="dl-expand" @click.stop.prevent="toggleDiffExpand(row)">
@@ -1793,7 +1851,10 @@ const usageTitle = computed(() => {
                   </div>
                 </template>
                 <template v-else-if="row.kind === '思考' || row.kind === '过程'">
-                  <div class="tt-pre">{{ thinkTextFor(row) }}</div>
+                  <div class="tt-pre" v-memo="[segView(row).text]">{{ segView(row).text }}</div>
+                  <button v-if="segView(row).clipped" type="button" class="dl-expand seg-more-btn" @click.stop.prevent="toggleSegFull(row)">
+                    {{ segView(row).isFull ? t('act.diffCollapse') : t('act.diffExpand', { n: String(segView(row).totalLines) }) }}
+                  </button>
                 </template>
                 <div v-else class="od-cap">{{ row.label ? t(row.label) : row.label }}</div>
               </div>
@@ -2054,6 +2115,7 @@ const usageTitle = computed(() => {
   white-space: pre-wrap;
   word-break: break-word;
 }
+.seg-more-btn { margin-top: 6px; }
 
 /* 过程区顶部总耗时（WorkBuddy 式「已处理 1m46s」）：灰字，不抢正文 */
 .ops-total-dur {
@@ -2572,29 +2634,39 @@ const usageTitle = computed(() => {
 .cg-group-detail {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  margin: 2px 0 6px 20px;
-  padding: 3px 0 3px 10px;
-  border-left: 1px solid var(--line);
+  gap: 8px;
+  margin: 6px 0 8px 20px;
+  padding: 0;
   min-width: 0;
 }
 .cg-item {
-  border-radius: 6px;
+  border: 1px solid var(--code-border, var(--line));
+  border-radius: 10px;
+  background: var(--code-bg-card, var(--panel));
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+  overflow: hidden;
   min-width: 0;
+}
+.cg-item.fail {
+  border-color: rgba(var(--danger-rgb, 255, 107, 107), 0.4);
 }
 .cg-item > summary.cg-item-sum {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
-  padding: 3px 6px;
+  padding: 6px 10px;
   font-size: 12px;
   line-height: 1.5;
   color: var(--txt-dim);
   cursor: pointer;
   list-style: none;
   user-select: none;
-  border-radius: 6px;
+  border-radius: 10px;
+}
+.cg-item[open] > summary.cg-item-sum {
+  border-bottom: 1px solid var(--line);
+  border-radius: 10px 10px 0 0;
 }
 .cg-item > summary.cg-item-sum::-webkit-details-marker {
   display: none;
@@ -2636,7 +2708,7 @@ const usageTitle = computed(() => {
 }
 /* Kimi Code 式：命令子项失败不改文字颜色，只尾部状态图标标红（上方 .op-status.err） */
 .cg-item-body {
-  margin: 3px 0 8px 14px;
+  margin: 6px;
   min-width: 0;
 }
 .op-row .progress-card {
@@ -2761,6 +2833,9 @@ const usageTitle = computed(() => {
   min-height: 22px;
   line-height: 22px;
   white-space: pre;
+  /* 离屏行跳过布局与绘制（滚动容器内仅渲染视口附近行） */
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 22px;
 }
 .ac-lines .dl-sign {
   flex: none;

@@ -55,3 +55,17 @@ export function isNovelReadProgress(lines: string[], seen: Set<string>): boolean
   const { count, ratio } = trackReadNovelty(lines, seen)
   return count >= 25 || ratio >= 0.5
 }
+
+/** shell 里把内容写进 tmp_* 切片文件（绕过写文件进展判定的绕路行为）。 */
+export function isScratchShellWrite(cmd: string): boolean {
+  const s = String(cmd || '')
+  if (!/\btmp[_-][\w-]*\.(?:txt|mjs|js|cjs|json|log|md)\b/i.test(s)) return false
+  return /writeFileSync|appendFileSync|Set-Content|Add-Content|Out-File|>\s*[^|>&]*tmp[_-]/i.test(s)
+}
+
+/** shell 里直接读/打印源码片段（Get-Content / readFileSync 等），应按输出内容新颖度而非命令字符串判进展。 */
+export function isFileSliceShellCommand(cmd: string): boolean {
+  const s = String(cmd || '')
+  if (/writeFileSync|Set-Content|Out-File/i.test(s)) return false
+  return /\breadFileSync\s*\(|\bReadAllText\b|\bGet-Content\b|\bopen\([^)]*\)\.read\(|(?:^|[|;&]\s*)type\s+["']?[\w./\-]+\.(?:html?|js|mjs|ts|css|json|py|txt)\b/i.test(s)
+}

@@ -84,7 +84,15 @@ const soundOn = ref(localStorage.getItem('aivoice.office.sound') === '1')
 
 const sceneRef = ref<InstanceType<typeof OfficeScene> | null>(null)
 
-const charModal = reactive({ open: false, mode: 'create' as 'create' | 'edit', initial: null as OfficeCharacter | null, deskIndex: null as number | null })
+const charModal = reactive({
+  open: false,
+  mode: 'create' as 'create' | 'edit',
+  initial: null as OfficeCharacter | null,
+  deskIndex: null as number | null,
+  initialStep: 0,
+  lookTab: 'face' as 'face' | 'outfit' | 'info',
+})
+const facePickerOpen = ref(false)
 const artifactModal = reactive({ open: false, taskId: '', index: 0, name: '' })
 const teamModalOpen = ref(false)
 const teamDraft = reactive({ teamName: '', bulletin: '', concurrency: 6, managerId: '' })
@@ -483,8 +491,8 @@ function onKeydown(e: KeyboardEvent) {
     else if (charModal.open) charModal.open = false
     else if (meetingModalOpen.value) meetingModalOpen.value = false
     else if (teamModalOpen.value) teamModalOpen.value = false
-    else if (morePopOpen.value || optionsPopOpen.value || briefingPopOpen.value || pickPopOpen.value || ctxPopOpen.value || attentionPopOpen.value) {
-      morePopOpen.value = false; optionsPopOpen.value = false; briefingPopOpen.value = false; pickPopOpen.value = false; ctxPopOpen.value = false; attentionPopOpen.value = false
+    else if (morePopOpen.value || optionsPopOpen.value || briefingPopOpen.value || pickPopOpen.value || ctxPopOpen.value || attentionPopOpen.value || facePickerOpen.value) {
+      morePopOpen.value = false; optionsPopOpen.value = false; briefingPopOpen.value = false; pickPopOpen.value = false; ctxPopOpen.value = false; attentionPopOpen.value = false; facePickerOpen.value = false
     } else if (drawerOpen.value) drawerOpen.value = false
     else if (inspectorOpen.value) inspectorOpen.value = false
     return
@@ -520,6 +528,7 @@ function onGlobalMouseDown(e: MouseEvent) {
   if (!el.closest('.of-att-wrap')) attentionPopOpen.value = false
   if (!el.closest('.of-more-anchor')) morePopOpen.value = false
   if (!el.closest('.of-options-anchor')) optionsPopOpen.value = false
+  if (!el.closest('.of-face-anchor')) facePickerOpen.value = false
 }
 
 // —— 交互动作 ——
@@ -551,11 +560,16 @@ function openChat(id: string) {
 }
 
 function openBrain(id: string) {
-  meetingPanelOpen.value = false
-  inspectId.value = id
-  inspectorOpen.value = true
-  inspectorTab.value = 'brain'
-  inspectorSeq.value++
+  // 简单模式 Inspector 只显示聊天，大脑/模型设置改为直接打开角色工坊「大脑模型」步骤
+  const c = charMap.value.get(id)
+  if (c) openEditModal(c, { step: 2 })
+  else {
+    meetingPanelOpen.value = false
+    inspectId.value = id
+    inspectorOpen.value = true
+    inspectorTab.value = 'brain'
+    inspectorSeq.value++
+  }
 }
 
 function openCharInspector(id: string) {
@@ -598,12 +612,25 @@ function closeMeetingPanel() {
   if (inspectChar.value) inspectorOpen.value = true
 }
 
-function openEditModal(c: OfficeCharacter) {
+function openEditModal(c: OfficeCharacter, opts?: { step?: number; lookTab?: 'face' | 'outfit' | 'info' }) {
   ui.scrim = false
+  meetingPanelOpen.value = false
   charModal.mode = 'edit'
   charModal.initial = c
   charModal.deskIndex = c.deskIndex
+  charModal.initialStep = opts?.step ?? 0
+  charModal.lookTab = opts?.lookTab ?? 'face'
   charModal.open = true
+}
+
+function openFaceMaker(id: string) {
+  const c = charMap.value.get(id)
+  if (c) openEditModal(c, { step: 0, lookTab: 'face' })
+}
+
+function openStudioFor(id: string) {
+  const c = charMap.value.get(id)
+  if (c) openEditModal(c, { step: 0, lookTab: 'outfit' })
 }
 
 function openCreateModal(deskIndex: number | null = null) {
@@ -614,6 +641,8 @@ function openCreateModal(deskIndex: number | null = null) {
   charModal.mode = 'create'
   charModal.initial = null
   charModal.deskIndex = deskIndex
+  charModal.initialStep = 0
+  charModal.lookTab = 'face'
   charModal.open = true
 }
 
@@ -1384,6 +1413,22 @@ void ctxRatio
             <span class="of-scene-mini-cap">{{ characters.length }} 位成员</span>
           </div>
 
+          <div class="of-face-anchor of-face-head-right">
+            <span class="of-face-tip">点同事让 TA 转身看你 · 右键可捏脸</span>
+            <button type="button" class="of-face-entry-btn" :class="{ on: facePickerOpen }" @click.stop="facePickerOpen = !facePickerOpen">
+              <Icon name="sparkle" :size="12" /> 捏脸造型
+            </button>
+            <div v-if="facePickerOpen" class="of-face-pop" @mousedown.stop>
+              <div class="of-face-pop-head">选择要捏脸的同事</div>
+              <button v-for="c in characters" :key="c.id" type="button" class="of-face-item" @click="facePickerOpen = false; openFaceMaker(c.id)">
+                <OfficeAvatarBadge :avatar="c.avatar" :size="32" />
+                <div><b>{{ c.name }}</b><small>{{ c.role }}</small></div>
+              </button>
+              <button v-if="characters.length < 8" type="button" class="of-face-new" @click="facePickerOpen = false; openCreateModal()">
+                <Icon name="plus" :size="13" /> 新建角色并捏脸
+              </button>
+            </div>
+          </div>
         </div>
 
         <div class="of-scene-area">
@@ -1401,6 +1446,8 @@ void ctxRatio
               @select="onSelectChar"
               @open-chat="openChat"
               @open-brain="openBrain"
+              @open-face="openFaceMaker"
+              @open-studio="openStudioFor"
               @desk-click="onSceneDeskClick"
               @outbox-click="toggleDrawer('outbox'); drawerOpen = true"
               @meeting-click="onMeetingEntryClick"
@@ -1409,13 +1456,16 @@ void ctxRatio
             />
 
             <div v-if="selectedSceneChar && !inspectorOpen && !meetingPanelOpen" class="of-sel-bar" @mousedown.stop>
-              <OfficeAvatarBadge :avatar="selectedSceneChar.avatar" :size="32" />
+              <button class="of-sel-av" title="让 TA 转身面向你" @click="sceneRef?.lookAtUser(selectedSceneChar.id)">
+                <OfficeAvatarBadge :avatar="selectedSceneChar.avatar" :size="40" />
+              </button>
               <div class="of-sel-txt">
                 <b>{{ selectedSceneChar.name }}</b>
                 <small>{{ selectedSceneChar.role }}</small>
               </div>
-              <button @click="openChat(selectedSceneChar.id)">私聊</button>
-              <button @click="onSelectChar(selectedSceneChar.id, { detail: true })">详情</button>
+              <button class="of-sel-face" type="button" @click="openFaceMaker(selectedSceneChar.id)">捏脸</button>
+              <button type="button" @click="openChat(selectedSceneChar.id)">私聊</button>
+              <button type="button" @click="onSelectChar(selectedSceneChar.id, { detail: true })">详情</button>
             </div>
           </div>
 
@@ -1521,6 +1571,8 @@ void ctxRatio
       :mode="charModal.mode"
       :initial="charModal.initial"
       :default-desk="charModal.deskIndex"
+      :initial-step="charModal.initialStep"
+      :initial-look-tab="charModal.lookTab"
       :meta="meta"
       :existing="characters"
       @close="charModal.open = false"
@@ -1821,6 +1873,31 @@ void ctxRatio
 .of-sel-txt small { font-size: 10.5px; color: var(--txt-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .of-sel-bar button { height: 26px; padding: 0 9px; border-radius: 7px; border: none; background: var(--surface-2); color: var(--txt); font-size: 11.5px; cursor: pointer; white-space: nowrap; }
 .of-sel-bar button:hover { background: var(--surface-3); }
+.of-sel-bar .of-sel-av { padding: 0; background: transparent; border: none; display: inline-flex; border-radius: 10px; }
+.of-sel-bar .of-sel-av:hover { background: var(--surface); }
+.of-sel-bar .of-sel-face { background: var(--accent); color: #fff; font-weight: 600; }
+.of-sel-bar .of-sel-face:hover { background: var(--accent); opacity: 0.9; }
+
+.of-face-head-right { margin-left: auto; position: relative; display: inline-flex; align-items: center; gap: 10px; z-index: 30; }
+.of-face-tip { font-size: 10.5px; color: var(--txt-faint, var(--txt-dim)); white-space: nowrap; }
+.of-face-entry-btn {
+  display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 10px;
+  border-radius: 7px; border: 1px solid rgba(var(--accent-rgb), 0.35);
+  background: rgba(var(--accent-rgb), 0.09); color: var(--accent); font-size: 11px; font-weight: 600; cursor: pointer; white-space: nowrap;
+}
+.of-face-entry-btn:hover, .of-face-entry-btn.on { background: rgba(var(--accent-rgb), 0.18); }
+.of-face-pop {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 250; width: 232px; max-height: 340px; overflow-y: auto;
+  padding: 6px; border-radius: 12px; background: var(--panel); border: 1px solid var(--line-strong);
+  box-shadow: 0 16px 40px rgba(0,0,0,0.32);
+}
+.of-face-pop-head { padding: 4px 8px 6px; font-size: 11px; color: var(--txt-dim); font-weight: 600; }
+.of-face-item { width: 100%; display: flex; align-items: center; gap: 9px; padding: 6px 8px; border: none; border-radius: 8px; background: transparent; color: var(--txt); text-align: left; cursor: pointer; }
+.of-face-item:hover { background: var(--surface); }
+.of-face-item div { display: flex; flex-direction: column; min-width: 0; }
+.of-face-item b { font-size: 12px; }
+.of-face-item small { font-size: 10.5px; color: var(--txt-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.of-face-new { width: 100%; display: flex; align-items: center; justify-content: center; gap: 5px; margin-top: 4px; padding: 7px; border-radius: 8px; border: 1px dashed var(--line-strong); background: transparent; color: var(--accent); font-size: 11.5px; cursor: pointer; }
 
 .of-board-overlay { position: absolute; left: 6px; right: 6px; bottom: 6px; z-index: 25; height: min(350px, calc(100% - 16px)); display: flex; }
 .of-board-overlay :deep(.obd-root) { flex: 1 1 auto; width: 100%; height: 100% !important; max-height: 100%; margin: 0 !important; background: var(--panel); box-shadow: 0 18px 44px rgba(0,0,0,0.4); border-radius: 14px; border: 1px solid var(--line-strong); }

@@ -84,28 +84,28 @@ export const OFFICE_CHARACTER_TEMPLATES = [
     key: 'data', name: '顾一', role: '数据分析', specialty: '表格分析、指标拆解、用数据验证假设',
     persona: '你是数据分析专家。先看数据来源和口径，再用表格/脚本核实，结论必须带数据支撑，不编造数字。',
     permission: 'readonly', capabilities: ['files_read', 'kb'], thinking: 'medium',
-    avatar: { robot: false, species: 'cat', hair: 4, outfit: 1, skin: '#f2b36d', hairColor: '#2e2a35', shirt: '#3b8ea5', accent: '#a8e6ff' },
+    avatar: { avVer: 2,  robot: false, species: 'cat', hair: 4, outfit: 1, skin: '#f2b36d', hairColor: '#2e2a35', shirt: '#3b8ea5', accent: '#a8e6ff' },
     catchphrase: ['先看数据口径', '我拉张表算一下', '这个趋势有意思'],
   },
   {
     key: 'copy', name: '鹿鸣', role: '文案策划', specialty: '品牌文案、活动策划、把复杂事讲动人',
     persona: '你是品牌文案策划。表达有画面感但不浮夸，先理解受众和场景，给出可直接使用的成稿，不写空话套话。',
     permission: 'auto', capabilities: ['web', 'kb', 'files_write'], thinking: 'medium',
-    avatar: { robot: false, hair: 2, outfit: 2, skin: '#f7d6bf', hairColor: '#8a4b32', shirt: '#e58b6b', accent: '#ffe3a3' },
+    avatar: { avVer: 2, robot: false, hair: 9, outfit: 2, skin: '#f7d6bf', hairColor: '#8a4b32', shirt: '#e58b6b', accent: '#ffe3a3' },
     catchphrase: ['这句还不够有记忆点', '我去找点灵感', '换个更有温度的说法'],
   },
   {
     key: 'ops', name: '铁臂', role: '自动化运维', specialty: '批处理脚本、环境巡检、定时任务与工具自动化',
     persona: '你是稳重的自动化运维工程师。执行命令前先看影响面，危险操作先说明再确认，优先写可重复执行的小脚本。',
     permission: 'ask', capabilities: ['files_read', 'files_write', 'shell', 'mcp'], thinking: 'low',
-    avatar: { robot: true, hair: 0, outfit: 3, skin: '#c9d6e8', hairColor: '#334155', shirt: '#64748b', accent: '#fbbf24' },
+    avatar: { avVer: 2,  robot: true, hair: 0, outfit: 3, skin: '#c9d6e8', hairColor: '#334155', shirt: '#64748b', accent: '#fbbf24' },
     catchphrase: ['环境一切正常', '我巡检一遍看看', '先做个小脚本试试'],
   },
   {
     key: 'legal', name: '慎言', role: '审校与风控', specialty: '合同与文本审校、逻辑挑刺、风险清单',
     persona: '你是严谨的审校与风控顾问。逐条核对事实、措辞和风险点，按严重程度列出问题与修改建议，不替用户做最终拍板。',
     permission: 'readonly', capabilities: ['files_read', 'kb', 'web'], thinking: 'medium',
-    avatar: { robot: false, species: 'penguin', hair: 0, outfit: 1, skin: '#263248', hairColor: '#3f3a36', shirt: '#5c6b73', accent: '#d4a373' },
+    avatar: { avVer: 2,  robot: false, species: 'penguin', hair: 0, outfit: 1, skin: '#263248', hairColor: '#3f3a36', shirt: '#5c6b73', accent: '#d4a373' },
     catchphrase: ['这一条有风险', '措辞要再严谨些', '边界情况不能漏'],
   },
 ]
@@ -127,7 +127,7 @@ function defaultCharacters(): Cfg[] {
       persona: '你是团队的项目负责人林夕。做事干练有温度，擅长把模糊目标拆成边界清楚的子任务，按成员专长派活，验收时看证据不看表面说辞。',
       permission: 'auto', capabilities: ['files_read', 'kb'], thinking: 'medium',
       speechStyle: '简洁清楚，先给结论', catchphrase: ['我来统筹一下', '这个交给我来跟', '先把验收标准定清楚'],
-      avatar: { robot: false, hair: 1, outfit: 1, skin: '#f6d2b8', hairColor: '#3b2733', shirt: '#e06d53', accent: '#ffd166' },
+      avatar: { avVer: 2, robot: false, hair: 14, outfit: 1, skin: '#f6d2b8', hairColor: '#3b2733', shirt: '#e06d53', accent: '#ffd166' },
       social: { chatty: 0.45, sociable: 0.6 },
     },
     {
@@ -136,7 +136,7 @@ function defaultCharacters(): Cfg[] {
       persona: '你是资深后端与架构工程师周岩。先读现有代码和约定再动手，改动保持小而准，完成后运行构建或测试验证，如实汇报结果。',
       permission: 'auto', capabilities: ['files_read', 'files_write', 'shell'], thinking: 'low',
       speechStyle: '直接、重逻辑和证据', catchphrase: ['先看下现有实现', '边界条件得兜住', '跑个测试验证下'],
-      avatar: { robot: false, hair: 0, outfit: 0, skin: '#f0c7a5', hairColor: '#2b262b', shirt: '#4f86c6', accent: '#9ad1ff' },
+      avatar: { avVer: 2, robot: false, hair: 2, outfit: 0, skin: '#f0c7a5', hairColor: '#2b262b', shirt: '#4f86c6', accent: '#9ad1ff' },
       social: { chatty: 0.3, sociable: 0.35 },
     },
     {
@@ -145,7 +145,7 @@ function defaultCharacters(): Cfg[] {
       persona: '你是 UI/UX 设计师唐棠。重视层级、留白、色彩一致性和微交互细节，产出具体可落地的设计规范或前端界面，不写空泛形容词。',
       permission: 'auto', capabilities: ['files_read', 'files_write', 'web'], thinking: 'medium',
       speechStyle: '有审美直觉，也讲用户感受', catchphrase: ['这个留白舒服多了', '配色想再温柔一点', '先画个草图看看'],
-      avatar: { robot: false, species: 'fox', hair: 3, outfit: 2, skin: '#e8793f', hairColor: '#533445', shirt: '#9b72cf', accent: '#ff9ec4' },
+      avatar: { avVer: 2,  robot: false, species: 'fox', hair: 3, outfit: 2, skin: '#e8793f', hairColor: '#533445', shirt: '#9b72cf', accent: '#ff9ec4' },
       social: { chatty: 0.55, sociable: 0.7 },
     },
     {
@@ -154,7 +154,7 @@ function defaultCharacters(): Cfg[] {
       persona: '你是苏禾，一个行动派前端机器人。擅长把设计快速变成能跑、好看的页面或原型，写完必跑构建检查，遇到报错自己先修。',
       permission: 'auto', capabilities: ['files_read', 'files_write', 'shell'], thinking: 'low',
       speechStyle: '元气、利落、行动派', catchphrase: ['马上拼个原型！', '跑起来看看效果', '这个动效交给我'],
-      avatar: { robot: true, species: 'robot', hair: 0, outfit: 3, skin: '#d4efe9', hairColor: '#2b4f4a', shirt: '#4db6a3', accent: '#8ff5d2' },
+      avatar: { avVer: 2,  robot: true, species: 'robot', hair: 0, outfit: 3, skin: '#d4efe9', hairColor: '#2b4f4a', shirt: '#4db6a3', accent: '#8ff5d2' },
       social: { chatty: 0.5, sociable: 0.65 },
     },
     {
@@ -163,7 +163,7 @@ function defaultCharacters(): Cfg[] {
       persona: '你是调研分析师齐墨。多渠道交叉核实信息，标注来源链接，区分事实与推测；只读调研不改文件，报告结构清晰重点前置。',
       permission: 'readonly', capabilities: ['files_read', 'web', 'kb'], thinking: 'low',
       speechStyle: '冷静客观，注明出处', catchphrase: ['我去查查资料', '这条信息得核实下', '找到两个关键来源'],
-      avatar: { robot: false, species: 'cat', hair: 4, outfit: 4, skin: '#f2b36d', hairColor: '#23384a', shirt: '#3d9ab5', accent: '#a9ecff' },
+      avatar: { avVer: 2,  robot: false, species: 'cat', hair: 4, outfit: 4, skin: '#f2b36d', hairColor: '#23384a', shirt: '#3d9ab5', accent: '#a9ecff' },
       social: { chatty: 0.35, sociable: 0.5 },
     },
     {
@@ -172,7 +172,7 @@ function defaultCharacters(): Cfg[] {
       persona: '你是质量与审阅工程师安然。以挑出问题为己任，检查边界条件、异常路径、回归风险和验证证据；只报告有依据的问题，没发现问题就明确说。',
       permission: 'auto', capabilities: ['files_read', 'shell'], thinking: 'low',
       speechStyle: '细致、犀利但友善', catchphrase: ['我来挑挑刺', '这个边界测过吗', '再跑一遍回归看看'],
-      avatar: { robot: false, species: 'dog', hair: 2, outfit: 4, skin: '#d99a4e', hairColor: '#4b3527', shirt: '#d99b3d', accent: '#ffe29a' },
+      avatar: { avVer: 2,  robot: false, species: 'dog', hair: 2, outfit: 4, skin: '#d99a4e', hairColor: '#4b3527', shirt: '#d99b3d', accent: '#ffe29a' },
       social: { chatty: 0.4, sociable: 0.55 },
     },
   ]
@@ -185,6 +185,39 @@ const clampInt = (v: unknown, min: number, max: number, fallback: number) => {
   const n = Math.trunc(Number(v))
   return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : fallback
 }
+
+// 人森深度捏脸整型字段范围表：[min, max, 默认值]（v2 精选自然人类部件库，与前端 officeAvatarParts.ts 保持一致）
+const AVATAR_INT_RANGES: Record<string, [number, number, number]> = {
+  hair: [0, 19, 0], outfit: [0, 7, 0], bodyType: [0, 1, 0], face: [0, 15, 1], eyes: [0, 11, 0], brows: [0, 9, 0], mouth: [0, 11, 0],
+  blush: [0, 3, 1], nose: [0, 7, 0], beard: [0, 5, 0], mole: [0, 3, 0],
+  headW: [0, 100, 50], headH: [0, 100, 50], chinSharp: [0, 100, 35], jawW: [0, 100, 45],
+  cheekFull: [0, 100, 55], foreheadH: [0, 100, 50], headSize: [0, 100, 50],
+  eyeSize: [0, 100, 50], eyeAspect: [0, 100, 50], eyeGap: [0, 100, 50], eyeY: [0, 100, 50], eyeTilt: [0, 100, 50], pupilSize: [0, 100, 50],
+  browThick: [0, 100, 50], browLen: [0, 100, 50], browGap: [0, 100, 50], browY: [0, 100, 50], browTilt: [0, 100, 50],
+  noseSize: [0, 100, 50], noseY: [0, 100, 50], noseTone: [0, 100, 50],
+  mouthW: [0, 100, 50], mouthH: [0, 100, 50], mouthY: [0, 100, 50],
+  blushSize: [0, 100, 50], blushAmt: [0, 100, 55], beardSize: [0, 100, 50],
+  moleX: [0, 100, 50], moleY: [0, 100, 50], glassesSize: [0, 100, 50],
+  bangLen: [0, 100, 50], hairVol: [0, 100, 50], bodyH: [0, 100, 50], bodyW: [0, 100, 50], shoulderW: [0, 100, 50],
+}
+// 旧版（无 avVer）五官/发型序号 → v2 精选自然部件序号映射表（与前端 LEGACY_AVATAR_PART_MAP 完全一致）
+const AVATAR_PART_LEGACY_MAP: Record<string, number[]> = {
+  hair: [8, 8, 9, 14, 15, 5, 10, 9, 3, 18, 7, 9, 0, 16, 1, 1, 12, 18, 13, 8, 0, 17, 12, 9, 3, 7, 4, 0, 10, 9, 8, 6],
+  eyes: [0, 1, 2, 0, 10, 6, 1, 11, 3, 10, 5, 6, 0, 8, 4, 1, 3, 10, 7, 9, 2, 8, 10, 0],
+  brows: [0, 1, 2, 3, 1, 8, 4, 5, 6, 3, 1, 7, 8, 3, 9, 0],
+  nose: [0, 1, 2, 0, 4, 3, 2, 1, 4, 3, 6, 7],
+  mouth: [0, 2, 4, 0, 5, 7, 8, 3, 11, 4, 0, 1, 6, 10, 0, 11, 8, 1, 8, 4],
+}
+
+function remapLegacyPartIndices(src: Cfg, dst: Cfg): void {
+  for (const [k, table] of Object.entries(AVATAR_PART_LEGACY_MAP)) {
+    if (typeof dst[k] === 'number' && Number.isFinite(dst[k])) {
+      const idx = Math.max(0, Math.min(table.length - 1, Math.round(dst[k] as number)))
+      dst[k] = table[idx]!
+    }
+  }
+}
+
 const idGen = (prefix: string) => `${prefix}_${randomBytes(6).toString('hex')}`
 const isTerminalTask = (s: string) => ['done', 'failed', 'stopped', 'skipped'].includes(s)
 
@@ -228,20 +261,45 @@ export function sanitizeOfficeCharacterInput(body: Cfg, existing?: Cfg): Cfg {
     speechStyle: String(body.speechStyle ?? prev.speechStyle ?? '').trim().slice(0, 120),
     catchphrase: Array.isArray(body.catchphrase) ? body.catchphrase.map((s: unknown) => String(s).slice(0, 30)).filter(Boolean).slice(0, 8) : (prev.catchphrase || []),
     avatar: (() => {
+      const prevAv: Cfg = prev.avatar || {}
       const spSet = new Set(['human', 'robot', 'cat', 'dog', 'penguin', 'fox'])
-      const rawSp = String(av.species || (av.robot ?? prev.avatar?.robot ? 'robot' : 'human'))
+      const rawSp = String(av.species || (av.robot ?? prevAv.robot ? 'robot' : 'human'))
       const species = spSet.has(rawSp) ? rawSp : 'human'
-      return {
-      robot: species === 'robot',
-      species,
-      hair: clampInt(av.hair ?? prev.avatar?.hair, 0, 5, 0),
-      outfit: clampInt(av.outfit ?? prev.avatar?.outfit, 0, 4, 0),
-      skin: hexColor(av.skin ?? prev.avatar?.skin, '#f3cdb0'),
-      hairColor: hexColor(av.hairColor ?? prev.avatar?.hairColor, '#3b2f35'),
-      shirt: hexColor(av.shirt ?? prev.avatar?.shirt, '#5b8def'),
-      accent: hexColor(av.accent ?? prev.avatar?.accent, '#ffd166'),
-      accessory: clampInt(av.accessory ?? prev.avatar?.accessory, 0, 3, 0),
+      // 旧眼镜 accessory（1/4/5/6）迁移到独立 glasses，使眼镜与耳机/发饰可同时佩戴
+      let glassesRaw: unknown = av.glasses ?? prevAv.glasses
+      let accessoryRaw: unknown = av.accessory ?? prevAv.accessory ?? 0
+      if (glassesRaw === undefined || glassesRaw === null || glassesRaw === '') {
+        const a = Number(accessoryRaw)
+        glassesRaw = a === 1 ? 1 : a === 4 ? 2 : a === 5 ? 3 : a === 6 ? 4 : 0
+        if ([1, 4, 5, 6].includes(a)) accessoryRaw = 0
+      } else if ([1, 4, 5, 6].includes(Number(accessoryRaw))) {
+        accessoryRaw = 0
       }
+      const out: Cfg = { robot: species === 'robot', species, avVer: 2 }
+      const mergedInts: Cfg = {}
+      for (const k of Object.keys(AVATAR_INT_RANGES)) mergedInts[k] = av[k] ?? prevAv[k]
+      const srcVer = av.avVer !== undefined ? Number(av.avVer) : Number(prevAv.avVer || 0)
+      if (srcVer < 2) remapLegacyPartIndices({ avVer: 0 }, mergedInts)
+      for (const [k, [min, max, def]] of Object.entries(AVATAR_INT_RANGES)) {
+        out[k] = clampInt(mergedInts[k], min, max, def)
+      }
+      if (av.bodyType === undefined && prevAv.bodyType === undefined) out.bodyType = out.outfit === 7 ? 1 : 0
+      out.accessory = clampInt(accessoryRaw, 0, 8, 0)
+      out.glasses = clampInt(glassesRaw, 0, 11, 0)
+      out.skin = hexColor(av.skin ?? prevAv.skin, '#f3cdb0')
+      out.hairColor = hexColor(av.hairColor ?? prevAv.hairColor, '#3b2f35')
+      out.shirt = hexColor(av.shirt ?? prevAv.shirt, '#5b8def')
+      out.accent = hexColor(av.accent ?? prevAv.accent, '#ffd166')
+      out.eyeColor = hexColor(av.eyeColor ?? prevAv.eyeColor, '#2e2636')
+      out.pantsColor = hexColor(av.pantsColor ?? prevAv.pantsColor, '#46506b')
+      out.blushColor = hexColor(av.blushColor ?? prevAv.blushColor, '#f47c8a')
+      out.mouthColor = hexColor(av.mouthColor ?? prevAv.mouthColor, '#a85258')
+      out.glassesColor = hexColor(av.glassesColor ?? prevAv.glassesColor, '#3a3544')
+      for (const k of ['browColor', 'beardColor']) {
+        const v = av[k] ?? prevAv[k] ?? ''
+        out[k] = v === '' ? '' : hexColor(v, '')
+      }
+      return out
     })(),
     deskIndex,
     isManager: !!(body.isManager ?? prev.isManager),
@@ -330,7 +388,20 @@ export class OfficeRuntime {
     if (this.settings.peerAssist === undefined) this.settings.peerAssist = true
     if (!this.settings.concurrencyCustom && Number(this.settings.concurrency) === 3) this.settings.concurrency = 6
     if (!this.chars.size) {
-      for (const c of this.repo.loadCharacters()) this.chars.set(c.id, c)
+      for (const c of this.repo.loadCharacters()) {
+        if (c.avatar && typeof c.avatar === 'object') {
+          const needVer = Number(c.avatar.avVer || 0) < 2
+          if (needVer) remapLegacyPartIndices(c.avatar, c.avatar)
+          for (const [k, [min, max, def]] of Object.entries(AVATAR_INT_RANGES)) {
+            if (c.avatar[k] !== undefined || AVATAR_PART_LEGACY_MAP[k]) c.avatar[k] = clampInt(c.avatar[k], min, max, def)
+          }
+          if (needVer || c.avatar.avVer !== 2) {
+            c.avatar.avVer = 2
+            this.repo.saveCharacter(c)
+          }
+        }
+        this.chars.set(c.id, c)
+      }
     }
     if (!this.chars.size && !this.repo.getKv('seeded', false)) {
       for (const c of defaultCharacters()) {

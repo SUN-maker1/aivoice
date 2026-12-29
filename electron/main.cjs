@@ -866,6 +866,24 @@ function main() {
     });
     return r.canceled ? [] : r.filePaths;
   });
+  ipcMain.handle('aivoice:capture-preview', async (e, rect) => {
+    const targetWin = BrowserWindow.fromWebContents(e.sender);
+    if (!targetWin || targetWin.isDestroyed() || targetWin !== win) return { ok: false, error: '非法窗口来源' };
+    try {
+      const size = targetWin.getContentSize();
+      const cw = Number(size[0]) || 0, ch = Number(size[1]) || 0;
+      const x = Math.max(0, Math.round(Number(rect && rect.x) || 0));
+      const y = Math.max(0, Math.round(Number(rect && rect.y) || 0));
+      const w = Math.min(cw - x, Math.max(0, Math.round(Number(rect && rect.width) || 0)));
+      const h = Math.min(ch - y, Math.max(0, Math.round(Number(rect && rect.height) || 0)));
+      if (w < 10 || h < 10) return { ok: false, error: '截图区域不可见或过小' };
+      const img = await targetWin.webContents.capturePage({ x, y, width: w, height: h });
+      const scaled = img.getSize().width > 1280 ? img.resize({ width: 1280 }) : img;
+      return { ok: true, dataUrl: 'data:image/jpeg;base64,' + scaled.toJPEG(85).toString('base64') };
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err || '截图失败') };
+    }
+  });
   // Windows 下协议激活会作为「第二实例」带 URL 进来；macOS 走 open-url（下方单独监听）
   app.on('second-instance', (_event, argv) => {
     if (win) {

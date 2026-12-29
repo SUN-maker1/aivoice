@@ -399,7 +399,7 @@ function fmtTs(ts: number): string {
       </div>
       <div class="oi-head-btns">
         <button title="镜头定位" @click="emit('focus')"><Icon name="cursor" :size="14" /></button>
-        <button title="打开角色工坊完整编辑" @click="emit('edit')"><Icon name="edit" :size="14" /></button>
+        <button title="捏脸 / 发型穿搭与角色编辑" @click="emit('edit')"><Icon name="edit" :size="14" /></button>
         <button title="收起面板" @click="emit('close')"><Icon name="close" :size="14" /></button>
       </div>
     </header>

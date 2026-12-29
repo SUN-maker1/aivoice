@@ -73,13 +73,11 @@ export function scrollToBottom(force = false, smooth = false) {
 }
 
 export function pauseFollowBottom() {
-  scrollFollow.stop()
   ui.stick = false
   ui.lastUserScrollAt = Date.now()
   const sc = document.querySelector<HTMLElement>('#scroller')
-  if (sc && typeof sc.scrollTo === 'function') {
-    try { sc.scrollTo({ top: sc.scrollTop, behavior: 'auto' }) } catch { /* ignore */ }
-  }
+  // 不在这里回写 scrollTop，避免打断原生惯性滚动；仅取消排队跟随帧（必要时中止 smooth 跟随）
+  scrollFollow.stop(sc)
   updateJumpLatest()
 }
 
@@ -838,17 +836,17 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             const nm = String(obj.name || '')
             const path = String(obj.path || '')
             const tail = typeof obj.tail === 'string' ? obj.tail : ''
-            if (tail) {
-              live.prep = {
-                kind: String(obj.kind || 'file'),
-                path,
-                lines: Number(obj.lines || 0),
-                chars: Number(obj.chars || 0),
-                tail,
-                cps: Number(obj.cps || 0),
-                at: Date.now(),
-              }
-            }
+            live.prep = tail
+              ? {
+                  kind: String(obj.kind || 'file'),
+                  path,
+                  lines: Number(obj.lines || 0),
+                  chars: Number(obj.chars || 0),
+                  tail,
+                  cps: Number(obj.cps || 0),
+                  at: Date.now(),
+                }
+              : null
             const verb = RUN_LABEL[nm] || `正在调用 ${nm}`
             const prevAt: number | undefined = (live.runningTool as { at?: number } | null)?.at
             live.runningTool = { kind: actKind(nm, nm), label: path ? `${verb} ${path}` : verb, at: prevAt || Date.now() }
@@ -902,8 +900,8 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             continue
           }
           if (obj.status === 'bg_waiting') {
-            live.bashRunning = true
-            live.note = '后台任务运行中 · 结果出来后自动继续'
+            if (!obj.async) live.bashRunning = true
+            live.note = obj.async ? '后台命令继续运行中，完成后自动续跑结果（当前成果可先查看）' : '后台任务运行中 · 结果出来后自动继续'
             scrollToBottom(false)
             continue
           }
@@ -1118,8 +1116,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                   : t.images
               }
               // 工作区文件工具：记下读/写过的文件，回答结束后展示成可点条目（点开进代码阅读器）
-              if (t.label && t.label.startsWith('工作区 › ')) {
-                const m = /^(写入|读取|编辑)\s+(.+)$/.exec(t.label.slice('工作区 › '.length))
+              // 失败的写入/编辑未落盘，不计入底部文件改动清单
+              if (t.ok !== false && t.label && t.label.startsWith('工作区 › ')) {
+                const m = /^(写入|读取|编辑|修改)\s+(.+)$/.exec(t.label.slice('工作区 › '.length))
                 if (m && m[2]) {
                   if (!wsFiles) wsFiles = []
                   const ex = wsFiles.find((f) => f.path === m[2])

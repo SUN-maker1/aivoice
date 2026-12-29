@@ -55,12 +55,10 @@ export function startEvents() {
         void refreshBtasks()
       } else if (j?.type === 'btask_resume' && j.task_id && j.conv_id) {
         // 后台任务完成且本会话空闲时，服务端自动起了新回合并把结果喂给模型。
-        // 登记这个 task 再接回它的 SSE 流，否则界面看不到自动续跑的正文。
-        if (j.conv_id === state.activeId) {
-          upsertResumeTask(j.conv_id, { taskId: j.task_id, cursor: 0, startedAt: Date.now(), status: 'running' })
-          saveStore(true)
-          void resumeStoredTasks(j.conv_id)
-        }
+        // 先登记 task（切走再切回也能恢复），仅当前活跃会话立即接回 SSE 流。
+        upsertResumeTask(j.conv_id, { taskId: j.task_id, cursor: 0, startedAt: Date.now(), status: 'running' })
+        saveStore(true)
+        if (j.conv_id === state.activeId) void resumeStoredTasks(j.conv_id)
       }
     } catch {
       /* 非 JSON 消息忽略 */

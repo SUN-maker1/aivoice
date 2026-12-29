@@ -163,8 +163,8 @@ onUnmounted(() => {
 function startResize(e: PointerEvent) {
   const el = e.currentTarget as HTMLElement
   el.setPointerCapture(e.pointerId)
-  // rAF 节流：pointermove 频率高于屏幕刷新率，每帧最多改一次布局；
-  // 拖拽期间不写 localStorage（同步 JSON 落盘是卡顿主因），松手时补一次
+  document.documentElement.classList.add('layout-dragging')
+  // rAF 节流 + 非响应式 CSS 变量更新：pointermove 每帧只改宽度变量，松手才写回 Vue 状态与 localStorage
   let rafId = 0
   let pendingW = 0
   let moved = false
@@ -181,9 +181,10 @@ function startResize(e: PointerEvent) {
     el.removeEventListener('pointermove', move)
     el.removeEventListener('pointerup', up)
     el.removeEventListener('pointercancel', up)
+    document.documentElement.classList.remove('layout-dragging')
     if (!moved) return // 双击复位会连带两次空 pointerdown/up：不能把 pendingW=0 当成拖拽结果写回去
     if (rafId) cancelAnimationFrame(rafId)
-    setPanelW(pendingW) // persist=true：松手落盘
+    setPanelW(pendingW) // persist=true：松手提交状态并落盘
   }
   el.addEventListener('pointermove', move)
   el.addEventListener('pointerup', up)

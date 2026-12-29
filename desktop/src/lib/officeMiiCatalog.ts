@@ -1,0 +1,18 @@
+// 人森官方 3D 模型与部件选型映射表（与捏脸 UI 的 OPTIONS 顺序一一对应）
+// 精选 20 款自然人类发型（正/背面逐款审查过：剔除遮单眼巨帘、低模尖刺冠、刺猬刺毛、歪侧布、小天线与标签错位重复款）
+export const HAIR_MODELS = ["MiiHairAll026", "MiiHairAll048", "MiiHairAll029", "MiiHairAll008", "MiiHairAll007", "MiiHairAll090", "MiiHairAll098", "MiiHairAllLegacy048", "MiiHairAllLegacy012", "MiiHairAllLegacy072", "MiiHairAll024", "MiiHairAll038", "MiiHairAllLegacy028", "MiiHairAll045", "MiiHairAllLegacy000", "MiiHairAll006", "MiiHairAllLegacy096", "MiiHairAll074", "MiiHairAll091", "MiiHairAll092"]
+export const HAIR_LABELS = ["利落斜分短发", "随性碎发短发", "清爽侧分短发", "短碎斜刘海", "自然短碎发", "蓬松纹理短发", "软萌卷刘海短发", "中分利落短发", "侧分柔顺波波", "齐刘海圆短发", "侧分长刘海波波", "甜美外翘短卷", "双低麻花辫", "俏皮双丸子头", "温柔侧分长发", "柔顺长直发", "微卷锁骨发", "柔顺披肩直发", "温婉侧分中长发", "法式蓬松卷中发"]
+export const FACE_HEAD_MODELS = [1, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+export const FACE_LABELS = ["圆润娃娃", "经典鹅蛋", "清秀瓜子", "柔和长脸", "宽腮圆脸", "心形小脸", "精致小脸", "英气方脸", "软萌圆脸", "修长鹅蛋", "饱满苹果脸", "小巧瓜子脸", "柔和方圆脸", "可爱包子脸", "立体轮廓脸", "邻家自然脸"]
+export const EYE_PARTS = ["Eye015", "Eye007", "Eye019", "Eye027", "Eye028", "Eye029", "Eye051", "Eye052", "Eye017", "Eye012", "Eye030", "Eye058", "Eye013", "Eye021", "Eye065", "Eye069", "Eye023", "Eye060", "Eye068", "Eye054", "Eye053", "Eye043", "Eye055", "Eye022"]
+export const EYE_LABELS = ['温柔圆瞳', '柔和杏眼', '圆润大眼', '清澈圆眼', '元气圆眸', '小鹿圆眼', '微挑长眸', '微翘猫眼', '纤细长眼', '无辜垂眼', '弯月笑眼', '灵动圆杏']
+export const BROW_PARTS = ["Eyebrow27", "Eyebrow00", "Eyebrow01", "Eyebrow03", "Eyebrow07", "Eyebrow08", "Eyebrow19", "Eyebrow20", "Eyebrow25", "Eyebrow28", "Eyebrow38", "Eyebrow39", "Eyebrow15", "Eyebrow09", "Eyebrow18", "Eyebrow17"]
+export const BROW_LABELS = ['自然柔眉', '柔和弯眉', '英气平眉', '纤细柳眉', '英挺浓眉', '平直长眉', '圆润短眉', '微挑眉', '圆拱眉', '利落扬眉']
+export const MOUTH_PARTS = ["Mouth015", "Mouth022", "Mouth019", "Mouth051", "Mouth043", "Mouth029", "Mouth005", "Mouth001", "Mouth000", "Mouth007", "Mouth017", "Mouth024", "Mouth035", "Mouth027", "Mouth037", "Mouth038", "Mouth041", "Mouth052", "Mouth034", "Mouth025"]
+export const MOUTH_LABELS = ['温柔微笑', '腼腆浅笑', '开心笑', '开怀大笑', '露齿笑', '樱桃红唇', '淡彩薄唇', '平静唇线', '小圆开口', '歪嘴浅笑', '抿嘴微笑', '自然唇形']
+export const NOSE_MODELS = [1, 22, 29, 3, 14, 19, 24, 18, 25, 0, 28, -1]
+export const NOSE_LABELS = ['自然小弯鼻', '圆鼻点', '柔弧小鼻', '秀挺鼻线', '圆翘小鼻', '柔影鼻头', '淡柔小弧', '清爽无鼻']
+export const GLASS_MODELS = [-1, 2, 10, 3, 4, 14, 7, 15, 8, 9, 6, 5]
+export const GLASS_LABELS = ["不戴眼镜", "细边圆框", "圆润圆框", "大圆框", "柔和椭圆", "干练方框", "简约方框", "矩形窄框", "眉线半框", "文艺圆框", "俏皮猫眼", "无框轻镜"]
+export const BEARD_MODELS = [-1, 0, 1, 3, 6, 9]
+export const BEARD_LABELS = ["无胡子", "精致山羊胡", "短络腮胡茬", "利落络腮胡", "圆润胡型", "文艺尖胡"]

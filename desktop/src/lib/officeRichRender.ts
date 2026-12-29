@@ -1,4 +1,4 @@
-// 像素沙盘办公室渲染器：具体功能区家具、状态屏幕、真实看板/收发台/会议信息、多物种角色与昼夜氛围。
+// 高清沙盘办公室渲染器：具体功能区家具、状态屏幕、真实看板/收发台/会议信息、人森风矢量角色与昼夜氛围。
 import type { OfficeCharacter, OfficeGroup, OfficeSettings, OfficeTask } from './officeTypes'
 import {
   ARCADE_RECT, BOOKSHELF_RECT, COFFEE_RECT, CONFERENCE_TABLE, DESK_SLOTS, GARDEN_PLANTERS, GARDEN_TABLE_RECT,
@@ -6,7 +6,8 @@ import {
   READ_TABLE_RECT, SERVER_RACK_RECTS, SOFA_RECT, TV_CONSOLE_RECT, WALL_SEGMENTS, WHITEBOARD_RECT, WORLD_H, WORLD_W,
   deskByIndex, type DeskSlot, type Pt, type Rect,
 } from './officeWorld'
-import { getSpriteCanvas, moodForPhase, shadeHex, SPRITE_H, SPRITE_W, type SpriteDir, type SpriteMood } from './officeSprites'
+import { moodForPhase, shadeHex, type SpriteDir, type SpriteMood } from './officeSprites'
+import { AVATAR_H, AVATAR_W, drawAvatarHd } from './officeAvatarHd'
 
 function rr(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number): void {
   const rad = Math.max(0, Math.min(r, w / 2, h / 2))
@@ -446,26 +447,90 @@ function drawScreen(ctx: CanvasRenderingContext2D, x: number, y: number, w: numb
 
 function drawChairFull(ctx: CanvasRenderingContext2D, x: number, y: number, col: string): void {
   ctx.fillStyle = 'rgba(45,35,25,0.14)'
-  ell(ctx, x, y + 7, 18, 7); ctx.fill()
-  // 五星脚爪
-  ctx.strokeStyle = '#4d5563'; ctx.lineWidth = 2
-  ctx.beginPath(); ctx.moveTo(x - 13, y + 6); ctx.lineTo(x + 13, y + 6); ctx.moveTo(x, y + 1); ctx.lineTo(x, y + 11); ctx.stroke()
+  ell(ctx, x, y + 7, 18, 6.5); ctx.fill()
+  // 五星脚爪与气压杆
+  ctx.strokeStyle = '#4d5563'; ctx.lineWidth = 2.2; ctx.lineCap = 'round'
+  ctx.beginPath(); ctx.moveTo(x - 13, y + 7); ctx.lineTo(x + 13, y + 7); ctx.moveTo(x - 9, y + 10); ctx.lineTo(x + 9, y + 4); ctx.stroke()
+  ctx.fillStyle = '#5d6675'; ctx.fillRect(x - 2, y - 2, 4, 9)
+  // 坐垫（面朝北，靠背后在南侧）
   ctx.fillStyle = shadeHex(col, -22)
-  rr(ctx, x - 15, y - 9, 30, 22, 8); ctx.fill()
+  rr(ctx, x - 15, y - 8, 30, 16, 7); ctx.fill()
   ctx.fillStyle = col
-  rr(ctx, x - 12, y - 8, 24, 16, 7); ctx.fill()
-  ctx.fillStyle = 'rgba(255,255,255,0.22)'
-  rr(ctx, x - 9, y - 7, 18, 4, 2); ctx.fill()
-}
-
-function drawChairBackOverlay(ctx: CanvasRenderingContext2D, x: number, y: number, col: string): void {
+  rr(ctx, x - 13, y - 8, 26, 12, 6); ctx.fill()
+  // 空椅子时能看到椅背顶边
   ctx.fillStyle = shadeHex(col, -18)
-  rr(ctx, x - 15, y + 5, 30, 11, 6); ctx.fill()
+  rr(ctx, x - 15.5, y + 2, 31, 8.5, 4.2); ctx.fill()
   ctx.fillStyle = col
-  rr(ctx, x - 12, y + 6, 24, 7, 4); ctx.fill()
+  rr(ctx, x - 13, y + 3, 26, 5.2, 2.8); ctx.fill()
 }
 
-function drawDesk(ctx: CanvasRenderingContext2D, d: DeskSlot, t: MTheme, occ: OfficeCharacter | undefined, now: number, selected: boolean, lighting: string): void {
+/** 有人坐下时的椅子底座（画在角色身体下方） */
+function drawChairBase(ctx: CanvasRenderingContext2D, x: number, y: number, col: string): void {
+  ctx.fillStyle = 'rgba(45,35,25,0.16)'
+  ell(ctx, x, y + 9, 19, 6.5); ctx.fill()
+  ctx.strokeStyle = '#4d5563'; ctx.lineWidth = 2.2; ctx.lineCap = 'round'
+  ctx.beginPath(); ctx.moveTo(x - 14, y + 9); ctx.lineTo(x + 14, y + 9); ctx.moveTo(x - 10, y + 12); ctx.lineTo(x + 10, y + 6); ctx.stroke()
+  ctx.fillStyle = '#5d6675'; ctx.fillRect(x - 2, y - 2, 4, 10)
+  ctx.fillStyle = shadeHex(col, -24)
+  rr(ctx, x - 15.5, y - 3, 31, 10, 5); ctx.fill()
+}
+
+/** 面朝电脑坐定时，椅背画在角色下半身前方（正确遮挡腰臀，露出背部和肩膀） */
+function drawChairBackOverlay(ctx: CanvasRenderingContext2D, x: number, y: number, col: string): void {
+  // 扶手两侧露出
+  ctx.fillStyle = shadeHex(col, -30)
+  rr(ctx, x - 21.5, y - 8, 4.5, 12, 2.2); ctx.fill()
+  rr(ctx, x + 17, y - 8, 4.5, 12, 2.2); ctx.fill()
+  // 椅背外壳与内垫
+  ctx.fillStyle = shadeHex(col, -22)
+  rr(ctx, x - 20, y - 13, 40, 18, 7); ctx.fill()
+  ctx.fillStyle = col
+  rr(ctx, x - 16.5, y - 10.5, 33, 12.5, 5); ctx.fill()
+  ctx.fillStyle = 'rgba(255,255,255,0.26)'
+  rr(ctx, x - 12.5, y - 9, 25, 2.4, 1.2); ctx.fill()
+}
+
+function drawMonitorBack(ctx: CanvasRenderingContext2D, mx: number, my: number, mw: number, mh: number, t: MTheme, occ: OfficeCharacter | undefined): void {
+  const phase = occ?.runtime?.phase || 'idle'
+  const active = !!occ?.runtime?.taskId || !!occ?.runtime?.pendingCard || ['thinking', 'research', 'writing', 'command', 'executing'].includes(phase)
+  const led = phase === 'error' ? '#e06d5f' : phase === 'waiting' ? '#e59b3b' : phase === 'celebrate' ? '#6bcb77' : active ? '#5b9cf6' : '#8fa0b5'
+
+  // 屏幕冷光洒在键盘与桌面上（提示屏幕正亮着、朝向使用者）
+  ctx.save()
+  const g = ctx.createRadialGradient(mx + mw / 2, my + mh + 3, 3, mx + mw / 2, my + mh + 3, 44)
+  g.addColorStop(0, t.dark ? 'rgba(130,185,255,0.24)' : 'rgba(120,180,255,0.18)')
+  g.addColorStop(1, 'rgba(120,180,255,0)')
+  ctx.fillStyle = g
+  ell(ctx, mx + mw / 2, my + mh + 3, 44, 26); ctx.fill()
+  ctx.restore()
+
+  // 支架底座（在桌面上）
+  ctx.fillStyle = t.metal
+  ctx.fillRect(mx + mw / 2 - 2.5, my + mh - 1, 5, 8)
+  ell(ctx, mx + mw / 2, my + mh + 7, 11, 2.6); ctx.fill()
+
+  // 显示器背面外壳
+  ctx.save()
+  if (active) { ctx.shadowColor = rgba(led, 0.45); ctx.shadowBlur = 9 }
+  ctx.fillStyle = '#252d3c'
+  rr(ctx, mx - 1.5, my - 1.5, mw + 3, mh + 3, 4.5); ctx.fill()
+  noShadow(ctx)
+  ctx.fillStyle = t.dark ? '#414c61' : '#c9d3e2'
+  rr(ctx, mx, my, mw, mh, 3.2); ctx.fill()
+  ctx.fillStyle = t.dark ? 'rgba(255,255,255,0.08)' : 'rgba(255,255,255,0.32)'
+  rr(ctx, mx + 5, my + 2.5, mw - 10, 2.2, 1.1); ctx.fill()
+  // 背部散热孔与品牌圆标
+  ctx.fillStyle = t.dark ? '#384153' : '#bcc7d6'
+  for (let k = 0; k < 6; k++) rr(ctx, mx + 13 + k * 6.8, my + mh - 6.5, 4, 2.2, 1); ctx.fill()
+  ctx.fillStyle = t.dark ? '#6d7b92' : '#b2bfd0'
+  ell(ctx, mx + mw / 2, my + 12.5, 3.8, 3.8); ctx.fill()
+  // 顶部状态灯带（工作中泛蓝/琥珀/红光，站在背后也能一眼看出状态）
+  ctx.fillStyle = led
+  rr(ctx, mx + 8, my + 1, mw - 16, 2.2, 1.1); ctx.fill()
+  ctx.restore()
+}
+
+function drawDesk(ctx: CanvasRenderingContext2D, d: DeskSlot, t: MTheme, occ: OfficeCharacter | undefined, now: number, selected: boolean, lighting: string, userFacingMonitor: boolean): void {
   ctx.save()
   ctx.fillStyle = t.dark ? 'rgba(0,0,0,0.3)' : 'rgba(80,55,30,0.13)'
   rr(ctx, d.x + 3, d.y + 5, d.w, d.h + 2, 7); ctx.fill()
@@ -485,52 +550,59 @@ function drawDesk(ctx: CanvasRenderingContext2D, d: DeskSlot, t: MTheme, occ: Of
   rr(ctx, d.x + 1, d.y - 1, d.w - 2, d.h - 10, 5); ctx.stroke()
 
   const cx = d.seatX
-  // 显示器支架与屏幕（放在桌面远侧，不挡人物面部）
-  const mw = 54, mh = 28, mx = cx - mw / 2, my = d.y - 30
-  ctx.fillStyle = t.metal
-  ctx.fillRect(cx - 2, my + mh, 4, 7)
-  ell(ctx, cx, my + mh + 7, 10, 2.5); ctx.fill()
-  ctx.save()
-  if (occ?.runtime?.taskId || occ?.runtime?.pendingCard) {
-    ctx.shadowColor = phaseGlow(occ.runtime.phase); ctx.shadowBlur = 10
+  // 显示器放在桌面远侧：坐定背对镜头时看到显示器背面 + 冷光；转身或空位时看到正面屏幕
+  const mw = 66, mh = 30, mx = cx - mw / 2, my = d.y - 29
+  if (occ && userFacingMonitor) {
+    drawMonitorBack(ctx, mx, my, mw, mh, t, occ)
+  } else {
+    ctx.fillStyle = t.metal
+    ctx.fillRect(cx - 2.5, my + mh, 5, 8)
+    ell(ctx, cx, my + mh + 7, 11, 2.6); ctx.fill()
+    ctx.save()
+    if (occ?.runtime?.taskId || occ?.runtime?.pendingCard) {
+      ctx.shadowColor = phaseGlow(occ.runtime.phase); ctx.shadowBlur = 10
+    }
+    ctx.fillStyle = '#2c3444'; rr(ctx, mx - 2, my - 2, mw + 4, mh + 4, 4.5); ctx.fill()
+    noShadow(ctx)
+    drawScreen(ctx, mx, my, mw, mh, occ?.runtime?.phase || 'idle', now, !!occ?.runtime?.pendingCard, t.dark)
+    ctx.restore()
   }
-  ctx.fillStyle = '#2c3444'; rr(ctx, mx - 2, my - 2, mw + 4, mh + 4, 4); ctx.fill()
-  noShadow(ctx)
-  drawScreen(ctx, mx, my, mw, mh, occ?.runtime?.phase || 'idle', now, !!occ?.runtime?.pendingCard, t.dark)
-  ctx.restore()
 
-  // 副屏/笔记本：部分工位多一块竖屏或笔记本
+  // 副屏（放在桌子右侧，人物坐定也不挡，露出工作内容屏幕）
   if (occ && d.index % 3 === 0) {
-    ctx.fillStyle = '#30394a'; rr(ctx, d.x + d.w - 30, d.y - 19, 20, 24, 3); ctx.fill()
-    ctx.fillStyle = '#7fb3d5'; ctx.fillRect(d.x + d.w - 27, d.y - 15, 14, 16)
-    ctx.fillStyle = 'rgba(255,255,255,0.45)'; ctx.fillRect(d.x + d.w - 25, d.y - 12, 10, 2)
+    const sx = d.x + d.w - 34, sy = d.y - 18
+    ctx.fillStyle = t.metal; ctx.fillRect(sx + 10, sy + 23, 3, 4)
+    ctx.fillStyle = '#2b3445'; rr(ctx, sx - 1, sy - 1, 26, 26, 3); ctx.fill()
+    ctx.fillStyle = '#2c4a6e'; ctx.fillRect(sx + 2, sy + 2, 20, 20)
+    ctx.fillStyle = '#7fd4c1'
+    ctx.fillRect(sx + 4, sy + 5, 12, 2); ctx.fillRect(sx + 4, sy + 10, 15, 2); ctx.fillRect(sx + 6, sy + 15, 10, 2)
   } else if (!occ) {
     // 空工位上的收纳盒与电脑合盖
     ctx.fillStyle = t.woodSoft; rr(ctx, d.x + 14, d.y + 5, 22, 13, 2); ctx.fill()
     ctx.strokeStyle = t.woodDark; ctx.lineWidth = 1; ctx.stroke()
   }
 
-  // 桌垫、键盘、鼠标
+  // 桌垫、键盘（靠近人物一侧，双手正好落在键位上）、鼠标
   ctx.fillStyle = t.dark ? '#252c3a' : '#5e6672'
-  rr(ctx, cx - 24, d.y + 8, 50, 13, 3); ctx.fill()
-  ctx.fillStyle = '#f3f1ec'; rr(ctx, cx - 20, d.y + 10, 34, 8, 2); ctx.fill()
-  ctx.fillStyle = '#b9b5ae'
-  for (let k = 0; k < 7; k++) ctx.fillRect(cx - 18 + k * 4.4, d.y + 12, 2.5, 3)
-  ell(ctx, cx + 20, d.y + 14, 3, 4); ctx.fillStyle = '#f3f1ec'; ctx.fill()
+  rr(ctx, cx - 26, d.y + 7, 52, 13, 3); ctx.fill()
+  ctx.fillStyle = '#f6f4ef'; rr(ctx, cx - 21, d.y + 9, 37, 8.5, 2); ctx.fill()
+  ctx.fillStyle = '#c2beb5'
+  for (let k = 0; k < 8; k++) { ctx.fillRect(cx - 19 + k * 4.3, d.y + 10.6, 2.6, 2.2); ctx.fillRect(cx - 19 + k * 4.3, d.y + 13.8, 2.6, 2.2) }
+  ctx.fillStyle = '#f6f4ef'; ell(ctx, cx + 20, d.y + 13, 2.9, 3.6); ctx.fill()
 
   // 水杯与桌角小物
   const mugCol = occ?.avatar.shirt || '#d98d62'
   ctx.fillStyle = mugCol; rr(ctx, d.x + 10, d.y + 6, 8, 9, 2); ctx.fill()
   ctx.strokeStyle = mugCol; ctx.lineWidth = 1.5; ell(ctx, d.x + 19, d.y + 10, 2.5, 2.5); ctx.stroke()
   if (occ && d.index % 2 === 1) {
-    ctx.fillStyle = t.pot; rr(ctx, d.x + d.w - 18, d.y + 8, 9, 8, 2); ctx.fill()
-    ctx.fillStyle = t.leaf; ell(ctx, d.x + d.w - 14, d.y + 5, 5, 4); ctx.fill()
+    ctx.fillStyle = t.pot; rr(ctx, d.x + d.w - 14, d.y + 6, 9, 8, 2); ctx.fill()
+    ctx.fillStyle = t.leaf; ell(ctx, d.x + d.w - 9.5, d.y + 4, 5, 4); ctx.fill()
   }
 
-  // 工位铭牌（空闲显示可点击占位）
+  // 工位铭牌（放在桌面左前角，人物坐下也不会挡住；空位居中提示可点击）
   if (!occ) {
     ctx.save()
-    ctx.globalAlpha = 0.85
+    ctx.globalAlpha = 0.9
     ctx.strokeStyle = '#4db6a3'; ctx.lineWidth = 1.2; ctx.setLineDash([3, 2])
     rr(ctx, cx - 26, d.y + 20, 52, 11, 4); ctx.stroke()
     ctx.setLineDash([])
@@ -538,8 +610,9 @@ function drawDesk(ctx: CanvasRenderingContext2D, d: DeskSlot, t: MTheme, occ: Of
     txt(ctx, '+ 空工位', cx, d.y + 28.5, 8, t.dark ? '#8be0cc' : '#2f8d7c', '700', 'center')
   } else {
     const role = (occ.role || '同事').replace(/\s+/g, '').slice(0, 4)
-    ctx.fillStyle = rgba(mugCol, 0.2); rr(ctx, cx - 24, d.y + 20, 48, 11, 3); ctx.fill()
-    txt(ctx, role, cx, d.y + 28.5, 8, t.ink, '600', 'center')
+    ctx.fillStyle = t.dark ? 'rgba(60,70,92,0.92)' : 'rgba(255,251,244,0.94)'
+    rr(ctx, d.x + 7, d.y + 19, 42, 11, 3); ctx.fill()
+    txt(ctx, role, d.x + 28, d.y + 27, 7.5, t.dark ? '#d7e2f2' : t.ink, '600', 'center')
   }
 
   // 桌面台灯与暖光
@@ -1186,30 +1259,32 @@ function isHomeSeated(c: OfficeCharacter, a: ActorV): boolean {
   return !!d && Math.hypot(a.x - d.seatX, a.y - d.seatY) < 26
 }
 
+function isFacingDeskMonitor(c: OfficeCharacter, a: ActorV | undefined): boolean {
+  return !!a && isHomeSeated(c, a) && a.dir === 'up'
+}
+
 function drawActor(ctx: CanvasRenderingContext2D, a: ActorV, c: OfficeCharacter, now: number, selected: boolean, t: MTheme, isBusy: boolean): void {
-  const scale = 1.76
-  const dw = SPRITE_W * scale, dh = SPRITE_H * scale
-  const feetY = a.y + 5
   const sitting = a.sitting && !a.moving && a.path.length === 0
+  const scale = sitting ? 1.32 : 1.40
+  const dw = AVATAR_W * scale, dh = AVATAR_H * scale
+  // 坐姿把鞋底（逻辑 ly≈71）对齐到椅脚略上方 a.y+4；站姿对齐地面 a.y
+  const feetY = sitting ? a.y + 4 + 5 * scale : a.y + 7
 
   ctx.fillStyle = t.dark ? 'rgba(0,0,0,0.28)' : 'rgba(65,48,30,0.14)'
-  ell(ctx, a.x, feetY, sitting ? 15 : 17, 5.5); ctx.fill()
+  ell(ctx, a.x, sitting ? a.y + 7 : a.y + 1, sitting ? 19 : 18, 5.5); ctx.fill()
   if (selected) {
     ctx.strokeStyle = '#5b9cf6'; ctx.lineWidth = 2
-    ell(ctx, a.x, feetY, 23, 8.5); ctx.stroke()
+    ell(ctx, a.x, a.y + 4, 25, 9); ctx.stroke()
   }
 
-  const dir: SpriteDir = !a.moving && sitting ? a.dir : (a.moving ? a.dir : (a.idleSpot?.dir || a.dir))
-  const frame = a.moving ? Math.floor(now / 145 + a.bobOffset) % 4 : (isBusy && dir === 'up' ? Math.floor(now / 360) % 2 : 0)
+  const dir: SpriteDir = a.moving ? a.dir : (sitting ? a.dir : (a.idleSpot?.dir || a.dir))
+  const frame = a.moving ? Math.floor(now / 145 + a.bobOffset) % 4 : (dir === 'up' ? Math.floor(now / 360) % 4 : 0)
   const phase = c.runtime?.phase
   const mood: SpriteMood = a.loveUntil > now ? 'love' : a.localBubble && a.localBubbleUntil && a.localBubbleUntil > now && !isBusy ? 'happy' : moodForPhase(phase)
-  const sp = getSpriteCanvas(c.avatar, dir, frame, mood, sitting)
-  if (!sp) return
-  ctx.save(); ctx.imageSmoothingEnabled = false
-  ctx.drawImage(sp, Math.round(a.x - dw / 2), Math.round(feetY - dh), dw, dh)
-  ctx.restore()
+  // 直接矢量绘制，不取整坐标也不经过位图缩放，保持边缘锐利
+  drawAvatarHd(ctx, c.avatar, dir, frame, mood, sitting, a.x - dw / 2, feetY - dh, dw, dh)
 
-  // 面朝上时椅背在身体下方（近镜头一侧）
+  // 背对镜头坐定时：椅背在身体近镜头一侧遮挡腰臀；转身面向镜头时椅背在身后不挡脸
   if (sitting && dir === 'up') drawChairBackOverlay(ctx, a.x, a.y, c.isManager ? t.chairMgr : t.chair)
 }
 
@@ -1276,8 +1351,15 @@ export function renderRichOfficeFrame(ctx: CanvasRenderingContext2D, input: Rich
   for (const c of input.chars) if (c.deskIndex !== null && c.deskIndex !== undefined) occByDesk.set(c.deskIndex, c)
   for (const d of DESK_SLOTS) {
     const occ = occByDesk.get(d.index)
-    push(d.seatY, 1, () => drawChairFull(ctx, d.seatX, d.seatY + 3, occ?.isManager ? t.chairMgr : t.chair))
-    push(d.y + d.h, 3, () => drawDesk(ctx, d, t, occ, now, !!occ && input.selected.has(occ.id), settings.lighting || 'day'))
+    const oa = occ ? input.actors.get(occ.id) : undefined
+    const someoneSeated = !!oa && !oa.moving && oa.sitting && oa.path.length === 0 && Math.hypot(oa.x - d.seatX, oa.y - d.seatY) < 14
+    const chairCol = occ?.isManager ? t.chairMgr : t.chair
+    push(d.seatY - 0.5, 1, () => {
+      if (someoneSeated) drawChairBase(ctx, d.seatX, d.seatY, chairCol)
+      else drawChairFull(ctx, d.seatX, d.seatY + 1, chairCol)
+    })
+    const facingMon = occ ? isFacingDeskMonitor(occ, oa) : false
+    push(d.y + d.h, 3, () => drawDesk(ctx, d, t, occ, now, !!occ && input.selected.has(occ.id), settings.lighting || 'day', facingMon))
   }
 
   // 实体隔墙、白板和会议室大屏
@@ -1455,20 +1537,19 @@ export function renderRichOfficeFrame(ctx: CanvasRenderingContext2D, input: Rich
   const hc = input.charMap.get(input.hoveredId)
   const ha = hc ? input.actors.get(hc.id) : null
   if (hc && ha && !input.draggingId) {
-    const w = 236, h = 72
-    const x = Math.round(Math.max(10, Math.min(cssW - w - 10, ox + ha.x * s + 34)))
-    const y = Math.round(Math.max(10, Math.min(cssH - h - 10, oy + (ha.y - 80) * s - h / 2)))
+    const w = 262, h = 86
+    const x = Math.round(Math.max(10, Math.min(cssW - w - 10, ox + ha.x * s + 36)))
+    const y = Math.round(Math.max(10, Math.min(cssH - h - 10, oy + (ha.y - 70) * s - h / 2)))
     ctx.save()
     shadow(ctx, t.dark, 12, 4)
     ctx.fillStyle = t.dark ? '#2c3444' : '#fffdf9'
-    rr(ctx, x, y, w, h, 11); ctx.fill(); noShadow(ctx)
+    rr(ctx, x, y, w, h, 12); ctx.fill(); noShadow(ctx)
     ctx.strokeStyle = t.plaqueBorder; ctx.lineWidth = 1; ctx.stroke()
-    const sp = getSpriteCanvas(hc.avatar, 'down', 0, 'idle', false)
-    if (sp) { ctx.imageSmoothingEnabled = false; ctx.drawImage(sp, x + 9, y + 12, 28, 34) }
-    txt(ctx, hc.name, x + 45, y + 22, 12, t.ink, '700')
-    txt(ctx, hc.role.slice(0, 15), x + 45, y + 38, 10.5, t.muted, '500')
-    const st = hc.runtime?.pendingCard ? '等你确认 · 点击处理' : (hc.runtime?.activityText || '待命 · 双击私聊')
-    txt(ctx, st.slice(0, 19), x + 45, y + 55, 10, t.ink, '500')
+    drawAvatarHd(ctx, hc.avatar, 'down', 0, 'idle', false, x + 9, y + 12, 48, 57)
+    txt(ctx, hc.name, x + 64, y + 24, 13, t.ink, '700')
+    txt(ctx, hc.role.slice(0, 16), x + 64, y + 42, 11, t.muted, '500')
+    const st = hc.runtime?.pendingCard ? '等你确认 · 点击处理' : (hc.runtime?.activityText || '点击让 TA 转身看你 · 双击私聊')
+    txt(ctx, st.slice(0, 20), x + 64, y + 63, 10.5, t.ink, '500')
     ctx.restore()
   }
   ctx.restore()

@@ -3,13 +3,84 @@ export type OfficeSpecies = 'human' | 'robot' | 'cat' | 'dog' | 'penguin' | 'fox
 export interface OfficeAvatar {
   robot: boolean
   species?: OfficeSpecies
+  /** 五官/发型序号版本：2 为精选自然人类部件库序号；无此字段视为旧版序号自动迁移 */
+  avVer?: number
+  /** 精选 3D 发型序号（0..19） */
   hair: number
+  /** 服装 0..7（0..4 保留原有含义） */
   outfit: number
+  /** 体型基底：0 直筒裤装体 / 1 柔美裙裤体（缺省按 outfit=7 推断） */
+  bodyType?: number
   skin: string
   hairColor: string
   shirt: string
   accent: string
+  /** 头饰/耳饰：0 无 / 2 耳机 / 3 蝴蝶发夹 / 7 发箍 / 8 星发夹（兼容旧值 1/4/5/6 为眼镜时由 glasses 归一处理） */
   accessory?: number
+  /** 独立眼镜：0 无 / 1 圆框 / 2 方框 / 3 半框 / 4 墨镜 / 5 金丝细框 / 6 多边形框（缺省从旧 accessory 迁移） */
+  glasses?: number
+  /** 脸型预设标签 0..15 */
+  face?: number
+  /** 眼型 0..11（v2 精选自然人类眼型） */
+  eyes?: number
+  /** 眉形 0..9（v2 精选自然眉） */
+  brows?: number
+  /** 嘴型 0..11（v2 精选自然人类嘴型） */
+  mouth?: number
+  /** 腮红样式：0 无 / 1 椭圆淡腮红 / 2 明显腮红 / 3 圆团粉扑 */
+  blush?: number
+  eyeColor?: string
+  /** 鼻型 0..7（v2 精选自然鼻型，7 为无鼻） */
+  nose?: number
+  /** 胡子 0..5（5 绅士络腮八字胡） */
+  beard?: number
+  /** 痣开关/位置预设 0..3（实际位置受 moleX/moleY 微调） */
+  mole?: number
+
+  // —— 以下细调参数统一为 0..100 整数（50 为标准居中），旧存档缺省自动取默认 ——
+  headW?: number
+  headH?: number
+  chinSharp?: number
+  jawW?: number
+  cheekFull?: number
+  foreheadH?: number
+  headSize?: number
+  eyeSize?: number
+  eyeAspect?: number
+  eyeGap?: number
+  eyeY?: number
+  eyeTilt?: number
+  pupilSize?: number
+  browThick?: number
+  browLen?: number
+  browGap?: number
+  browY?: number
+  browTilt?: number
+  noseSize?: number
+  noseY?: number
+  noseTone?: number
+  mouthW?: number
+  mouthH?: number
+  mouthY?: number
+  blushSize?: number
+  blushAmt?: number
+  beardSize?: number
+  moleX?: number
+  moleY?: number
+  glassesSize?: number
+  bangLen?: number
+  hairVol?: number
+  bodyH?: number
+  bodyW?: number
+  shoulderW?: number
+
+  // —— 颜色扩展（字符串十六进制色，部分留空表示跟随发色） ——
+  pantsColor?: string
+  browColor?: string
+  beardColor?: string
+  blushColor?: string
+  mouthColor?: string
+  glassesColor?: string
 }
 
 export type OfficePhase = 'idle' | 'thinking' | 'research' | 'writing' | 'command' | 'executing' | 'waiting' | 'error' | 'celebrate' | 'meeting'

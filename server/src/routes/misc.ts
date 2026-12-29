@@ -19,7 +19,7 @@ import {
 import { buildChatRequestBody, parseNonStreamChatResponse } from '../lib/llm/transport.js'
 import { summarizeCuLatency } from '../lib/tools/cuLatency.js'
 import { runSpeedtest } from '../lib/llm/speedtest.js'
-import { browserState, mergeBrowserState } from '../lib/tools/browserbridge.js'
+import { browserState, mergeBrowserState, noteLocalServerHost } from '../lib/tools/browserbridge.js'
 import { generateImages } from '../lib/integrations/imagegen.js'
 import type { SessionStore } from '../store.js'
 import { discoverProjectMcp, mergeMcp, validateEntry } from '../lib/integrations/mcpconfig.js'
@@ -39,6 +39,7 @@ import { wsResolve, wsGet, listAllTools, listBtasks, onBtaskChange, runTool, lis
 import { wsBackup } from '../lib/tools/wsbackup.js'
 import * as gitpanel from '../lib/tools/gitpanel.js'
 import { tokenOk, extractToken } from '../auth.js'
+import { previewTicketOk, decoratePreviewHtml } from '../lib/tools/previewPage.js'
 import type { NodeWebSocket } from '@hono/node-ws'
 
 type Opts = { store: ConfigStore; sessions: SessionStore; port: number; marketDir?: string; ws?: NodeWebSocket }
@@ -1744,15 +1745,19 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     return c.json({ ok: true, exists: false, written: false, path: guideName, content }, 200, NO_STORE)
   })
   app.get('/api/preview/:wsid/*', (c) => {
+    noteLocalServerHost(c.req.header('host'))
+    c.header('Access-Control-Allow-Origin', '*')
     const first = c.req.param('wsid')
     let rel = c.req.path.split(`/api/preview/${first}/`)[1] || ''
     const findWs = (id: string) => (id ? sessions.open().prepare('SELECT path FROM workspaces WHERE id=?').get(id) as any : null)
     let row: any = null
-    if (tokenOk(store, decodeURIComponent(first))) {
-      const segs = rel.split('/')
-      const maybeWs = decodeURIComponent(segs.shift() || '')
+    const firstDec = decodeURIComponent(first)
+    const segs = rel.split('/')
+    const maybeWs = decodeURIComponent(segs[0] || '')
+    // 第一段既支持主/设备口令（兼容旧链接），也支持仅允许读取该工作区预览文件的 HMAC preview_ticket（不泄露主口令）
+    if (tokenOk(store, firstDec) || (maybeWs && previewTicketOk(store, maybeWs, firstDec))) {
       row = findWs(maybeWs)
-      rel = segs.join('/')
+      rel = segs.slice(1).join('/')
       if (!row) return c.json({ ok: false, error: '工作区不存在' }, 404)
     } else {
       if (!tokenOk(store, extractToken(c))) return c.json({ ok: false, error: '需要访问口令' }, 401, NO_STORE)
@@ -1764,14 +1769,33 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     if (target !== base && !target.startsWith(base + sep)) return c.json({ ok: false, error: '路径越界' }, 403)
     if (!existsSync(target) || !statSync(target).isFile()) return c.json({ ok: false, error: '文件不存在' }, 404)
     const ext = extname(target).toLowerCase()
-    const types: Record<string, string> = { '.html': 'text/html', '.svg': 'image/svg+xml', '.css': 'text/css', '.js': 'text/javascript', '.json': 'application/json' }
-    c.header('Content-Type', types[ext] || 'text/plain; charset=utf-8')
+    const types: Record<string, string> = {
+      '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8', '.svg': 'image/svg+xml',
+      '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
+      '.json': 'application/json; charset=utf-8', '.wasm': 'application/wasm',
+      '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.ico': 'image/x-icon',
+      '.mp4': 'video/mp4', '.webm': 'video/webm', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.woff': 'font/woff', '.woff2': 'font/woff2',
+    }
+    const isText = ['.html', '.htm', '.svg', '.css', '.js', '.mjs', '.json', '.txt'].includes(ext) || !types[ext]
+    c.header('Content-Type', types[ext] || 'application/octet-stream')
+    c.header('Cache-Control', 'no-store')
     c.header('X-Content-Type-Options', 'nosniff')
     c.header('Referrer-Policy', 'no-referrer')
-    if (ext === '.html' || ext === '.svg') {
-      c.header('Content-Security-Policy', "sandbox allow-scripts allow-forms; default-src 'self' data: blob:; script-src 'unsafe-inline' 'unsafe-eval' 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'")
+    // CSP sandbox 隔离成 opaque origin（null），本地 ES module 走 CORS 抓取，需显式放行
+    c.header('Access-Control-Allow-Origin', '*')
+    const raw = readFileSync(target)
+    if (ext === '.html' || ext === '.htm') {
+      // 沙箱保持无 allow-same-origin（预览脚本不能碰主应用 DOM/localStorage）；脚本/样式放开任意外链 CDN 以兼容所有第三方库
+      c.header('Content-Security-Policy', "sandbox allow-scripts allow-forms; default-src 'self' data: blob:; script-src 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' 'self' https: http:; style-src 'self' 'unsafe-inline' https: http:; font-src 'self' data: https: http:; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; connect-src 'self' https: http: wss: ws: data:; frame-src 'self' https: http:; worker-src 'self' blob: https: http:; object-src 'none'")
+      const reqPath = new URL(c.req.url).pathname
+      const dirBase = reqPath.slice(0, reqPath.lastIndexOf('/') + 1)
+      return c.body(decoratePreviewHtml(raw.toString('utf-8'), dirBase))
     }
-    return c.body(readFileSync(target, 'utf-8'))
+    if (ext === '.svg') {
+      c.header('Content-Security-Policy', "sandbox allow-scripts allow-forms; script-src 'unsafe-inline' 'self' https: http:; object-src 'none'")
+      return c.body(raw.toString('utf-8'))
+    }
+    return c.body(isText ? raw.toString('utf-8') : new Uint8Array(raw))
   })
 
   // ============ 子代理 / 检查点 / 事件 / 市场 / 二维码 / 实时 ============

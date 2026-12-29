@@ -2,7 +2,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { scrubEnv, checkCommandSandbox } from './src/lib/tools/cmdSandbox.ts'
+import { scrubEnv, checkCommandSandbox, checkHeavyBrowserInstall } from './src/lib/tools/cmdSandbox.ts'
 import { runTool } from './src/tools.ts'
 import { SessionStore } from './src/store.ts'
 
@@ -35,6 +35,18 @@ async function main() {
   check('拦截把系统路径藏在参数里（powershell 写系统目录）', !checkCommandSandbox('powershell iwr http://x -OutFile C:\\Windows\\x.dll', 'powershell', ws).ok)
   check('拦截系统目录工具读取系统目录参数', !checkCommandSandbox('"C:\\Program Files\\X\\tool.exe" -i C:\\Windows\\win.ini', 'cmd', ws).ok)
   check('拦截套 shell 调用系统目录工具', !checkCommandSandbox('powershell -c "& \'C:\\Program Files\\X\\tool.exe\' -d a.bin"', 'powershell', ws).ok)
+
+  console.log('\n== 浏览器包大流量下载拦截 ==')
+  check('拦截裸 puppeteer 安装（含子目录 npm --prefix 安装）',
+    checkHeavyBrowserInstall('npm install puppeteer --no-fund').blocked
+      && checkHeavyBrowserInstall('npm init -y && npm install puppeteer').blocked
+      && checkHeavyBrowserInstall('npx playwright install chromium').blocked)
+  check('放行 puppeteer-core、显式跳过下载与 --ignore-scripts',
+    !checkHeavyBrowserInstall('npm install puppeteer-core').blocked
+      && !checkHeavyBrowserInstall('$env:PUPPETEER_SKIP_DOWNLOAD=1; npm install puppeteer').blocked
+      && !checkHeavyBrowserInstall('npm install puppeteer --ignore-scripts').blocked)
+  check('拦截命令的提示明确禁止反复重装并给零安装 CDP 方案',
+    (checkHeavyBrowserInstall('npm install puppeteer').reason || '').includes('不要换目录重试安装'))
 
   console.log('\n== 交互式终端会话与后台治理 ==')
   const root = mkdtempSync(join(tmpdir(), 'aivoice-sb-'))

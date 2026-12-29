@@ -33,4 +33,56 @@ describe('CommandCard 命令详情卡', () => {
     expect(w.find('.cmd-title').text()).toBe('CMD')
     expect(w.find('.cmd-out-empty').exists()).toBe(true)
   })
+
+  it('运行骨架态（composing）：命令未到时命令槽与输出槽都出骨架条，绝不显示「无输出」', () => {
+    const w = mount(CommandCard, { props: { cmd: '', out: '', running: true, composing: true } })
+    expect(w.find('.cmd-card').classes()).toContain('running')
+    expect(w.find('.cmd-live-pill').text()).toContain('生成命令中')
+    expect(w.find('.cmd-strip').exists()).toBe(true)
+    expect(w.find('.cmd-skel-slot .ui-skel i').exists()).toBe(true)
+    expect(w.findAll('.cmd-skel-slot .ui-skel i').length).toBe(2)
+    expect(w.find('.cmd-out-skel .ui-skel').exists()).toBe(true)
+    expect(w.findAll('.cmd-out-skel .ui-skel i').length).toBe(3)
+    expect(w.find('.cmd-out-empty').exists()).toBe(false)
+    expect(w.find('.cmd-out-meta').text()).toContain('待执行')
+  })
+
+  it('执行中骨架态（running 非 composing）：命令已写完后去掉打字光标，输出仍显示等待骨架', async () => {
+    const w = mount(CommandCard, {
+      props: { cmd: 'powershell: New-Item -ItemType Directory -Force -Path v1.0.1', out: '', running: true, composing: false },
+    })
+    expect(w.find('.cmd-live-pill').text()).toContain('执行中')
+    expect(w.find('.cmd-text').text()).toContain('New-Item -ItemType Directory')
+    expect(w.find('.cmd-caret').exists()).toBe(false)
+    expect(w.find('.cmd-skel-slot').exists()).toBe(false)
+    expect(w.find('.cmd-out-skel').exists()).toBe(true)
+    expect(w.find('.cmd-out-meta').text()).toContain('等待输出')
+    expect(w.find('.cmd-out-empty').exists()).toBe(false)
+
+    await w.setProps({ out: '1272972', running: false, composing: false })
+    expect(w.find('.cmd-out-skel').exists()).toBe(false)
+    expect(w.findAll('.cmd-out-ln').length).toBe(1)
+    expect(w.find('.cmd-out-ln').text()).toBe('1272972')
+    expect(w.find('.cmd-live-pill').exists()).toBe(false)
+  })
+
+  it('composing 时有部分命令：显示已生成部分并带打字光标，不画命令骨架条', () => {
+    const w = mount(CommandCard, { props: { cmd: 'powershell: New-Item -ItemTy', running: true, composing: true } })
+    expect(w.find('.cmd-skel-slot').exists()).toBe(false)
+    expect(w.find('.cmd-text').text()).toContain('New-Item -ItemTy')
+    expect(w.find('.cmd-caret').exists()).toBe(true)
+  })
+
+  it('普通输出默认自动折行（nowrap=false），点切换按钮切到原始对齐再切回', async () => {
+    const w = mount(CommandCard, { props: { cmd: 'dir', out: 'C:\\Users\\long\\path\\to\\dir\\v1.0.2 的目录', ok: true } })
+    expect(w.find('.cmd-out-scroll').classes()).not.toContain('nowrap')
+    const btn = w.find('.cmd-wrap-btn')
+    expect(btn.exists()).toBe(true)
+    expect(btn.text()).toBe('自动换行')
+    await btn.trigger('click')
+    expect(w.find('.cmd-out-scroll').classes()).toContain('nowrap')
+    expect(btn.text()).toBe('原始对齐')
+    await btn.trigger('click')
+    expect(w.find('.cmd-out-scroll').classes()).not.toContain('nowrap')
+  })
 })

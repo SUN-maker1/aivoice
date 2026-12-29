@@ -27,6 +27,8 @@ interface Actor {
   socialStep: number
   socialNextAt: number
   loveUntil: number
+  /** 被点击/打招呼时短暂转身面向镜头的时间截止戳，过期自动回到电脑屏幕 */
+  lookAtUserUntil: number
   hoverAmt: number
   selAmt: number
   workTaskId: string | null
@@ -108,6 +110,11 @@ export class OfficeStage {
   private hoveredId = ''
   private showLinks = true
   private ambientTickAt = 0
+  private clockNow = 0
+
+  private nowMs(): number {
+    return this.clockNow || performance.now()
+  }
 
   private pointer = { down: false, x: 0, y: 0, startX: 0, startY: 0, button: 0, panning: false, panStartX: 0, panStartY: 0, camX: 0, camY: 0, draggingId: '', moved: false }
   private dragWorldPt: Pt | null = null
@@ -183,9 +190,9 @@ export class OfficeStage {
         const spot = desk ? { x: desk.seatX, y: desk.seatY } : (MEET_SPOTS[c.ord ? c.ord % MEET_SPOTS.length : 0] || { x: 280, y: 416 })
         a = {
           id: c.id, x: spot.x, y: spot.y, dir: desk ? 'up' : 'down', path: [], moving: false, sitting: !!desk,
-          idleUntil: 0, nextDecisionAt: performance.now() + 2500 + Math.random() * 5000,
+          idleUntil: 0, nextDecisionAt: this.nowMs() + 2500 + Math.random() * 5000,
           idleSpot: null, idleActionDone: false, localBubble: '', localBubbleUntil: 0,
-          socialPartner: null, socialRole: '', socialStep: 0, socialNextAt: 0, loveUntil: 0,
+          socialPartner: null, socialRole: '', socialStep: 0, socialNextAt: 0, loveUntil: 0, lookAtUserUntil: 0,
           hoverAmt: 0, selAmt: 0, workTaskId: null, bobOffset: Math.random() * Math.PI * 2, lastDeskIndex: c.deskIndex,
         }
         this.actors.set(c.id, a)
@@ -208,7 +215,7 @@ export class OfficeStage {
       const other = this.actors.get(a.socialPartner)
       if (other && other.socialPartner === a.id) {
         other.socialPartner = ''; other.socialRole = ''; other.socialStep = 0
-        other.nextDecisionAt = performance.now() + 6000 + Math.random() * 8000
+        other.nextDecisionAt = this.nowMs() + 6000 + Math.random() * 8000
         if (clearBubble) { other.localBubble = ''; other.localBubbleUntil = 0 }
       }
     }
@@ -243,6 +250,7 @@ export class OfficeStage {
   }
 
   private update(dt: number, now: number): void {
+    this.clockNow = now
     // 相机补间
     if (this.camAnim) {
       const k = 1 - Math.pow(0.0015, dt)
@@ -300,11 +308,13 @@ export class OfficeStage {
         }
         const rtPhase = rt?.phase || 'thinking'
         if (rtPhase === 'waiting' || rtPhase === 'error') {
+          // 需要你确认或报错时才起身面向你
           a.sitting = false
           a.dir = 'down'
-        } else if (Math.hypot(a.x - home.pt.x, a.y - home.pt.y) < 7 && !a.moving) {
-          a.sitting = rtPhase !== 'executing'
-          a.dir = 'up'
+        } else if (Math.hypot(a.x - home.pt.x, a.y - home.pt.y) < 9 && !a.moving) {
+          // 所有实际干活阶段（含 executing 跑命令/工具）都坐在电脑前背对镜头工作
+          a.sitting = true
+          a.dir = now < a.lookAtUserUntil ? 'down' : 'up'
         }
         if (!a.path.length && !a.moving) {
           // 已到达工位附近，微调到椅位
@@ -380,8 +390,13 @@ export class OfficeStage {
             a.idleUntil = now + 7000 + Math.random() * 9000
             a.nextDecisionAt = a.idleUntil
           } else if (busy) {
-            a.dir = rt?.phase === 'waiting' || rt?.phase === 'error' ? 'down' : 'up'
+            a.dir = rt?.phase === 'waiting' || rt?.phase === 'error' ? 'down' : (now < a.lookAtUserUntil ? 'down' : 'up')
             a.sitting = rt?.phase !== 'waiting' && rt?.phase !== 'error'
+          } else if (c.deskIndex !== null && c.deskIndex !== undefined && Math.hypot(a.x - home.pt.x, a.y - home.pt.y) < 14) {
+            // 回到工位坐定：背对镜头面向电脑（不沿用走路最后一帧的方向）
+            a.sitting = true
+            a.dir = now < a.lookAtUserUntil ? 'down' : 'up'
+            a.nextDecisionAt = now + 12000 + Math.random() * 8000
           } else if (rt?.phase === 'meeting' && rt.meetingId) {
             a.sitting = true
             a.dir = spotDirForSeat(rt.meetingSeat ?? 0)
@@ -407,7 +422,16 @@ export class OfficeStage {
             a.sitting = false
             a.nextDecisionAt = now + 2000 + Math.random() * 5000
           }
+        } else if (!busy && !inMeeting && !a.socialPartner && c.deskIndex !== null && c.deskIndex !== undefined && Math.hypot(a.x - home.pt.x, a.y - home.pt.y) < 14) {
+          // 空闲留在工位时默认坐在电脑前背对镜头（看向用户超时后自动转回屏幕）
+          a.sitting = true
+          a.dir = now < a.lookAtUserUntil ? 'down' : 'up'
         }
+      }
+
+      // 点击/打招呼短暂面向镜头（行走或开会中不强扭朝向）
+      if (!inMeeting && !a.moving && a.path.length === 0 && !a.socialPartner && now < a.lookAtUserUntil) {
+        a.dir = 'down'
       }
     }
   }
@@ -441,6 +465,7 @@ export class OfficeStage {
     for (const c of this.chars) {
       const a = this.actors.get(c.id)
       if (!a || this.isBusy(c)) continue
+      if (now < a.lookAtUserUntil) continue
       if (a.moving || a.path.length || now < a.nextDecisionAt) continue
 
       // 结束旧社交配额兜底
@@ -448,7 +473,7 @@ export class OfficeStage {
 
       // 1) 尝试约一位空闲同事去茶水间/窗边聊两句（最多同时 2 场，安静克制）
       const sociable = Number(c.social?.sociable ?? 0.5)
-      if (activeSocials < 2 && Math.random() < 0.22 * sociable + 0.05 && CHAT_PAIR_SPOTS.length) {
+      if (activeSocials < 2 && Math.random() < 0.16 * sociable + 0.04 && CHAT_PAIR_SPOTS.length) {
         const candidates = this.chars.filter((o) => {
           if (o.id === c.id || this.isBusy(o)) return false
           const oa = this.actors.get(o.id)
@@ -482,16 +507,18 @@ export class OfficeStage {
         }
       }
 
-      // 2) 日常微活动：一部分时间安静留在工位（留白），其余挑个没被占的放松点
-      if (Math.random() < 0.38 && Math.random() < 0.65) {
+      // 2) 日常微活动：大部分时间安静坐在工位面向电脑（留白），少量时间起身去茶水间/花房活动
+      if (Math.random() < 0.76) {
         const home = this.homePoint(c)
         const nearDesk = c.deskIndex !== null && c.deskIndex !== undefined && Math.hypot(a.x - home.pt.x, a.y - home.pt.y) < 16
-        a.sitting = nearDesk
-        a.dir = nearDesk ? 'up' : a.dir
-        a.idleSpot = null
-        a.idleUntil = now + 12000 + Math.random() * 10000
-        a.nextDecisionAt = a.idleUntil
-        continue
+        if (nearDesk) {
+          a.sitting = true
+          a.dir = 'up'
+          a.idleSpot = null
+          a.idleUntil = now + 10000 + Math.random() * 8000
+          a.nextDecisionAt = a.idleUntil
+          continue
+        }
       }
       const claimedIds = new Set(this.spotClaims.values())
       const freeSpots = IDLE_SPOTS.filter((s) => {
@@ -507,7 +534,7 @@ export class OfficeStage {
       a.idleSpot = spot
       a.idleActionDone = false
       a.localBubble = ''
-      a.idleUntil = now + 16000 + Math.random() * 12000
+      a.idleUntil = now + 10000 + Math.random() * 7000
       a.nextDecisionAt = a.idleUntil + 2000
       this.goTo(a, { x: spot.x, y: spot.y })
     }
@@ -542,6 +569,9 @@ export class OfficeStage {
         this.goTo(a, home.pt)
         a.dir = home.dir
         a.sitting = true
+      } else if (home.dir === 'up') {
+        a.sitting = true
+        a.dir = 'up'
       }
     }
   }
@@ -582,11 +612,21 @@ export class OfficeStage {
     }
   }
 
+  /** 让角色暂时转身面向镜头（看清新捏的五官），到点自动转回电脑屏幕 */
+  lookAtUser(charId: string, ms = 2600): void {
+    const a = this.actors.get(charId)
+    if (!a) return
+    a.lookAtUserUntil = this.nowMs() + ms
+    if (!a.moving && a.path.length === 0) a.dir = 'down'
+  }
+
   pokeCharacter(charId: string): void {
     const a = this.actors.get(charId)
     if (!a) return
-    a.loveUntil = performance.now() + 2000
-    this.spawnHearts(a.x, a.y - 50)
+    const now = this.nowMs()
+    a.loveUntil = now + 2400
+    this.lookAtUser(charId, 3000)
+    this.spawnHearts(a.x, a.y - 74)
     this.cb.onPoke?.(charId)
   }
 
@@ -629,7 +669,7 @@ export class OfficeStage {
   focusCharacter(charId: string): void {
     const a = this.actors.get(charId)
     if (!a) return
-    this.focusPoint({ x: a.x, y: a.y - 18 }, 1.08)
+    this.focusPoint({ x: a.x, y: a.y - 26 }, 1.45)
   }
 
   resetView(): void {
@@ -660,9 +700,10 @@ export class OfficeStage {
 
   private charAt(p: Pt): string {
     let best = ''
-    let bestD = 34
+    let bestD = 33
     for (const a of this.actors.values()) {
-      const d = Math.hypot(p.x - a.x, p.y - (a.y - 18))
+      // 椭圆热区覆盖坐姿背部/头部与站姿躯干
+      const d = Math.hypot(p.x - a.x, (p.y - (a.y - 30)) * 0.75)
       if (d < bestD) { bestD = d; best = a.id }
     }
     return best
@@ -748,6 +789,7 @@ export class OfficeStage {
       const hit = this.charAt(w)
       if (hit) {
         if (this.selected.has(hit)) this.pokeCharacter(hit)
+        else this.lookAtUser(hit, 2600)
         this.cb.onSelect?.(hit, { additive: e.shiftKey })
         return
       }

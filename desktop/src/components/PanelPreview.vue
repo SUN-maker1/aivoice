@@ -33,6 +33,7 @@ const props = defineProps<{
 }>()
 
 onMounted(async () => {
+  window.addEventListener('message', onPreviewBridgeMessage)
   await loadHtmlFiles()
   // 组件可能是被 ws_preview 事件刚切出来的：挂载时 props 里已有地址，watch 不会触发，这里补一次
   applyRequest()
@@ -40,6 +41,9 @@ onMounted(async () => {
   tickTimer = window.setInterval(() => { nowTick.value = Date.now() }, 1000)
 })
 onUnmounted(() => {
+  window.removeEventListener('message', onPreviewBridgeMessage)
+  for (const t of bridgeFallbackTimers.values()) window.clearTimeout(t)
+  bridgeFallbackTimers.clear()
   if (stateTimer) window.clearInterval(stateTimer)
   stateTimer = undefined
   if (tickTimer) window.clearInterval(tickTimer)
@@ -197,6 +201,15 @@ function previewWin(): any {
   }
 }
 
+function previewDoc(w: any): Document | null {
+  if (!w) return null
+  try {
+    return w.document || null
+  } catch {
+    return null
+  }
+}
+
 /** 预览页 rAF 兜底：iframe 不可见/窗口失焦时，浏览器会暂停 requestAnimationFrame，
  *  依赖 rAF 的游戏主循环就永远不跑（实测 index.html 卡在 intro、蛇不动）。
  *  加载后探测一次：200ms 内没回调就换成 setInterval(16ms) 驱动，保证预览里的动画能跑。 */
@@ -287,26 +300,21 @@ function pushState(reply = false) {
   const w = previewWin()
   const st: Record<string, any> = { url: url.value || currentFile.value || '', error: reply && lastBridgeError ? lastBridgeError : '' }
   lastBridgeError = ''
-  if (lastBridgeId) st.bridge_id = lastBridgeId
+  // 后台轮询绝不携带 bridge_id，避免抢跑唤醒带 bridge_id 等待回执的请求
+  if (reply && lastBridgeId) st.bridge_id = lastBridgeId
   if (reply) st.shot_done = true
-  // 操作权状态：user=用户已接管（AI 动作被拦），ai=AI 操作中，idle=都没在动。
-  // 模型用 ws_browser status 读回去，知道自己该不该继续发动作。
   st.control = takenOver.value ? 'user' : aiBusy.value ? 'ai' : 'idle'
-  // screenshot 由 captureAndPush 单独推，服务端合并状态会保留它，不在轮询里反复传大 base64
   try {
-    if (w && w.document) {
+    if (w && previewDoc(w)) {
       if (w.__aivoiceScore !== undefined) st.score = w.__aivoiceScore
       st.text = String(w.document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 1500)
       st.log = Array.isArray(w.__aivoiceLogs) ? w.__aivoiceLogs.slice(-60) : []
-      // 页面是否聚焦：很多游戏失焦会自动暂停（画面不动、状态停在 paused），模型据此决定先恢复
       try { st.focused = !!w.document.hasFocus() } catch { /* 跨域读不到就算了 */ }
-    } else {
-      st.error =
-        t('预览页还没加载，或外部网址跨域无法注入。跨域时读不到页面、也注入不了脚本：') +
-        t('请把页面保存到工作区（ws_write_file）后用 ws_preview 打开；只读内容可以用 read_url；需要交互就请用户手动操作。')
+    } else if (!st.error && reply) {
+      st.error = t('预览页还没加载，或处于跨域沙箱无法注入脚本（页面本身可能已在右侧正常显示）。')
     }
   } catch (e: any) {
-    st.error = e?.message || t('读取预览页失败')
+    if (!st.error && reply) st.error = e?.message || t('读取预览页失败')
   }
   void pushBrowserState(convId, st)
 }
@@ -336,10 +344,36 @@ async function waitPreviewSettled(w: Window, timeoutMs = 5000): Promise<void> {
 async function captureAndPush() {
   const convId = String(props.browser?.conv_id || '')
   if (!convId) return
+  const nativeShot = await captureNativePreview()
+  if (nativeShot) {
+    const st: Record<string, any> = { screenshot: nativeShot, shot_done: true, error: '' }
+    if (lastBridgeId) st.bridge_id = lastBridgeId
+    await pushBrowserState(convId, st).catch(() => {})
+    return
+  }
   const w = previewWin()
-  if (!w || !w.document || !w.document.body) {
-    toast(t('预览页还没加载，无法截图'))
-    await pushBrowserState(convId, { screenshot: '', shot_done: true, bridge_id: lastBridgeId || undefined, error: '预览页还没加载完成，无法截图' })
+  if (!w || !previewDoc(w) || !w.document.body) {
+    // 跨域沙箱：原生截图失败（如面板不可见/未重载）时，请求沙箱内部桥在下一帧后直接导出 canvas 像素兜底
+    const bid = lastBridgeId
+    try {
+      w.postMessage({ __aivoicePreviewCmd: true, bridge_id: bid, action: 'screenshot' }, '*')
+    } catch { /* 走下方超时回执 */ }
+    const nativeErr = lastNativeCaptureError
+    if (bid) {
+      const tkey = `${bid}:shotfallback`
+      const timer = window.setTimeout(() => {
+        bridgeFallbackTimers.delete(tkey)
+        if (seenBridgeReplies.has(bid)) return
+        lastBridgeId = bid
+        void pushBrowserState(convId, {
+          screenshot: '',
+          shot_done: true,
+          bridge_id: bid,
+          error: `${nativeErr || '原生截图未成功'}，且沙箱桥未回执画布导出（页面本身可能已在右侧正常显示，请直接交付给用户看，不要重装浏览器）`,
+        }).catch(() => {})
+      }, 2200)
+      bridgeFallbackTimers.set(tkey, timer)
+    }
     return
   }
   try {
@@ -355,7 +389,7 @@ async function captureAndPush() {
     } as any)
     // JPEG 比无损 PNG 小数倍，视觉自检无需逐像素无损，避免多轮看图把上下文撑爆
     const dataUrl = canvas.toDataURL('image/jpeg', 0.86)
-    const st: Record<string, any> = { screenshot: dataUrl, shot_done: true }
+    const st: Record<string, any> = { screenshot: dataUrl, shot_done: true, error: '' }
     if (lastBridgeId) st.bridge_id = lastBridgeId
     await pushBrowserState(convId, st)
   } catch (e: any) {
@@ -368,7 +402,7 @@ async function captureAndPush() {
 /** 只截图返回 dataUrl（验收报告 / 批注共用，不推服务端） */
 async function snap(): Promise<string | null> {
   const w = previewWin()
-  if (!w || !w.document || !w.document.body) {
+  if (!w || !previewDoc(w) || !w.document.body) {
     toast(t('预览页还没加载，无法截图'))
     return null
   }
@@ -497,6 +531,47 @@ async function submitAnnotation() {
   toast(t('批注已归档，并送回会话'))
 }
 
+/* ===== 跨域沙箱预览桥：服务端注入的桥在 iframe 内执行，通过 postMessage 回传；截图走原生合成像素 ===== */
+const bridgeFallbackTimers = new Map<string, number>()
+const seenBridgeReplies = new Set<string>()
+
+function onPreviewBridgeMessage(ev: MessageEvent) {
+  if (ev.source !== frame.value?.contentWindow) return
+  const d = ev.data as any
+  if (!d || d.__aivoicePreviewState !== true) return
+  const bid = String(d.bridge_id || '')
+  if (bid) {
+    seenBridgeReplies.add(bid)
+    if (seenBridgeReplies.size > 200) for (const k of [...seenBridgeReplies].slice(0, 80)) seenBridgeReplies.delete(k)
+    const timer = bridgeFallbackTimers.get(bid)
+    if (timer) { window.clearTimeout(timer); bridgeFallbackTimers.delete(bid) }
+  }
+  const convId = String(props.browser?.conv_id || activeConv()?.id || '')
+  if (!convId) return
+  // 显式带上 error 字段（成功为 ''），把共享状态里旧的轮询/历史报错一并清掉，避免成功 eval 被判成 ok:false
+  const st: Record<string, any> = { ...((d.state && typeof d.state === 'object') ? d.state : {}), error: (d.state && d.state.error) || '', shot_done: true }
+  if (bid) (st as Record<string, any>).bridge_id = bid
+  void pushBrowserState(convId, st).catch(() => {})
+}
+
+let lastNativeCaptureError = ''
+async function captureNativePreview(): Promise<string | null> {
+  lastNativeCaptureError = ''
+  const bridge = (window as any).aivoiceShell
+  if (!bridge || typeof bridge.capturePreviewRect !== 'function') { lastNativeCaptureError = '原生截图接口未就绪（页面未重载）'; return null }
+  if (!frame.value) { lastNativeCaptureError = '预览 iframe 不存在'; return null }
+  try {
+    const r = frame.value.getBoundingClientRect()
+    if (r.width < 10 || r.height < 10) { lastNativeCaptureError = `预览区域当前不可见（宽高 ${Math.round(r.width)}×${Math.round(r.height)}）`; return null }
+    const res = await bridge.capturePreviewRect({ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) })
+    if (res?.ok && typeof res.dataUrl === 'string' && res.dataUrl.startsWith('data:image/')) return res.dataUrl
+    lastNativeCaptureError = String(res?.error || '原生区域截图返回失败')
+  } catch (e: any) {
+    lastNativeCaptureError = String(e?.message || '原生区域截图异常')
+  }
+  return null
+}
+
 async function applyBrowser(req: Record<string, any>) {
   const action = String(req.action || '')
   if (!action) return
@@ -504,10 +579,31 @@ async function applyBrowser(req: Record<string, any>) {
   if (req.seq) lastBrowserSeq = req.seq
   lastBridgeId = String(req.bridge_id || '')
   const w = previewWin()
-  if (!w || !w.document) {
-    lastBridgeError = '预览页还没加载，或外部网址跨域无法注入'
-    pushState(true)
-    toast(t('预览页还没加载，或外部网址跨域无法注入'))
+  if (!w || !previewDoc(w)) {
+    if (!w) {
+      lastBridgeError = '预览 iframe 尚未挂载，请先用 ws_preview 打开页面'
+      pushState(true)
+      return
+    }
+    // 跨域沙箱：截图直接走原生区域截图；其余动作经注入桥的 postMessage 执行
+    if (action === 'screenshot' || action === 'view') {
+      await captureAndPush()
+      return
+    }
+    const bid = lastBridgeId
+    try {
+      w.postMessage({ __aivoicePreviewCmd: true, bridge_id: bid, action, key: req.key || '', selector: req.selector || '', x: Number(req.x) || 0, y: Number(req.y) || 0, js: req.js || '' }, '*')
+    } catch { /* 下面走超时回执 */ }
+    if (bid) {
+      const timer = window.setTimeout(() => {
+        bridgeFallbackTimers.delete(bid)
+        if (seenBridgeReplies.has(bid)) return
+        lastBridgeId = bid
+        lastBridgeError = '预览页未响应内置桥（外部网址/PDF 或未注入桥的页面无法由沙箱桥控制，但页面本身仍可正常查看）'
+        pushState(true)
+      }, 1800)
+      bridgeFallbackTimers.set(bid, timer)
+    }
     return
   }
   // 用户已接管：只放行停止 / 截图（含 view），其余动作拦下并记日志，模型从 status 的 control=user 能看出来
@@ -583,7 +679,7 @@ async function applyBrowser(req: Record<string, any>) {
   } catch (e: any) {
     const msg = e?.message || t('浏览器操作失败')
     lastBridgeError = msg
-    w.__aivoiceLogs = (Array.isArray(w.__aivoiceLogs) ? w.__aivoiceLogs : []).concat('ERROR ' + msg).slice(-60)
+    try { w.__aivoiceLogs = (Array.isArray(w.__aivoiceLogs) ? w.__aivoiceLogs : []).concat('ERROR ' + msg).slice(-60) } catch { /* 跨域忽略 */ }
     toast(msg)
   }
   pushState(true)

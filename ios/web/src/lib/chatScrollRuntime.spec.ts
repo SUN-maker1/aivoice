@@ -74,6 +74,23 @@ describe('chat.ts runtime scroll follow integration', () => {
     expect(ui.jumpLatest).toBe(true)
   })
 
+  it('repeated wheel-up pause during streaming never calls scrollTo (no fighting native wheel)', () => {
+    const spy = vi.spyOn(sc, 'scrollTo')
+    scrollToBottom(false)
+    pauseFollowBottom()
+    spy.mockClear()
+    // 模拟连续滚轮上滚 + 流式持续输出 + ResizeObserver 触发非 force 跟随
+    for (let i = 0; i < 10; i++) {
+      pauseFollowBottom()
+      sc.scrollTop -= 60
+      scrollToBottom(false)
+      flush()
+    }
+    expect(spy).not.toHaveBeenCalled()
+    expect(ui.stick).toBe(false)
+    expect(sc.scrollTop).toBe(2400 - 10 * 60)
+  })
+
   it('stick=false never auto-scrolls even when non-streaming and 60s later', () => {
     vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
     pauseFollowBottom()

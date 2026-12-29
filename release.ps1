@@ -197,15 +197,15 @@ function Ensure-SourceTag([string]$TagName) {
 }
 
 if (-not $Resume) {
-  $stagePaths = @(
-    '.gitignore', '.github', 'AGENTS.md', 'README.md', '说明.txt', 'app.ico',
-    'release.ps1', 'setup-source.ps1', '源码环境安装.bat', '3-发布新版.bat',
-    '电脑端.bat', '桌面调试.bat', '打包预览.bat', '测试-电脑操控.bat',
-    'docs', 'server', 'desktop', 'electron', 'ios/web', 'ios/market', 'ios/.gitignore',
-    'ios/config.example.json', 'ios/setup.bat', 'ios/dev.bat', 'ios/tunnel.bat',
-    'ios/sync-export.ps1', 'ios/sync-import.ps1', 'ios/1-导出配置.bat', 'ios/2-导入配置.bat'
-  )
-  Invoke-Git (@('add', '-A', '--') + $stagePaths) '暂存项目源码与构建产物（不含本机用户数据）'
+  # 全量暂存（gitignore 自动排除本机数据/密钥/验证产物）：新目录、根目录新脚本、新模块都不会因固定清单漏传
+  Invoke-Git @('add', '-A') '全量暂存项目源码与构建产物（自动包含所有新增文件）'
+  $excludeLocalRe = '(^|/)(gitee-token\.txt|config\.json|sessions\.db|kb\.db)$|(^|/)certs/|^ios/ws_backups/|^ios/_数据同步/|(^|/)_tmp_[^/]+$'
+  $preStaged = @((Get-GitOutput @('diff', '--cached', '--name-only')) -split "`n" | Where-Object { $_ })
+  $toUnstage = @($preStaged | Where-Object { $_ -match $excludeLocalRe })
+  for ($u = 0; $u -lt $toUnstage.Count; $u += 50) {
+    $uEnd = [Math]::Min($u + 49, $toUnstage.Count - 1)
+    Invoke-Git (@('reset', '-q', 'HEAD', '--') + $toUnstage[$u..$uEnd]) '取消暂存用户数据/本机备份/临时调试文件'
+  }
   $staged = @((Get-GitOutput @('diff', '--cached', '--name-only')) -split "`n" | Where-Object { $_ })
   $bad = @($staged | Where-Object {
     $_ -eq 'gitee-token.txt' -or

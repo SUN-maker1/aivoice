@@ -208,6 +208,8 @@ mkdirSync(wsDir, { recursive: true })
 writeFileSync(join(wsDir, 'note.txt'), 'hello-file')
 writeFileSync(join(wsDir, 'secret.txt'), 'TOP_SECRET_123')
 writeFileSync(join(wsDir, 'page.html'), '<!doctype html><script>1</script>ok')
+writeFileSync(join(wsDir, 'mod.mjs'), 'export const v = 42')
+writeFileSync(join(wsDir, 'tiny.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 255, 128]))
 
 writeFileSync(join(root, 'config.json'), JSON.stringify({
   access_token: MASTER,
@@ -363,6 +365,32 @@ try {
   const queryTokPrev = await fetch(`${base}/api/preview/${wsId}/secret.txt?token=${MASTER}`)
   const pathTokPrev = await fetch(`${base}/api/preview/${MASTER}/${wsId}/page.html`)
   check('预览接口无口令 401，带口令可读；HTML 带 CSP 沙箱与 nosniff', noTokPrev.status === 401 && queryTokPrev.status === 200 && (await queryTokPrev.text()) === 'TOP_SECRET_123' && pathTokPrev.status === 200 && String(pathTokPrev.headers.get('content-security-policy')).includes('sandbox'), `statuses=${noTokPrev.status}/${queryTokPrev.status}/${pathTokPrev.status}`)
+  const prevCsp = String(pathTokPrev.headers.get('content-security-policy'))
+  const modPrev = await fetch(`${base}/api/preview/${MASTER}/${wsId}/mod.mjs`)
+  const pngPrev = await fetch(`${base}/api/preview/${MASTER}/${wsId}/tiny.png`)
+  const pngBuf = new Uint8Array(await pngPrev.arrayBuffer())
+  check('预览 CSP 允许常用 CDN 脚本且不放开 allow-same-origin，本地模块 CORS 与二进制 MIME 正确',
+    prevCsp.includes('https:') && prevCsp.includes('http:') && prevCsp.includes('sandbox') && !prevCsp.includes('allow-same-origin')
+      && modPrev.headers.get('access-control-allow-origin') === '*'
+      && String(modPrev.headers.get('content-type')).includes('text/javascript')
+      && pngPrev.headers.get('content-type') === 'image/png'
+      && pngBuf.length === 11 && pngBuf[9] === 255 && pngBuf[10] === 128)
+  const wsListForTicket = await (await fetch(`${base}/api/ws`, { headers: H() })).json()
+  const previewTicket = (wsListForTicket.workspaces || []).find((w) => w.id === wsId)?.preview_ticket || ''
+  const ticketPage = await fetch(`${base}/api/preview/${previewTicket}/${wsId}/page.html`)
+  const ticketHtml = await ticketPage.text()
+  const ticketOnApi = await fetch(`${base}/api/config`, { headers: { 'X-Access-Token': previewTicket } })
+  const ticketWrongWs = await fetch(`${base}/api/preview/${previewTicket}/nonexistent-ws/page.html`)
+  check('preview_ticket 免主口令读预览 HTML、不能访问其它 API、不能跨工作区读取',
+    /^[0-9a-f]{32}$/.test(previewTicket) && ticketPage.status === 200 && ticketHtml.includes('__aivoicePreviewCmd')
+      && ticketPage.headers.get('cache-control') === 'no-store'
+      && ticketOnApi.status === 401 && ticketWrongWs.status === 401)
+  mkdirSync(join(wsDir, 'dist', 'assets'), { recursive: true })
+  writeFileSync(join(wsDir, 'dist', 'index.html'), '<!doctype html><head><script type="module" src="/assets/app.mjs"></script></head><body>ok</body>')
+  const distPage = await fetch(`${base}/api/preview/${previewTicket}/${wsId}/dist/index.html`)
+  const distHtml = await distPage.text()
+  check('根路径资源 src="/assets/..." 自动改写到预览目录且注入 postMessage 桥',
+    distHtml.includes(`src="/api/preview/${previewTicket}/${wsId}/dist/assets/app.mjs"`) && !distHtml.includes('src="/assets/app.mjs"') && distHtml.includes('__aivoicePreviewCmd'))
 
   const delRoot = mkdtempSync(join(tmpdir(), 'aivoice-del-prov-'))
   writeFileSync(join(delRoot, 'config.json'), JSON.stringify({ access_token: MASTER, base_url: 'https://old.example/v1', api_key: 'sk-old-delete', model: 'm1', providers: [{ id: 'only', name: 'only', base_url: 'https://old.example/v1', api_key: 'sk-old-delete', models: ['m1'] }], active: { provider: 'only', model: 'm1' } }))

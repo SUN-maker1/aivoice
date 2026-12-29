@@ -51,11 +51,14 @@ export default defineConfig({
       output: {
         manualChunks(id: string) {
           if (id.includes('node_modules')) {
+            // three.js 仅在进入 AI 工作台 3D 场景/捏脸时按需加载，不进首屏公共 vendor
+            if (/[\\/]node_modules[\\/]three([\\/]|$)/.test(id)) return 'three-vendor'
             if (/[\\/]node_modules[\\/](vue|@vue)[\\/]/.test(id)) return 'vue-vendor'
             if (/katex|marked|markdown|highlight|shiki|dompurify/i.test(id)) return 'markdown-vendor'
             if (/qrcode|jsqr|html2canvas/i.test(id)) return 'media-vendor'
             return 'vendor'
           }
+          if (/[\\/]src[\\/]lib[\\/]office(Mii3D|Stage3D|Portrait3D|MiiFaceTexture)\.ts$/.test(id)) return 'office-3d'
           if (/[\\/]src[\\/]components[\\/]/.test(id)) return 'ui-components'
           if (/[\\/]src[\\/]lib[\\/]/.test(id)) return 'app-lib'
           return undefined

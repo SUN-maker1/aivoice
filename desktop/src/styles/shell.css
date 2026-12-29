@@ -666,6 +666,20 @@ kbd {
   background: var(--bg-soft);
 }
 
+/* 拖拽调宽期间：禁过渡、禁选中、禁 iframe 抢鼠标/触发 hover 重绘（松手立即移除恢复） */
+html.layout-dragging,
+html.layout-dragging * {
+  user-select: none !important;
+}
+html.layout-dragging *,
+html.layout-dragging *::before,
+html.layout-dragging *::after {
+  transition: none !important;
+}
+html.layout-dragging iframe {
+  pointer-events: none !important;
+}
+
 /* ---------------- 全局浮层位置微调 ---------------- */
 #toast {
   bottom: auto;

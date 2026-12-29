@@ -74,3 +74,22 @@ export function checkCommandSandbox(command: string, _kind: string, wsPath: stri
   }
   return { ok: true }
 }
+
+/** 拦截会自动下载整包 Chromium 的裸 puppeteer / playwright install（防数百 MB 下载卡死回合），放行 puppeteer-core 或显式跳过下载。 */
+export function checkHeavyBrowserInstall(command: string): { blocked: boolean; reason?: string } {
+  const cmd = String(command || '')
+  if (/PUPPETEER_SKIP_DOWNLOAD\s*=\s*['"]?(?:1|true)\b/i.test(cmd) || /--ignore-scripts\b/.test(cmd) || /--dry-run\b/.test(cmd)) {
+    return { blocked: false }
+  }
+  const hasInstallCmd = /\b(?:npm|pnpm|yarn|bun)\s+(?:i|install|add|dlx)\b/i.test(cmd) || /\bnpx\s+puppeteer\b/i.test(cmd)
+  const barePuppeteer = /\bpuppeteer(?![\w-])(?:@[^\s"'|;&]+)?/.test(cmd)
+  const pwInstall = /\bplaywright\s+install\b/i.test(cmd)
+  const pptrBrowsersInstall = /@puppeteer\/browsers\s+install\b/i.test(cmd)
+  if (pwInstall || pptrBrowsersInstall || (hasInstallCmd && barePuppeteer)) {
+    return {
+      blocked: true,
+      reason: '本机已有 Chrome 与可用的预览桥，禁止自动安装/下载完整版 puppeteer、@puppeteer/browsers 或执行 playwright install（单次会拉数百 MB 浏览器、卡死数分钟甚至反复重装）。不要换目录重试安装。如确实需要离线无头截图：直接用系统 Chrome 完整路径放命令最前面加引号并加 --headless=new --remote-debugging-port=<空闲端口>，用 Node 内置 fetch/WebSocket 走 CDP 截图后关闭 Chrome，无需安装任何 npm 包；否则请直接用已有代码交付给用户看右侧预览。',
+    }
+  }
+  return { blocked: false }
+}

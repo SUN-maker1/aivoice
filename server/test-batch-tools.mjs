@@ -51,6 +51,15 @@ check('子项缺 tool 字段时给出格式与可用工具提示', badTool.batch
 const aliasCall = await runTool('ws_batch', { calls: [{ name: 'ws_read_file', arguments: { path: 'a.txt' } }] }, ctx)
 check('兼容 name/arguments 字段别名', aliasCall.batch?.[0]?.ok === true && aliasCall.for_model.includes('alpha'))
 
+writeFileSync(join(root, 'partial.html'), '<html><body><h1>demo</h1><script>/*_PART2__*/</script></body></html>')
+const pvPartial = await runTool('ws_preview', { url: 'partial.html' }, ctx)
+check('含未替换分段占位标记的文件拒绝半成品预览', pvPartial.ok === false && /占位/.test(pvPartial.for_model) && !pvPartial.preview)
+writeFileSync(join(root, 'complete.html'), '<html><body><h1>ok</h1></body></html>')
+const pvFull = await runTool('ws_preview', { url: 'complete.html' }, ctx)
+check('代码写完整的文件正常允许预览', pvFull.ok === true && !!pvFull.preview?.url)
+const missingMedia = await runTool('ws_read_media', { path: 'no_such_img.png' }, ctx)
+check('ws_read_media 文件不存在标记 quiet 不刷裸行', missingMedia.ok === false && missingMedia.quiet === true)
+
 store.close()
 console.log(`\n=== 结果：${pass} 通过 / ${fail} 失败 ===`)
 setTimeout(() => { try { rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }) } catch {}; process.exit(fail ? 1 : 0) }, 100)

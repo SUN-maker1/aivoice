@@ -4,6 +4,7 @@ import OfficeCharacterModal from './OfficeCharacterModal.vue'
 import OfficeInspector from './OfficeInspector.vue'
 import OfficeBoardDrawer from './OfficeBoardDrawer.vue'
 import OfficePage from './OfficePage.vue'
+import { updateOfficeCharacter } from '../lib/officeApi'
 import type { OfficeCharacter, OfficeMeta } from '../lib/officeTypes'
 
 vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(() => null)
@@ -137,6 +138,42 @@ describe('Office modal and panels mount cleanly', () => {
     await w.find('.of-btn-primary').trigger('click')
     await new Promise((r) => setTimeout(r, 20))
     expect(document.body.querySelector('.ocm-card')).not.toBeNull()
+    w.unmount()
+    document.querySelectorAll('.ocm-mask').forEach((el) => el.remove())
+  })
+
+  it('编辑模式默认落在人森捏脸页，切换部件与改五官后可立即保存', async () => {
+    const w = mount(OfficeCharacterModal, { attachTo: document.body, props: { mode: 'edit', initial: char(), meta, existing: [char()] } })
+    const text = () => document.body.textContent || ''
+    expect(text()).toContain('人森捏脸')
+    expect(text()).toContain('立即保存修改')
+    expect(text()).toContain('脸型肤色')
+    expect(text()).toContain('灵感模板')
+
+    // 切到「眼睛」分类页，选择索引 4 的眼型
+    const eyeTab = Array.from(document.body.querySelectorAll<HTMLButtonElement>('.ofm-cat')).find((b) => b.textContent?.trim() === '眼睛')
+    eyeTab?.click()
+    await w.vm.$nextTick()
+    const cards = document.body.querySelectorAll<HTMLButtonElement>('.ofm-pane .ofm-card')
+    expect(cards.length).toBe(12)
+    cards[4]!.click()
+    await w.vm.$nextTick()
+
+    // 子分类往返：发型发色 → 眼睛
+    const cats = Array.from(document.body.querySelectorAll<HTMLButtonElement>('.ofm-cat'))
+    cats.find((b) => b.textContent?.trim() === '发型发色')?.click()
+    await w.vm.$nextTick()
+    expect(text()).toContain('3D 发型（20 款官方立体造型）')
+    Array.from(document.body.querySelectorAll<HTMLButtonElement>('.ofm-cat')).find((b) => b.textContent?.trim() === '眼睛')?.click()
+    await w.vm.$nextTick()
+
+    const saveBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('.ocm-foot button')).find((b) => b.textContent?.includes('立即保存修改'))
+    saveBtn?.click()
+    await new Promise((r) => setTimeout(r, 20))
+    expect(updateOfficeCharacter).toHaveBeenCalled()
+    const payload = (vi.mocked(updateOfficeCharacter).mock.calls.at(-1)?.[1] || {}) as Partial<OfficeCharacter>
+    expect(payload.avatar?.eyes).toBe(4)
+
     w.unmount()
     document.querySelectorAll('.ocm-mask').forEach((el) => el.remove())
   })

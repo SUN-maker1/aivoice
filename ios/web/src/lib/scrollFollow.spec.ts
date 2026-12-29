@@ -75,6 +75,24 @@ describe('scroll follow controller', () => {
     expect(sc.scrollTop).toBe(2000)
     expect(f.isProgrammatic()).toBe(true)
   })
+
+  it('stop() during non-smooth follow never writes scrollTo (preserves native wheel smooth scroll)', () => {
+    const fh = fakeHost()
+    const f = createScrollFollow(fh.host)
+    let stick = true
+    let calls = 0
+    const sc = { scrollTop: 1400, scrollHeight: 2000, clientHeight: 600, scrollTo: (o: { top: number }) => { calls++; sc.scrollTop = o.top } }
+    f.scrollToBottom(sc, { getStick: () => stick, setStick: (v) => { stick = v } })
+    fh.flush()
+    expect(calls).toBeGreaterThan(0)
+    calls = 0
+    const beforeStop = sc.scrollTop
+    sc.scrollTop = beforeStop - 60 // 用户已往上滚了一点
+    f.stop(sc)
+    f.stop(sc)
+    expect(calls).toBe(0)
+    expect(sc.scrollTop).toBe(beforeStop - 60)
+  })
 })
 
 describe('outer scroll intent rules', () => {
@@ -83,9 +101,14 @@ describe('outer scroll intent rules', () => {
     expect(nextStickAfterScroll({ stick: false, gap: 0, delta: 20, userGesture: false })).toBe(false)
   })
 
-  it('small upward deltas during user gesture detach immediately; downward to bottom resumes', () => {
+  it('small upward deltas during user gesture detach immediately; downward to bottom resumes only with explicit down intent', () => {
     expect(nextStickAfterScroll({ stick: true, gap: 50, delta: -1, userGesture: true })).toBe(false)
-    expect(nextStickAfterScroll({ stick: true, gap: 4, delta: 2, userGesture: true })).toBe(true)
+    expect(nextStickAfterScroll({ stick: true, gap: 4, delta: 2, userGesture: true, downIntent: true })).toBe(true)
+    // 没有明确向下意图（例如 700ms 手势窗口内的布局抖动 / 触控板轻微回弹）绝不恢复跟随
+    expect(nextStickAfterScroll({ stick: false, gap: 4, delta: 2, userGesture: true })).toBe(false)
+    expect(nextStickAfterScroll({ stick: false, gap: 4, delta: 2, userGesture: true, downIntent: false })).toBe(false)
+    // 刚往上滚过的冷却期内，即使夹带向下滚轮意图也禁止恢复（防滚轮方向抖动造成抽搐）
+    expect(nextStickAfterScroll({ stick: false, gap: 2, delta: 3, userGesture: true, downIntent: true, blockResume: true })).toBe(false)
     expect(shouldAutoScroll(false)).toBe(false)
     expect(bottomGap({ scrollTop: 580, scrollHeight: 1000, clientHeight: 400 })).toBe(20)
   })

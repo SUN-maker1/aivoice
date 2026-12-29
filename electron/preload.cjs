@@ -87,6 +87,8 @@ contextBridge.exposeInMainWorld('aivoiceShell', {
   // 原生文件多选对话框：返回绝对路径数组
   pickFiles: () => ipcRenderer.invoke('aivoice:pick-files'),
   showMainWindow: () => ipcRenderer.invoke('aivoice:show-main'),
+  // 原生区域截图：预览 iframe 跨沙箱隔离时也能抓到真实合成像素（含 WebGL 画布）
+  capturePreviewRect: (rect) => ipcRenderer.invoke('aivoice:capture-preview', rect),
   // Skydive 置顶透明悬浮球窗口控制（仅在白名单内暴露，渲染层不接触 Electron API）
   skydiveOpen: (opts = {}) => ipcRenderer.invoke('skydive:open', opts),
   skydiveClose: () => ipcRenderer.invoke('skydive:close'),

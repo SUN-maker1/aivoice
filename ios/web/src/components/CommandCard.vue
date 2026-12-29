@@ -68,12 +68,16 @@ const info = computed(() => buildCommandOutputPreview(props.cmd || '', props.out
   font-size: 12px;
   line-height: 20px;
   color: var(--code-text);
-  white-space: pre;
-  overflow-wrap: normal;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-kerning: none;
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
   max-height: 300px;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
 }
-.cmd-pre-body.is-code { white-space: pre; overflow-wrap: normal; }
+.cmd-pre-body.is-code { white-space: pre; overflow-wrap: normal; overflow-x: auto; }
 .cmd-m-ln.has-no { display: flex; width: max-content; min-width: 100%; min-height: 20px; white-space: pre; }
 .cmd-m-no {
   position: sticky; left: 0; z-index: 1; flex: none; width: 44px; padding-right: 10px;
@@ -81,5 +85,6 @@ const info = computed(() => buildCommandOutputPreview(props.cmd || '', props.out
   background: var(--code-bg); user-select: none; font-variant-numeric: tabular-nums;
 }
 .cmd-m-code { flex: none; padding-right: 16px; font: inherit; line-height: inherit; color: var(--code-text); white-space: pre; }
-.cmd-m-plain { min-width: 100%; min-height: 20px; padding: 0 12px; width: max-content; white-space: pre; }
+.cmd-m-plain { box-sizing: border-box; min-height: 20px; padding: 0 12px; width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cmd-pre-body.is-code .cmd-m-plain { width: max-content; min-width: 100%; white-space: pre; }
 </style>

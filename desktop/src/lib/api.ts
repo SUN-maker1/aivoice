@@ -83,11 +83,21 @@ export async function postConfig(body: Record<string, any>) {
  *  所以 token 必须放进路径段（/api/preview/{wsid}/x.css → /api/preview/{token}/{wsid}/x.css）。 */
 export function previewUrl(url: string): string {
   const u = String(url || '').trim()
-  if (!u) return u
-  if (/^https?:\/\//i.test(u)) return u
-  const token = state.accessToken || ''
-  const m = /^\/api\/preview\/([^/]+)\/(.*)$/.exec(u)
-  if (m && token) return `/api/preview/${encodeURIComponent(token)}/${m[1]}/${m[2]}`
+  if (!u || /^https?:\/\//i.test(u) || u.startsWith('data:') || u.startsWith('blob:')) return u || url
+  if (!u.startsWith('/api/preview/')) return withToken(u)
+  const rawSegs = u.slice('/api/preview/'.length).split('/')
+  const knownWs = (id: string) => state.workspaces.some((w) => String(w.id) === id)
+  // 幂等：兼容 /api/preview/<wsid>/<rel>、旧的主口令前缀、以及已经转换过的票据前缀，避免重复转换叠段 404
+  let wsid = ''
+  let relSegs: string[] = []
+  if (rawSegs[0] && knownWs(rawSegs[0])) { wsid = rawSegs[0]; relSegs = rawSegs.slice(1) }
+  else if (rawSegs[1] && (knownWs(rawSegs[1]) || rawSegs[0] === state.accessToken || /^[0-9a-f]{32}$/.test(rawSegs[0]))) { wsid = rawSegs[1]; relSegs = rawSegs.slice(2) }
+  else if (rawSegs[0]) { wsid = rawSegs[0]; relSegs = rawSegs.slice(1) }
+  if (wsid) {
+    const ticket = state.workspaces.find((w) => String(w.id) === wsid)?.preview_ticket || ''
+    const cred = ticket || state.accessToken
+    if (cred) return `/api/preview/${encodeURIComponent(cred)}/${encodeURIComponent(wsid)}/${relSegs.join('/')}`
+  }
   return withToken(u)
 }
 

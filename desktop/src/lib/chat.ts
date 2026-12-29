@@ -28,6 +28,7 @@ import {
   type RuntimeModel,
 } from './state'
 import { mdToHtml, extractCodeBlocks } from './md'
+import { REVEAL_TICK_MS, revealStepSize } from './revealPace'
 import { createScrollFollow } from './scrollFollow'
 import { enqueueServerAudio, enqueueSpeechChunk, stopSpeaking, waitTtsIdle } from './tts'
 import { openSettings, apiHeaders, withToken, notifyOS, injectChatMessage, cancelChat } from './api'
@@ -93,15 +94,14 @@ export function scrollToBottom(force = false, smooth = false) {
   ui.jumpLatest = false
 }
 
-/** 用户明确向上滚动：立即停跟随、取消排队帧并终止正在进行的平滑滚动，直到用户主动回到底部或点「回到最新」。 */
+/** 用户明确向上滚动：立即停跟随、取消排队帧（仅在有 smooth 跟随滚动时中止它），直到用户主动滚回底部或点「回到最新」。 */
 export function pauseFollowBottom() {
-  scrollFollow.stop()
   ui.stick = false
   ui.lastUserScrollAt = Date.now()
   const sc = document.querySelector<HTMLElement>('#scroller')
-  if (sc && typeof sc.scrollTo === 'function') {
-    try { sc.scrollTo({ top: sc.scrollTop, behavior: 'auto' }) } catch { /* ignore */ }
-  }
+  // 绝不能在这里每次 scrollTo 当前 scrollTop：原生滚轮由合成器平滑执行，
+  // 主线程回写滞后坐标会把正在往上滚的画面拽回去，形成「抽搐」。
+  scrollFollow.stop(sc)
   updateJumpLatest()
 }
 
@@ -562,19 +562,15 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     scrollToBottom(false)
   }
 
-  /* 打字机平滑器：网络一次吐一大段时不再整块砸到屏幕上，按「积压越多吐得越快」的指数追帧
-     把文字摊到接下来几帧里，看上去是连续流出来的；积压很少（≤4 字）就一帧吐完，跟手不拖。
-     单帧上限保证 DOM 工作量可控；md.ts 的稳定增量渲染 + 增量语法高亮保证长代码块每帧
-     只重扫变化的行。出字节拍限速 ~15Hz（Codex 同款节奏）：正文 DOM 重建（markdown 尾巴 +
-     v-html 整段替换）每帧都跑会把主线程占满，滚动事件饿死在队列里——「滚动卡住」的根源。
-     切后台时 rAF 停摆，直接同步吐出，TTS 队列不饿着。 */
-  const MAX_STEP = 240
-  const REVEAL_MIN_MS = 66
+  /* 打字机平滑器（ChatGPT/Claude 式「低延迟 + 均匀水流 + 限速追赶」，曲线在 revealPace.ts 纯函数可测）：
+     积压 ≤6 字立即出（零附加延迟）；平时 ~20Hz（50ms 一帧）摊平网络成簇推送；积压再大追赶速度也封顶在
+     1600 字/秒，绝不把一整屏几千字在零点几秒内砸到屏幕上。md.ts 增量渲染保证每帧只重扫尾部变化。
+     切后台或系统开启减少动态效果时直接同步吐出，不拖 TTS 队列。 */
   let lastRevealAt = 0
   const step = () => {
     const backlog = full.length - shown.length
     if (backlog <= 0) return
-    const n = backlog <= 4 ? backlog : Math.min(MAX_STEP, Math.max(2, Math.ceil(backlog * 0.18)))
+    const n = revealStepSize(backlog)
     lastRevealAt = Date.now()
     reveal(full.slice(shown.length, shown.length + n))
   }
@@ -596,7 +592,8 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     raf = requestAnimationFrame(() => {
       raf = null
       if (shown.length < full.length) {
-        if (Date.now() - lastRevealAt >= REVEAL_MIN_MS) step()
+        // 阈值留 4ms 容差对齐 60Hz rAF（3 帧≈50ms），避免 49.8ms 被跳过变成 66ms/50ms 交替卡顿节奏
+        if (Date.now() - lastRevealAt >= REVEAL_TICK_MS - 4) step()
         paint()
       } else if (drainResolve) {
         const done = drainResolve
@@ -606,7 +603,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     })
   }
 
-  /** 网络收完后等渲染追平再结束（rAF 停走时有 3s 兜底直接吐完） */
+  /** 网络收完后等渲染按平滑曲线追平再结束（rAF 停走或极端积压时有 4s 兜底直接吐完） */
   const drainText = () => {
     if (shown.length >= full.length) return Promise.resolve()
     return new Promise<void>((resolve) => {
@@ -617,7 +614,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
         const done = drainResolve
         drainResolve = null
         done()
-      }, 3000)
+      }, 4000)
       paint()
     })
   }
@@ -1035,6 +1032,24 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             scrollToBottom(false)
             continue
           }
+          if (obj.tool_start) {
+            const ts = obj.tool_start
+            if (String(ts.name || '') === 'ws_run_command') {
+              // 工具参数已解析完、正式开始执行：用完整命令替换流式半截 prep.tail，并切到「执行中」骨架态
+              live.thinking = false
+              live.bashRunning = true
+              const fullCmd = typeof ts.cmd === 'string' && ts.cmd.trim() ? ts.cmd : (typeof ts.summary === 'string' ? ts.summary : '')
+              if (fullCmd) {
+                live.prep = { kind: 'cmd', path: '', lines: 0, chars: fullCmd.length, tail: fullCmd, cps: 0, at: Date.now() }
+              }
+              const curRt = live.runningTool as { kind?: string; at?: number } | null
+              const prevAt: number | undefined = curRt && curRt.kind === '命令' ? curRt.at : undefined
+              live.runningTool = { kind: '命令', label: t('正在执行'), at: prevAt || Number(ts.ts) || Date.now(), phase: 'running' }
+              live.note = ''
+              scrollToBottom(false)
+            }
+            continue
+          }
           if (obj.status === 'tool_prep') {
             // 长写入参数生成中：模型正在一段段吐出文件内容。
             // 不再只显示「正在写入 xxx」干等——把已经生成的部分实时下发到界面，
@@ -1048,23 +1063,27 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             if (nm === 'ws_plan') live.planPrep = true
             // 选项骨架屏：ask_choice 同理
             if (nm === 'ask_choice') live.choicePrep = true
-            if (tail) {
-              live.prep = {
-                kind: String(obj.kind || 'file'),
-                path,
-                lines: Number(obj.lines || 0),
-                chars: Number(obj.chars || 0),
-                tail,
-                cps: Number(obj.cps || 0),
-                at: Date.now(),
-              }
-            }
+            live.prep = tail
+              ? {
+                  kind: String(obj.kind || 'file'),
+                  path,
+                  lines: Number(obj.lines || 0),
+                  chars: Number(obj.chars || 0),
+                  tail,
+                  cps: Number(obj.cps || 0),
+                  at: Date.now(),
+                }
+              : null
+            if (nm === 'ws_run_command') live.bashRunning = false // 参数还在流式生成，尚未进入执行
             if (!live.runningTool) {
               live.runningTool = {
                 kind: actKind(nm, nm),
                 label: (RUN_LABEL[nm] ? t(RUN_LABEL[nm]!) : t('正在调用 {name}', { name: nm })) + (path ? ` ${path}` : ''),
                 at: Date.now(),
+                ...(nm === 'ws_run_command' ? { phase: 'composing' } : {}),
               }
+            } else if (nm === 'ws_run_command') {
+              live.runningTool.phase = 'composing'
             } else if (path) {
               // 路径通常比内容晚一点到：拿到就补进运行行，别一直显示没有目标的「正在写入」
               const verb = RUN_LABEL[nm] ? t(RUN_LABEL[nm]!) : t('正在调用')
@@ -1133,9 +1152,11 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           }
           // Kimi Code 式后台任务：正文已先出，这里挂起等进程完成事件（不烧模型轮次）
           if (obj.status === 'bg_waiting') {
-            live.bashRunning = true
+            if (!obj.async) live.bashRunning = true
             live.thinking = false
-            live.note = t('后台任务运行中 · 结果出来后自动继续')
+            live.note = obj.async
+              ? t('后台命令继续运行中，完成后会自动把结果续上（当前成果可先查看）')
+              : t('后台任务运行中 · 结果出来后自动继续')
             scrollToBottom(false)
             continue
           }
@@ -1393,6 +1414,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                 (tool as any).quiet === true ||
                 /^工具链/.test(label0) ||
                 /^工具链[：:· ›]/.test(sum) ||
+                sum === '文件不存在' ||
                 /计划模式禁止|没有待批计划|已退出计划模式|计划为空|已读过 \d+ 次，跳过|^已覆盖：|^未变化：/.test(sum) ||
                 // 护栏短路（重复读/重复命令/重叠行段/重复调用）：内部节流动作，不是用户要的操作，
                 // 不进对话时间线——否则会显示成红色「重复行段已跳过」等噪音行。
@@ -1422,8 +1444,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                   : tool.images
               }
               // 工作区文件工具：记下读/写过的文件，回答结束后展示成可点条目（点开进代码阅读器）
-              if (tool.label && tool.label.startsWith('工作区 › ')) {
-                const m = /^(写入|读取|编辑)\s+(.+)$/.exec(tool.label.slice('工作区 › '.length))
+              // 失败的写入/编辑未落盘，绝不计入底部「文件改动」清单
+              if (tool.ok !== false && tool.label && tool.label.startsWith('工作区 › ')) {
+                const m = /^(写入|读取|编辑|修改)\s+(.+)$/.exec(tool.label.slice('工作区 › '.length))
                 if (m && m[2]) {
                   if (!wsFiles) wsFiles = []
                   const ex = wsFiles.find((f) => f.path === m[2])
@@ -1874,6 +1897,8 @@ const RUN_LABEL: Record<string, string> = {
   ws_list_dir: '正在列出',
   ws_run_command: '正在执行',
   ws_task_output: '查看后台任务',
+  ws_plan: '正在规划',
+  ask_choice: '正在准备选项',
   ws_grep: '正在搜索',
   ws_glob: '正在找文件',
   ws_agent: '子代理调研中',

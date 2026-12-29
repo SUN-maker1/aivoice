@@ -40,12 +40,17 @@ ios/webview/
 # 电脑端.bat 和打包版都走各自的最新 dist，这里不入库避免过期文件误导
 ios/desktop/
 
-# ---- 开发过程的手工备份 ----
+# ---- 开发过程的手工备份与临时探针脚本 ----
 desktop/.backup/
 desktop/dist/assets.bak-*/
+_tmp_*.mjs
 
 # ---- Gitee 发布令牌（release.ps1 双发用），绝不入库 ----
 gitee-token.txt
+
+# ---- 人森角色 3D 模型/部件素材（本机资源，不入公开源码库；打包仍从本地 desktop/dist 打包） ----
+desktop/public/office-mii/
+desktop/dist/office-mii/
 
 # ---- 本机 AI 工作记录，不入库 ----
 .workbuddy-ai/
@@ -119,7 +124,7 @@ ios/uploads/
 ios/mcp_files/
 *.tsbuildinfo
 server/\{const/
-/server/{const
+/server/\{const
 /server/_thumbt
 /server/scene.html
 

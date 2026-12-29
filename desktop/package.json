@@ -18,10 +18,12 @@
     "jsqr": "^1.4.0",
     "katex": "^0.19.1",
     "marked": "^18.2.1",
+    "three": "^0.180.0",
     "vue": "^3.5.44"
   },
   "devDependencies": {
     "@types/node": "^24.19.2",
+    "@types/three": "^0.188.0",
     "@vitejs/plugin-vue": "^6.0.10",
     "@vue/test-utils": "^2.6.0",
     "@vue/tsconfig": "^0.9.1",

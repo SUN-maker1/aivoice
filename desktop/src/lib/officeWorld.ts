@@ -44,7 +44,7 @@ export const DESK_SLOTS: DeskSlot[] = DESK_ROWS.flatMap((y, r) =>
   DESK_COLS.map((x, c) => ({
     index: r * 4 + c,
     x, y, w: 142, h: 32,
-    seatX: x + 71, seatY: y + 54,
+    seatX: x + 71, seatY: y + 44,
     room: 'office',
   })),
 )

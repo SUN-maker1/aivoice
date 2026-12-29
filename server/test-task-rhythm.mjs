@@ -1,0 +1,32 @@
+import { classifyTaskRhythm, taskRhythmCard } from './src/lib/agent/taskRhythm.ts'
+
+let pass = 0, fail = 0
+const check = (label, cond, detail = '') => {
+  if (cond) { pass++; console.log(`  [PASS] ${label}`) }
+  else { fail++; console.log(`  [FAIL] ${label}`, detail) }
+}
+
+const c1 = classifyTaskRhythm('帮我生成一个古埃及金字塔动画 不要看我工程内任何文件 然后可以单独弄一个文件夹 文件夹名字是版本号', true)
+const k1 = taskRhythmCard('帮我生成一个古埃及金字塔动画 不要看我工程内任何文件 然后可以单独弄一个文件夹 文件夹名字是版本号', true) || ''
+check('生成动画+新建文件夹（不看工程文件）分类为视觉骨架优先', c1 === 'visual' && k1.includes('最小骨架') && k1.includes('不看现有文件'))
+check('视觉节奏卡不改用户思考档且要求当场修小 bug', k1.includes('视觉骨架优先') && !k1.includes('降低思考') && k1.includes('回继续'))
+
+check('局部改颜色参数优先归为精准小改', classifyTaskRhythm('把按钮颜色改成深蓝色', true) === 'quick-edit')
+check('跨文件报错修复归为工程迭代', classifyTaskRhythm('帮我修一下这个接口联调报错，测试一直失败', true) === 'engineering')
+check('纯算法题归为逻辑推演且不强迫调工具', classifyTaskRhythm('出一道 LeetCode 动态规划题并推导复杂度', false) === 'reasoning')
+check('网页/动画即使要求一次性完整文件不拆模块仍归为视觉（保留看图门禁），且尊重单文件要求',
+  classifyTaskRhythm('帮我生成一个动画网页，一次性给我完整文件不要拆', true) === 'visual'
+    && classifyTaskRhythm('生成金字塔 3D 动画，集中写进一个文件不要拆很多模块', true) === 'visual'
+    && (taskRhythmCard('帮我生成一个动画网页，一次性给我完整文件不要拆', true) || '').includes('单文件'))
+check('非视觉代码明确要求一次性完整文件时仍遵从 single-shot',
+  classifyTaskRhythm('写一个 Python 文本解析函数，一次性给我完整文件不要拆', true) === 'single-shot')
+check('普通闲聊不注入节奏卡', classifyTaskRhythm('今天天气怎么样，陪我聊聊', false) === null && classifyTaskRhythm('给我讲个笑话', false) === null)
+check('只读问答题（含把空格替换成什么）不误判为修改，不注入写代码卡',
+  classifyTaskRhythm('src/utils.js 里的 slugify 函数把空格替换成什么字符？只回答那个字符。', true) === null
+    && classifyTaskRhythm('src/app.js 第一行从哪个模块导入了函数？只回答模块路径', true) === null
+    && classifyTaskRhythm('运行 npm run build 确认能过。不要改任何代码。', true) === null)
+check('带「改完只回答改了什么」的写任务仍正常识别为精准小改',
+  classifyTaskRhythm('把 slugify 里的字符改成下划线，不要动别的地方，改完只回答改了什么', true) === 'quick-edit')
+
+console.log(`\n=== 结果：${pass} 通过 / ${fail} 失败 ===`)
+process.exit(fail ? 1 : 0)

@@ -11,6 +11,7 @@ const Database = require('better-sqlite3')
 
 process.env.AIVOICE_STREAM_IDLE_MS = '1200'
 const { startServer } = await import('./src/index.ts')
+import { extractPartialJsonString, buildToolPrepInfo } from './src/lib/agent/toolPrep.ts'
 
 let pass = 0, fail = 0
 const check = (label, cond, detail = '') => {
@@ -43,6 +44,11 @@ const upstream = createServer(async (req, res) => {
   if (mode === 'strict-cache' && body.prompt_cache_key) {
     res.writeHead(400, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({ error: { message: "Unknown parameter: 'prompt_cache_key'. extra fields not permitted" } }))
+    return
+  }
+  if (mode === 'reason-400-strip' && (body.messages || []).some((m) => m && 'reasoning_content' in m)) {
+    res.writeHead(400, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({ error: { message: "Unknown parameter: 'reasoning_content' in messages" } }))
     return
   }
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
@@ -104,6 +110,56 @@ const upstream = createServer(async (req, res) => {
     }
     res.write(sseChunk({ content: '提前EOF重试后恢复成功' }, 'stop'))
     res.write(usageChunk(200, 30))
+    res.write('data: [DONE]\n\n')
+    res.end()
+    return
+  }
+
+  if (mode === 'reason-preserve') {
+    const isDp = String(body.model || '').startsWith('deepseek')
+    const n = requests.filter((r) => r.mode === 'reason-preserve' && r.body.model === body.model).length
+    if (n === 1) {
+      res.write(sseChunk({ reasoning_content: '先确定金字塔石块比例与光影基调' }))
+      res.write(sseChunk({ content: '', tool_calls: [{ index: 0, id: isDp ? 'call_dp1' : 'call_ndp1', type: 'function', function: { name: 'ws_list_dir', arguments: '{}' } }] }, 'tool_calls'))
+    } else {
+      res.write(sseChunk({ content: isDp ? 'DeepSeek沿用思考链完成' : '普通模型完成' }, 'stop'))
+    }
+    res.write(usageChunk(120, 20))
+    res.write('data: [DONE]\n\n')
+    res.end()
+    return
+  }
+
+  if (mode === 'reason-400-strip') {
+    const n = requests.filter((r) => r.mode === 'reason-400-strip' && !r.body.messages.some((m) => m && 'reasoning_content' in m)).length
+    if (n === 1) {
+      res.write(sseChunk({ reasoning_content: '第一轮思路' }))
+      res.write(sseChunk({ content: '', tool_calls: [{ index: 0, id: 'call_r4', type: 'function', function: { name: 'ws_list_dir', arguments: '{}' } }] }, 'tool_calls'))
+    } else {
+      res.write(sseChunk({ content: '剥离思考链字段后成功' }, 'stop'))
+    }
+    res.write(usageChunk(120, 20))
+    res.write('data: [DONE]\n\n')
+    res.end()
+    return
+  }
+
+  if (mode === 'tool-prep-stream') {
+    const n = requests.filter((r) => r.mode === 'tool-prep-stream').length
+    if (n === 1) {
+      res.write(sseChunk({ content: '我来先写金字塔骨架。' }))
+      res.write(sseChunk({ tool_calls: [{ index: 0, id: 'call_tp1', type: 'function', function: { name: 'ws_write_file', arguments: '{"path":"pyramid/' } }] }))
+      await sleep(460)
+      res.write(sseChunk({ tool_calls: [{ index: 0, function: { arguments: 'index.html","content":"line1\\nline2\\n' } }] }))
+      await sleep(460)
+      res.write(sseChunk({ tool_calls: [{ index: 0, function: { arguments: 'line3"}' } }] }, 'tool_calls'))
+      res.write(usageChunk(100, 200))
+      res.write('data: [DONE]\n\n')
+      res.end()
+      return
+    }
+    res.write(sseChunk({ content: '写完并已验证的最终结论' }, 'stop'))
+    res.write(usageChunk(120, 20))
     res.write('data: [DONE]\n\n')
     res.end()
     return
@@ -174,7 +230,7 @@ async function main() {
   const wsDir = mkdtempSync(join(tmpdir(), 'aivoice-guard-ws-'))
   writeFileSync(join(root, 'config.json'), JSON.stringify({
     access_token: 'guardtoken', model: 'mock-reasoner', perm_mode: 'full',
-    providers: [{ id: 'mock1', name: 'MockRelay', base_url: `http://127.0.0.1:${upPort}/v1`, api_key: 'sk-mock', models: ['mock-reasoner'] }],
+    providers: [{ id: 'mock1', name: 'MockRelay', base_url: `http://127.0.0.1:${upPort}/v1`, api_key: 'sk-mock', models: ['mock-reasoner', 'deepseek-mock-reasoner'] }],
     routing: { model_locked: true },
     skills: [], commands: [], hooks: [], mcp_servers: [], jobs: [],
   }))
@@ -230,6 +286,55 @@ async function main() {
       && evs.some((e) => e.status === 'stream_stalled' && e.reason === 'stream_eof_no_finish')
       && evs.some((e) => e.delta === '提前EOF重试后恢复成功') && !evs.some((e) => e.error),
       JSON.stringify({ calls: requests.length, statuses: evs.map((e) => e.status || e.error || (e.delta ? `d:${String(e.delta).slice(0, 10)}` : '')) }))
+
+    console.log('\n== DeepSeek Preserved Thinking 思考链跨轮回传 ==')
+    mode = 'reason-preserve'
+    requests.length = 0
+    evs = await runChat(base, H, 'conv_reason_dp', { model: 'deepseek-mock-reasoner', ws_id: 'ws1', tools: true })
+    const dpCalls = requests.filter((r) => r.mode === 'reason-preserve' && r.body.model === 'deepseek-mock-reasoner')
+    const dpAsst = dpCalls[1]?.body?.messages?.find((m) => m.role === 'assistant' && Array.isArray(m.tool_calls))
+    check('DeepSeek 第 2 轮回传上一轮 reasoning_content',
+      dpCalls.length === 2 && dpAsst?.reasoning_content === '先确定金字塔石块比例与光影基调'
+      && evs.some((e) => e.delta === 'DeepSeek沿用思考链完成') && !evs.some((e) => e.error),
+      JSON.stringify({ calls: dpCalls.length, dpAsst, err: evs.find((e) => e.error)?.error }))
+
+    evs = await runChat(base, H, 'conv_reason_ndp', { model: 'mock-reasoner', ws_id: 'ws1', tools: true })
+    const ndpCalls = requests.filter((r) => r.mode === 'reason-preserve' && r.body.model === 'mock-reasoner')
+    const ndpAsst = ndpCalls[1]?.body?.messages?.find((m) => m.role === 'assistant' && Array.isArray(m.tool_calls))
+    check('非 DeepSeek 模型不附带 reasoning_content',
+      ndpCalls.length === 2 && ndpAsst && !('reasoning_content' in ndpAsst) && evs.some((e) => e.delta === '普通模型完成'),
+      JSON.stringify({ calls: ndpCalls.length, keys: ndpAsst ? Object.keys(ndpAsst) : null }))
+
+    console.log('\n== 严格网关拒绝 reasoning_content 时 400 自动剥离 ==')
+    mode = 'reason-400-strip'
+    requests.length = 0
+    evs = await runChat(base, H, 'conv_reason_400', { model: 'deepseek-mock-reasoner', ws_id: 'ws1', tools: true })
+    const stripCalls = requests.filter((r) => r.mode === 'reason-400-strip')
+    check('400 报 unknown reasoning_content 后剥离该字段重试成功、不误改思考编码',
+      stripCalls.length === 3 && evs.some((e) => e.delta === '剥离思考链字段后成功') && !evs.some((e) => e.error),
+      JSON.stringify({ calls: stripCalls.length, statuses: evs.map((e) => e.status || e.error) }))
+
+    console.log('\n== tool_prep 实时写入参数流与过渡句即时归档 ==')
+    check('部分 JSON 字符串字段解析（转义/未闭合 Unicode/末尾反斜杠）',
+      extractPartialJsonString('{"path":"pyramid/index.html","content":"a\\"b\\n第二行', 'content') === 'a"b\n第二行'
+      && extractPartialJsonString('{"content":"abc\\u00', 'content') === 'abc'
+      && extractPartialJsonString('{"content":"abc\\', 'content') === 'abc'
+      && buildToolPrepInfo('ws_write_file', '{"path":"p.html","content":"x\\ny"}')?.lines === 2)
+    mode = 'tool-prep-stream'
+    requests.length = 0
+    evs = await runChat(base, H, 'conv_tool_prep', { ws_id: 'ws1', tools: true })
+    const preps = evs.filter((e) => e.status === 'tool_prep')
+    const comms = evs.filter((e) => e.status === 'commentary')
+    const prepIdx = evs.findIndex((e) => e.status === 'tool_prep')
+    const toolIdx = evs.findIndex((e) => e.tool)
+    check('大文件参数生成期间在 tool 事件前下发 tool_prep（含路径与行数）',
+      preps.length >= 2 && preps.some((p) => p.path === 'pyramid/index.html' && String(p.tail || '').includes('line2'))
+      && prepIdx > -1 && toolIdx > prepIdx,
+      JSON.stringify({ preps: preps.length, prepIdx, toolIdx }))
+    check('工具参数开始流出即把过渡句归档 commentary 一次（不重复、最终正文只留结论）',
+      comms.length === 1 && comms[0].text === '我来先写金字塔骨架。'
+      && evs.some((e) => e.delta === '写完并已验证的最终结论') && !evs.some((e) => e.error),
+      JSON.stringify({ comms: comms.map((c) => c.text) }))
 
     console.log('\n== Prompt Cache 键与严格中转站兼容 ==')
     mode = 'strict-cache'

@@ -64,7 +64,8 @@ onUnmounted(() => {
 function startResize(e: PointerEvent) {
   const el = e.currentTarget as HTMLElement
   el.setPointerCapture(e.pointerId)
-  // rAF 节流：pointermove 频率高于刷新率，每帧最多改一次布局；松手才写 localStorage
+  document.documentElement.classList.add('layout-dragging')
+  // rAF 节流 + 非响应式 CSS 变量更新：每帧只改宽度变量，松手才写 Vue 状态与 localStorage
   let rafId = 0
   let pendingW = 0
   const flush = () => {
@@ -79,6 +80,7 @@ function startResize(e: PointerEvent) {
     el.removeEventListener('pointermove', move)
     el.removeEventListener('pointerup', up)
     el.removeEventListener('pointercancel', up)
+    document.documentElement.classList.remove('layout-dragging')
     if (rafId) cancelAnimationFrame(rafId)
     setSbW(pendingW)
   }
