@@ -45,11 +45,14 @@ const patterns = [...new Set([...registered.keys()].map((k) => k.split(' ')[1]))
   return new RegExp(`^${esc}$`)
 })
 const clientFiles = [...walk(join(REPO, 'desktop/src'), ['.ts', '.vue']), ...walk(join(REPO, 'ios/web/src'), ['.ts', '.vue'])]
+  .filter((f) => !/\.(?:spec|test)\.[cm]?[jt]sx?$/.test(f))
 const used = new Map()
 for (const f of clientFiles) {
   const src = readFileSync(f, 'utf-8')
   for (const m of src.matchAll(/['"`](\/api\/[A-Za-z0-9_/${}.?=&-]+)['"`]/g)) {
     const p = m[1].split('?')[0].replace(/\$\{[^}]+\}/g, '*').replace(/\/$/, '')
+    // 跳过含嵌套引号的模板字面量被截断产生的半截 ${ 串，那不是真实接口路径
+    if (p.includes('${')) continue
     if (!used.has(p)) used.set(p, [])
     used.get(p).push(relative(REPO, f).replace(/\\/g, '/'))
   }
