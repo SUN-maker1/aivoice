@@ -27,6 +27,7 @@ import {
   commandGroupFailCount,
   cleanCommandText,
   opRowStableKey,
+  windowToolRows,
 } from '../lib/toolGrouping'
 import DotMatrix16 from './DotMatrix16.vue'
 import FileIcon from './FileIcon.vue'
@@ -42,7 +43,7 @@ const props = withDefaults(
   /** 本条消息引用过的技能名（对话记录里展示用了哪个技能） */
   skill?: string
   sources?: Source[] | null
-  wsFiles?: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean }[]
+  wsFiles?: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
   error?: string
   streaming?: boolean
   thinking?: boolean
@@ -161,26 +162,40 @@ const cleanContent = computed(() => {
 const renderStream = createStreamMarkdownRenderer()
 const hasText = computed(() => !!cleanContent.value.trim())
 /* 思考过程只保留与任务相关的内容；工具清单、工具名和调用过程不进入展示。 */
-function thinkSegLines(row: { segText?: string; kind?: string }) {
-  const raw = row.segText != null ? row.segText : props.reasoning || ''
-  const lines = sanitizeReasoning(raw)
+const thinkSegCache = new Map<string, { lines: string[]; text: string }>()
+function getThinkSeg(row: { segText?: string; kind?: string }): { lines: string[]; text: string } {
+  const fullRaw = row.segText != null ? row.segText : props.reasoning || ''
+  const raw = row.segText == null && props.streaming ? fullRaw.slice(-16_000) : fullRaw
+  const key = `${row.kind || ''}${raw}`
+  const hit = thinkSegCache.get(key)
+  if (hit) return hit
+  let lines = sanitizeReasoning(raw)
     .split('\n')
-    .map((s) => s.trim())
-    .filter((s) => s && !/^(thinking|thought|思考)$/i.test(s))
-    // 行内残留的工具名换成中文动作词（「用 ws_read_file 读」→「用 读取文件 读」不优雅，
-    // humanizeToolNames 只换裸工具名 token；行级清单已被 sanitize 丢掉）
-    .map((s) => humanizeToolNames(s))
-  // 过程行：内容只是标签复述时视为无详情——展开也只是一句重复话，不给箭头。
-  // 归一化：去 markdown 强调符/尾随冒号/空白后再比，避免「**Process notes**」「过程说明：」漏网。
+    .map((x) => x.trim())
+    .filter((x) => x && !/^(thinking|thought|思考)$/i.test(x))
+    .map((x) => humanizeToolNames(x))
   if (row.kind === '过程') {
-    const norm = (s: string) => s.replace(/[*_`~:#·\s]/g, '').toLowerCase()
+    const norm = (x: string) => x.replace(/[*_`~:#·\s]/g, '').toLowerCase()
     const labelNorm = norm(t('act.processNote'))
-    return lines.filter((s) => {
-      const n = norm(s)
+    lines = lines.filter((x) => {
+      const n = norm(x)
       return n !== labelNorm && n !== '过程说明' && n !== 'processnotes' && n.length > 0
     })
   }
-  return lines.length ? lines : [t('（思考过程已省略）')]
+  if (!lines.length) lines = [t('（思考过程已省略）')]
+  const val = { lines, text: lines.join('\n') }
+  if (thinkSegCache.size >= 40) {
+    const oldest = thinkSegCache.keys().next().value
+    if (oldest !== undefined) thinkSegCache.delete(oldest)
+  }
+  thinkSegCache.set(key, val)
+  return val
+}
+function thinkSegLines(row: { segText?: string; kind?: string }): string[] {
+  return getThinkSeg(row).lines
+}
+function thinkTextFor(row: { segText?: string; kind?: string }): string {
+  return getThinkSeg(row).text
 }
 /* 行有没有可展开的内容：没有就只是状态行（不再展开出一句重复的话） */
 /* 运行中的写入行：第一次出现时自动展开看实时内容；用户手动收起后就不再自动顶开
@@ -221,10 +236,14 @@ function onThinkBoxScroll(e: Event) {
   const el = e.currentTarget as HTMLElement
   if (!el) return
   const prev = thinkLastTop.get(el) ?? el.scrollTop
-  thinkLastTop.set(el, el.scrollTop)
-  const gap = el.scrollHeight - el.scrollTop - el.clientHeight
-  if (gap <= 16) thinkStick.set(el, true)
-  else if (el.scrollTop < prev - 1) thinkStick.set(el, false)
+  const top = el.scrollTop
+  const delta = top - prev
+  thinkLastTop.set(el, top)
+  const gap = el.scrollHeight - top - el.clientHeight
+  // 程序 pinThinkBox 会先写入 thinkLastTop，异步 scroll 事件 delta≈0，不会误开已停掉的跟随；
+  // 拖滚动条/触控板的小幅上移（<1px）同样立即停跟随，只有用户主动向下滚到底才恢复。
+  if (delta < -0.5) thinkStick.set(el, false)
+  else if (gap <= 16 && delta > 0.5) thinkStick.set(el, true)
 }
 function onThinkBoxWheel(e: WheelEvent) {
   if (e.deltaY >= 0) return
@@ -270,6 +289,8 @@ function hasDetail(row: OpsRow): boolean {
   // 失败行的原因收进展开体（Kimi Code 式：行内只留动作 + 文件名 + 尾部红状态图标）
   if (row.ok === false && row.meta) return true
   if (row.kind === '修改') return !!(row.diff && row.diff.length)
+  // 单文件读取行已显示路径与行范围，不再展开重复的代码片段
+  if (row.detail?.t === 'read') return false
   if (row.detail) return true
   if (row.kind === '思考' || row.kind === '过程') return thinkSegLines(row).length > 0
   return false
@@ -290,7 +311,9 @@ type OpsRow = {
   out?: string
   exit?: number
   diff?: { t: string; s: string; a?: number; b?: number }[]
+  diffFull?: { t: string; s: string; a?: number; b?: number }[]
   diffTruncated?: boolean
+  diffFullTruncated?: boolean
   /** 修改行的 +A -R 计数（Kimi Code 式「编辑 main.py +19 -2」） */
   added?: number
   removed?: number
@@ -329,6 +352,9 @@ const rowSegs = computed(() => {
   }
   return []
 })
+/** 空结果探查不进时间线：模型试错路径/关键词得到 0 命中，对用户没有信息量还会显得像出错 */
+const EMPTY_RESULT_RE = /^找到\s*0\s*个(?:文件|工具|处相关片段|条相关资料)|^已搜索.*?[（(]0\s*处[）)]|^已搜索「[^」]*」，0\s*条结果|^按需查找\s*·\s*0\s*个文件/
+
 const opsRows = computed<OpsRow[]>(() => {
   // 引用 liveSec（流式中每秒 +1）：让本 computed 每秒重算，
   // 否则没有事件进来的间隙里各行时长会冻结在最后一帧（看起来像卡死）
@@ -338,6 +364,7 @@ const opsRows = computed<OpsRow[]>(() => {
     if (a.kind === '清单') continue
     // 列目录是纯探路动作，对用户没有信息量，不进时间线（读取/搜索/修改才值得看）
     if ((a.label || '').includes('列目录')) continue
+    if (EMPTY_RESULT_RE.test(a.label || '')) continue
     const rawLabel = a.label || ''
     // 先按原始全角括号拆「动作 / 目标 / 尾部」，再按界面语言本地化（见 lib/toolLabel.ts）
     const p = parseToolLabel(rawLabel)
@@ -363,7 +390,9 @@ const opsRows = computed<OpsRow[]>(() => {
       out: a.out,
       exit: a.exit,
       diff: hardFail ? undefined : wf?.diff,
+      diffFull: hardFail ? undefined : wf?.diffFull,
       diffTruncated: hardFail ? undefined : wf?.diffTruncated,
+      diffFullTruncated: hardFail ? undefined : wf?.diffFullTruncated,
       added: hardFail ? undefined : (a.added ?? wf?.added),
       removed: hardFail ? undefined : (a.removed ?? wf?.removed),
       detail: a.detail ?? null,
@@ -580,8 +609,19 @@ function diffLinesHtml(diff: { t: string; s: string }[], target: string): string
   hlCache.set(key, html)
   return html
 }
-function diffHl(row: OpsRow): string[] {
-  return diffLinesHtml(row.diff || [], row.target || '')
+function diffHl(row: OpsRow, lines?: OpsRow['diff']): string[] {
+  return diffLinesHtml(lines || row.diff || [], row.target || '')
+}
+/* 大 diff 默认只渲染前 1000 行，点「展开全部」就地展开 UI 明细里的完整行（不进模型上下文） */
+const diffExpanded = ref(new Set<string>())
+function activeDiffLines(row: OpsRow): OpsRow['diff'] {
+  return diffExpanded.value.has(row.target) && row.diffFull?.length ? row.diffFull : (row.diff || [])
+}
+function toggleDiffExpand(row: OpsRow) {
+  const next = new Set(diffExpanded.value)
+  if (next.has(row.target)) next.delete(row.target)
+  else next.add(row.target)
+  diffExpanded.value = next
 }
 
 const blocks = computed<MsgBlock[]>(() => {
@@ -678,6 +718,23 @@ const blocks = computed<MsgBlock[]>(() => {
    开合状态只由用户决定（不再随步骤数量/流式状态自动变化），避免内容来回收放。
    正文永远渲染在折叠行外面，绝不因步骤增多或工具执行而消失。 */
 const wfAggOpen = ref(false)
+/* 大输出窗口化：每个过程块默认只挂载最新 N 行 DOM（再多工具轮也不无限堆节点），更早的按需展开 */
+const OPS_ROW_WINDOW = 50
+const expandedOpKeys = ref(new Set<string>())
+function opWindowKey(rows: OpsRow[]): string { return String(rows[0]?.at || 0) }
+function visibleOpRows(rows: OpsRow[]): OpsRow[] {
+  return windowToolRows(rows, OPS_ROW_WINDOW, expandedOpKeys.value.has(opWindowKey(rows))).rows as OpsRow[]
+}
+function hiddenOpCount(rows: OpsRow[]): number {
+  return windowToolRows(rows, OPS_ROW_WINDOW, expandedOpKeys.value.has(opWindowKey(rows))).hidden
+}
+function toggleAllOps(rows: OpsRow[]): void {
+  const k = opWindowKey(rows)
+  const next = new Set(expandedOpKeys.value)
+  if (next.has(k)) next.delete(k)
+  else next.add(k)
+  expandedOpKeys.value = next
+}
 /* 工作过程只保留一种展示：WorkBuddy / Kimi 式平铺（正文与每一步动作按时间交错）。
    原来设置里有 4 种风格，用户实际只看这一种，其余三套渲染分支留着兼容旧数据但不可达。 */
 const processStyle = computed<'flat' | 'grouped' | 'collapsed' | 'hidden'>(() => (ui.processFull ? 'grouped' : 'flat'))
@@ -870,6 +927,7 @@ watch(wlPreview, () => {
 })
 /* 点开状态行 → 下拉显示完整实时输出（AutoClaw 的思考折叠），流式增长时自动贴底 */
 const wlOpen = ref(false)
+const wlTailText = computed(() => wlBodyLines.value.slice(-80).join('\n'))
 const wlBody = ref<HTMLElement | null>(null)
 /* 先过 sanitizeReasoning（丢掉整行工具清单/工具调用句），再给幸存的行做工具名中文化——
    模型思考里常写「ws_write_file: xxx」，用户不想看到内部工具名 */
@@ -930,10 +988,7 @@ const prepTail = computed(() => {
 })
 watch(
   () => props.prep?.chars,
-  () => {
-    const el = prepBody.value
-    if (el) el.scrollTop = el.scrollHeight
-  },
+  () => { nextTick(() => pinThinkBox(prepBody.value, false)) },
 )
 
 
@@ -1616,10 +1671,16 @@ const usageTitle = computed(() => {
             <span v-if="streaming && stepAgg.active" class="wf-agg-live">{{ t('act.running') }}</span>
             <svg class="wf-agg-chev" :class="{ open: wfAggOpen }" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
           </button>
-          <div v-show="processStyle === 'flat' || wfAggOpen" class="wf-agg-body">
+          <div v-if="processStyle === 'flat' || wfAggOpen" class="wf-agg-body">
+          <button
+            v-if="item.rows.length > OPS_ROW_WINDOW"
+            type="button"
+            class="op-earlier-btn"
+            @click="toggleAllOps(item.rows)"
+          >{{ hiddenOpCount(item.rows) > 0 ? `显示更早 ${hiddenOpCount(item.rows)} 条操作（已折叠）` : '收起较早的操作' }}</button>
           <details
-            v-for="(row, i) in item.rows"
-            :key="opRowStableKey(item.rows, row, i)"
+            v-for="row in visibleOpRows(item.rows)"
+            :key="opRowStableKey(item.rows, row, item.rows.indexOf(row))"
             v-bind="rowOpenAttr(row)"
             :data-op-at="row.at"
             class="op-row"
@@ -1632,7 +1693,7 @@ const usageTitle = computed(() => {
                 warn: row.warn === true,
                 'cmd-group-row': !!row.commandGroup?.length,
                 'no-detail': !hasDetail(row),
-                live: streaming && i === item.rows.length - 1,
+                live: streaming && row === item.rows[item.rows.length - 1],
                 doing: rowDoing(row),
               },
             ]"
@@ -1685,7 +1746,7 @@ const usageTitle = computed(() => {
                 </template>
                 <template v-else-if="row.kind === '进展'">
                   <div class="progress-card">
-                    <div v-for="(ln, li) in thinkSegLines(row)" :key="li" class="progress-line">{{ ln }}</div>
+                    <div class="progress-pre">{{ thinkTextFor(row) }}</div>
                   </div>
                 </template>
                 <template v-else-if="row.kind === '命令'">
@@ -1705,7 +1766,7 @@ const usageTitle = computed(() => {
                         <span class="op-diff"><i class="d-add">+{{ prep.lines || 0 }}</i><i class="d-rem">-0</i></span>
                       </template>
                     </div>
-                    <pre ref="prepBody" class="wp-body"><code>{{ prepTail }}</code></pre>
+                    <pre ref="prepBody" class="wp-body" @scroll.passive="onThinkBoxScroll" @wheel.passive="onThinkBoxWheel"><code>{{ prepTail }}</code></pre>
                   </div>
                 </template>
                 <template v-else-if="row.kind === '修改' && row.diff && row.diff.length">
@@ -1718,16 +1779,21 @@ const usageTitle = computed(() => {
                       </button>
                     </div>
                     <div class="ac-lines code-surface">
-                      <div v-for="(ln, j) in row.diff" :key="j" class="dl" :class="{ add: ln.t === '+', del: ln.t === '-', ctx: ln.t === ' ' }">
+                      <div v-for="(ln, j) in activeDiffLines(row)" :key="j" class="dl" :class="{ add: ln.t === '+', del: ln.t === '-', ctx: ln.t === ' ' }">
                         <span class="dl-sign">{{ ln.t === '-' ? '-' : ln.t === '+' ? '+' : '' }}</span>
-                        <span class="dl-code" v-html="diffHl(row)[j]"></span>
+                        <span class="dl-code" v-html="diffHl(row, activeDiffLines(row))[j]"></span>
                       </div>
-                      <div v-if="row.diffTruncated" class="dl more">… {{ t('act.truncated', { n: '240' }) }}</div>
+                      <div v-if="row.diffTruncated || row.diffFullTruncated || diffExpanded.has(row.target)" class="dl more">
+                        <button v-if="row.diffTruncated" type="button" class="dl-expand" @click.stop.prevent="toggleDiffExpand(row)">
+                          {{ diffExpanded.has(row.target) ? t('act.diffCollapse') : t('act.diffExpand', { n: String(row.diffFull?.length || 0) }) }}
+                        </button>
+                        <span v-else-if="row.diffFullTruncated">… {{ t('act.truncated', { n: '5000' }) }}</span>
+                      </div>
                     </div>
                   </div>
                 </template>
                 <template v-else-if="row.kind === '思考' || row.kind === '过程'">
-                  <div v-for="(ln, li) in thinkSegLines(row)" :key="li" class="tt-line">{{ ln }}</div>
+                  <div class="tt-pre">{{ thinkTextFor(row) }}</div>
                 </template>
                 <div v-else class="od-cap">{{ row.label ? t(row.label) : row.label }}</div>
               </div>
@@ -1739,7 +1805,7 @@ const usageTitle = computed(() => {
       <!-- AutoClaw 式实时状态行：收起 = 亮字标签 + 预览滚动扫光；点开下拉看完整实时输出 -->
       <details v-if="showWorkLive" class="work-live" @toggle="onWlToggle">
         <summary>
-          <DotMatrix16 :size="20" class="wl-dots" />
+          <span class="act-ico wl-ico" aria-hidden="true"><DotMatrix16 :size="14" class="wl-dots" /></span>
           <span class="wl-line">
             <span class="wl-label st-shimmer">{{ wlLabel }}</span>
             <span v-if="wlPreview" ref="wlDetail" class="wl-detail" :style="{ '--wl-shift': wlShift + 'px' }">
@@ -1749,7 +1815,7 @@ const usageTitle = computed(() => {
           <svg class="wl-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
         </summary>
         <div v-if="wlOpen" ref="wlBody" class="wl-body" @scroll.passive="onThinkBoxScroll" @wheel.passive="onThinkBoxWheel">
-          <div v-for="(line, i) in wlBodyLines" :key="i" class="tt-line">{{ line }}</div>
+          <div class="tt-pre">{{ wlTailText }}</div>
         </div>
       </details>
 
@@ -1980,6 +2046,14 @@ const usageTitle = computed(() => {
 .tt-line + .tt-line {
   margin-top: 3px;
 }
+.tt-pre {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--txt-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
 
 /* 过程区顶部总耗时（WorkBuddy 式「已处理 1m46s」）：灰字，不抢正文 */
 .ops-total-dur {
@@ -2196,6 +2270,8 @@ const usageTitle = computed(() => {
   margin-top: 2px;
 }
 .op-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 32px;
   border-radius: 6px;
   /* 无常态背景/边框：扁平贴在正文里 */
   /* 流式追加时的入场：新的一行从上方 3px 淡入，旧行不受影响（v-for 按索引复用，只有末尾新增）。
@@ -2572,6 +2648,29 @@ const usageTitle = computed(() => {
   max-height: 260px;
   overflow: auto;
 }
+.op-row .progress-pre {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--txt-dim);
+}
+.op-earlier-btn {
+  display: block;
+  margin: 4px 0 4px 18px;
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--txt-dim);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.op-earlier-btn:hover {
+  background: var(--surface);
+  color: var(--txt);
+}
 .op-row .progress-line {
   padding: 2px 0;
   font-size: 12px;
@@ -2689,6 +2788,23 @@ const usageTitle = computed(() => {
   padding: 5px 14px;
   color: var(--txt-faint);
   white-space: normal;
+}
+.ac-lines .dl-expand {
+  padding: 2px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--accent);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background-color 0.16s var(--ease-out), border-color 0.16s var(--ease-out), transform 0.12s var(--ease-out);
+}
+.ac-lines .dl-expand:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+}
+.ac-lines .dl-expand:active {
+  transform: scale(0.97);
 }
 
 /* ===== 文件变更汇总卡（Kimi Code 式）：细标题条 + 扁平文件行，点行内联展开 diff ===== */
@@ -3028,16 +3144,17 @@ const usageTitle = computed(() => {
 }
 
 .work-live {
-  min-height: 22px;
-  margin: 0 0 8px;
+  margin: 1px 0 6px;
   font-size: 13px;
-  letter-spacing: 0.01em;
+  line-height: 1.5;
+  letter-spacing: 0;
 }
 .work-live > summary {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
+  padding: 1px 0;
   cursor: pointer;
   list-style: none;
   user-select: none;
@@ -3045,15 +3162,22 @@ const usageTitle = computed(() => {
 .work-live > summary::-webkit-details-marker {
   display: none;
 }
+/* 图标槽与 .op-row .act-ico 同为 13px：「正在思考」文字起点与工具行文字严格对齐（13+8=21px） */
+.work-live .wl-ico {
+  width: 13px;
+  height: 14px;
+}
 .work-live .wl-dots {
-  margin-right: 4px;
+  margin-right: 0;
 }
 .work-live .wl-inner {
   opacity: 0.55;
 }
+/* 与 .op-row 一致：chevron 紧跟标签/预览内联排列，不甩到行最右 */
 .work-live .wl-line {
-  flex: 1 1 auto;
-  align-items: center;
+  flex: 0 1 auto;
+  max-width: calc(100% - 20px);
+  align-items: baseline;
 }
 .wl-chev {
   flex: none;
@@ -3177,7 +3301,7 @@ const usageTitle = computed(() => {
 }
 /* 预览暗字：超出即向左滚动（首尾各歇一拍），文字仍在流式增长，shift 跟着重算 */
 .wl-detail {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
@@ -3638,4 +3762,73 @@ const usageTitle = computed(() => {
 .msg-actions button.copy.done{color:var(--accent)}
 .msg-actions .copy-ok{animation:copyok var(--dur-2) var(--ease-spring) backwards}
 @keyframes copyok{from{transform:scale(0.4);opacity:0}}
+
+/* ===== 操作明细展开/收起：平滑展开，不再「直接弹出来」 =====
+   Electron 35 / Chromium 134 支持 ::details-content + interpolate-size：
+   block-size 在 0 ↔ auto 之间连续插值，配合淡入与 content-visibility 的离散过渡，
+   收起时内容全程可见直到动画结束；不支持的浏览器自动退回原生瞬时展开。 */
+@supports selector(::details-content) {
+  .msg.assistant {
+    interpolate-size: allow-keywords;
+  }
+  .op-row::details-content,
+  .cg-item::details-content,
+  .ops::details-content,
+  .step::details-content,
+  .think-top::details-content,
+  .ws-card::details-content,
+  .work-live::details-content {
+    block-size: 0;
+    opacity: 0;
+    overflow: clip;
+    transition:
+      block-size var(--dur-3) var(--ease-out),
+      opacity var(--dur-2) var(--ease-out),
+      content-visibility var(--dur-3) allow-discrete;
+  }
+  .op-row[open]::details-content,
+  .cg-item[open]::details-content,
+  .ops[open]::details-content,
+  .step[open]::details-content,
+  .think-top[open]::details-content,
+  .ws-card[open]::details-content,
+  .work-live[open]::details-content {
+    block-size: auto;
+    opacity: 1;
+  }
+}
+/* 箭头旋转与展开体同步（原 0.15s 太快，看起来像瞬间跳变） */
+.op-row .op-chev,
+.cg-item-chev,
+.ops-sum-chev,
+.step-chev,
+.think-top .tt-chev,
+.ws-card .wc-chev,
+.wl-chev,
+.wf-agg-chev {
+  transition: transform var(--dur-3) var(--ease-out);
+}
+.op-row > summary {
+  transition: background-color var(--dur-2) var(--ease-out), color var(--dur-2) var(--ease-out);
+}
+@media (prefers-reduced-motion: reduce) {
+  .op-row::details-content,
+  .cg-item::details-content,
+  .ops::details-content,
+  .step::details-content,
+  .think-top::details-content,
+  .ws-card::details-content,
+  .work-live::details-content,
+  .op-row .op-chev,
+  .cg-item-chev,
+  .ops-sum-chev,
+  .step-chev,
+  .think-top .tt-chev,
+  .ws-card .wc-chev,
+  .wl-chev,
+  .wf-agg-chev,
+  .op-row > summary {
+    transition: none;
+  }
+}
 </style>

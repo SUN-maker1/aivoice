@@ -57,6 +57,14 @@ textarea,
 input {
   cursor: text;
 }
+/* AI 办公室与成果查看器：正文可选中复制，按钮保持不串选 */
+.of-page .oi-pane, .of-page .obd-root, .oam-body, .of-ctx-pop {
+  user-select: text;
+  cursor: auto;
+}
+.of-page button, .of-page select, .oi-head, .oi-tabs, .obd-head, .obd-tabs, .oam-head, .oam-toolbar {
+  user-select: none;
+}
 /* 去掉 Chromium 给 summary / details 默认画的白色 focus-visible 外框（图 3 那圈白边） */
 summary:focus,
 summary:focus-visible,
@@ -105,6 +113,7 @@ kbd {
 .main-col {
   flex: 1 1 auto;
   min-width: 0;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   height: 100%;

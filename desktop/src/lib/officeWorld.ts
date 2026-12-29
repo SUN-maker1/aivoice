@@ -2,8 +2,8 @@
 export interface Pt { x: number; y: number }
 export interface Rect { x: number; y: number; w: number; h: number }
 
-export const WORLD_W = 1000
-export const WORLD_H = 640
+export const WORLD_W = 1280
+export const WORLD_H = 840
 export const CELL = 16
 export const GRID_W = Math.ceil(WORLD_W / CELL)
 export const GRID_H = Math.ceil(WORLD_H / CELL)
@@ -18,10 +18,13 @@ export interface OfficeRoom {
 }
 
 export const OFFICE_ROOMS: OfficeRoom[] = [
-  { id: 'studio', name: '研发工坊', sub: '代码 · 构建 · 实现', rect: { x: 24, y: 24, w: 524, h: 282 }, accent: '#5b8def', floor: '#d9cbb8' },
-  { id: 'design', name: '设计与资料室', sub: '视觉 · 检索 · 灵感', rect: { x: 576, y: 24, w: 400, h: 282 }, accent: '#9b72cf', floor: '#dfd1c4' },
-  { id: 'meeting', name: '会议协作室', sub: '协同单 · 讨论 · 白板', rect: { x: 24, y: 334, w: 524, h: 282 }, accent: '#e09f3e', floor: '#d8c7b2' },
-  { id: 'lounge', name: '茶水间 · 收发台', sub: '休息 · 闲聊 · 交付成果', rect: { x: 576, y: 334, w: 400, h: 282 }, accent: '#4db6a3', floor: '#ddcbb9' },
+  { id: 'office', name: '研发办公区', sub: '工位 · 代码 · 实现', rect: { x: 276, y: 52, w: 988, h: 400 }, accent: '#4f86c6', floor: '#efe9df' },
+  { id: 'coffee', name: '咖啡水吧', sub: '手冲 · 甜点 · 闲聊', rect: { x: 34, y: 52, w: 226, h: 242 }, accent: '#d9834f', floor: '#e8cbb2' },
+  { id: 'read', name: '阅读书房', sub: '书架 · 阅读椅 · 落地灯', rect: { x: 34, y: 306, w: 226, h: 138 }, accent: '#9b72cf', floor: '#dfd3ec' },
+  { id: 'game', name: '娱乐游戏区', sub: '沙发 · 街机 · 猫爬架', rect: { x: 34, y: 456, w: 256, h: 142 }, accent: '#e05d8f', floor: '#ecd3de' },
+  { id: 'meeting', name: '会议协作区', sub: '大屏 · 头脑风暴 · 白板', rect: { x: 386, y: 532, w: 448, h: 204 }, accent: '#3fa7a3', floor: '#d3eceb' },
+  { id: 'garden', name: '阳光花房', sub: '绿植 · 花圃 · 小憩', rect: { x: 846, y: 548, w: 196, h: 240 }, accent: '#5aa469', floor: '#d4ead3' },
+  { id: 'gym', name: '活力健身角', sub: '瑜伽 · 哑铃 · 骑行', rect: { x: 34, y: 610, w: 256, h: 200 }, accent: '#e59b3b', floor: '#f3e2c5' },
 ]
 
 export interface DeskSlot {
@@ -35,54 +38,68 @@ export interface DeskSlot {
   room: string
 }
 
-export const DESK_SLOTS: DeskSlot[] = [
-  { index: 0, x: 76, y: 118, w: 100, h: 36, seatX: 126, seatY: 106, room: 'studio' },
-  { index: 1, x: 330, y: 118, w: 100, h: 36, seatX: 380, seatY: 106, room: 'studio' },
-  { index: 2, x: 76, y: 242, w: 100, h: 36, seatX: 126, seatY: 230, room: 'studio' },
-  { index: 3, x: 330, y: 242, w: 100, h: 36, seatX: 380, seatY: 230, room: 'studio' },
-  { index: 4, x: 618, y: 118, w: 92, h: 36, seatX: 664, seatY: 106, room: 'design' },
-  { index: 5, x: 850, y: 118, w: 92, h: 36, seatX: 896, seatY: 106, room: 'design' },
-  { index: 6, x: 618, y: 242, w: 92, h: 36, seatX: 664, seatY: 230, room: 'design' },
-  { index: 7, x: 850, y: 242, w: 92, h: 36, seatX: 896, seatY: 230, room: 'design' },
-]
+const DESK_COLS = [300, 536, 772, 1008]
+const DESK_ROWS = [146, 326]
+export const DESK_SLOTS: DeskSlot[] = DESK_ROWS.flatMap((y, r) =>
+  DESK_COLS.map((x, c) => ({
+    index: r * 4 + c,
+    x, y, w: 142, h: 32,
+    seatX: x + 71, seatY: y + 54,
+    room: 'office',
+  })),
+)
 
-export const CONFERENCE_TABLE: Rect = { x: 128, y: 432, w: 304, h: 80 }
-export const SOFA_RECT: Rect = { x: 612, y: 500, w: 156, h: 42 }
-export const COFFEE_RECT: Rect = { x: 846, y: 352, w: 116, h: 36 }
-export const BOOKSHELF_RECT: Rect = { x: 600, y: 350, w: 116, h: 24 }
-export const OUTBOX_RECT: Rect = { x: 846, y: 494, w: 116, h: 54 }
-export const WHITEBOARD_RECT: Rect = { x: 58, y: 348, w: 184, h: 46 }
+export const CONFERENCE_TABLE: Rect = { x: 430, y: 614, w: 360, h: 78 }
+export const SOFA_RECT: Rect = { x: 52, y: 504, w: 172, h: 42 }
+export const COFFEE_RECT: Rect = { x: 50, y: 122, w: 194, h: 44 }
+export const BOOKSHELF_RECT: Rect = { x: 48, y: 334, w: 190, h: 32 }
+export const OUTBOX_RECT: Rect = { x: 1058, y: 628, w: 182, h: 64 }
+export const WHITEBOARD_RECT: Rect = { x: 404, y: 480, w: 176, h: 44 }
+export const MEETING_SCREEN_RECT: Rect = { x: 612, y: 480, w: 186, h: 44 }
+export const ARCADE_RECT: Rect = { x: 236, y: 464, w: 38, h: 48 }
+export const TV_CONSOLE_RECT: Rect = { x: 62, y: 446, w: 128, h: 46 }
+export const READ_TABLE_RECT: Rect = { x: 62, y: 402, w: 54, h: 30 }
+export const READ_CHAIR_RECT: Rect = { x: 188, y: 398, w: 42, h: 38 }
+export const GYM_BIKE_RECT: Rect = { x: 214, y: 672, w: 52, h: 40 }
+export const PRINTER_RECT: Rect = { x: 1072, y: 482, w: 68, h: 36 }
+export const SERVER_RACK_RECTS: Rect[] = [{ x: 1184, y: 462, w: 26, h: 104 }, { x: 1214, y: 462, w: 26, h: 104 }]
+export const GARDEN_TABLE_RECT: Rect = { x: 928, y: 620, w: 48, h: 36 }
+export const GARDEN_PLANTERS: Rect[] = [{ x: 854, y: 572, w: 26, h: 68 }, { x: 1008, y: 572, w: 26, h: 92 }, { x: 892, y: 756, w: 104, h: 24 }]
 
 export const MEET_SPOTS: Pt[] = [
-  { x: 180, y: 416 }, { x: 280, y: 414 }, { x: 380, y: 416 },
-  { x: 180, y: 534 }, { x: 280, y: 536 }, { x: 380, y: 534 },
-  { x: 102, y: 472 }, { x: 462, y: 472 },
+  { x: 482, y: 594 }, { x: 566, y: 594 }, { x: 654, y: 594 }, { x: 738, y: 594 },
+  { x: 482, y: 712 }, { x: 566, y: 712 }, { x: 654, y: 712 }, { x: 738, y: 712 },
 ]
 
 const FURNITURE_OBSTACLES: Rect[] = [
-  ...DESK_SLOTS.map((d) => ({ x: d.x - 2, y: d.y - 2, w: d.w + 4, h: d.h + 4 })),
+  ...DESK_SLOTS.map((d) => ({ x: d.x, y: d.y - 24, w: d.w, h: d.h + 24 })),
   CONFERENCE_TABLE,
   SOFA_RECT,
   COFFEE_RECT,
   BOOKSHELF_RECT,
   OUTBOX_RECT,
+  ARCADE_RECT,
+  TV_CONSOLE_RECT,
+  { x: 44, y: 68, w: 208, h: 48 },
+  READ_TABLE_RECT,
+  READ_CHAIR_RECT,
+  GYM_BIKE_RECT,
+  PRINTER_RECT,
+  ...SERVER_RACK_RECTS,
+  GARDEN_TABLE_RECT,
+  ...GARDEN_PLANTERS,
+  { x: 190, y: 784, w: 82, h: 20 },
+  { x: 248, y: 552, w: 28, h: 28 },
 ]
 
-// 内墙矩形，门洞处在矩形里直接留出缺口
 export const WALL_SEGMENTS: Rect[] = [
-  { x: 0, y: 0, w: 1000, h: 24 }, { x: 0, y: 616, w: 1000, h: 24 },
-  { x: 0, y: 0, w: 24, h: 640 }, { x: 976, y: 0, w: 24, h: 640 },
-  { x: 548, y: 24, w: 28, h: 134 }, { x: 548, y: 204, w: 28, h: 102 },
-  { x: 548, y: 334, w: 28, h: 124 }, { x: 548, y: 506, w: 28, h: 110 },
-  { x: 24, y: 306, w: 166, h: 28 },
-  { x: 250, y: 306, w: 210, h: 28 },
-  { x: 524, y: 306, w: 176, h: 28 },
-  { x: 760, y: 306, w: 216, h: 28 },
+  { x: 386, y: 468, w: 448, h: 12 },
 ]
 
 export const PLANTS: Pt[] = [
-  { x: 44, y: 44 }, { x: 526, y: 44 }, { x: 598, y: 44 }, { x: 954, y: 44 },
-  { x: 44, y: 596 }, { x: 526, y: 594 }, { x: 954, y: 594 }, { x: 794, y: 42 },
+  { x: 38, y: 38 }, { x: 1242, y: 38 }, { x: 1238, y: 214 }, { x: 1184, y: 426 },
+  { x: 1054, y: 790 }, { x: 1114, y: 790 }, { x: 1216, y: 790 }, { x: 366, y: 790 },
+  { x: 368, y: 484 }, { x: 1242, y: 430 },
 ]
 
 const PLANT_R = 10
@@ -92,6 +109,7 @@ function inRect(x: number, y: number, r: Rect): boolean {
 }
 
 export function isPointWalkable(x: number, y: number, pad = 6): boolean {
+  if (x < 24 + pad || x > WORLD_W - 24 - pad || y < 24 + pad || y > WORLD_H - 24 - pad) return false
   for (const w of WALL_SEGMENTS) {
     if (x >= w.x - pad && x <= w.x + w.w + pad && y >= w.y - pad && y <= w.y + w.h + pad) return false
   }
@@ -230,25 +248,26 @@ export interface IdleSpot {
 }
 
 export const IDLE_SPOTS: IdleSpot[] = [
-  { id: 'coffee', kind: 'coffee', label: '来杯热咖啡', x: 892, y: 414, dir: 'up' },
-  { id: 'read', kind: 'read', label: '翻翻书架上的资料', x: 654, y: 396, dir: 'up' },
-  { id: 'sofa1', kind: 'sofa', label: '在沙发上歇一会儿', x: 654, y: 554, dir: 'up' },
-  { id: 'sofa2', kind: 'sofa', label: '坐在地毯上放空', x: 726, y: 556, dir: 'up' },
-  { id: 'window', kind: 'window', label: '看看窗外的云', x: 790, y: 64, dir: 'up' },
-  { id: 'window2', kind: 'window', label: '在窗边透透气', x: 252, y: 62, dir: 'up' },
-  { id: 'think', kind: 'think', label: '在白板前理理思路', x: 150, y: 410, dir: 'up' },
-  { id: 'stretch', kind: 'stretch', label: '起来活动一下筋骨', x: 282, y: 582, dir: 'down' },
-  { id: 'lounge_chat', kind: 'chat', label: '去茶水间转转', x: 790, y: 430, dir: 'down' },
+  { id: 'coffee', kind: 'coffee', label: '去水吧来杯热咖啡', x: 96, y: 206, dir: 'up' },
+  { id: 'coffee2', kind: 'chat', label: '在咖啡吧台闲聊两句', x: 180, y: 206, dir: 'up' },
+  { id: 'read', kind: 'read', label: '去图书角翻本书', x: 142, y: 404, dir: 'up' },
+  { id: 'sofa', kind: 'sofa', label: '在沙发上歇一会儿', x: 118, y: 570, dir: 'up' },
+  { id: 'game', kind: 'stretch', label: '去游戏区打两把街机', x: 214, y: 492, dir: 'right' },
+  { id: 'gym', kind: 'stretch', label: '去瑜伽垫拉伸一下', x: 148, y: 724, dir: 'down' },
+  { id: 'garden', kind: 'window', label: '去阳光花房赏赏花', x: 916, y: 694, dir: 'up' },
+  { id: 'window', kind: 'window', label: '去落地窗边晒晒太阳', x: 1050, y: 76, dir: 'up' },
+  { id: 'board', kind: 'think', label: '在白板前理理思路', x: 388, y: 504, dir: 'right' },
+  { id: 'cat', kind: 'sofa', label: '去猫爬架逗逗小猫', x: 214, y: 568, dir: 'right' },
 ]
 
 export const ALONE_LINES: Record<IdleSpot['kind'], string[]> = {
-  coffee: ['这杯香气不错', '续命咖啡 time', '慢慢喝一口再干'],
+  coffee: ['这杯手冲真香', '续命咖啡 time', '慢慢喝一口再干'],
   read: ['这本书讲到点子上了', '记个小笔记', '翻两页找找灵感'],
-  sofa: ['发会儿呆也挺好', '伸个懒腰～', '阳光晒得暖洋洋'],
-  window: ['今天云走得真慢', '看看远处的树', '透口气，思路更清了'],
+  sofa: ['沙发太舒服了吧', '伸个懒腰～', '打两局放松一下'],
+  window: ['花房的花又开了', '阳光晒得暖洋洋', '透口气，思路更清了'],
   think: ['问题其实就那两步', '先把骨架理顺', '嗯……换个角度试试'],
-  stretch: ['肩膀松一松', '走一走精神多了', '活动活动手腕'],
-  chat: ['茶水间的茶包换新了', '要不要也来一杯', '歇口气再出发'],
+  stretch: ['肩膀松一松', '活动活动手腕', '走一走精神多了'],
+  chat: ['小猫今天好乖', '要不要也来一杯', '歇口气再出发'],
 }
 
 export const SOCIAL_OPENERS = [

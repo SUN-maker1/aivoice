@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref, watch } from 'vue'
-import type { ContextPreviewData, OfficeCharacter, OfficeMeta, OfficeTask } from '../lib/officeTypes'
+import type { ContextPreviewData, OfficeBlackboardEntry, OfficeCharacter, OfficeMeta, OfficeTask } from '../lib/officeTypes'
 import { OFFICE_PHASE_META, shortModelName, taskStatusMeta } from '../lib/officeTypes'
 import {
   addOfficeMemory, answerOfficeChoice, answerOfficeConfirm, clearOfficeHistory,
@@ -13,14 +13,20 @@ import OfficeAvatarBadge from './OfficeAvatarBadge.vue'
 import OfficeWorktreeCard from './OfficeWorktreeCard.vue'
 import OfficeHandoffBar from './OfficeHandoffBar.vue'
 import { formatScopeText, parseScopeText } from '../lib/officeCollab'
+import { mdToHtml } from '../lib/md'
+import { revealOfficePath } from '../lib/officeApi'
+import { officeReviewTask } from '../lib/officeApi'
+import { OFFICE_DEPT_PRESETS, fallbackAchievements } from '../lib/officePhase3'
 
 const props = defineProps<{
   character: OfficeCharacter
   tasks: OfficeTask[]
   meta: OfficeMeta
   allCharacters: OfficeCharacter[]
+  blackboard?: OfficeBlackboardEntry[]
   focusTab?: string
   focusSeq?: number
+  simple?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -30,7 +36,10 @@ const emit = defineEmits<{
   characterUpdated: [c: OfficeCharacter]
   openDeliverable: [payload: { taskId: string; index: number; name: string }]
   jumpToChar: [id: string]
+  taskUpdated: [t: OfficeTask]
+  openBlackboard: []
 }>()
+const boardPreview = computed(() => (props.blackboard || []).slice(0, 6))
 
 const tab = ref<'chat' | 'tasks' | 'brain' | 'memory'>('chat')
 const msgs = ref<Array<{ id: string; role: string; content: string; ts: number }>>([])
@@ -51,8 +60,9 @@ const newMemory = ref('')
 const confirmClear = ref(false)
 
 watch(
-  () => [props.focusTab, props.focusSeq],
+  () => [props.focusTab, props.focusSeq, props.simple],
   () => {
+    if (props.simple) { tab.value = 'chat'; return }
     if (props.focusTab === 'chat' || props.focusTab === 'tasks' || props.focusTab === 'brain' || props.focusTab === 'memory') {
       tab.value = props.focusTab
     }
@@ -87,7 +97,7 @@ function resetBrainForm() {
   Object.assign(brain, {
     model: c.model || '', thinking: c.thinking || 'auto', permission: c.permission,
     contextTurns: c.contextTurns, contextMaxTokens: c.contextMaxTokens, maxRounds: c.maxRounds,
-    lockModel: !!c.lockModel, wsId: c.wsId || '',
+    lockModel: !!c.lockModel, wsId: c.wsId || '', department: c.department || '研发部',
     contextSources: { ...c.contextSources }, capabilities: [...(c.capabilities || [])], writeScopesText: formatScopeText(c.writeScopes),
   })
 }
@@ -114,11 +124,9 @@ watch(
 )
 
 watch(
-  () => [charTasks.value.filter((t) => t.status === 'running').length, charTasks.value[0]?.updatedAt],
+  () => charTasks.value.filter((t) => t.status === 'running').length,
   (now, prev) => {
-    if (prev && now[0] === 0 && prev[0] !== undefined) {
-      window.setTimeout(() => void loadMessages(), 350)
-    }
+    if (prev > 0 && now === 0) window.setTimeout(() => void loadMessages(), 350)
   },
 )
 
@@ -126,6 +134,28 @@ watch(
   () => shownTask.value?.updatedAt,
   () => { void nextTick() },
 )
+
+
+const expandedMsgIds = reactive(new Set<string>())
+const msgHtmlMap = new Map<string, string>()
+function isLongMsg(t: string): boolean { return String(t || '').length > 200 }
+const renderedMsgMap = computed(() => {
+  const out = new Map<string, string>()
+  for (const m of msgs.value) {
+    const key = m.id + ':' + m.content.length + ':' + m.content.slice(-24)
+    let h = msgHtmlMap.get(key)
+    if (!h) {
+      try { h = mdToHtml(m.content) } catch { h = `<p>${String(m.content).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c] || c))}</p>` }
+      msgHtmlMap.set(key, h)
+    }
+    out.set(m.id, h)
+  }
+  return out
+})
+function toggleMsgExpand(id: string) {
+  if (expandedMsgIds.has(id)) expandedMsgIds.delete(id)
+  else expandedMsgIds.add(id)
+}
 
 async function loadMessages() {
   msgLoading.value = true
@@ -176,6 +206,74 @@ async function stopTask(t: OfficeTask) {
   await officeCancelTask(t.id).catch(() => {})
 }
 
+const reviewOpen = ref(false)
+const reviewFeedback = ref('')
+const reviewSaving = ref(false)
+
+watch(() => shownTask.value?.id, () => { reviewOpen.value = false })
+const stepsExpanded = ref(false)
+const reportRaw = ref(false)
+watch(() => shownTask.value?.id, () => { stepsExpanded.value = false; reportRaw.value = false })
+const mergedSteps = computed(() => {
+  const out: Array<{ text: string; ok?: boolean; done: boolean; count: number }> = []
+  for (const s of (shownTask.value?.steps || [])) {
+    const last = out[out.length - 1]
+    if (last && last.text === s.text && last.ok === s.ok) last.count++
+    else out.push({ text: s.text, ok: s.ok, done: s.done, count: 1 })
+  }
+  return out
+})
+const lastRun = computed(() => ((shownTask.value?.runLogs || []).slice(-1)[0] || null) as { cmd: string; output: string; exit?: number | null } | null)
+const reportHtml = computed(() => { try { return mdToHtml(shownTask.value?.report || '') } catch { return '' } })
+const shownWsId = computed(() => {
+  const t = shownTask.value
+  return String((t ? (t.execWsId || t.wsId) : '') || props.character?.wsId || '')
+})
+function openBestResult() {
+  const t = shownTask.value
+  if (!t?.deliverables?.length) { emit('openDeliverable', { taskId: t?.id || '', index: -1, name: '' }); return }
+  const htmlIt = t.deliverables.find((d) => d.kind === 'html') || t.deliverables.find((d) => d.kind !== 'report') || t.deliverables[0]
+  emit('openDeliverable', { taskId: t.id, index: htmlIt ? htmlIt.index : -1, name: htmlIt ? htmlIt.name : '' })
+}
+async function openTaskFolder() {
+  if (!shownWsId.value) { toast('本任务未绑定工作目录', { kind: 'info' }); return }
+  try { await revealOfficePath(shownWsId.value, ''); toast('已在资源管理器中打开目录', { kind: 'success' }) } catch (e: any) { toast(e?.message || '打开目录失败', { kind: 'error' }) }
+}
+
+async function approveShownTask() {
+  const t = shownTask.value
+  if (!t || reviewSaving.value) return
+  reviewSaving.value = true
+  try {
+    const nt = await officeReviewTask(t.id, { approved: true })
+    fullTasks[t.id] = nt
+    emit('taskUpdated', nt)
+    toast('已标记验收通过', { kind: 'success' })
+  } catch (e: any) { toast(e?.message || '操作失败', { kind: 'error' }) } finally { reviewSaving.value = false }
+}
+
+async function reworkShownTask() {
+  const t = shownTask.value
+  if (!t || reviewSaving.value) return
+  reviewSaving.value = true
+  try {
+    const nt = await officeReviewTask(t.id, { approved: false, feedback: reviewFeedback.value.trim() })
+    fullTasks[t.id] = nt
+    emit('taskUpdated', nt)
+    reviewOpen.value = false
+    reviewFeedback.value = ''
+    toast(`已退回给${props.character.name}返工，修改意见已注入本轮上下文`, { kind: 'success' })
+  } catch (e: any) { toast(e?.message || '退回失败', { kind: 'error' }) } finally { reviewSaving.value = false }
+}
+
+const charAch = computed(() => fallbackAchievements(props.character))
+const lvProgress = computed(() => {
+  const a = charAch.value
+  const done = props.character.stats?.done || 0
+  if (!a.nextAt) return 100
+  return Math.max(4, Math.min(100, Math.round(((done - a.prevMin) / Math.max(1, a.nextAt - a.prevMin)) * 100)))
+})
+
 async function retryTask(t: OfficeTask) {
   await officeRetryTask(t.id).then((nt) => { fullTasks[nt.id] = nt; selectedTaskId.value = nt.id }).catch((e) => toast(e.message, { kind: 'error' }))
 }
@@ -225,7 +323,7 @@ async function saveBrain() {
     const updated = await updateOfficeCharacter(props.character.id, {
       model: brain.model, thinking: brain.thinking, permission: brain.permission,
       contextTurns: Number(brain.contextTurns), contextMaxTokens: Number(brain.contextMaxTokens),
-      maxRounds: Number(brain.maxRounds), lockModel: !!brain.lockModel, wsId: brain.wsId || '',
+      maxRounds: Number(brain.maxRounds), lockModel: !!brain.lockModel, wsId: brain.wsId || '', department: String(brain.department || '').trim() || undefined,
       contextSources: { ...brain.contextSources }, capabilities: [...brain.capabilities], writeScopes: parseScopeText(brain.writeScopesText || ''),
     })
     emit('characterUpdated', updated)
@@ -295,6 +393,7 @@ function fmtTs(ts: number): string {
         <div class="oi-name-row">
           <b>{{ character.name }}</b>
           <span class="oi-phase" :style="{ color: phaseMeta.color, background: phaseMeta.color + '1f' }">{{ phaseMeta.label }}</span>
+          <span class="oi-lv" :style="{ color: charAch.color, background: charAch.color + '1c' }" :title="`累计交付 ${character.stats?.done || 0} 单`">Lv.{{ charAch.level }} {{ charAch.title }}</span>
         </div>
         <small>{{ character.role }} · {{ shortModelName(character.runtime?.model || character.model) }}</small>
       </div>
@@ -340,7 +439,7 @@ function fmtTs(ts: number): string {
       </template>
     </div>
 
-    <nav class="oi-tabs">
+    <nav v-if="!simple" class="oi-tabs">
       <button :class="{ on: tab === 'chat' }" @click="tab = 'chat'">私聊</button>
       <button :class="{ on: tab === 'tasks' }" @click="tab = 'tasks'">任务 <em v-if="activeTask">{{ charTasks.filter((t) => t.status === 'running').length }}</em></button>
       <button :class="{ on: tab === 'brain' }" @click="tab = 'brain'">大脑</button>
@@ -363,7 +462,8 @@ function fmtTs(ts: number): string {
         <div v-for="m in msgs" :key="m.id" class="oi-bubble-row" :class="{ user: m.role === 'user' }">
           <OfficeAvatarBadge v-if="m.role !== 'user'" :avatar="character.avatar" :size="26" />
           <div class="oi-bubble-body">
-            <div class="oi-bubble" :class="{ user: m.role === 'user' }">{{ m.content }}</div>
+            <div class="oi-bubble md" :class="{ user: m.role === 'user', clamp: isLongMsg(m.content) && !expandedMsgIds.has(m.id) }" v-html="renderedMsgMap.get(m.id) || ''" />
+          <button v-if="isLongMsg(m.content)" class="oi-msg-expand" @click="toggleMsgExpand(m.id)">{{ expandedMsgIds.has(m.id) ? '收起' : '展开全文' }}</button>
             <div class="oi-bubble-meta">
               <span>{{ fmtTs(m.ts) }}</span>
               <button v-if="m.role !== 'user' && !m.id.startsWith('local_')" title="把这条结论存进该角色的长期记忆" @click="addOfficeMemory(character.id, m.content.slice(0, 400)).then(c => { emit('characterUpdated', c); toast('已记入长期记忆', { kind: 'success' }) })">+ 记进记忆</button>
@@ -407,6 +507,12 @@ function fmtTs(ts: number): string {
             </div>
           </div>
           <div class="oi-td-title">{{ shownTask.title }}</div>
+          <div v-if="shownTask.reworkCount || shownTask.reviewStatus" class="oi-rv-chips">
+            <em v-if="shownTask.reworkCount" class="rw">第 {{ shownTask.reworkCount }} 次返工</em>
+            <em v-if="shownTask.reviewStatus === 'approved'" class="ok">已验收通过 ✓</em>
+            <em v-else-if="shownTask.reviewStatus === 'rejected'" class="no">曾被退回</em>
+          </div>
+          <div v-if="shownTask.lastFeedback && shownTask.reworkCount" class="oi-last-fb">返工要求：{{ shownTask.lastFeedback }}</div>
           <div v-if="shownTask.expected" class="oi-td-expected">验收：{{ shownTask.expected }}</div>
           <div v-if="shownTask.waitingReason" class="oi-wait-reason">⏳ {{ shownTask.waitingReason }}</div>
           <div v-if="shownTask.error" class="oi-td-err">{{ shownTask.error }}</div>
@@ -420,30 +526,57 @@ function fmtTs(ts: number): string {
             <pre>{{ shownTask.liveText.slice(-1800) }}</pre>
           </div>
 
-          <div class="oi-sec-cap">执行步骤 · {{ shownTask.steps?.length || 0 }}</div>
-          <div v-if="shownTask.steps?.length" class="oi-steps">
-            <div v-for="(s, i) in shownTask.steps.slice(-14)" :key="i" class="oi-step" :class="{ bad: s.ok === false }">
-              <i>{{ s.done ? (s.ok === false ? '×' : '✓') : '•' }}</i>
-              <span>{{ s.text }}</span>
+          <div v-if="shownTask.deliverables?.length || shownWsId" class="oi-result-sec">
+            <div class="oi-sec-cap">
+              <span>交付成果与效果</span>
+              <button v-if="shownTask.deliverables?.length" class="oi-link-btn strong" @click="openBestResult()">效果速览 / 全部文件</button>
+            </div>
+            <div class="oi-del-list">
+              <button v-for="d in shownTask.deliverables" :key="d.index" class="oi-del-item" :class="{ hl: d.kind === 'html' }" @click="emit('openDeliverable', { taskId: shownTask.id, index: d.index, name: d.name })">
+                <Icon :name="d.kind === 'html' ? 'globe' : 'file'" :size="13" />
+                <span class="nm">{{ d.name }}</span>
+                <em v-if="d.kind === 'html'" class="tag">点击看网页</em>
+                <Icon name="chevron-right" :size="12" />
+              </button>
+            </div>
+            <div class="oi-res-actions">
+              <button class="oi-btn-sm primary" @click="emit('openDeliverable', { taskId: shownTask.id, index: -1, name: '' })">▶ 直接预览成果效果</button>
+              <button v-if="shownWsId" class="oi-btn-sm" @click="openTaskFolder()">打开文件夹</button>
             </div>
           </div>
+
+          <div v-if="lastRun" class="oi-runbox">
+            <div class="oi-run-head">
+              <span>命令运行结果</span>
+              <em :class="{ bad: lastRun.exit !== 0 }">退出码 {{ lastRun.exit ?? 0 }}</em>
+            </div>
+            <div class="oi-run-cmd" :title="lastRun.cmd">$ {{ lastRun.cmd }}</div>
+            <pre class="oi-run-out">{{ lastRun.output || '（命令执行成功，无标准输出）' }}</pre>
+          </div>
+
+          <div class="oi-sec-cap oi-collap" @click="stepsExpanded = !stepsExpanded">
+            <span>执行步骤 · {{ shownTask.steps?.length || 0 }}</span>
+            <button class="oi-link-btn" @click.stop="stepsExpanded = !stepsExpanded">{{ stepsExpanded ? '收起过程' : '展开过程' }}</button>
+          </div>
+          <div v-if="shownTask.steps?.length && (stepsExpanded || shownTask.status === 'running')" class="oi-steps">
+            <div v-for="(s, i) in mergedSteps.slice(-30)" :key="i" class="oi-step" :class="{ bad: s.ok === false }">
+              <i>{{ s.done ? (s.ok === false ? '×' : '✓') : '•' }}</i>
+              <span class="stxt">{{ s.text }}<em v-if="s.count > 1" class="cnt">×{{ s.count }}</em></span>
+            </div>
+          </div>
+          <div v-else-if="!shownTask.steps?.length" class="oi-steps-empty">过程记录暂无</div>
 
           <template v-if="shownTask.report">
             <div class="oi-sec-cap">
-              <span>{{ shownTask.kind === 'summary' ? '汇总汇报' : '任务汇报' }}</span>
-              <button class="oi-link-btn" @click="saveReportMemory(shownTask)">+ 存入记忆</button>
+              <span>{{ shownTask.kind === 'review' ? '质检报告' : shownTask.kind === 'summary' ? '汇总汇报' : '任务汇报（可拖选复制）' }}</span>
+              <div class="oi-rep-tools">
+                <button class="oi-link-btn" @click="reportRaw = !reportRaw">{{ reportRaw ? '排版视图' : '原文视图' }}</button>
+                <button class="oi-link-btn" @click="saveReportMemory(shownTask)">+ 存入记忆</button>
+              </div>
             </div>
-            <pre class="oi-report">{{ shownTask.report }}</pre>
+            <div v-if="!reportRaw" class="oi-report md" v-html="reportHtml" />
+            <pre v-else class="oi-report">{{ shownTask.report }}</pre>
           </template>
-
-          <div v-if="shownTask.deliverables?.length" class="oi-deliverables">
-            <div class="oi-sec-cap">交付物</div>
-            <button v-for="d in shownTask.deliverables" :key="d.index" class="oi-del-item" @click="emit('openDeliverable', { taskId: shownTask.id, index: d.index, name: d.name })">
-              <Icon :name="d.kind === 'html' ? 'globe' : 'file'" :size="13" />
-              <span>{{ d.name }}</span>
-              <Icon name="chevron-right" :size="12" />
-            </button>
-          </div>
 
           <OfficeWorktreeCard
             v-if="shownTask.worktree || shownTask.useWorktree"
@@ -451,6 +584,24 @@ function fmtTs(ts: number): string {
             :worktree="shownTask.worktree"
             @updated="(w) => { fullTasks[shownTask.id] = { ...shownTask, worktree: w } }"
           />
+          <div v-if="shownTask.kind !== 'review' && ['done', 'failed', 'stopped'].includes(shownTask.status)" class="oi-review-panel">
+            <div class="oi-rv-head"><b>交付验收</b><span>通过后归档；退回则带着你的意见原地返工</span></div>
+            <div class="oi-rv-btns">
+              <button type="button" class="ok" :disabled="reviewSaving" @click="approveShownTask">✓ 验收通过</button>
+              <button type="button" class="warn" :disabled="reviewSaving" @click="reviewOpen = !reviewOpen">退回返工</button>
+            </div>
+            <div v-if="reviewOpen" class="oi-rv-edit">
+              <textarea v-model="reviewFeedback" rows="2" placeholder="写清哪里要改（例如：结论再精炼些、补上数据来源、配色更柔和）…" />
+              <button type="button" :disabled="reviewSaving" @click="reworkShownTask">{{ reviewSaving ? '正在退回…' : '确认退回并让 TA 重做' }}</button>
+            </div>
+            <div v-if="shownTask.reviews?.length" class="oi-rv-history">
+              <div v-for="(rv, ri) in shownTask.reviews.slice().reverse().slice(0, 4)" :key="ri" class="oi-rvh-item" :class="{ no: !rv.approved }">
+                <span>{{ rv.approved ? '✓ 验收通过' : '↩ 退回修改' }} · {{ rv.reviewer }}</span>
+                <p>{{ rv.feedback }}</p>
+              </div>
+            </div>
+          </div>
+
           <OfficeHandoffBar
             :task="shownTask"
             :tasks="tasks"
@@ -510,7 +661,21 @@ function fmtTs(ts: number): string {
         <span>默认写入范围（越界写入自动拦截）</span>
         <input v-model="brain.writeScopesText" class="oi-select" placeholder="例如 src/ui/**, docs/*.md（逗号分隔，留空不限）" />
       </div>
+      <div class="oi-field">
+        <span>所属部门（可用于花名册筛选与按部门一键派活）</span>
+        <input v-model="brain.department" class="oi-select" list="oi-dept-presets" placeholder="如：研发部 / 设计部 / 定制小组" maxlength="20" />
+        <datalist id="oi-dept-presets"><option v-for="d in OFFICE_DEPT_PRESETS" :key="d" :value="d" /></datalist>
+      </div>
       <button class="oi-save-brain" :disabled="brainSaving" @click="saveBrain">{{ brainSaving ? '保存中…' : '保存大脑与权限配置' }}</button>
+
+      <div class="oi-board-box">
+        <div class="oi-sec-cap"><span>他会读到的团队共享记忆（黑板）</span><button class="oi-link-btn" @click="emit('openBlackboard')">管理黑板 →</button></div>
+        <div v-if="!boardPreview.length" class="oi-muted center">共享黑板还是空的，你和成员的约定会自动同步到这里</div>
+        <div v-for="e in boardPreview" :key="e.id" class="oi-bb-item" :title="e.text">
+          <span class="tag" :class="{ pin: e.pinned }">{{ e.pinned ? '置顶' : e.kind }}</span>
+          <p>{{ e.text }}</p>
+        </div>
+      </div>
 
       <div class="oi-ctx-preview">
         <div class="oi-sec-cap">他会看到什么 · 实时上下文预览</div>
@@ -536,6 +701,17 @@ function fmtTs(ts: number): string {
 
     <!-- Tab 4：记忆 -->
     <div v-else class="oi-pane oi-memory-pane">
+      <div class="oi-honor-card">
+        <div class="oi-hh-top">
+          <span class="oi-hh-badge" :style="{ color: charAch.color, background: charAch.color + '1c' }"><Icon name="trophy" :size="13" /> Lv.{{ charAch.level }} · {{ charAch.title }}</span>
+          <span class="oi-hh-next">{{ charAch.nextAt ? `再交付 ${Math.max(0, charAch.nextAt - (character.stats?.done || 0))} 单晋升「${charAch.nextTitle}」` : '已达最高荣誉段位' }}</span>
+        </div>
+        <div class="oi-hh-bar"><i :style="{ width: lvProgress + '%', background: charAch.color }" /></div>
+        <div v-if="charAch.trophies.length" class="oi-hh-trophies">
+          <span v-for="tr in charAch.trophies" :key="tr.id" class="oi-trophy" :style="{ color: tr.color, borderColor: tr.color + '44' }" :title="tr.desc"><Icon :name="tr.icon" :size="11" /> {{ tr.label }}</span>
+        </div>
+        <p v-else class="oi-hh-tip">完成第 1 份交付即可获得首枚荣誉徽章</p>
+      </div>
       <div class="oi-stats-grid">
         <div><b>{{ character.stats?.done || 0 }}</b><small>完成任务</small></div>
         <div><b>{{ (character.stats?.tokens || 0) > 1000 ? ((character.stats?.tokens || 0) / 1000).toFixed(1) + 'k' : (character.stats?.tokens || 0) }}</b><small>累计 Token</small></div>
@@ -792,4 +968,101 @@ function fmtTs(ts: number): string {
 .oi-scope-chips .cap { font-size: 10px; color: var(--txt-dim); margin-right: 2px; }
 .oi-scope-chips code { font-size: 10px; padding: 1px 6px; border-radius: 5px; background: var(--surface); border: 1px solid var(--line); }
 .oi-scope-chips em { font-size: 10px; font-style: normal; color: #9b5de5; padding: 1px 6px; border-radius: 5px; background: rgba(155,93,229,0.12); }
+.oi-lv { font-size: 9.5px; font-weight: 700; padding: 2px 6px; border-radius: 6px; white-space: nowrap; }
+.oi-rv-chips { display: flex; gap: 5px; margin-top: 5px; flex-wrap: wrap; }
+.oi-rv-chips em { font-style: normal; font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 5px; }
+.oi-rv-chips em.rw { background: rgba(155,93,229,0.14); color: #9b5de5; }
+.oi-rv-chips em.ok { background: rgba(107,203,119,0.15); color: #3fa65a; }
+.oi-rv-chips em.no { background: rgba(224,159,62,0.15); color: #d48c1e; }
+.oi-last-fb { margin-top: 6px; font-size: 10.5px; color: var(--txt-dim); background: var(--surface); border-radius: 7px; padding: 5px 8px; line-height: 1.45; }
+.oi-review-panel { margin-top: 10px; padding: 9px 10px; border-radius: 11px; background: var(--surface); border: 1px solid var(--line); }
+.oi-rv-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+.oi-rv-head b { font-size: 11px; }
+.oi-rv-head span { font-size: 9.5px; color: var(--txt-dim); }
+.oi-rv-btns { display: flex; gap: 6px; margin-top: 7px; }
+.oi-rv-btns button { height: 26px; padding: 0 10px; border-radius: 7px; font-size: 11px; font-weight: 600; cursor: pointer; border: 1px solid; }
+.oi-rv-btns .ok { background: rgba(107,203,119,0.12); color: #3fa65a; border-color: rgba(107,203,119,0.35); }
+.oi-rv-btns .warn { background: rgba(224,159,62,0.12); color: #d48c1e; border-color: rgba(224,159,62,0.35); }
+.oi-rv-edit { margin-top: 7px; display: flex; flex-direction: column; gap: 5px; }
+.oi-rv-edit textarea { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--txt); padding: 6px 8px; font-size: 11px; resize: vertical; }
+.oi-rv-edit button { height: 28px; border: none; border-radius: 7px; background: #d48c1e; color: #fff; font-size: 11px; font-weight: 600; cursor: pointer; }
+.oi-rv-history { margin-top: 8px; display: flex; flex-direction: column; gap: 5px; }
+.oi-rvh-item { padding: 5px 7px; border-radius: 7px; background: rgba(107,203,119,0.07); font-size: 10px; }
+.oi-rvh-item.no { background: rgba(224,159,62,0.1); }
+.oi-rvh-item span { font-weight: 600; color: var(--txt-dim); }
+.oi-rvh-item p { margin: 2px 0 0; font-size: 10.5px; line-height: 1.45; }
+.oi-honor-card { margin-bottom: 11px; padding: 11px 12px; border-radius: 13px; background: linear-gradient(135deg, rgba(233,178,76,0.1), var(--surface)); border: 1px solid rgba(233,178,76,0.28); }
+.oi-hh-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.oi-hh-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 700; padding: 3px 8px; border-radius: 7px; }
+.oi-hh-next { font-size: 10px; color: var(--txt-dim); }
+.oi-hh-bar { height: 5px; border-radius: 4px; background: var(--surface-2); overflow: hidden; margin-top: 8px; }
+.oi-hh-bar i { display: block; height: 100%; border-radius: 4px; transition: width 0.3s; }
+.oi-hh-trophies { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 9px; }
+.oi-trophy { display: inline-flex; align-items: center; gap: 3px; font-size: 10px; font-weight: 600; padding: 2px 7px; border-radius: 6px; border: 1px solid; background: var(--bg); }
+.oi-hh-tip { margin: 8px 0 0; font-size: 10px; color: var(--txt-dim); }
+.oi-pane { overflow-x: hidden; }
+.oi-td-head { flex-wrap: nowrap; gap: 6px; }
+.oi-td-model { flex: none; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oi-td-title { overflow-wrap: anywhere; }
+.oi-board-box { margin-top: 12px; }
+.oi-bb-item { display: flex; align-items: flex-start; gap: 6px; padding: 5px 7px; border-radius: 7px; background: var(--surface); margin-bottom: 4px; }
+.oi-bb-item .tag { flex: none; font-size: 9.5px; font-weight: 600; padding: 1px 5px; border-radius: 4px; background: var(--surface-2); color: var(--txt-dim); margin-top: 1px; }
+.oi-bb-item .tag.pin { background: rgba(233,180,76,0.2); color: #d48c1e; }
+.oi-bb-item p { margin: 0; font-size: 10.5px; line-height: 1.45; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+
+/* —— 检视器排版修复与可选中 —— */
+.oi-pane { user-select: text; cursor: auto; }
+.oi-pane button, .oi-tabs, .oi-head, .oi-sec-cap button { user-select: none; }
+.oi-name-row { flex-wrap: wrap; row-gap: 4px; }
+.oi-name-row b, .oi-phase, .oi-lv { white-space: nowrap; flex: none; }
+.oi-head-btns { flex: none; }
+.oi-td-head { flex-wrap: wrap; }
+.oi-task-status { width: auto !important; height: auto !important; display: inline-flex; align-items: center; white-space: nowrap; flex: none; border-radius: 6px; }
+.oi-td-model { white-space: nowrap; }
+.oi-td-title { font-size: 12.5px; font-weight: 600; line-height: 1.5; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.oi-del-list { display: flex; flex-direction: column; gap: 5px; }
+.oi-del-item { display: flex; align-items: center; gap: 7px; padding: 7px 9px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--txt); font-size: 11.5px; cursor: pointer; text-align: left; width: 100%; }
+.oi-del-item .nm { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oi-del-item.hl { border-color: rgba(77, 182, 163, 0.45); background: rgba(77, 182, 163, 0.09); }
+.oi-del-item .tag { font-size: 10px; color: #3fa67c; font-style: normal; font-weight: 600; white-space: nowrap; flex: none; }
+.oi-res-actions { display: flex; gap: 6px; margin-top: 7px; flex-wrap: wrap; }
+.oi-btn-sm.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.oi-runbox { margin-top: 10px; padding: 8px 10px; border-radius: 10px; background: #1b2030; color: #d8f3e5; border: 1px solid rgba(120, 200, 160, 0.2); }
+.oi-run-head { display: flex; justify-content: space-between; align-items: center; font-size: 10.5px; font-weight: 600; color: #9ad1b8; }
+.oi-run-head em { font-style: normal; font-size: 10px; padding: 1px 6px; border-radius: 5px; background: rgba(107, 203, 119, 0.18); color: #6bcb77; }
+.oi-run-head em.bad { background: rgba(231, 111, 81, 0.2); color: #e76f51; }
+.oi-run-cmd { margin-top: 4px; font-family: var(--font-mono); font-size: 10px; color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.oi-run-out { margin: 5px 0 0; font-family: var(--font-mono); font-size: 11px; line-height: 1.5; white-space: pre-wrap; word-break: break-word; max-height: 170px; overflow-y: auto; color: #d8f3e5; user-select: text; }
+.oi-collap { cursor: pointer; user-select: none; }
+.oi-steps-empty { font-size: 11px; color: var(--txt-dim); padding: 4px 0; }
+.oi-step .stxt { min-width: 0; word-break: break-word; }
+.oi-step .cnt { font-style: normal; margin-left: 5px; font-size: 10px; padding: 0 4px; border-radius: 4px; background: rgba(231,111,81,0.15); color: #e76f51; }
+.oi-rep-tools { display: flex; gap: 8px; align-items: center; }
+.oi-link-btn.strong { font-weight: 700; }
+.oi-report.md { font-size: 12px; line-height: 1.65; max-height: 340px; user-select: text; }
+.oi-report.md :deep(table) { border-collapse: collapse; width: 100%; margin: 8px 0; font-size: 11px; }
+.oi-report.md :deep(th), .oi-report.md :deep(td) { border: 1px solid var(--line); padding: 4px 7px; text-align: left; }
+.oi-report.md :deep(pre) { overflow-x: auto; background: rgba(0,0,0,0.15); padding: 8px; border-radius: 7px; }
+
+/* 可读性与点击热区微调 */
+.oi-phase { font-size: 11px !important; }
+.oi-id small { font-size: 11.5px !important; }
+.oi-lv { font-size: 10.5px !important; }
+.oi-head-btns button { width: 30px !important; height: 30px !important; }
+
+.oi-bubble.md { white-space: normal; font-size: 12.5px; line-height: 1.62; background: var(--surface); border: 1px solid var(--line); color: var(--txt); max-width: 100%; }
+.oi-bubble.user.md { background: rgba(var(--accent-rgb), 0.14); border-color: rgba(var(--accent-rgb), 0.22); }
+.oi-bubble.md :deep(h1), .oi-bubble.md :deep(h2), .oi-bubble.md :deep(h3), .oi-bubble.md :deep(h4) { font-size: 13px !important; font-weight: 700 !important; margin: 7px 0 4px !important; line-height: 1.4 !important; }
+.oi-bubble.md :deep(h1:first-child), .oi-bubble.md :deep(h2:first-child), .oi-bubble.md :deep(p:first-child) { margin-top: 0 !important; }
+.oi-bubble.md :deep(p) { margin: 0 0 6px; }
+.oi-bubble.md :deep(p:last-child) { margin-bottom: 0; }
+.oi-bubble.md :deep(ul), .oi-bubble.md :deep(ol) { margin: 4px 0; padding-left: 17px; }
+.oi-bubble.md :deep(pre) { font-size: 11px; max-height: 180px; overflow: auto; background: var(--code-bg, rgba(0,0,0,0.22)); border-radius: 7px; padding: 7px 9px; margin: 6px 0; white-space: pre; }
+.oi-bubble.md :deep(table) { display: block; max-width: 100%; overflow-x: auto; font-size: 11px; border-collapse: collapse; }
+.oi-bubble.md :deep(th), .oi-bubble.md :deep(td) { border: 1px solid var(--line); padding: 3px 6px; }
+.oi-bubble.md.clamp { max-height: 190px; overflow: hidden; position: relative; }
+.oi-bubble.md.clamp::after { content: ''; position: absolute; left: 0; right: 0; bottom: 0; height: 30px; background: linear-gradient(transparent, var(--surface)); pointer-events: none; }
+.oi-msg-expand { border: none; background: none; color: var(--accent-text, var(--accent)); font-size: 11px; cursor: pointer; padding: 2px 0 0; text-align: left; }
+.oi-bubble-meta { font-size: 10.5px; margin-top: 4px; }
+.oi-chat-input textarea { background: var(--surface); color: var(--txt); }
 </style>

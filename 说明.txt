@@ -35,12 +35,20 @@ SCODE · 电脑端
     Space（按住）      说话，松开即发送（光标不在输入框时）
     Enter 发送 · Shift + Enter 换行
 
-【源码开发】
+【给别的电脑直接安装】
+  下载页：https://gitee.com/SUM11123/aimyapp/releases
+  下载 AIVoice-Setup-x.y.z.exe 双击安装；若整包未直接上传，下载 Download-Full-EXE-x.y.z.bat 双击会自动下载分卷、合并校验并启动安装。
+  网页里的 vX.Y.Z.zip 是 Gitee 自动附带的源码包，不是安装包。安装版无需 Node/Python，数据在 %APPDATA%\AIVoice。
+
+【源码开发 / 换电脑跑源码】
+  新电脑克隆 GitHub 源码仓后先双击「源码环境安装.bat」：自动准备 Node 22+、安装四端依赖、构建后端与双前端。
   电脑端.bat          启动 TS 后端服务（0.0.0.0:8080，数据目录用仓库的 ios\）并自动打开浏览器
+  桌面调试.bat        重编后端+桌面端后打开 Electron 原生窗口
   server\             TS 后端（Hono）：npm run dev / typecheck / test / build（build 同时产出 server.cjs + cli.cjs）
   desktop\            电脑端前端（Vue3 + Vite）：npm run build
   ios\web\            手机端前端（Vue3 + Vite）：npm run build
   electron\           Electron 壳与打包配置（electron-builder.yml）
+  详见根目录 README.md。
 
 【源码模式下的手机端】
   · 后端监听 0.0.0.0:8080，手机与电脑连同一 Wi-Fi，浏览器打开 http://电脑IP:8080
@@ -49,12 +57,12 @@ SCODE · 电脑端
   · 公网隧道：装了 SakuraFrp 启动器时，面板开关直接拉起/停止；也可手动跑 tunnel.bat（cloudflared）
 
 【重新打包 / 发版】
-  1. 改代码后跑一遍质量门禁：
-     cd server && npm run typecheck && npm test && npm run build
-     cd desktop && npm run build
-     cd ios/web && npm run build
-  2. 本地预览安装包：双击「打包预览.bat」（不改版本号、不推 git）
-  3. 正式发布：双击「3-发布新版.bat」（版本号 +1 → 构建 → NSIS → 推送 → Release）
+  1. 本地预览安装包：双击「打包预览.bat」（不改版本号、不提交 git、不上传，产物在 dist-electron-dev-版本\）
+  2. 正式一键发版：准备好 gitee-token.txt（或环境变量 GITEE_TOKEN）后双击「3-发布新版.bat」：
+     版本号 +1 → 类型检查与双前端单测 → 构建 server/desktop/ios-web → NSIS → 安全提交并推送 GitHub main 与 tag
+     → Gitee 分卷/一键安装脚本/latest.yml 上传并逐个核验 → 更新并读回验证版本指针。任一步失败即停并返回失败。
+  3. Gitee 上传中断后续传（不重建、不改版本）：powershell -ExecutionPolicy Bypass -File release.ps1 -Resume -Ver 版本号
+  4. 需要同时发 GitHub Release 二进制：运行 3-发布新版.bat -AlsoGitHub
 
 【数据与手机端】
   · 数据目录：%APPDATA%\AIVoice（config.json、sessions.db、kb.db、certs）

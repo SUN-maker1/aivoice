@@ -23,6 +23,10 @@ async function main() {
   const core = lean.find((t) => t.function.name === 'ws_read_file')
   check('核心工具完整参数', Object.keys(core.function.parameters.properties || {}).length > 0)
   check('核心集不含长尾', !CORE_TOOL_NAMES.has('ws_agent'))
+  check('工作区视觉自检工具 ws_preview / ws_browser 常驻完整 schema', ['ws_preview', 'ws_browser'].every((n) => {
+    const t = lean.find((x) => x.function.name === n)
+    return !!t && Object.keys(t.function.parameters?.properties || {}).length > 0
+  }))
   check('全量模式包含全部工具', full.every((t) => Object.keys(t.function.parameters.properties || {}).length > 0) && full.length > lean.length)
 
   console.log('\n== token 节省 ==')

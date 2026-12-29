@@ -58,6 +58,43 @@ function budgetFor(level: string): number {
   return BUDGETS[level] || 1024
 }
 
+/** effort 风格（reasoning_effort）没有显式 thinking budget，高/超高/持续档需要保证输出上限足够容纳思考+正文；
+ *  只在主对话发送副本上抬（chat.ts 使用），显式 body.max_tokens 不强抬；上游若限得更低由 400 自适配并记忆。 */
+export function effortMinMaxTokensForLevel(level: string): number | undefined {
+  // DeepSeek high 实测思考可达 2 万+ tokens、max(xhigh) 可达 3.4 万+；18k/34k 下限会让首轮思考吃光 max_tokens 正文 0 字白等两分钟。
+  if (level === 'high') return 28_672
+  if (level === 'xhigh' || level === 'persistent') return 49_152
+  return undefined
+}
+
+/** 本轮基础 max_tokens：显式 body.max_tokens 永远优先；非 CU 工作区编程轮给 32768 下限，防全局 cfg.max_tokens=8192 把长代码/思考一起截断。 */
+export function resolveTurnBaseMaxTokens(opts: {
+  bodyMaxTokens: number
+  persistentLongTask: boolean
+  persistentMaxTokens: number
+  ctxTokens: number
+  workspaceCoding: boolean
+  cfgMaxTokens: number
+}): number {
+  const bodyMax = Math.trunc(Number(opts.bodyMaxTokens) || 0)
+  if (bodyMax > 0) return bodyMax
+  if (opts.persistentLongTask) return Math.min(opts.persistentMaxTokens, Math.max(16_384, Math.floor(opts.ctxTokens * 0.3)))
+  const cfgMax = Math.trunc(Number(opts.cfgMaxTokens) || 0)
+  return opts.workspaceCoding ? Math.max(cfgMax, 32_768) : cfgMax
+}
+
+/** 单次 HTTP 流总墙钟：显式 upstream_timeout_ms 优先；非 CU 工作区编程默认 15 分钟（让 DeepSeek max 思考想完，死连接仍由 60s 空闲看门狗抓）。 */
+export function resolveStreamBudgetMs(opts: {
+  overrideMs: number
+  persistentLongTask: boolean
+  persistentBudgetMs: number
+  workspaceNonCu: boolean
+}): number {
+  if (opts.overrideMs > 0) return Math.min(7_200_000, Math.max(30_000, Math.trunc(opts.overrideMs)))
+  if (opts.persistentLongTask) return opts.persistentBudgetMs
+  return opts.workspaceNonCu ? 900_000 : 300_000
+}
+
 export function minTokensForThinkingParams(params: Cfg): number | undefined {
   if (!params || typeof params !== 'object') return undefined
   const t = params.thinking
@@ -172,18 +209,26 @@ function makeWire(prov: Cfg, model: string, levelInput: string, style: WireStyle
         ...baseExtra,
       }
     }
-    const xhighVal = model.toLowerCase().includes('deepseek') && !flags.maxEffortNotSupported ? 'max' : 'high'
+    const isDeepseek = model.toLowerCase().includes('deepseek')
+    const xhighVal = isDeepseek && !flags.maxEffortNotSupported ? 'max' : 'high'
     const map: Record<string, string> = { off: 'none', low: 'low', medium: 'medium', high: 'high', xhigh: xhighVal, persistent: xhighVal }
     let val = flags.effortValue || map[level] || 'low'
     if (level === 'off' && flags.offNotSupported) val = flags.effortValue || 'low'
     const clampedOff = level === 'off' && val !== 'none'
+    // 非 deepseek 的 effort 模型没有 max 档：xhigh/persistent 实际只发 high，必须明确告知（不静默降级）
+    const clampedEffort = !clampedOff && !isDeepseek && (level === 'xhigh' || level === 'persistent') && !flags.effortValue
+    const note = clampedOff
+      ? `该模型/网关不支持完全关闭思考（none），off 已按 ${val} 档实际下发（你的档位设置未改动）`
+      : clampedEffort
+        ? `该模型不支持 ${level} 的 max 思考强度，已按 high 档实际下发（你的档位设置未改动）`
+        : ''
     return {
       params: { reasoning_effort: val },
       style,
       requestedLevel: level,
-      appliedLevel: clampedOff ? (val === 'minimal' ? 'minimal' : val) : level,
-      clamped: clampedOff,
-      note: clampedOff ? `该模型/网关不支持完全关闭思考（none），off 已按 ${val} 档实际下发（你的档位设置未改动）` : '',
+      appliedLevel: clampedOff ? (val === 'minimal' ? 'minimal' : val) : clampedEffort ? 'high' : level,
+      clamped: clampedOff || clampedEffort,
+      note,
       ...baseExtra,
     }
   }

@@ -32,6 +32,12 @@ export class OfficeRepository {
         CREATE TABLE IF NOT EXISTS office_kv(
           key TEXT PRIMARY KEY, value TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS office_routines(
+          id TEXT PRIMARY KEY, enabled INTEGER DEFAULT 1, next_run REAL, updated REAL NOT NULL, data TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS office_blackboard(
+          id TEXT PRIMARY KEY, ts REAL NOT NULL, pinned INTEGER DEFAULT 0, data TEXT NOT NULL
+        );
       `)
       this.ready = true
     }
@@ -67,6 +73,14 @@ export class OfficeRepository {
   saveTask(t: Cfg): void {
     this.db().prepare('INSERT OR REPLACE INTO office_tasks(id, character_id, group_id, status, updated, data) VALUES(?,?,?,?,?,?)')
       .run(t.id, t.characterId || '', t.groupId || '', t.status || 'queued', Date.now() / 1000, JSON.stringify(t))
+  }
+
+  deleteTasks(ids: string[]): void {
+    if (!ids.length) return
+    const db = this.db()
+    const stmt = db.prepare('DELETE FROM office_tasks WHERE id=?')
+    const runAll = db.transaction((list: string[]) => { for (const id of list) stmt.run(id) })
+    runAll(ids)
   }
 
   loadGroups(limit = 60): Cfg[] {
@@ -113,6 +127,42 @@ export class OfficeRepository {
 
   clearMessages(characterId: string): void {
     this.db().prepare('DELETE FROM office_messages WHERE character_id=?').run(characterId)
+  }
+
+  loadRoutines(): Cfg[] {
+    return this.db().prepare('SELECT data FROM office_routines ORDER BY updated DESC').all()
+      .map((r: any) => { try { return JSON.parse(r.data) } catch { return null } })
+      .filter(Boolean)
+  }
+
+  saveRoutine(r: Cfg): void {
+    this.db().prepare('INSERT OR REPLACE INTO office_routines(id, enabled, next_run, updated, data) VALUES(?,?,?,?,?)')
+      .run(r.id, r.enabled ? 1 : 0, Number(r.nextRunAt || 0), Date.now() / 1000, JSON.stringify(r))
+  }
+
+  deleteRoutine(id: string): void {
+    this.db().prepare('DELETE FROM office_routines WHERE id=?').run(id)
+  }
+
+  loadBlackboard(limit = 80): Cfg[] {
+    return this.db().prepare('SELECT data FROM office_blackboard ORDER BY ts DESC LIMIT ?').all(Math.max(1, Math.min(200, limit)))
+      .map((r: any) => { try { return JSON.parse(r.data) } catch { return null } })
+      .filter(Boolean)
+  }
+
+  saveBlackboardEntry(e: Cfg): void {
+    this.db().prepare('INSERT OR REPLACE INTO office_blackboard(id, ts, pinned, data) VALUES(?,?,?,?)')
+      .run(e.id, Number(e.ts || Date.now()), e.pinned ? 1 : 0, JSON.stringify(e))
+  }
+
+  deleteBlackboardEntry(id: string): void {
+    this.db().prepare('DELETE FROM office_blackboard WHERE id=?').run(id)
+  }
+
+  pruneBlackboard(keepUnpinned = 50): void {
+    this.db().prepare(`DELETE FROM office_blackboard WHERE pinned=0 AND id NOT IN (
+      SELECT id FROM office_blackboard WHERE pinned=0 ORDER BY ts DESC LIMIT ?
+    )`).run(keepUnpinned)
   }
 
   getKv<T>(key: string, fallback: T): T {

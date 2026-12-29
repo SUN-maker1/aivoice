@@ -15,17 +15,11 @@ import { fmtTokens, messagesTokens } from '../lib/context'
 import { activeModel, activeModelMeta, allProviders, fmtCtx, THINK_INFO } from '../lib/models'
 import { t } from '../lib/i18n'
 import { localizeToolLabel } from '../lib/toolLabel'
+import { starPetVariant, starPetTone } from '../lib/starPet'
 import Icon from './Icon.vue'
 import UiButton from './ui/UiButton.vue'
 import UiIconButton from './ui/UiIconButton.vue'
 
-const props = withDefaults(
-  defineProps<{
-    petVariant?: 'star4' | 'burst8'
-    petTone?: 'gemini' | 'claude'
-  }>(),
-  { petVariant: 'star4', petTone: 'gemini' },
-)
 import UiPopover from './ui/UiPopover.vue'
 import ModelPickPop from './ModelPickPop.vue'
 import ThinkSlider from './ThinkSlider.vue'
@@ -691,11 +685,6 @@ function onSendClick() {
   if (state.streaming) stop()
   else doSend()
 }
-function onFocus() {
-  ui.stick = true
-  scrollToBottom(true, true)
-}
-
 /* ---------------- 输入框内 / 斜杠命令（Codex / Gemini 同款） ----------------
  * 只在「行首或空白后」触发，避免和 Windows 路径 C:\foo 冲突。
  * 命令不离开输入框：↑↓ 选、Tab 补全、Enter 执行；Esc 收起。 */
@@ -1462,7 +1451,7 @@ watch(
       @dragleave="onDragLeave"
       @drop="onDrop"
     >
-      <PixelBuddy :streaming="state.streaming" :text="text" :variant="props.petVariant" :tone="props.petTone" />
+      <PixelBuddy :streaming="state.streaming" :text="text" :variant="starPetVariant" :tone="starPetTone" />
       <i class="cp-ai-glow" aria-hidden="true"></i>
       <i class="cp-ai-line" aria-hidden="true"></i>
       <!-- 附件条 -->
@@ -1517,7 +1506,6 @@ watch(
         spellcheck="false"
         @input="onTextInput"
         @keydown="onEnter"
-        @focus="onFocus"
         @paste="onPaste"
       ></textarea>
 
@@ -2108,9 +2096,8 @@ watch(
   background-position: 0% 50%;
   -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 14%, #000 86%, transparent 100%);
   mask-image: linear-gradient(90deg, transparent 0, #000 14%, #000 86%, transparent 100%);
-  opacity: 0.34;
-  transition: opacity 0.45s ease;
-  animation: cp-ai-line-flow 10s ease-in-out infinite alternate;
+  opacity: 0;
+  transition: opacity 0.35s ease;
 }
 .cp-ai-glow {
   position: absolute;
@@ -2124,18 +2111,17 @@ watch(
   background: linear-gradient(90deg, rgba(91, 141, 239, 0.55), rgba(125, 134, 242, 0.52), rgba(165, 126, 230, 0.5), rgba(91, 141, 239, 0.55));
   background-size: 240% 100%;
   filter: blur(26px);
-  opacity: 0.1;
+  opacity: 0;
   transform: scaleY(1);
-  transition: opacity 0.6s ease, transform 0.6s ease;
-  animation: cp-ai-aura-drift 12s ease-in-out infinite alternate;
+  transition: opacity 0.45s ease, transform 0.45s ease;
 }
 .cp-card:focus-within .cp-ai-line {
-  opacity: 0.6;
-  animation-duration: 8s;
+  opacity: 0.5;
+  animation: cp-ai-line-flow 8s ease-in-out infinite alternate;
 }
 .cp-card:focus-within .cp-ai-glow {
-  opacity: 0.2;
-  transform: scaleY(1.18);
+  opacity: 0.16;
+  transform: scaleY(1.14);
 }
 .cp-card.ai-streaming .cp-ai-line {
   opacity: 0.72;
@@ -2147,9 +2133,9 @@ watch(
   transform: scaleY(1.3);
   animation: cp-ai-aura-softpulse 5s ease-in-out infinite, cp-ai-aura-drift 9s linear infinite alternate;
 }
-[data-theme='light'] .cp-ai-line { opacity: 0.4; }
-[data-theme='light'] .cp-card:focus-within .cp-ai-line { opacity: 0.65; }
-[data-theme='light'] .cp-ai-glow { opacity: 0.12; }
+[data-theme='light'] .cp-ai-line { opacity: 0; }
+[data-theme='light'] .cp-card:focus-within .cp-ai-line { opacity: 0.5; }
+[data-theme='light'] .cp-ai-glow { opacity: 0; }
 [data-theme='light'] .cp-card:focus-within .cp-ai-glow { opacity: 0.2; }
 [data-theme='light'] .cp-card.ai-streaming .cp-ai-glow { opacity: 0.26; }
 @keyframes cp-ai-line-flow {

@@ -1,22 +1,37 @@
 import { apiHeaders } from './api'
 import type {
-  ContextPreviewData, OfficeCharacter, OfficeGroup, OfficeMeeting, OfficeMeta, OfficeSettings, OfficeState, OfficeTask, OfficeWorktreeInfo, PlanDraftItem,
+  ContextPreviewData, OfficeCharacter, OfficeGroup, OfficeMeeting, OfficeMeta, OfficeBlackboardEntry, OfficeResultItem, OfficeRoutine, OfficeSettings, OfficeState, OfficeTask, OfficeWorktreeInfo, PlanDraftItem,
 } from './officeTypes'
 
-async function req<T = any>(url: string, method = 'GET', body?: unknown): Promise<T> {
-  const res = await fetch(url, {
-    method,
-    cache: 'no-store',
-    headers: apiHeaders(body !== undefined ? { 'Content-Type': 'application/json' } : undefined),
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-  })
-  const data = await res.json().catch(() => ({}))
-  if (!res.ok || data?.ok === false) throw new Error(data?.error || `请求失败（${res.status}）`)
-  return data as T
+async function req<T = any>(url: string, method = 'GET', body?: unknown, timeoutMs = 30_000): Promise<T> {
+  const ctrl = new AbortController()
+  const timer = window.setTimeout(() => ctrl.abort(), timeoutMs)
+  try {
+    const res = await fetch(url, {
+      method,
+      cache: 'no-store',
+      headers: apiHeaders(body !== undefined ? { 'Content-Type': 'application/json' } : undefined),
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: ctrl.signal,
+    })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok || data?.ok === false) throw new Error(data?.error || `请求失败（${res.status}）`)
+    return data as T
+  } catch (e: any) {
+    if (e?.name === 'AbortError') throw new Error('请求后端超时，请确认后端服务已启动或稍后重试')
+    throw e
+  } finally {
+    window.clearTimeout(timer)
+  }
 }
 
-export const fetchOfficeState = () => req<OfficeState>('/api/office/state')
+export const fetchOfficeState = () => req<OfficeState>('/api/office/state', 'GET', undefined, 12_000)
 export const fetchOfficeMeta = () => req<OfficeMeta>('/api/office/meta')
+export const fetchOfficeTaskResult = (taskId: string) =>
+  req<{ ok: boolean; taskId: string; title: string; status: string; report: string; runLogs: Array<{ cmd: string; output: string; exit?: number | null; ts: number }>; wsId: string; items: OfficeResultItem[] }>(`/api/office/tasks/${encodeURIComponent(taskId)}/result`)
+export const fetchOfficeTaskResultContent = (taskId: string, key: string) =>
+  req<{ ok: boolean; name: string; kind: string; content: string; path: string; wsId?: string; relPath?: string; taskTitle?: string }>(`/api/office/tasks/${encodeURIComponent(taskId)}/result-content?key=${encodeURIComponent(key)}`)
+export const revealOfficePath = (wsId: string, path = '') => req<{ ok: boolean }>('/api/ws/reveal', 'POST', { ws_id: wsId, path })
 export const fetchOfficeTask = async (id: string) => (await req<{ task: OfficeTask }>(`/api/office/tasks/${encodeURIComponent(id)}`)).task
 export const fetchOfficeGroup = async (id: string) => (await req<{ group: OfficeGroup }>(`/api/office/groups/${encodeURIComponent(id)}`)).group
 export const fetchCharacterMessages = async (id: string) =>
@@ -44,7 +59,7 @@ export const previewOfficeDispatch = (payload: { prompt: string; mode: string; t
     ok: boolean; mode: string; label: string; managerId: string; targetIds: string[]
     candidates: Array<{ id: string; name: string; role: string; model: string }>
     contextPreview: ContextPreviewData | null; error?: string
-  }>('/api/office/dispatch/preview', 'POST', payload)
+  }>('/api/office/dispatch/preview', 'POST', payload, 8000)
 
 export const officeDispatch = (payload: { prompt: string; mode: string; targetIds: string[]; wsId?: string; confirmPlan?: boolean; useWorktree?: boolean; writeScopes?: string[] }) =>
   req<{ ok: boolean; mode: string; taskId?: string; taskIds?: string[]; groupId?: string }>('/api/office/dispatch', 'POST', payload)
@@ -88,7 +103,43 @@ export const officeCancelMeeting = async (id: string) =>
 export const officeMeetingToTasks = async (id: string, mode: 'draft' | 'replan' = 'draft') =>
   req<{ ok: boolean; existed?: boolean; mode?: string; group: OfficeGroup }>(`/api/office/meetings/${encodeURIComponent(id)}/to-tasks`, 'POST', { mode })
 
+export const createOfficeRoutine = async (payload: Partial<OfficeRoutine>) =>
+  (await req<{ routine: OfficeRoutine }>('/api/office/routines', 'POST', payload)).routine
+export const updateOfficeRoutine = async (id: string, payload: Partial<OfficeRoutine>) =>
+  (await req<{ routine: OfficeRoutine }>(`/api/office/routines/${encodeURIComponent(id)}`, 'PUT', payload)).routine
+export const deleteOfficeRoutine = (id: string) =>
+  req(`/api/office/routines/${encodeURIComponent(id)}`, 'DELETE')
+export const runOfficeRoutineNow = async (id: string) =>
+  (await req<{ routine: OfficeRoutine }>(`/api/office/routines/${encodeURIComponent(id)}/run`, 'POST', {})).routine
+
+export const officeReviewTask = async (id: string, payload: { approved: boolean; feedback?: string }) =>
+  (await req<{ task: OfficeTask }>(`/api/office/tasks/${encodeURIComponent(id)}/review`, 'POST', payload)).task
+export const officeReviewGroup = async (id: string, payload: { approved: boolean; feedback?: string; taskIds?: string[] }) =>
+  (await req<{ group: OfficeGroup }>(`/api/office/groups/${encodeURIComponent(id)}/review`, 'POST', payload)).group
+
+export const officeImportCharacters = async (payload: unknown) =>
+  (await req<{ characters: OfficeCharacter[] }>('/api/office/characters/import', 'POST', { payload })).characters
+export const officePostBlackboard = async (payload: { text: string; kind?: string; pinned?: boolean }) =>
+  (await req<{ entry: OfficeBlackboardEntry & { deliveredTo?: number } }>('/api/office/blackboard', 'POST', payload)).entry
+export const officePinBlackboard = async (id: string, pinned: boolean) =>
+  (await req<{ entry: OfficeBlackboardEntry }>(`/api/office/blackboard/${encodeURIComponent(id)}`, 'PUT', { pinned })).entry
+export const officeDeleteBlackboard = (id: string) =>
+  req(`/api/office/blackboard/${encodeURIComponent(id)}`, 'DELETE')
+export const officeUpdateGroupReviewConfig = async (id: string, payload: { autoReview?: boolean; reviewerId?: string; maxReviewRounds?: number }) =>
+  (await req<{ group: OfficeGroup }>(`/api/office/groups/${encodeURIComponent(id)}/review-config`, 'POST', payload)).group
+export const officeApplyTeamPreset = (key: string) =>
+  req<{ ok: boolean; preset: { key: string; name: string }; created: string[]; reused: string[]; skipped: string[]; totalCharacters: number }>('/api/office/team-presets/apply', 'POST', { key })
+
+export const officeGenerateBriefing = (payload: { polish?: boolean; characterId?: string }) =>
+  req<{
+    ok: boolean; taskId: string; htmlIndex: number; report: string; polished: boolean
+    deliverables: OfficeTask['deliverables']; briefing: Record<string, any>
+  }>('/api/office/briefing', 'POST', payload)
+
 export const officeCancelTask = (id: string) => req(`/api/office/tasks/${encodeURIComponent(id)}/cancel`, 'POST', {})
+export const officeDeleteTask = (id: string) => req(`/api/office/tasks/${encodeURIComponent(id)}`, 'DELETE')
+export const officeClearTasks = (mode: 'done' | 'finished' = 'finished') =>
+  req<{ ok: boolean; removed: number }>('/api/office/tasks/clear', 'POST', { mode })
 export const officeRetryTask = (id: string) => req(`/api/office/tasks/${encodeURIComponent(id)}/retry`, 'POST', {})
 export const officeInjectTask = (id: string, text: string) =>
   req<{ ok: boolean; injected?: boolean; appended?: boolean; error?: string }>(`/api/office/tasks/${encodeURIComponent(id)}/inject`, 'POST', { text })

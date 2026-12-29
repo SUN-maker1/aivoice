@@ -18,6 +18,7 @@ import {
   type Usage,
 } from './state'
 import { mdToHtml } from './md'
+import { createScrollFollow } from './scrollFollow'
 import { enqueueServerAudio, enqueueSpeechChunk, stopSpeaking, waitTtsIdle } from './tts'
 import { openSettings, apiHeaders, withToken } from './api'
 import { playDoneSound } from './sound'
@@ -48,63 +49,61 @@ export function splitSentences(buf: string, force: boolean) {
   return { parts, rest }
 }
 
-let scrollRaf: number | null = null
-let scrollForce = false
-let scrollSmooth = false
-
-/* 程序化滚动标记：scrollToBottom 造成的滚动事件会让 onScroll 误判成「用户上滑」
-   而解除贴底（流式输出时表现=焦点不跟着输出走）。打了时间戳的滚动事件一律跳过。 */
-let progUntil = 0
+const scrollFollow = createScrollFollow({
+  reducedMotion: () => matchMedia('(prefers-reduced-motion: reduce)').matches,
+})
 export function markProgrammaticScroll(ms = 160) {
-  progUntil = Date.now() + ms
+  scrollFollow.markProgrammatic(ms)
 }
 export function isProgrammaticScroll() {
-  return Date.now() < progUntil
+  return scrollFollow.isProgrammatic()
 }
 
-/**
- * 贴底钉住。关键点：同一帧里可能同时来了正文 / 思考链 / 任务清单 / ResizeObserver，
- * 不能因为「已经排了一帧」就把后面的强制请求丢掉——否则 force 调用被吞，stick 虽然
- * 还是 true，但视图会停在上一个位置，看起来就是「只显示最开始的输出内容」。
- */
-export function scrollToBottom(force?: boolean, smooth = false) {
+/** 非 force 只在 ui.stick 为 true 时滚底；rAF 执行前还会再查一次最新 stick。 */
+export function scrollToBottom(force = false, smooth = false) {
   const sc = document.querySelector<HTMLElement>('#scroller')
-  if (!sc) return
-  // 用户主动上滚后的 2.5s 内暂停跟随（用户在读上面的内容）；之后自动恢复贴底。
-  // 这是兜底：即使某种边缘事件把 stick 误关了，输出也会重新跟着走
-  const paused = Date.now() - (ui.lastUserScrollAt || 0) < 6000
-  if (!force && !ui.stick && paused) return
-  if (force) {
-    ui.stick = true
-    ui.lastUserScrollAt = 0
-    scrollForce = true
-    scrollSmooth = false // 强制请求要立刻钉到底，不能继续慢动作
-  }
-  if (smooth && !scrollForce) scrollSmooth = true
-  ui.jumpLatest = false
-  if (scrollRaf !== null) return
-  scrollRaf = requestAnimationFrame(() => {
-    scrollRaf = null
-    const animated = scrollSmooth && !matchMedia('(prefers-reduced-motion: reduce)').matches
-    scrollForce = false
-    scrollSmooth = false
-    markProgrammaticScroll()
-    sc.scrollTo({ top: sc.scrollHeight, behavior: animated ? 'smooth' : 'auto' })
-    // DOM 增长与滚动之间有时间差；补一刀确保真的贴到底，避免 onScroll 误判用户上滑。
-    requestAnimationFrame(() => {
-      if (!ui.stick) return
-      const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight
-      if (gap > (animated ? 4 : 1)) {
-        markProgrammaticScroll()
-        sc.scrollTop = sc.scrollHeight
-      }
-    })
+  const ok = scrollFollow.scrollToBottom(sc, {
+    force,
+    smooth,
+    getStick: () => ui.stick,
+    setStick: (v) => { ui.stick = v; if (v) ui.lastUserScrollAt = 0 },
   })
+  if (!ok) { updateJumpLatest(); return }
+  ui.jumpLatest = false
+}
+
+export function pauseFollowBottom() {
+  scrollFollow.stop()
+  ui.stick = false
+  ui.lastUserScrollAt = Date.now()
+  const sc = document.querySelector<HTMLElement>('#scroller')
+  if (sc && typeof sc.scrollTo === 'function') {
+    try { sc.scrollTo({ top: sc.scrollTop, behavior: 'auto' }) } catch { /* ignore */ }
+  }
+  updateJumpLatest()
 }
 
 export function updateJumpLatest() {
   const conv = activeConv()
   ui.jumpLatest = !ui.stick && !!(conv && conv.messages.length)
+}
+
+/** 按展开/收起或前插锚定算出的目标位置落滚动：取消未执行的跟随帧、显式设定 stick、程序滚动不触发上滚判定。 */
+export function applyScrollPlan(top: number, stick: boolean) {
+  scrollFollow.stop()
+  ui.stick = stick
+  ui.lastUserScrollAt = stick ? 0 : Date.now()
+  const sc = document.querySelector<HTMLElement>('#scroller')
+  if (sc) {
+    scrollFollow.markProgrammatic(240)
+    const maxTop = Math.max(0, sc.scrollHeight - sc.clientHeight)
+    const target = Math.max(0, Math.min(top, maxTop))
+    if (typeof sc.scrollTo === 'function') {
+      try { sc.scrollTo({ top: target, behavior: 'auto' }) } catch { sc.scrollTop = target }
+    }
+    if (Math.abs(sc.scrollTop - target) > 1) sc.scrollTop = target
+  }
+  updateJumpLatest()
 }
 
 export interface SendOpts {
@@ -400,7 +399,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   let errored: string | null = null
   let sources: Source[] | null = null
   let toolImages: string[] | null = null
-  let wsFiles: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[] | null = null
+  let wsFiles: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffFull?: { t: string; s: string }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[] | null = null
   let usageInfo: Usage | null = null
   let raf: number | null = null
   let drainResolve: (() => void) | null = null
@@ -1138,7 +1137,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                       }
                       if (Array.isArray(t.diff.lines) && t.diff.lines.length && (changed || !f2.diff?.length)) {
                         f2.diff = t.diff.lines
+                        f2.diffFull = Array.isArray(t.diff.full) ? t.diff.full : t.diff.lines
                         f2.diffTruncated = !!t.diff.truncated
+                        f2.diffFullTruncated = !!t.diff.fullTruncated
                       }
                     }
                   }
@@ -1309,7 +1310,41 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     state.abort = null
     conv.ts = Date.now()
     saveStore(true)
-    nextTick(() => scrollToBottom(false))
+    // 终态贴底与桌面一致：流式占位行换正式消息/布局重算会推迟到渲染后才改高度，
+    // 只 nextTick 补一次常落不到底。用户仍贴底（ui.stick）时持续钉到视图稳定；上滚过绝不强拽。
+    const pinFinal = () => { if (ui.stick) scrollToBottom(true) }
+    nextTick(() => {
+      pinFinal()
+      requestAnimationFrame(pinFinal)
+      const msgs = document.getElementById('messages')
+      const sc = document.getElementById('scroller')
+      let lastMut = Date.now()
+      let tries = 0
+      const mo = msgs && typeof MutationObserver !== 'undefined' ? new MutationObserver(() => {
+        lastMut = Date.now()
+        pinFinal()
+      }) : null
+      if (mo) mo.observe(msgs!, { childList: true, subtree: true })
+      const ro = sc && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => {
+        lastMut = Date.now()
+        pinFinal()
+      }) : null
+      if (ro && sc) ro.observe(sc)
+      const onResize = () => { lastMut = Date.now(); pinFinal() }
+      window.addEventListener('resize', onResize)
+      let timer = 0
+      const stop = () => {
+        window.clearInterval(timer)
+        mo?.disconnect()
+        ro?.disconnect()
+        window.removeEventListener('resize', onResize)
+        pinFinal()
+      }
+      timer = window.setInterval(() => {
+        pinFinal()
+        if (Date.now() - lastMut > 2500 || ++tries >= 60) stop()
+      }, 150)
+    })
 
     if (ui.voiceOpen) {
       await waitTtsIdle()

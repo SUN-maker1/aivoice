@@ -12,14 +12,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 安装 Node 20
+      - name: 安装 Node 22
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: npm
           cache-dependency-path: |
             desktop/package-lock.json
             server/package-lock.json
+            ios/web/package-lock.json
 
       # ---------- 桌面前端：vue-tsc 类型检查 + vite 构建 ----------
       - name: 安装 desktop 依赖

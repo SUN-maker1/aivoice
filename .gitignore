@@ -119,3 +119,12 @@ ios/uploads/
 ios/mcp_files/
 *.tsbuildinfo
 server/\{const/
+/server/{const
+/server/_thumbt
+/server/scene.html
+
+# 运行时本机产物（Office 任务报告、对话链路存档、后台日志、回收站，不入库）
+ios/office_outbox/
+ios/wire/
+ios/bg_output/
+ios/ws_trash/

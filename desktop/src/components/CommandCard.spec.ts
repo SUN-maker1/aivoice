@@ -7,29 +7,24 @@ vi.mock('../lib/clipboard', () => ({ copyText: vi.fn(async () => {}) }))
 import CommandCard from './CommandCard.vue'
 
 describe('CommandCard 命令详情卡', () => {
-  it('去掉 shell 前缀展示命令，普通日志超过 8 行默认预览并可展开/收起', async () => {
+  it('去掉 shell 前缀展示命令，输出全部行渲染不省略', () => {
     const out = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`).join('\n')
     const w = mount(CommandCard, { props: { cmd: 'powershell: Get-ChildItem -Force', out, ok: true } })
     expect(w.find('.cmd-title').text()).toBe('PowerShell')
     expect(w.find('.cmd-text').text()).toBe('Get-ChildItem -Force')
-    expect(w.findAll('.cmd-out-ln')).toHaveLength(8)
-    expect(w.find('.cmd-more-bar').exists()).toBe(true)
-
-    await w.find('.cmd-more-bar').trigger('click')
     expect(w.findAll('.cmd-out-ln')).toHaveLength(12)
-    expect(w.find('.cmd-more-bar').text()).toContain('收起')
-
-    await w.find('.cmd-more-bar').trigger('click')
-    expect(w.findAll('.cmd-out-ln')).toHaveLength(8)
+    expect(w.find('.cmd-more-bar').exists()).toBe(false)
+    expect(w.find('.cmd-line-count').text()).toContain('12')
   })
 
-  it('多个实例的展开状态互不影响（命令组内子项各自独立）', async () => {
+  it('多个实例各自渲染全量输出（命令组内子项互不干扰）', () => {
     const out = Array.from({ length: 10 }, (_, i) => `l${i}`).join('\n')
     const a = mount(CommandCard, { props: { cmd: 'echo a', out } })
     const b = mount(CommandCard, { props: { cmd: 'echo b', out } })
-    await a.find('.cmd-more-bar').trigger('click')
     expect(a.findAll('.cmd-out-ln')).toHaveLength(10)
-    expect(b.findAll('.cmd-out-ln')).toHaveLength(8)
+    expect(b.findAll('.cmd-out-ln')).toHaveLength(10)
+    expect(a.find('.cmd-more-bar').exists()).toBe(false)
+    expect(b.find('.cmd-more-bar').exists()).toBe(false)
   })
 
   it('失败时带 fail 边框类；无输出显示占位', () => {

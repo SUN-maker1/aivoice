@@ -17,6 +17,7 @@ import { setAuxUsageLogger } from './lib/llm/auxUsageLog.js'
 import { estimateCost } from './llm.js'
 import { registerRoutes } from './routes.js'
 import { registerChatRoutes } from './chat.js'
+export { setPersistentKeepAwakeHook } from './chat.js'
 import { registerOfficeRoutes } from './routes/office.js'
 import { registerPublicRoutes, registerWebFallback } from './routes/public.js'
 import { SessionStore } from './store.js'
@@ -51,6 +52,7 @@ export interface AppBundle {
   store: ConfigStore
   dataDir: string
   sessions: SessionStore
+  officeRuntime?: { dispose: () => void }
   /** 实际绑定的端口；Electron 随机端口模式下，端口确定后调用方要回填，server_info 才准确 */
   setBoundPort: (p: number) => void
   /** 把 WebSocket 升级事件接上 HTTP server（startServer 内部已调用；自管 server 时需要自己调） */
@@ -93,7 +95,7 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
     sessions,
   })
   registerChatRoutes(app, { cfg: store, sessions })
-  registerOfficeRoutes(app, { cfg: store, sessions })
+  const officeRuntime = registerOfficeRoutes(app, { cfg: store, sessions })
   scheduleMemoryPipeline(store, sessions)
   // 后台预热 Computer Use 常驻 PowerShell（仅 Windows），首次桌面操控零冷启动
   if (process.platform === 'win32') {
@@ -108,6 +110,7 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
     app,
     store,
     sessions,
+    officeRuntime,
     dataDir,
     setBoundPort: (p: number) => (holder.port = p),
     injectWS: (server: Server) => ws.injectWebSocket(server),
@@ -190,6 +193,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
     host,
     close: () =>
       new Promise((resolveClose) => {
+        try { bundle.officeRuntime?.dispose() } catch { /* ignore */ }
         // 先掐活连接（keep-alive 空闲 socket 会让 Windows 下进程退出时触发 libuv 断言崩溃：
         // !(handle->flags & UV_HANDLE_CLOSING)）
         ;(server as any).closeAllConnections?.()

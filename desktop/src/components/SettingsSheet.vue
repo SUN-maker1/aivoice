@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { state, ui, toast, theme, setTheme, type ThemeMode } from '../lib/state'
 import {
   postConfig, closeSettings, withToken, apiHeaders, loadProviders, saveToken, openModelSheet,
@@ -22,6 +22,7 @@ import UiTicker from './ui/UiTicker.vue'
 import { enablePush, disablePush, pushReady } from '../lib/push'
 import { stopSpeaking } from '../lib/tts'
 import { SOUND_STYLES, soundStyle, setSoundStyle, soundVol, setSoundVol, playDoneSound, uiSound, uiSoundOn, setUiSoundOn, type SoundStyle } from '../lib/sound'
+import { starPetVisible, starPetVariant, starPetTone, setStarPetVisible, setStarPetVariant, setStarPetTone, type StarVariant, type StarTone } from '../lib/starPet'
 
 import { withThemeTransition } from '../lib/motion'
 import { upd } from '../lib/updater'
@@ -49,6 +50,7 @@ const saving = ref(false)
 /* 设置页分段 Tab：助手 / 费用 / 通知 / 扩展(MCP) / 通用 */
 type SettingsTab = 'assistant' | 'billing' | 'push' | 'mcp' | 'ext' | 'memory' | 'general' | 'version'
 const tab = ref<SettingsTab>('assistant')
+const bodyEl = ref<HTMLElement | null>(null)
 /* 页面式设置：左侧分组导航（Zed 风格），navQ 做标题过滤 */
 const NAV = computed<{ title: string; items: { id: SettingsTab; label: string }[] }[]>(() => [
   { title: t('基础'), items: [{ id: 'assistant', label: t('助手与模型') }, { id: 'general', label: t('通用与外观') }] },
@@ -266,6 +268,7 @@ watch(
       mcpPollLeft = 20
       loadPresets()
       refreshMcp()
+      nextTick(() => { if (bodyEl.value) bodyEl.value.scrollTop = 0 })
     } else if (mcpPollTimer) {
       clearTimeout(mcpPollTimer)
       mcpPollTimer = null
@@ -287,6 +290,8 @@ watch(() => form.cu_custom_instructions, (val) => {
 
 // 切到「费用」页签时才去拉数据（要请求运营商接口，不必每次开设置都查一遍）
 watch(tab, (t) => {
+  // 切换左侧分组时把右侧内容区滚回顶部：否则新分组沿用上一组滚动位置，看起来「视角没变」
+  nextTick(() => { if (bodyEl.value) bodyEl.value.scrollTop = 0 })
   if (t === 'billing' && ui.settings) refreshBilling()
   if (t === 'version' && !verLatest.value && !verBusy.value) checkNow()
 })
@@ -300,6 +305,15 @@ function toggleSound() {
   state.soundOn = !state.soundOn
   localStorage.setItem('aivoice.sound', state.soundOn ? '1' : '0')
 }
+
+const PET_VARIANT_OPTS: { value: StarVariant; label: string }[] = [
+  { value: 'star4', label: t('settings.star4') },
+  { value: 'burst8', label: t('settings.burst8') },
+]
+const PET_TONE_OPTS: { value: StarTone; label: string }[] = [
+  { value: 'gemini', label: t('settings.gemini') },
+  { value: 'claude', label: t('settings.claude') },
+]
 
 /* ---- 语音实验项（原在「+」工具菜单，挪进设置统一管） ---- */
 function toggleRealtime() {
@@ -486,8 +500,9 @@ function mcpLog(s: McpServer) {
 }
 
 /** 把「结果」翻译成一句人话：连上了 / 保存了但没连上 */
-function reportSaved(j: { ok: boolean; error: string; replaced: boolean; tools: string[] }, name: string) {
-  if (j.ok) toast(`${j.replaced ? t('已更新') : t('已接入')} ${name}${t('（{n} 个工具）', { n: String(j.tools.length) })}`)
+function reportSaved(j: { ok: boolean; connected?: boolean; error: string; replaced: boolean; tools: string[] }, name: string) {
+  const n = (j.tools || []).length
+  if (j.ok && j.connected !== false) toast(`${j.replaced ? t('已更新') : t('已接入')} ${name}${t('（{n} 个工具）', { n: String(n) })}`)
   else toast(`${t('已保存 {name}，但没连上：{err}', { name, err: j.error || t('未知原因') })}`, 5600)
 }
 
@@ -603,8 +618,8 @@ async function importMcp() {
   mcpImporting.value = true
   try {
     const j = await importMcpServers(mcpJson.value)
-    const ok = j.results.filter((r) => r.ok)
-    const bad = j.results.filter((r) => !r.ok)
+    const ok = j.results.filter((r) => r.ok && r.connected !== false)
+    const bad = j.results.filter((r) => !r.ok || r.connected === false)
     if (ok.length) {
       toast(t('已接入：{list}', { list: ok.map((r) => t('{name}（{n} 个工具）', { name: r.name, n: String(r.tools) })).join(t('、')) }), 4200)
       mcpJson.value = ''
@@ -640,8 +655,8 @@ async function installMcpMkt(e: MarketMcpEntry) {
   mcpImporting.value = true
   try {
     const j = await importMcpServers(JSON.stringify(e.config))
-    const ok = j.results.filter((r) => r.ok)
-    const bad = j.results.filter((r) => !r.ok)
+    const ok = j.results.filter((r) => r.ok && r.connected !== false)
+    const bad = j.results.filter((r) => !r.ok || r.connected === false)
     if (ok.length) toast(t('已接入：{list}', { list: ok.map((r) => t('{name}（{n} 个工具）', { name: r.name, n: String(r.tools) })).join(t('、')) }), 4200)
     if (bad.length) toast(bad.map((r) => t('{name}：{err}', { name: r.name, err: r.error || t('没连上') })).join(t('；')), 6500)
   } catch (err: any) {
@@ -661,8 +676,8 @@ async function importMcpUrl() {
   mcpImporting.value = true
   try {
     const j = await importMcpFromUrl(mcpUrl.value.trim())
-    const ok = j.results.filter((r) => r.ok)
-    const bad = j.results.filter((r) => !r.ok)
+    const ok = j.results.filter((r) => r.ok && r.connected !== false)
+    const bad = j.results.filter((r) => !r.ok || r.connected === false)
     if (ok.length) {
       toast(t('已接入：{list}', { list: ok.map((r) => t('{name}（{n} 个工具）', { name: r.name, n: String(r.tools) })).join(t('、')) }), 4200)
       mcpUrl.value = ''
@@ -698,7 +713,7 @@ async function reconnectMcp(s: McpServer) {
   toast(t('正在重连 {name}…', { name: s.name }))
   try {
     const j = await reconnectMcpServer(s.name)
-    if (j.ok) toast(t('已重连，{n} 个工具', { n: String(j.tools.length) }))
+    if (j.ok) toast(t('已重连，{n} 个工具', { n: String((j.tools || []).length) }))
     else toast(t('重连失败：{err}', { err: j.error || t('未知原因') }), 5600)
   } catch (e: any) {
     toast(e.message || t('重连失败'), 4200)
@@ -1153,7 +1168,7 @@ const REPEAT_OPTS = computed(() => [
       <button v-show="tab === 'assistant'" class="save" :disabled="saving" @click="save">{{ saving ? t('保存中…') : t('保存') }}</button>
     </div>
 
-    <div class="sheet-body">
+    <div ref="bodyEl" class="sheet-body">
 
       <div v-show="tab === 'general'">
       <div class="section-title">{{ t('外观') }}</div>
@@ -1162,6 +1177,22 @@ const REPEAT_OPTS = computed(() => [
       </UiField>
       <UiField :label="t('settings.language')">
         <UiSegmented :model-value="lang" :options="LANG_OPTS" @update:model-value="setLang" />
+      </UiField>
+
+      <div class="section-title">{{ t('settings.starPet') }}</div>
+      <UiField>
+        <div class="switch-row">
+          <span>{{ t('settings.starPetShow') }}</span>
+          <UiSwitch :model-value="starPetVisible" @update:model-value="setStarPetVisible" />
+        </div>
+        <template v-if="starPetVisible">
+          <UiField :label="t('settings.starPetVariant')">
+            <UiSegmented :model-value="starPetVariant" :options="PET_VARIANT_OPTS" @update:model-value="setStarPetVariant" />
+          </UiField>
+          <UiField :label="t('settings.starPetTone')">
+            <UiSegmented :model-value="starPetTone" :options="PET_TONE_OPTS" @update:model-value="setStarPetTone" />
+          </UiField>
+        </template>
       </UiField>
       </div>
 
@@ -1991,9 +2022,21 @@ const REPEAT_OPTS = computed(() => [
   border-radius: 14px;
   background: var(--surface);
   border: 1px solid var(--line);
+  transition: border-color 0.18s var(--ease-out, ease-out), opacity 0.2s var(--ease-out, ease-out);
+  animation: mcp-card-in 0.24s var(--ease-out, ease-out) both;
+}
+.mcp-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
 }
 .mcp-card.off {
   opacity: 0.62;
+}
+@keyframes mcp-card-in {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mcp-card { animation: none; transition: none; }
 }
 .mcp-head {
   display: flex;
@@ -2074,6 +2117,16 @@ const REPEAT_OPTS = computed(() => [
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.16s var(--ease-out, ease-out), color 0.16s var(--ease-out, ease-out), transform 0.12s var(--ease-press, ease-out);
+}
+.mcp-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--txt);
+  transform: translateY(-1px);
+}
+.mcp-chip:active:not(:disabled) {
+  transform: scale(0.97);
 }
 .mcp-chip.on {
   background: var(--accent);

@@ -173,6 +173,18 @@ export function registerOfficeRoutes(app: Hono, stores: { cfg: ConfigStore; sess
     catch (e: any) { return c.json(fail(e), 400) }
   })
 
+  app.post('/api/office/tasks/clear', async (c) => {
+    try {
+      const b = await json(c)
+      return c.json(runtime.clearTasks(String(b.mode || 'finished')))
+    } catch (e: any) { return c.json(fail(e), 400) }
+  })
+
+  app.delete('/api/office/tasks/:id', (c) => {
+    try { runtime.deleteTask(c.req.param('id')); return c.json({ ok: true }) }
+    catch (e: any) { return c.json(fail(e), 400) }
+  })
+
   app.post('/api/office/tasks/:id/cancel', (c) => {
     return c.json({ ok: runtime.cancelTask(c.req.param('id')) })
   })
@@ -193,6 +205,18 @@ export function registerOfficeRoutes(app: Hono, stores: { cfg: ConfigStore; sess
     const b = await json(c)
     runtime.ackCard(String(b.taskId || ''), String(b.cardId || ''))
     return c.json({ ok: true })
+  })
+
+  app.get('/api/office/tasks/:id/result', (c) => {
+    const r = runtime.getTaskResult(c.req.param('id'))
+    if (!r) return c.json({ ok: false, error: '任务不存在' }, 404)
+    return c.json(r)
+  })
+
+  app.get('/api/office/tasks/:id/result-content', (c) => {
+    const r = runtime.getTaskResultContent(c.req.param('id'), String(c.req.query('key') || ''))
+    if (!r) return c.json({ ok: false, error: '成果不存在' }, 404)
+    return c.json(r, r.ok === false ? 400 : 200)
   })
 
   app.get('/api/office/deliverables/:taskId', (c) => {
@@ -247,6 +271,76 @@ export function registerOfficeRoutes(app: Hono, stores: { cfg: ConfigStore; sess
   app.post('/api/office/meetings/:id/to-tasks', async (c) => {
     const b = await json(c)
     try { return c.json(runtime.meetingToTasks(c.req.param('id'), b.mode === 'replan' ? 'replan' : 'draft')) }
+    catch (e: any) { return c.json(fail(e), 400) }
+  })
+
+  app.post('/api/office/routines', async (c) => {
+    try { return c.json({ ok: true, routine: runtime.createRoutine(await json(c)) }) }
+    catch (e: any) { return c.json(fail(e), 400) }
+  })
+
+  app.put('/api/office/routines/:id', async (c) => {
+    try { return c.json({ ok: true, routine: runtime.updateRoutine(c.req.param('id'), await json(c)) }) }
+    catch (e: any) { return c.json(fail(e), 400) }
+  })
+
+  app.delete('/api/office/routines/:id', (c) => {
+    try { runtime.deleteRoutine(c.req.param('id')); return c.json({ ok: true }) }
+    catch (e: any) { return c.json(fail(e), 400) }
+  })
+
+  app.post('/api/office/routines/:id/run', async (c) => {
+    try { return c.json({ ok: true, routine: await runtime.runRoutineNow(c.req.param('id')) }) }
+    catch (e: any) { return c.json(fail(e), 400) }
+  })
+
+  app.post('/api/office/tasks/:id/review', async (c) => {
+    try { return c.json({ ok: true, task: runtime.reviewTask(c.req.param('id'), await json(c)) }) }
+    catch (e: any) { return c.json(fail(e), 400) }
+  })
+
+  app.post('/api/office/groups/:id/review', async (c) => {
+    try { return c.json({ ok: true, group: runtime.reviewGroup(c.req.param('id'), await json(c)) }) }
+    catch (e: any) { return c.json(fail(e), 400) }
+  })
+
+  app.post('/api/office/characters/import', async (c) => {
+    const b = await json(c)
+    try {
+      const characters = runtime.importRecipes(b.payload !== undefined ? b.payload : b)
+      return c.json({ ok: true, characters })
+    } catch (e: any) { return c.json(fail(e), 400) }
+  })
+
+  app.post('/api/office/briefing', async (c) => {
+    try { return c.json(await runtime.generateBriefing(await json(c))) }
+    catch (e: any) { return c.json(fail(e), 400) }
+  })
+
+  app.get('/api/office/blackboard', (c) => c.json({ ok: true, items: runtime.listBlackboard() }))
+
+  app.post('/api/office/blackboard', async (c) => {
+    try { return c.json({ ok: true, entry: runtime.postBlackboard(await json(c)) }) }
+    catch (e: any) { return c.json(fail(e), 400) }
+  })
+
+  app.put('/api/office/blackboard/:id', async (c) => {
+    try { return c.json({ ok: true, entry: runtime.toggleBlackboardPin(c.req.param('id'), (await json(c)).pinned) }) }
+    catch (e: any) { return c.json(fail(e), 400) }
+  })
+
+  app.delete('/api/office/blackboard/:id', (c) => {
+    try { runtime.deleteBlackboard(c.req.param('id')); return c.json({ ok: true }) }
+    catch (e: any) { return c.json(fail(e), 400) }
+  })
+
+  app.post('/api/office/groups/:id/review-config', async (c) => {
+    try { return c.json({ ok: true, group: runtime.updateGroupReviewConfig(c.req.param('id'), await json(c)) }) }
+    catch (e: any) { return c.json(fail(e), 400) }
+  })
+
+  app.post('/api/office/team-presets/apply', async (c) => {
+    try { return c.json(runtime.applyTeamPreset(String((await json(c)).key || ''))) }
     catch (e: any) { return c.json(fail(e), 400) }
   })
 

@@ -57,7 +57,7 @@ const WS_TOOLS = (toolsData as any).WS_TOOLS as any[]
 const UI_TOOLS = (toolsData as any).UI_TOOLS as any[]
 
 /** 本里程碑已实现的工具（不实现的绝不进 spec，模型看不见就不会调） */
-const IMPLEMENTED_UI = new Set(['ws_preview', 'todo_write', 'ask_choice', 'use_skill', 'show_widget'])
+const IMPLEMENTED_UI = new Set(['ws_preview', 'ws_browser', 'todo_write', 'ask_choice', 'use_skill', 'show_widget'])
 const IMPLEMENTED_WS = new Set([
   'ws_list_dir', 'ws_read_file', 'ws_write_file', 'ws_edit_file',
   'ws_grep', 'ws_glob', 'ws_run_command', 'ws_task_output', 'ws_write_stdin', 'ws_task_kill',
@@ -76,7 +76,6 @@ const IMPLEMENTED_WS = new Set([
   'ws_agent', 'ws_agents', 'ws_team', 'ws_send', 'ws_worktree', // 子代理/团队/分工
   'ws_review', 'ws_verify', 'ws_workflow',                // 审阅/完成判定/多视角工作流
   'ws_notify', 'ws_remote', 'ws_wakeup', 'ws_channel', // 通知/远程/唤醒/通道
-  'ws_browser',                                            // 预览面板浏览器桥（桌面端预览面板执行）
   'cu_desktop',                                            // computer use：操控真实 Windows 桌面
   'generate_image', 'manage_reminders',                    // 生图/提醒
 ])
@@ -91,6 +90,8 @@ const CORE_TOOLS = new Set([
   'agent_search', 'current_time', 'calculator', 'weather', 'unit_convert', 'translate', 'market',
   // 可视化交互卡片常驻完整 schema：否则渐进披露下模型只知道名字、不调它，转而吐 ```html 代码块
   'show_widget',
+  // 视觉自检闭环常驻完整 schema（仅在有工作区时进池）：否则模型不知道 ws_browser 能看图，只开预览让用户看
+  'ws_preview', 'ws_browser',
 ])
 
 /** Computer Use 精简常驻 schema（~400 token）：让模型无需依赖意图正则猜测，始终可直接调用桌面操控；
@@ -309,18 +310,17 @@ export function readWindow(totalLines: number, offset: number, limit: number): {
   return { start, end, truncated: end < total }
 }
 
-// —— 行级 diff（_ws_diff_lines 对齐：{t,s,a,b}，上下文 3 行）——
-function wsDiffLines(oldLines: string[], newLines: string[], cap = 240) {
-  const diffLinesOut: any[] = []
+// —— 行级 diff（{t,s,a,b}）：UI 明细全量保留，不截断行、不折叠上下文、不限制行数 ——
+function wsDiffLines(oldLines: string[], newLines: string[]) {
+  const fullLines: any[] = []
   let added = 0
   let removed = 0
   const push = (t: string, lines: string[], aStart?: number, bStart?: number) => {
     lines.forEach((ln, k) => {
-      if (diffLinesOut.length >= cap) return
-      const item: any = { t, s: ln.slice(0, 500) }
+      const item: any = { t, s: ln }
       if (aStart != null) item.a = aStart + k
       if (bStart != null) item.b = bStart + k
-      diffLinesOut.push(item)
+      fullLines.push(item)
     })
   }
   const parts = diffLines(oldLines.join('\n'), newLines.join('\n'))
@@ -352,20 +352,13 @@ function wsDiffLines(oldLines: string[], newLines: string[], cap = 240) {
       continue
     }
     flush()
-    // 上下文最多 3 行（对齐 Python：equal 段只展示前 3 行，其余折叠）
-    if (lines.length > 6) {
-      push(' ', lines.slice(0, 3), a, b)
-      push(' ', ['…'])
-      a += lines.length
-      b += lines.length
-    } else {
-      push(' ', lines, a, b)
-      a += lines.length
-      b += lines.length
-    }
+    // 未改动的上下文行完整保留，不再插 '…' 省略行
+    push(' ', lines, a, b)
+    a += lines.length
+    b += lines.length
   }
   flush()
-  return { added, removed, lines: diffLinesOut, truncated: diffLinesOut.length >= cap }
+  return { added, removed, lines: fullLines, truncated: false }
 }
 
 /** 读后写冲突检测：文件在本会话读过之后被外部改动（mtime 变化）则拒绝覆盖，
@@ -395,7 +388,7 @@ function refreshReadState(wsrow: any, rel: string, readState: Record<string, num
 }
 
 // —— 写入 + diff 统计（_ws_write_with_diff 对齐；语法检查层未移植）——
-function wsWriteWithDiff(wsrow: any, rel: string, content: string, verb: string) {
+function wsWriteWithDiff(wsrow: any, rel: string, content: string, verb: string, opts?: { nonBlockingSyntax?: boolean }) {
   const { target, err } = wsResolve(wsrow, rel)
   if (err || !target) return { summary: '路径无效', for_model: err, ok: false }
   let oldLines: string[] = []
@@ -425,17 +418,22 @@ function wsWriteWithDiff(wsrow: any, rel: string, content: string, verb: string)
   let stat: string
   if (existed) {
     const d = wsDiffLines(oldLines, newLines)
-    diffObj = { added: d.added, removed: d.removed, lines: d.lines, truncated: d.truncated }
+    diffObj = { added: d.added, removed: d.removed, lines: d.lines, truncated: false }
     stat = `+${d.added} -${d.removed}`
   } else {
-    const lines = newLines.slice(0, 240).map((ln, k) => ({ t: '+', s: ln.slice(0, 500), b: k + 1 }))
-    diffObj = { added: newLines.length, removed: 0, lines, truncated: newLines.length > 240 }
+    const mapLines = (arr: string[]) => arr.map((ln, k) => ({ t: '+', s: ln, b: k + 1 }))
+    diffObj = {
+      added: newLines.length, removed: 0,
+      lines: mapLines(newLines), truncated: false,
+    }
     stat = `+${newLines.length}`
   }
-  // 写后语法检查：错误原文回喂，模型下一轮就能看到，不用等整套构建
-  const syntaxErr = syntaxCheck(content, rel, String(wsrow.path))
-  const okNote = syntaxErr
-    ? `\n\n写后语法检查未通过：\n${syntaxErr}\n这是必须修复的问题，请先改正语法并重新运行检查，不要直接汇报完成。`
+  // 写后语法检查：错误原文回喂，模型下一轮就能看到，不用等整套构建。
+  // append 分段写入的中间段可能天然未闭合：整文件语法提示降级为非阻塞提醒，不误判成必须立刻修的失败。
+  const rawSyntax = syntaxCheck(content, rel, String(wsrow.path))
+  const syntaxErr = opts?.nonBlockingSyntax ? '' : rawSyntax
+  const pendingNote = opts?.nonBlockingSyntax && rawSyntax
+    ? `\n\n（分段写入提示，非阻塞：当前合并内容暂未通过完整语法检查，若后面还有分段追加可忽略；若是最后一段请检查闭合括号/标签：\n${rawSyntax.slice(0, 500)}）`
     : ''
   return {
     ok: !syntaxErr,
@@ -443,8 +441,8 @@ function wsWriteWithDiff(wsrow: any, rel: string, content: string, verb: string)
     // 界面行尾有绿/红计数徽章，摘要里再写一遍就是重复
     summary: syntaxErr ? `已${verb} ${rel}，但有语法错误` : `已${verb} ${rel}`,
     for_model: syntaxErr
-      ? `文件已${verb}，但写后语法检查未通过：${rel}。${okNote}`
-      : `文件已${verb}成功：${rel}（相对工作区 ${wsrow.name}），改动 ${stat}，现共 ${content.length} 字。请向用户简要汇报改了什么。`,
+      ? `文件已${verb}，但写后语法检查未通过：${rel}。${syntaxErr ? `\n\n写后语法检查未通过：\n${syntaxErr}\n这是必须修复的问题，请先改正语法并重新运行检查，不要直接汇报完成。` : ''}`
+      : `文件已${verb}成功：${rel}（相对工作区 ${wsrow.name}），改动 ${stat}，现共 ${content.length} 字。${pendingNote}`,
     label: `工作区 › ${verb} ${rel}`,
     diff: diffObj,
     syntax_error: syntaxErr || undefined,
@@ -841,13 +839,8 @@ function bgReader(t: BgTask): void {
   let raw: Buffer = Buffer.alloc(0)
   const append = (d: Buffer) => {
     raw = raw.length ? Buffer.concat([raw, d]) : d
-    if (raw.length > 200_000) {
-      const cut = raw.length - 100_000
-      raw = raw.slice(cut)
-      if (t.readOffset != null) t.readOffset = Math.max(0, t.readOffset - cut)
-    }
+    // UI 输出全量保留，不再滚动丢弃前段；完整输出同时落盘，模型侧读增量时再按预算精简
     t.buf = stripAnsi(decodeBufferAuto(raw))
-    // 完整输出落盘：即使内存缓冲滚动截断，也能用 ws_read_file 分页读全量
     if (t.outputPath) {
       try { appendFileSync(t.outputPath, d) } catch { /* 落盘失败不影响主流程 */ }
     }
@@ -878,13 +871,17 @@ function waitTaskOutput(t: BgTask, fromOffset: number, timeoutMs: number): Promi
   })
 }
 
-function readTaskDelta(t: BgTask, maxChars = 8000): string {
+/** UI 明细用全量增量（不省略）；模型侧另走 capTaskDelta 保护上下文。 */
+function readTaskDelta(t: BgTask): string {
   const off = Math.min(t.readOffset ?? 0, t.buf.length)
-  let delta = t.buf.slice(off)
+  const delta = t.buf.slice(off)
   t.readOffset = t.buf.length
-  delta = delta.replace(/\r\n/g, '\n').trim()
-  if (delta.length > maxChars) delta = delta.slice(0, maxChars - 1200) + '\n…（输出过大，中间已省略：后续把命令重定向到工作区文件（如 > out.txt）再用 ws_grep / ws_read_file 分段读）…\n' + delta.slice(-1000)
-  return delta
+  return delta.replace(/\r\n/g, '\n').trim()
+}
+
+function capTaskDelta(delta: string, maxChars = 8000): string {
+  if (delta.length <= maxChars) return delta
+  return delta.slice(0, maxChars - 1200) + '\n…（输出过大，中间已省略：后续把命令重定向到工作区文件（如 > out.txt）再用 ws_grep / ws_read_file 分段读）…\n' + delta.slice(-1000)
 }
 
 // —— 确认卡 / 选择卡 注册表（chat 循环与 HTTP 路由共享）——
@@ -941,6 +938,19 @@ export function approveSessionTool(convId: string, tool: string): void {
   SESSION_APPROVED.get(convId)!.add(tool)
 }
 
+export function isPendingCardOpen(id: string): boolean {
+  return PENDING_CONFIRMS.has(id) || PENDING_CHOICES.has(id)
+}
+
+const pendingCardResolvedListeners = new Set<(id: string) => void>()
+export function onPendingCardResolved(fn: (id: string) => void): () => void {
+  pendingCardResolvedListeners.add(fn)
+  return () => { pendingCardResolvedListeners.delete(fn) }
+}
+function notifyPendingCardResolved(id: string): void {
+  for (const fn of pendingCardResolvedListeners) { try { fn(id) } catch { /* 订阅方异常不影响回答 */ } }
+}
+
 export function confirmRouteHandler(body: Cfg): Cfg {
   const cid = String(body.id || '').slice(0, 24)
   const pending = PENDING_CONFIRMS.get(cid)
@@ -950,6 +960,7 @@ export function confirmRouteHandler(body: Cfg): Cfg {
   pending.ok = !!body.ok
   if (body.ok && body.session) approveSessionTool(pending.convId, String(body.tool || pending.tool).slice(0, 40))
   pending.resolve()
+  notifyPendingCardResolved(cid)
   return { ok: true }
 }
 
@@ -975,6 +986,7 @@ export function answerChoiceRouteHandler(body: Cfg): Cfg {
     custom: String(body.custom || '').slice(0, 2000),
   }
   pending.resolve()
+  notifyPendingCardResolved(cid)
   return { ok: true }
 }
 
@@ -1244,16 +1256,28 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       ])
       const started = Date.now()
       const results = await Promise.all(calls.map(async (item: any, index: number) => {
-        const tool = String(item?.tool || '').trim()
+        const tool = String(item?.tool || item?.name || '').trim()
         if (!ALLOWED.has(tool)) {
-          return { index, tool, ok: false, error: 'ws_batch 只允许白名单只读工具，不能写文件、执行命令或嵌套编排。' }
-        }
-        try {
-          const r = await runTool(tool, item?.args && typeof item.args === 'object' ? item.args : {}, ctx)
           return {
-            index, tool, ok: r.ok !== false,
+            index, tool: tool || '(未填 tool)', ok: false,
+            error: `不支持的工具「${tool || '(未填 tool)'}」或参数缺少 tool 字段。每项格式为 {tool, args}；可用工具：${[...ALLOWED].join(', ')}。`,
+          }
+        }
+        const itemArgs = item?.args && typeof item.args === 'object'
+          ? item.args
+          : item?.arguments && typeof item.arguments === 'object'
+            ? item.arguments
+            : {}
+        try {
+          const r = await runTool(tool, itemArgs, ctx)
+          const ok = r.ok !== false
+          return {
+            index, tool, ok,
             summary: String(r.summary || ''),
-            output: clipHeadTail(String(r.for_model ?? r.output ?? ''), 1800),
+            output: ok
+              ? clipHeadTail(String(r.for_model ?? r.output ?? ''), 1800)
+              : '',
+            error: ok ? undefined : clipHeadTail(String(r.error || r.for_model || r.summary || '执行失败'), 1200),
           }
         } catch (e: any) {
           return { index, tool, ok: false, error: String(e?.message || e).slice(0, 300) }
@@ -1323,7 +1347,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       const { target, err } = resolved
       if (err || !target) return { summary: '路径无效', for_model: err, ok: false }
       if (!existsSync(target) || !statSync(target).isFile()) {
-        return { summary: '文件不存在', for_model: `工作区里没有这个文件：${rel}。可以用 ws_list_dir 先看看目录里有什么。` }
+        return { summary: '文件不存在', for_model: `工作区里没有这个文件：${rel}。可以用 ws_list_dir 先看看目录里有什么。`, ok: false, quiet: true }
       }
       const st = statSync(target)
       const wantHex = args.hex === true || String(args.hex || '').toLowerCase() === 'true'
@@ -1338,7 +1362,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
           closeSync(fd)
         }
       } catch (e: any) {
-        return { summary: '读取失败', for_model: `读取文件失败：${e?.message || e}` }
+        return { summary: '读取失败', for_model: `读取文件失败：${e?.message || e}`, ok: false, quiet: true }
       }
       if (wantHex) {
         // 十六进制分页查看：offset = 起始字节（0 起），limit = 字节数（默认 256，最大 1024）
@@ -1355,7 +1379,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
               closeSync(fd)
             }
           } catch (e: any) {
-            return { summary: '读取失败', for_model: `读取文件失败：${e?.message || e}` }
+            return { summary: '读取失败', for_model: `读取文件失败：${e?.message || e}`, ok: false, quiet: true }
           }
         }
         const end = off + slice.length
@@ -1387,7 +1411,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       try {
         raw = readFileSync(target)
       } catch (e: any) {
-        return { summary: '读取失败', for_model: `读取文件失败：${e?.message || e}` }
+        return { summary: '读取失败', for_model: `读取文件失败：${e?.message || e}`, ok: false, quiet: true }
       }
       let text: string
       try {
@@ -1419,7 +1443,9 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       if (offset || limit) {
         const w = readWindow(lines.length, offset, limit)
         const seg = lines.slice(w.start, w.end)
-        let numbered = seg.map((ln, i) => `${w.start + i + 1}\t${ln}`).join('\n')
+        // UI 明细保留整个读取窗口，模型侧仍按 READ_MAX_CHARS 限量，避免一次读取撑爆上下文
+        const fullNumbered = seg.map((ln, i) => `${w.start + i + 1}\t${ln}`).join('\n')
+        let numbered = fullNumbered
         let shown = seg.length
         if (numbered.length > READ_MAX_CHARS) {
           // 行数没超但内容超长：截到行边界，别把一次读取变成几万 token
@@ -1433,23 +1459,25 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
           summary: `已读取 ${rel}（第 ${w.start + 1}-${lastShown} 行，共 ${lines.length} 行）`,
           for_model: `【工作区文件 ${rel}】共 ${lines.length} 行，以下是第 ${w.start + 1}-${lastShown} 行（行号\t内容）：\n${numbered || '（空）'}${lastShown < lines.length ? `\n\n…（后面还有 ${lines.length - lastShown} 行，用 offset=${lastShown + 1} 继续读）` : ''}${dirRules}`,
           label: '工作区 › 读取 ' + rel,
-          detail: { t: 'read', path: rel, total: lines.length, from: w.start + 1, to: lastShown, snippet: (numbered || '').slice(0, 2500) },
+          detail: { t: 'read', path: rel, total: lines.length, from: w.start + 1, to: w.start + seg.length, snippet: fullNumbered || '' },
         }
       }
-      const cap = 9000
+      const cap = READ_MAX_CHARS
       let cut = text.slice(0, cap)
       if (total > cap) {
         const nl = cut.lastIndexOf('\n')
         if (nl > 0) cut = cut.slice(0, nl)
       }
-      const shownLines = cut.split(/\r?\n/).length
+      const cutLines = cut.split(/\r?\n/)
+      const shownLines = cutLines.length
       const note = total <= cap ? '' : `\n\n…（文件共 ${total} 字 / ${lines.length} 行，这里只返回了前 ${shownLines} 行；继续读请用 offset=${shownLines + 1}，不要凭这一段猜后面的内容）`
-      const snippet = lines.slice(0, 40).map((ln, i) => `${i + 1}\t${ln}`).join('\n').slice(0, 2500)
+      // 界面明细全量，不省略；模型侧仍按 9000 字保护上下文
+      const snippet = lines.map((ln, i) => `${i + 1}\t${ln}`).join('\n')
       return {
         summary: `已读取 ${rel}`,
         for_model: `【工作区文件 ${rel}】共 ${total} 字：\n${cut}${note}${dirRules}`,
         label: '工作区 › 读取 ' + rel,
-        detail: { t: 'read', path: rel, total: lines.length, from: 1, to: shownLines, snippet },
+        detail: { t: 'read', path: rel, total: lines.length, from: 1, to: lines.length, snippet },
       }
     }
 
@@ -1458,11 +1486,15 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       const rel = String(args.path || '')
       const content = args.content
       if (!rel || typeof content !== 'string') {
-        return { summary: '参数不全', for_model: 'ws_write_file 需要 path 和 content 两个参数（content 是完整文件内容）。' }
+        return { summary: '参数不全', for_model: 'ws_write_file 需要 path 和 content 两个参数（append=true 时 content 是本次追加片段，否则是完整文件内容）。' }
       }
-      const stale = staleWriteGuard(wsrow, rel, readState, '写入')
+      const append = args.append === true || String(args.append || '').toLowerCase() === 'true'
+      const stale = staleWriteGuard(wsrow, rel, readState, append ? '追加' : '写入')
       if (stale) return stale
-      const r = wsWriteWithDiff(wsrow, rel, content, '写入')
+      const { target } = wsResolve(wsrow, rel)
+      const existed = !!target && existsSync(target) && statSync(target).isFile()
+      const finalContent = append && existed ? wsReadText(target) + content : content
+      const r = wsWriteWithDiff(wsrow, rel, finalContent, append && existed ? '追加' : '写入', append ? { nonBlockingSyntax: true } : undefined)
       refreshReadState(wsrow, rel, readState, r)
       return r
     }
@@ -1501,17 +1533,17 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         const matches: string[] = []
         for (const p of walkFiles(base, includeIgnored)) {
           const rel = relative(relBase, p).split(sep).join('/')
-          if (globMatch(rel, pattern)) {
-            matches.push(rel)
-            if (matches.length >= 200) break
-          }
+          if (globMatch(rel, pattern)) matches.push(rel)
         }
         matches.sort()
+        const modelMatches = matches.slice(0, 200)
         return {
           summary: `找到 ${matches.length} 个文件`,
-          for_model: matches.length ? `匹配 ${pattern} 的文件（${matches.length} 个）：\n${matches.join('\n')}` : `没有文件匹配 ${pattern}。`,
+          for_model: matches.length
+            ? `匹配 ${pattern} 的文件（共 ${matches.length} 个，以下为前 ${modelMatches.length} 个）：\n${modelMatches.join('\n')}${matches.length > 200 ? '\n…（完整清单已在界面展示）' : ''}`
+            : `没有文件匹配 ${pattern}。`,
           label: '工作区 › 找文件 ' + pattern,
-          detail: { t: 'glob', pattern: pattern.slice(0, 80), files: matches.slice(0, 80), truncated: matches.length > 80 },
+          detail: { t: 'glob', pattern, files: matches, truncated: false },
         }
       }
       const pattern = String(args.pattern || '').trim()
@@ -1531,12 +1563,9 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         return { summary: '正则无效', for_model: `正则表达式无效：${e?.message || e}。请修正后重试。`, ok: false }
       }
       const include = String(args.include || '').trim()
-      const hits: string[] = []
-      // 结构化明细（给前端 Kimi Code 式分组卡片）：按文件分组，带行号与命中行
-      const groups: { path: string; count: number; total: number; more?: number; lines: { n: number; text: string }[] }[] = []
-      const MAX_GROUP_LINES = 12
-      const MAX_GROUPS = 20
-      let moreFiles = 0
+      const allHits: string[] = []
+      // 结构化明细（给前端 Kimi Code 式分组卡片）：全量命中，不省略任何文件/行/字符
+      const groups: { path: string; count: number; total: number; lines: { n: number; text: string }[] }[] = []
       for (const p of walkFiles(base, includeIgnored)) {
         if (include && !globMatch(basename(p), include)) continue
         try {
@@ -1569,35 +1598,27 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
           }
           const rel = relative(relBase, p).split(sep).join('/')
           const fileLines = text.split(/\r?\n/)
-          let fileCount = 0
-          for (let i = 0; i < fileLines.length && hits.length < GREP_MAX_HITS; i++) {
+          const lines: { n: number; text: string }[] = []
+          for (let i = 0; i < fileLines.length; i++) {
             if (rx.test(fileLines[i]!)) {
-              hits.push(`${rel}:${i + 1}: ${fileLines[i]!.trim().slice(0, 160)}`)
-              fileCount++
+              const lineText = fileLines[i]!.trim()
+              lines.push({ n: i + 1, text: lineText })
+              allHits.push(`${rel}:${i + 1}: ${lineText}`)
             }
           }
-          if (fileCount) {
-            if (groups.length < MAX_GROUPS) {
-              const lines: { n: number; text: string }[] = []
-              for (let i = 0; i < fileLines.length && lines.length < MAX_GROUP_LINES; i++) {
-                if (rx.test(fileLines[i]!)) lines.push({ n: i + 1, text: fileLines[i]!.trim().slice(0, 160) })
-              }
-              groups.push({ path: rel, count: fileCount, total: fileLines.length, lines, more: fileCount > lines.length ? fileCount - lines.length : 0 })
-            } else {
-              moreFiles++
-            }
-          }
+          if (lines.length) groups.push({ path: rel, count: lines.length, total: fileLines.length, lines })
         } catch {
           continue
         }
-        if (hits.length >= GREP_MAX_HITS) break
       }
-      const truncated = hits.length >= GREP_MAX_HITS
-      const detail = { t: 'grep', pattern: pattern.slice(0, 80), matches: hits.length, files: groups, moreFiles, truncated }
+      // 模型侧仍按 GREP_MAX_HITS 限量，避免一次宽泛搜索把上下文撑爆；界面明细是全量的
+      const hits = allHits.slice(0, GREP_MAX_HITS)
+      const truncated = allHits.length > GREP_MAX_HITS
+      const detail = { t: 'grep', pattern, matches: allHits.length, files: groups, moreFiles: 0, truncated: false }
       return {
-        summary: `已搜索 ${pattern.slice(0, 60)}（${hits.length} 处${truncated ? '，已截断' : ''}）`,
+        summary: `已搜索 ${pattern.slice(0, 60)}（${allHits.length} 处）`,
         for_model: hits.length
-          ? `在工作区搜索 /${pattern}/ 的结果（${hits.length} 处，格式 文件:行号:内容）：\n${hits.join('\n')}${truncated ? `\n…（命中过多，仅显示前 ${GREP_MAX_HITS} 条；请缩小 path/include 或换更精确的关键词）` : ''}`
+          ? `在工作区搜索 /${pattern}/ 的结果（共 ${allHits.length} 处，以下为前 ${hits.length} 处，格式 文件:行号:内容）：\n${hits.join('\n')}${truncated ? `\n…（其余 ${allHits.length - GREP_MAX_HITS} 处已在界面完整展示；若要模型继续查看，请缩小 path/include 或换更精确的关键词）` : ''}`
           : `工作区里没有找到 /${pattern}/。可以换个关键词或放宽正则再试。`,
         label: '工作区 › 搜索 ' + pattern.slice(0, 30),
         detail,
@@ -1668,11 +1689,12 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         const yieldMs = Math.max(300, Math.min(10_000, Number(args.yield_ms) || 2500))
         await waitTaskOutput(t, 0, yieldMs)
         const delta = readTaskDelta(t)
+        const modelDelta = capTaskDelta(delta)
         return {
           summary: t.done ? `会话已结束（退出码 ${t.exit}）` : `交互式会话运行中（${tid}）`,
           for_model: t.done
-            ? `命令已结束，退出码 ${t.exit}。输出：\n${delta || '（无输出）'}`
-            : `交互式会话已启动，session_id=${tid}（仍在运行）。用 ws_write_stdin(id="${tid}", input="...") 发送输入，input 留空且 close=true 发送 EOF；用 ws_task_output 读增量输出，ws_task_kill 终止会话。${sandboxNote}\n当前输出：\n${delta || '（暂无输出）'}`,
+            ? `命令已结束，退出码 ${t.exit}。输出：\n${modelDelta || '（无输出）'}`
+            : `交互式会话已启动，session_id=${tid}（仍在运行）。用 ws_write_stdin(id="${tid}", input="...") 发送输入，input 留空且 close=true 发送 EOF；用 ws_task_output 读增量输出，ws_task_kill 终止会话。${sandboxNote}\n当前输出：\n${modelDelta || '（暂无输出）'}`,
           label: '工作区 › 交互终端',
           session_id: tid,
           running: !t.done,
@@ -1759,7 +1781,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         summary: failed ? `命令失败：${command.slice(0, 36)}（退出码 ${t.exit}）` : `已执行 ${kind}：${command.slice(0, 36)}（退出码 ${t.exit}）`,
         for_model: `命令（${kind}，在工作区 ${wsrow.name} 目录下执行，退出码 ${t.exit}${failed ? '，未通过' : ''}）：\n${command}\n${errLine ? `\n首条报错：${errLine}\n` : ''}\n输出：\n${textOut || '（无输出）'}${sandboxNote}`,
         label: '工作区 › 命令',
-        output: textOut,
+        output: t.buf.trim(), // UI 明细全量（子进程 maxBuffer 8MB 兜底）；for_model 仍按 cap 精简
         exit: t.exit,
         cmd: command,
       }
@@ -1774,7 +1796,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       }
       if (t.done) {
         const rest = readTaskDelta(t)
-        return { summary: `会话已结束（退出码 ${t.exit}）`, for_model: `会话 ${tid} 已退出（退出码 ${t.exit}）。剩余输出：\n${rest || '（无）'}`, ok: false, session_id: tid, running: false, exit: t.exit }
+        return { summary: `会话已结束（退出码 ${t.exit}）`, for_model: `会话 ${tid} 已退出（退出码 ${t.exit}）。剩余输出：\n${capTaskDelta(rest) || '（无）'}`, ok: false, session_id: tid, running: false, exit: t.exit }
       }
       if (args.close) {
         t.proc.stdin?.end()
@@ -1787,11 +1809,11 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       const from = t.readOffset ?? 0
       const waitMs = Math.max(100, Math.min(5000, Number(args.wait_ms) || 1000))
       await waitTaskOutput(t, from, waitMs)
-      const delta = readTaskDelta(t)
-      return {
-        ok: t.done ? t.exit === 0 : true,
-        summary: t.done ? `会话已结束（退出码 ${t.exit}）` : '已写入输入',
-        for_model: `会话 ${tid}${t.done ? `已结束，退出码 ${t.exit}` : '仍在运行'}：\n${delta || '（暂无新输出）'}`,
+        const delta = readTaskDelta(t)
+        return {
+          ok: t.done ? t.exit === 0 : true,
+          summary: t.done ? `会话已结束（退出码 ${t.exit}）` : '已写入输入',
+          for_model: `会话 ${tid}${t.done ? `已结束，退出码 ${t.exit}` : '仍在运行'}：\n${capTaskDelta(delta) || '（暂无新输出）'}`,
         label: '工作区 › 终端输入',
         session_id: tid,
         running: !t.done,
@@ -1832,7 +1854,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       const out = readTaskDelta(t)
       return {
         summary: t.done ? `任务已结束（退出码 ${t.exit}）` : '任务还在运行',
-        for_model: `后台任务 ${tid}${t.done ? `已结束，退出码 ${t.exit}` : '仍在运行（结束后会自动通知，无需反复轮询）'}（${args.full ? '全部' : '新增'}输出）：\n${out || '（暂无新输出）'}${t.outputPath ? `\n完整输出已落盘：${t.outputPath}（可用 ws_read_file 指定 offset/limit 分页读，工作区外文件请用绝对路径）` : ''}`,
+        for_model: `后台任务 ${tid}${t.done ? `已结束，退出码 ${t.exit}` : '仍在运行（结束后会自动通知，无需反复轮询）'}（${args.full ? '全部' : '新增'}输出）：\n${capTaskDelta(out) || '（暂无新输出）'}${t.outputPath ? `\n完整输出已落盘：${t.outputPath}（可用 ws_read_file 指定 offset/limit 分页读，工作区外文件请用绝对路径）` : ''}`,
         label: '工作区 › 任务输出',
         session_id: tid,
         running: !t.done,
@@ -3046,12 +3068,14 @@ export async function waitConfirm(card: Cfg, convId: string, tool: string, emit:
     card.id = cid
     emit({ confirm: card })
     // 300 秒超时视为拒绝（同样标记已终结：重放时这张过期卡不再弹）
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       if (PENDING_CONFIRMS.delete(cid)) {
         markCardResolved(cid)
         resolve(false)
+        notifyPendingCardResolved(cid)
       }
     }, 300_000)
+    timer.unref?.()
   })
 }
 
@@ -3062,12 +3086,14 @@ export async function waitChoice(card: Cfg, emit: (ev: any) => void): Promise<Cf
     PENDING_CHOICES.set(cid, pending)
     card.id = cid
     emit({ choice: card })
-    setTimeout(() => {
+    const timer = setTimeout(() => {
       if (PENDING_CHOICES.delete(cid)) {
         markCardResolved(cid)
         resolve(null)
+        notifyPendingCardResolved(cid)
       }
     }, 300_000)
+    timer.unref?.()
   })
 }
 

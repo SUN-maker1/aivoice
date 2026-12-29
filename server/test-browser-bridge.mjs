@@ -42,6 +42,39 @@ const p4 = requestBrowserState('c4', 250)
 mergeBrowserState('c5', { score: 1 })
 check('跨会话状态不误唤醒', (await p4) === null)
 
+// 带 bridge_id 的请求不被后台轮询或其它请求的回执提前唤醒
+const pSeq = requestBrowserState('cseq', 1000, 'b-fresh')
+mergeBrowserState('cseq', { bridge_id: 'b-old', text: 'old poll' })
+let early = false
+pSeq.then(() => { early = true })
+await until(30)
+check('旧 bridge_id 的后台状态不提前唤醒截图请求', !early)
+mergeBrowserState('cseq', { bridge_id: 'b-fresh', screenshot: 'data:image/jpeg;base64,new' })
+const gotSeq = await pSeq
+check('匹配 bridge_id 的回执才唤醒并拿到新截图', gotSeq?.bridge_id === 'b-fresh' && gotSeq?.screenshot?.includes('new'))
+
+const pShot = requestBrowserState('cshot', 1000, 'shot-1', true)
+mergeBrowserState('cshot', { bridge_id: 'shot-1', text: 'poll without screenshot' })
+let shotEarly = false
+pShot.then(() => { shotEarly = true })
+await until(30)
+check('截图请求不被同 bridge_id 的无图轮询唤醒', !shotEarly)
+mergeBrowserState('cshot', { bridge_id: 'shot-1', screenshot: 'data:image/jpeg;base64,fresh' })
+const gotShot = await pShot
+check('截图补丁到达后唤醒截图请求', gotShot?.screenshot?.includes('fresh'))
+
+// shot_done=true 的失败回执（无 screenshot）必须立即唤醒，不傻等超时
+const pFail = requestBrowserState('cfail', 5000, 'shot-err', true)
+mergeBrowserState('cfail', { bridge_id: 'shot-err', shot_done: true, error: '预览页还没加载' })
+const gotFail = await pFail
+check('截图失败回执带 shot_done 立即唤醒并返回错误原因', gotFail?.shot_done === true && gotFail?.error === '预览页还没加载')
+
+const { foldTurnImagesToLatest } = await import('./src/lib/tools/browserbridge.ts')
+const msgs = [1, 2, 3].map((n) => ({ role: 'user', content: [{ type: 'text', text: `s${n}` }, { type: 'image_url', image_url: { url: `data:image/png;base64,${n}` } }] }))
+foldTurnImagesToLatest(msgs, 2)
+const imgCounts = msgs.map((m) => Array.isArray(m.content) ? m.content.filter((p) => p.type === 'image_url').length : 0)
+check('同轮多图只保留最新两张原图', imgCounts.join(',') === '0,1,1', JSON.stringify(imgCounts))
+
 console.log('\n== HTTP 路由 ==')
 const { startServer } = await import('./src/index.ts')
 const srv = await startServer({ port: 0, dataDir: root, host: '127.0.0.1' })

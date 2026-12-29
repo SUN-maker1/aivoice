@@ -50,7 +50,9 @@ const routeRes = await (await fetch(`http://127.0.0.1:${srv.port}/api/images`, {
   method: 'POST', headers: { 'X-Access-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: '画一只猫' }),
 })).json()
 check('/api/images 复用同一生图逻辑', routeRes.ok === true && routeRes.images?.length === 1)
-check('未接入的 ws_browser 不再下发模型', !selectToolSpec({ tools: true, ws_id: 'wsimg', tool_full: true }).some((t) => t.function.name === 'ws_browser'))
+check('ws_browser 已实现：有工作区时完整下发、无工作区时不进工具池',
+  selectToolSpec({ tools: true, ws_id: 'wsimg' }).some((t) => t.function.name === 'ws_browser' && t.function.parameters?.properties?.action) &&
+  !selectToolSpec({ tools: true }).some((t) => t.function.name === 'ws_browser'))
 
 await srv.close()
 await new Promise((resolve) => upstream.close(resolve))

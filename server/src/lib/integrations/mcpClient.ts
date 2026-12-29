@@ -7,8 +7,19 @@ import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 
 const CACHE_TTL_MS = 10 * 60_000
 const CALL_TIMEOUT_MS = 15_000
+const LIST_TIMEOUT_MS = 4_000
+const EMPTY_RETRY_MS = 30_000
 
 const pool = new Map<string, { client: Client; ts: number; fp: string }>()
+const inflight = new Map<string, { fp: string; p: Promise<Client> }>()
+
+/** 每个 MCP 服务可在配置里用 timeout_ms（连接/调用/列工具上限，默认 15s，最大 10 分钟）
+ *  与 list_timeout_ms（对话首轮拉清单的等待，默认 4s，最大 15s）覆盖——
+ *  供 Unity 这类冷启动慢、编译/跑测试超过 15 秒的服务使用。 */
+function timeoutOf(server: Record<string, any>, key: string, def: number, max: number): number {
+  const n = Number(server?.[key])
+  return Number.isFinite(n) && n > 0 ? Math.min(max, Math.max(1000, Math.trunc(n))) : def
+}
 
 function fingerprint(server: Record<string, any>): string {
   return JSON.stringify([server.url || '', server.command || '', server.args || [], server.env || {}, server.headers || {}])
@@ -38,22 +49,35 @@ export async function getMcpClient(server: Record<string, any>): Promise<Client>
   const fp = fingerprint(server)
   const hit = pool.get(name)
   if (hit && hit.fp === fp && Date.now() - hit.ts < CACHE_TTL_MS) return hit.client
-  await closeMcp(name)
-  const client = new Client({ name: 'aivoice-server', version: '1.0.0' }, { capabilities: {} })
-  const transport = buildTransport(server)
-  await Promise.race([
-    client.connect(transport),
-    new Promise((_, reject) => setTimeout(() => reject(new Error('连接 MCP 服务器超时（15s）')), CALL_TIMEOUT_MS)),
-  ])
-  pool.set(name, { client, ts: Date.now(), fp })
-  return client
+  // 同一配置正在连接时复用同一个 Promise，防止设置页轮询/并发调用重复拉起 stdio 子进程
+  const cur = inflight.get(name)
+  if (cur && cur.fp === fp) return cur.p
+  const p = (async () => {
+    await closeMcp(name)
+    const client = new Client({ name: 'aivoice-server', version: '1.0.0' }, { capabilities: {} })
+    const transport = buildTransport(server)
+    const connectTimeout = timeoutOf(server, 'timeout_ms', CALL_TIMEOUT_MS, 120_000)
+    await Promise.race([
+      client.connect(transport),
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`连接 MCP 服务器超时（${Math.round(connectTimeout / 1000)}s）`)), connectTimeout)),
+    ])
+    pool.set(name, { client, ts: Date.now(), fp })
+    return client
+  })()
+  inflight.set(name, { fp, p })
+  p.finally(() => {
+    const x = inflight.get(name)
+    if (x && x.p === p) inflight.delete(name)
+  }).catch(() => { /* 失败由调用方处理 */ })
+  return p
 }
 
 export async function closeMcp(name?: string): Promise<void> {
   if (!name) {
-    for (const k of [...pool.keys()]) await closeMcp(k)
+    for (const k of [...new Set([...pool.keys(), ...inflight.keys()])]) await closeMcp(k)
     return
   }
+  inflight.delete(name)
   const hit = pool.get(name)
   pool.delete(name)
   if (hit) {
@@ -61,21 +85,51 @@ export async function closeMcp(name?: string): Promise<void> {
   }
 }
 
+export interface McpProbe {
+  status: 'running' | 'starting' | 'error' | 'stopped'
+  tools: Array<{ name: string; description: string }>
+  error: string
+}
+
+/** 探测一个 MCP 服务的运行状态与工具清单：最多等 waitMs，超时返回 starting（连接仍在后台继续，下次轮询可命中）。 */
+export async function probeMcpServer(server: Record<string, any>, opts: { waitMs?: number } = {}): Promise<McpProbe> {
+  if (!server || server.enabled === false) return { status: 'stopped', tools: [], error: '' }
+  if (!server.command && !server.url) return { status: 'error', tools: [], error: '缺少 command 或 url' }
+  const waitMs = Math.min(60_000, Math.max(200, Number(opts.waitMs) || 800))
+  let timer: ReturnType<typeof setTimeout> | null = null
+  try {
+    const r = await Promise.race([
+      listMcpTools(server),
+      new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), waitMs) }),
+    ])
+    if (timer) clearTimeout(timer)
+    if (!r) return { status: 'starting', tools: [], error: '' }
+    return {
+      status: 'running',
+      tools: (r.tools || []).filter((t: any) => t?.name).map((t: any) => ({ name: String(t.name), description: String(t.description || '') })),
+      error: '',
+    }
+  } catch (e: any) {
+    if (timer) clearTimeout(timer)
+    return { status: 'error', tools: [], error: String(e?.message || e).slice(0, 300) }
+  }
+}
+
 export async function callMcpTool(server: Record<string, any>, tool: string, args: Record<string, any>) {
   const client = await getMcpClient(server)
-  return await client.callTool({ name: tool, arguments: args }, undefined, { timeout: CALL_TIMEOUT_MS })
+  return await client.callTool({ name: tool, arguments: args }, undefined, { timeout: timeoutOf(server, 'timeout_ms', CALL_TIMEOUT_MS, 600_000) })
 }
 
 export async function listMcpTools(server: Record<string, any>) {
   const client = await getMcpClient(server)
-  return await client.listTools({}, { timeout: CALL_TIMEOUT_MS })
+  return await client.listTools({}, { timeout: timeoutOf(server, 'timeout_ms', CALL_TIMEOUT_MS, 120_000) })
 }
 
 // 工具清单粘性缓存：按配置指纹记住「最后一次拉取成功」的 specs，不随时间过期重列。
 // tools 数组是提示缓存前缀的一部分——此前 5 分钟 TTL 到点重列、或某个 MCP 服务器瞬时超时
 // （4s 内没响应就被静默丢掉）都会让 tools 数组抖一下，「system + 全部历史」的前缀缓存当场清零，
 // 比多/少一个工具贵得多。配置（指纹）变了才重列；重列整体失败保留旧清单兜底。
-let specCache: { fp: string; specs: any[] } | null = null
+let specCache: { fp: string; specs: any[]; ts: number; ok: boolean } | null = null
 let toolTargets = new Map<string, { serverName: string; toolName: string }>()
 
 export function mcpSafeServerName(name: string): string {
@@ -98,7 +152,10 @@ export function resolveMcpToolTarget(fullName: string): { serverName: string; to
 export async function getChatMcpSpecs(cfg: Record<string, any>): Promise<any[]> {
   const servers = (cfg.mcp_servers || []).filter((s: any) => s && s.enabled !== false && (s.command || s.url))
   const fp = JSON.stringify(servers.map(fingerprint))
-  if (specCache && specCache.fp === fp) return specCache.specs
+  // 成功清单粘性返回；全体失败（冷启动超时等）只缓存 30 秒就重试，绝不把空清单永久钉死
+  if (specCache && specCache.fp === fp) {
+    if (specCache.specs.length > 0 || specCache.ok || Date.now() - specCache.ts < EMPTY_RETRY_MS) return specCache.specs
+  }
   const specs: any[] = []
   const nextTargets = new Map<string, { serverName: string; toolName: string }>()
   // 同步分配唯一 safe 前缀（按配置数组顺序，与异步返回先后无关），保证 tools 数组字节稳定
@@ -111,12 +168,15 @@ export async function getChatMcpSpecs(cfg: Record<string, any>): Promise<any[]> 
     usedSafe.add(safe)
     return { s, safe }
   })
+  let anyOk = false
   await Promise.all(entries.map(async ({ s, safe }: { s: any; safe: string }) => {
     try {
+      const waitMs = timeoutOf(s, 'list_timeout_ms', LIST_TIMEOUT_MS, 15_000)
       const r = await Promise.race([
         listMcpTools(s),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 4000)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), waitMs)),
       ])
+      if (r) anyOk = true
       for (const t of r?.tools || []) {
         if (!t?.name) continue
         const fnName = mcpFunctionName(safe, String(t.name))
@@ -136,7 +196,7 @@ export async function getChatMcpSpecs(cfg: Record<string, any>): Promise<any[]> 
   // 全体拉取失败且配置里仍有服务器：旧清单兜底，保住前缀（配置已清空时不兜底，正常清空工具）
   if (!specs.length && servers.length > 0 && specCache?.specs.length) return specCache.specs
   specs.sort((a, b) => String(a?.function?.name).localeCompare(String(b?.function?.name)))
-  specCache = { fp, specs }
+  specCache = { fp, specs, ts: Date.now(), ok: anyOk || !servers.length }
   toolTargets = nextTargets
   return specs
 }

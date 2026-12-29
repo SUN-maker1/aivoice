@@ -14,9 +14,9 @@ describe('office world geometry & pathfinding', () => {
   it('connects every desk to key destinations without cutting through furniture', () => {
     const targets = [
       ...DESK_SLOTS.map((d) => ({ x: d.seatX, y: d.seatY })),
-      { x: 892, y: 414 },
-      { x: 654, y: 554 },
-      { x: 898, y: 576 },
+      { x: IDLE_SPOTS[0]!.x, y: IDLE_SPOTS[0]!.y },
+      { x: IDLE_SPOTS[3]!.x, y: IDLE_SPOTS[3]!.y },
+      { x: IDLE_SPOTS[7]!.x, y: IDLE_SPOTS[7]!.y },
       MEET_SPOTS[2]!,
       IDLE_SPOTS[4]!,
     ]
@@ -38,6 +38,23 @@ describe('office world geometry & pathfinding', () => {
     for (const m of MEET_SPOTS) {
       const p = findOfficePath({ x: DESK_SLOTS[0]!.seatX, y: DESK_SLOTS[0]!.seatY }, m)
       expect(p.length).toBeGreaterThan(0)
+    }
+  })
+
+  it('every idle spot is walkable and reachable from every desk', () => {
+    for (const s of IDLE_SPOTS) {
+      expect(isPointWalkable(s.x, s.y, 5), `idle ${s.id}`).toBe(true)
+      for (const d of DESK_SLOTS) {
+        const from = { x: d.seatX, y: d.seatY }
+        const to = { x: s.x, y: s.y }
+        const path = findOfficePath(from, to)
+        expect(path.length, `${d.index} -> ${s.id}`).toBeGreaterThan(0)
+        let prev = from
+        for (const wp of path) {
+          expect(lineWalkable(prev, wp), `segment to ${s.id}`).toBe(true)
+          prev = wp
+        }
+      }
     }
   })
 })

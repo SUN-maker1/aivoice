@@ -26,7 +26,7 @@ function draw() {
   const sp = getSpriteCanvas(props.avatar, 'down', 0, mood, false)
   if (!sp) return
   ctx.imageSmoothingEnabled = false
-  const scale = Math.min((props.size * 0.94) / SPRITE_W, (props.size * 0.96) / SPRITE_H)
+  const scale = Math.min((props.size * 0.92) / SPRITE_W, (props.size * 0.94) / SPRITE_H)
   const dw = SPRITE_W * scale
   const dh = SPRITE_H * scale
   ctx.drawImage(sp, (props.size - dw) / 2, props.size - dh - props.size * 0.02, dw, dh)
@@ -53,8 +53,5 @@ watch(() => [props.avatar, props.size, props.mood, props.phase], draw, { deep: t
   flex: none;
   border-radius: 10px;
 }
-.oab-wrap canvas {
-  image-rendering: pixelated;
-  display: block;
-}
+.oab-wrap canvas { image-rendering: pixelated; display: block; }
 </style>

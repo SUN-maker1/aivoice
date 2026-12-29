@@ -2212,7 +2212,7 @@
    "type": "function",
    "function": {
     "name": "ws_preview",
-    "description": "在用户软件的右视图「预览」面板里打开一个网页让他直接看效果。用户说「在右侧预览/在右视图打开/给我看页面效果/测试网页」时必须用本工具，不要用 ws_run_command 调用 start/explorer/chrome 打开系统浏览器。传 http(s) 地址（如 http://localhost:5173，先确认服务已起）或工作区内 HTML 文件的相对路径（如 index.html）。打开后等用户反馈，不要自己假设效果。",
+    "description": "在用户软件的右视图「预览」面板里打开网页。写网页/动画/HTML 时打开后应继续用 ws_browser（action=screenshot 或 view）亲自截图看图自检并打磨，而不是只靠语法检查就声称效果完美；也可用于用户明确要求的「在右侧预览/给我看页面」。不要用 ws_run_command 调 start/explorer/chrome 打开系统浏览器。传 http(s) 地址（如 http://localhost:5173）或工作区内 HTML 相对路径（如 index.html）。",
     "parameters": {
      "type": "object",
      "properties": {
@@ -2231,7 +2231,7 @@
    "type": "function",
    "function": {
     "name": "ws_browser",
-    "description": "驱动右侧预览面板里的网页（工作区静态资源做的预览，同源可注入）。用户说「你帮我玩/自动测试通关/在右视图里点/按 F 开始」时用本工具，不要只给攻略，也不要说没法驱动。**例外：用户引用了「自进化引擎」技能、或要求用本地训练/后台进程通关时，严禁用本工具逐帧手操，必须用 ws_run_command(background=true) 启动 evolver/train.mjs。** action=play 时把自动驾驶逻辑写在 js 参数里（一段立即执行函数，可用 requestAnimationFrame 循环、window.__aivoiceLog() 记日志、window.__aivoiceStop() 停止；把关键数值写到 window.__aivoiceScore 方便 status 读回），脚本在页面里按帧率跑；action=status 读回分数/日志/DOM 摘要；key 派发按键；click 点击元素或坐标；eval 执行一小段 JS。**Canvas 游戏或状态读不到时：action=screenshot 截图 + action=view 把画面读进上下文，直接看图判断局面**——完整的视觉闭环。",
+    "description": "查看并驱动右侧预览面板里的网页，做视觉自检与交互验证（先用 ws_preview 打开页面）。写完网页/动画/Canvas/3D/HTML 后：用 action=screenshot（或 action=view，两者都会直接附一张最新渲染截图返回给模型，调一次即可，不用成对调用）亲眼看画面；用 action=eval 执行页面内 JS 推进动画进度/切换昼夜或相机/读取状态后再截图，检查多个关键时刻；用 click/key 测交互、status 读页面错误与文本。也可以按用户要求帮他玩/点网页（action=play 注入自动驾驶逻辑）。**例外：用户要求本地训练/后台自进化通关时严禁逐帧手操，改用后台进程。** 若模型不支持图片输入会返回文字说明（请改用 eval/status 断言 DOM 与画布状态）。",
     "parameters": {
      "type": "object",
      "properties": {

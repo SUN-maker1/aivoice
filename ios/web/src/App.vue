@@ -5,7 +5,9 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { state, live, ui, loadStore, saveStore, newConv, activeConv, isTouch, syncToServer, toast } from './lib/state'
 import { loadConfig, closeAll, saveToken, openWsSheet, startPairHeartbeat } from './lib/api'
 
-import { resumeStoredTasks, sendMessage, scrollToBottom, updateJumpLatest } from './lib/chat'
+import { resumeStoredTasks, sendMessage, scrollToBottom, pauseFollowBottom, updateJumpLatest, applyScrollPlan } from './lib/chat'
+import { bottomGap, innerScrollConsumesWheel, isScrollUpKey, nextStickAfterScroll, planAnchorKeepScroll } from './lib/scrollFollow'
+import { cancelDisclosureScroll, handleDisclosureClick } from './lib/disclosureScroll'
 
 import { ensureTtsCtx } from './lib/tts'
 
@@ -75,7 +77,29 @@ const hasEarlier = computed(() => windowStart.value > 0)
 const msgKey = createMessageKeys<object>()
 const realIndex = (i: number) => windowStart.value + i
 function loadEarlier() {
+  const sc = document.getElementById('scroller')
+  // 与桌面一致：前插历史后保持当前第一条消息在屏幕上的位置不动，不往底部跳
+  const anchor = document.querySelector<HTMLElement>('#messages .msg')
+  const prevTop = sc?.scrollTop ?? 0
+  const prevAnchorY = anchor?.getBoundingClientRect().top ?? 0
   windowExpanded.value += MESSAGE_WINDOW_CAP
+  const restore = () => {
+    if (!sc || !anchor) return
+    const plan = planAnchorKeepScroll({
+      prevScrollTop: prevTop,
+      prevAnchorScreenTop: prevAnchorY,
+      nextAnchorScreenTop: anchor.getBoundingClientRect().top,
+      clientHeight: sc.clientHeight,
+      scrollHeight: sc.scrollHeight,
+      wasStick: false,
+    })
+    applyScrollPlan(plan.top, plan.stick)
+    lastScrollTop = sc.scrollTop
+  }
+  nextTick(() => {
+    restore()
+    requestAnimationFrame(restore)
+  })
 }
 
 const hasMessages = computed(() => messages.value.length > 0)
@@ -121,43 +145,93 @@ async function submitToken() {
 
 
 let lastScrollTop = 0
+let userGestureUntil = 0
+let scrollbarDragging = false
+let touchY: number | null = null
 
-function onScroll(e: Event) {
-
-  const sc = e.target as HTMLElement
-
-  const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight
-
-  const delta = sc.scrollTop - lastScrollTop
-
-  lastScrollTop = sc.scrollTop
-
-  // WorkBuddy 式：上滚就停住（正文继续后台输出），只有滚到最底（≤16px）才恢复跟随
-  if (delta < -12) {
-    ui.stick = false
-    ui.lastUserScrollAt = Date.now()
-  } else if (gap <= 16 && delta > 0) {
-    ui.stick = true
-    ui.lastUserScrollAt = 0
-  }
-
-  ui.topbarScrolled = sc.scrollTop > 4
-
+function markUserGesture(ms = 700) { userGestureUntil = Date.now() + ms }
+function hasUserGesture() { return scrollbarDragging || Date.now() < userGestureUntil }
+function stopOuterFollow() {
+  pauseFollowBottom()
+  lastScrollTop = document.getElementById('scroller')?.scrollTop ?? lastScrollTop
   updateJumpLatest()
-
 }
 
+function onScroll(e: Event) {
+  const sc = e.target as HTMLElement
+  if (!sc) return
+  const top = sc.scrollTop
+  const delta = top - lastScrollTop
+  const next = nextStickAfterScroll({
+    stick: ui.stick,
+    gap: bottomGap({ scrollTop: top, scrollHeight: sc.scrollHeight, clientHeight: sc.clientHeight }),
+    delta,
+    userGesture: hasUserGesture(),
+  })
+  if (next !== ui.stick) {
+    if (!next) pauseFollowBottom()
+    else { ui.stick = true; ui.lastUserScrollAt = 0 }
+  }
+  lastScrollTop = top
+  ui.topbarScrolled = top > 4
+  updateJumpLatest()
+}
 
+function onWheel(e: WheelEvent) {
+  markUserGesture()
+  cancelDisclosureScroll()
+  if (e.deltaY >= 0) return
+  const sc = document.getElementById('scroller')
+  // 内层滚动区（代码块 / 思考详情 / 命令输出）还能向上滚时交给内层，不解除外层贴底；内层到顶才交还外层
+  if (innerScrollConsumesWheel(e.target, sc, e.deltaY)) return
+  stopOuterFollow()
+}
+
+/** 点开/收起操作明细时的视口规则（桌面与手机一致）：
+ *  - 点最底部（消息流末尾）的展开 → 视角往最下面走并贴底跟随；
+ *  - 点中部的展开 → 只向下滚到能看清展开详情，不把标题顶出视口，也不拽到全篇底部；
+ *  - 点不可展开行 / summary 内的复制预览按钮 → 不动滚动也不停跟随；
+ *  - 「显示更早」类上方前插 → 锚点元素在屏幕上原地不动；
+ *  - 高度过渡期间平滑跟滚，用户一滚轮/触摸立即停。 */
+function onMessagesClick(e: MouseEvent) {
+  handleDisclosureClick(e)
+}
+
+function onScrollerPointerDown(e: PointerEvent) {
+  const sc = document.getElementById('scroller')
+  if (!sc) return
+  const r = sc.getBoundingClientRect()
+  if (e.clientX >= r.right - 16) { scrollbarDragging = true; markUserGesture(1500) }
+}
+function onPointerRelease() {
+  if (scrollbarDragging) markUserGesture(500)
+  scrollbarDragging = false
+}
+function onScrollerTouchStart(e: TouchEvent) {
+  touchY = e.touches[0]?.clientY ?? null
+  markUserGesture(1000)
+}
+function onScrollerTouchMove(e: TouchEvent) {
+  cancelDisclosureScroll()
+  const y = e.touches[0]?.clientY
+  if (y === undefined || touchY === null) return
+  markUserGesture(1000)
+  if (y - touchY > 4) stopOuterFollow()
+  touchY = y
+}
+function onFollowKeydown(e: KeyboardEvent) {
+  cancelDisclosureScroll()
+  if (e.ctrlKey || e.metaKey || e.altKey) return
+  const editable = !!((e.target as HTMLElement | null)?.closest?.('input,textarea,select,[contenteditable=true]'))
+  if (editable || !isScrollUpKey(e.key, e.shiftKey)) return
+  markUserGesture(1000)
+  stopOuterFollow()
+}
 
 watch(
-
   () => state.activeId,
-
   () => nextTick(() => scrollToBottom(true)),
-
 )
-
-
 
 function onEdit(index: number, content: string, images?: string[]) {
 
@@ -478,6 +552,7 @@ let scrollTimer: ReturnType<typeof setTimeout> | undefined
 let kbWasOpen = false
 
 let composerRO: ResizeObserver | null = null
+let messagesRO: ResizeObserver | null = null
 
 
 
@@ -559,11 +634,11 @@ function syncViewport() {
 
     scrollTimer = setTimeout(() => {
 
-      // 键盘弹起：平滑回到最新消息（有“弹一下”的过渡）；
+      // 键盘弹起/收起：只有原本贴底才跟随，用户在上方读历史时不强行拉到底；
 
       // 收起：只有原本贴底才滚，避免把正在读的位置拉走
 
-      if (kbOpen) scrollToBottom(true, true)
+      if (kbOpen && ui.stick) scrollToBottom(false, true)
 
       else if (ui.stick) scrollToBottom(true)
 
@@ -682,7 +757,25 @@ onMounted(async () => {
 
   }
 
+  // 与桌面一致：当前会话流式中内容增高（工具卡/思考等）且贴底时持续钉底
+  const messagesEl = document.getElementById('messages')
+  if (messagesEl && typeof ResizeObserver !== 'undefined') {
+    messagesRO = new ResizeObserver(() => {
+      if (liveHere.value && ui.stick) scrollToBottom(false)
+    })
+    messagesRO.observe(messagesEl)
+  }
 
+  const scrollerEl = document.getElementById('scroller')
+  if (scrollerEl) {
+    scrollerEl.addEventListener('wheel', onWheel, { passive: true, capture: true })
+    scrollerEl.addEventListener('pointerdown', onScrollerPointerDown, { passive: true })
+    scrollerEl.addEventListener('touchstart', onScrollerTouchStart, { passive: true })
+    scrollerEl.addEventListener('touchmove', onScrollerTouchMove, { passive: true })
+  }
+  window.addEventListener('pointerup', onPointerRelease, { passive: true })
+  window.addEventListener('pointercancel', onPointerRelease, { passive: true })
+  window.addEventListener('keydown', onFollowKeydown)
 
   void isTouch
 
@@ -708,9 +801,22 @@ onUnmounted(() => {
 
   window.removeEventListener('pageshow', syncViewport)
 
+  const scrollerEl0 = document.getElementById('scroller')
+  if (scrollerEl0) {
+    scrollerEl0.removeEventListener('wheel', onWheel, true)
+    scrollerEl0.removeEventListener('pointerdown', onScrollerPointerDown)
+    scrollerEl0.removeEventListener('touchstart', onScrollerTouchStart)
+    scrollerEl0.removeEventListener('touchmove', onScrollerTouchMove)
+  }
+  window.removeEventListener('pointerup', onPointerRelease)
+  window.removeEventListener('pointercancel', onPointerRelease)
+  window.removeEventListener('keydown', onFollowKeydown)
   composerRO?.disconnect()
 
   composerRO = null
+  messagesRO?.disconnect()
+
+  messagesRO = null
 
   const vv = (window as any).visualViewport
 
@@ -738,7 +844,7 @@ onUnmounted(() => {
 
     <EmptyState v-show="!hasMessages && !liveHere" />
 
-    <div id="messages">
+    <div id="messages" @click.passive="onMessagesClick">
 
       <button v-if="hasEarlier" class="load-earlier" @click="loadEarlier">加载更早的消息</button>
 

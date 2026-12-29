@@ -84,11 +84,11 @@ async function main() {
   const savedPct = Math.round((1 - newPolicy.cumulative / oldPolicy.cumulative) * 100)
   console.log(`  旧策略：15 轮累计 ${oldPolicy.cumulative} tok，末轮 ${oldPolicy.finalPrompt} tok`)
   console.log(`  新策略：15 轮累计 ${newPolicy.cumulative} tok，末轮 ${newPolicy.finalPrompt} tok（省 ${savedPct}%）`)
-  // 常驻核心工具含 show_widget 后共 22 个完整 schema（前缀开销较旧 21 核心基线再增约 1k token），阈值按当前 22 核心基线校准，仍约束折叠策略有显著节省与有界末轮
-  check('15 轮累计输入下降 ≥32%（22 常驻核心基线）', savedPct >= 32, `saved=${savedPct}%`)
-  check('末轮请求控制在 17.5k tokens 内（22 常驻核心基线）', newPolicy.finalPrompt < 17_500, String(newPolicy.finalPrompt))
+  // 常驻核心工具含 show_widget 与视觉自检 ws_preview/ws_browser 后共 24 个完整 schema（较 22 基线增约 550 token），阈值相应校准，仍约束折叠有显著节省与有界末轮
+  check('15 轮累计输入下降 ≥32%（24 常驻核心基线）', savedPct >= 32, `saved=${savedPct}%`)
+  check('末轮请求控制在 18.2k tokens 内（24 常驻核心基线）', newPolicy.finalPrompt < 18_200, String(newPolicy.finalPrompt))
   const loop30 = simulateCompileLoop(30, { rawCap: 4000, startFoldRound: 2, keepRecent: 3, foldChars: 1000 })
-  check('30 轮极限循环末轮仍 < 23k tokens（22 常驻核心基线）', loop30.finalPrompt < 23_000, String(loop30.finalPrompt))
+  check('30 轮极限循环末轮仍 < 23.8k tokens（24 常驻核心基线）', loop30.finalPrompt < 23_800, String(loop30.finalPrompt))
 
   console.log('\n== 3. 沙箱流重定向与完全访问 ==')
   const ws = join(root, 'ws')

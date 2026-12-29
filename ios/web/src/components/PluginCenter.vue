@@ -129,8 +129,8 @@ async function installMcpEntry(e: MarketMcpEntry) {
   toast(`正在安装「${e.title}」…首次会联网下载依赖，可能要十几秒`)
   try {
     const r = await importMcpServers(JSON.stringify(e.config ?? {}))
-    const oks = r.results.filter((x) => x.ok)
-    const fails = r.results.filter((x) => !x.ok)
+    const oks = r.results.filter((x) => x.ok && x.connected !== false)
+    const fails = r.results.filter((x) => !x.ok || x.connected === false)
     if (oks.length === 1) toast(`已安装 ${oks[0].name}（${oks[0].tools} 个工具）`)
     else if (oks.length > 1) toast(`已安装 ${oks.length} 个组件`)
     if (fails.length) toast(fails.map((x) => `${x.name}：${x.error}`).join('；').slice(0, 180), 5600)
@@ -356,8 +356,9 @@ function toggleKey(p: McpPreset) {
   keyOpen.value = keyOpen.value === p.id ? '' : p.id
   keyInput.value = ''
 }
-function reportSaved(j: { ok: boolean; error: string; replaced: boolean; tools: string[] }, name: string) {
-  if (j.ok) toast(`${j.replaced ? '已更新' : '已接入'} ${name}（${j.tools.length} 个工具）`)
+function reportSaved(j: { ok: boolean; connected?: boolean; error: string; replaced: boolean; tools: string[] }, name: string) {
+  const n = (j.tools || []).length
+  if (j.ok && j.connected !== false) toast(`${j.replaced ? '已更新' : '已接入'} ${name}（${n} 个工具）`)
   else toast(`已保存 ${name}，但没连上：${j.error || '未知原因'}`, 5600)
 }
 
@@ -678,8 +679,10 @@ async function onDelSkill(s: Skill) {
           </button>
         </div>
 
+        <Transition name="pc-form">
         <div v-if="imp.open && !form.open" class="pc-form">
           <div class="imp-seg">
+            <span class="imp-seg-thumb" :class="{ right: imp.mode === 'url' }" aria-hidden="true"></span>
             <button :class="{ on: imp.mode === 'text' }" @click="imp.mode = 'text'">粘贴文本</button>
             <button :class="{ on: imp.mode === 'url' }" @click="imp.mode = 'url'">链接</button>
           </div>
@@ -696,7 +699,9 @@ async function onDelSkill(s: Skill) {
             <button class="pc-btn ghost" @click="imp.open = false">取消</button>
           </div>
         </div>
+        </Transition>
 
+        <Transition name="pc-form">
         <div v-if="form.open" class="pc-form">
           <input v-model="form.name" class="pc-input" placeholder="技能名称，如：程序员代码风格" maxlength="40" />
           <input v-model="form.desc" class="pc-input" placeholder="一句话描述（可选）" maxlength="120" />
@@ -711,6 +716,7 @@ async function onDelSkill(s: Skill) {
             <button class="pc-btn ghost" @click="form.open = false">取消</button>
           </div>
         </div>
+        </Transition>
 
         <section v-if="installedSkills.length && !form.open">
           <h4 class="pc-sec">我的技能（{{ installedSkills.length }}）</h4>
@@ -1104,18 +1110,49 @@ async function onDelSkill(s: Skill) {
   height: 32px;
   padding: 0 13px;
   border-radius: 9px;
+  border: 1px solid transparent;
   background: var(--accent);
   color: #fff;
   font-size: 13px;
   font-weight: 600;
+  cursor: pointer;
+  transition:
+    background-color 0.16s var(--ease-out, ease-out),
+    border-color 0.16s var(--ease-out, ease-out),
+    color 0.16s var(--ease-out, ease-out),
+    filter 0.16s var(--ease-out, ease-out),
+    box-shadow 0.16s var(--ease-out, ease-out),
+    transform 0.12s var(--ease-press, ease-out);
+}
+.pc-btn:hover:not(:disabled) {
+  filter: brightness(1.1);
+  transform: translateY(-1px);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+}
+.pc-btn:active:not(:disabled) {
+  transform: scale(0.97) translateY(0);
+  box-shadow: none;
+}
+.pc-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .pc-btn:disabled {
-  opacity: 0.7;
+  opacity: 0.5;
+  cursor: default;
+  transform: none;
+  box-shadow: none;
 }
 .pc-btn.ghost {
   background: transparent;
   border: 1px dashed var(--line);
   color: var(--txt-dim);
+}
+.pc-btn.ghost:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--txt);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+  box-shadow: none;
 }
 .pc-form {
   display: flex;
@@ -1136,8 +1173,14 @@ async function onDelSkill(s: Skill) {
   font-size: 13px;
   outline: none;
 }
-.pc-input:focus {
+.pc-input,
+.pc-area {
+  transition: border-color 0.18s var(--ease-out, ease-out), box-shadow 0.18s var(--ease-out, ease-out);
+}
+.pc-input:focus,
+.pc-area:focus {
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
 }
 .pc-area {
   padding: 10px 12px;
@@ -1161,25 +1204,66 @@ async function onDelSkill(s: Skill) {
   justify-content: flex-end;
 }
 .imp-seg {
+  --_pad: 4px;
+  --_gap: 4px;
+  position: relative;
   display: flex;
-  gap: 4px;
-  padding: 4px;
+  gap: var(--_gap);
+  padding: var(--_pad);
   border-radius: 12px;
   background: var(--surface);
   border: 1px solid var(--line);
 }
+.imp-seg-thumb {
+  position: absolute;
+  top: var(--_pad);
+  bottom: var(--_pad);
+  left: var(--_pad);
+  width: calc((100% - var(--_pad) * 2 - var(--_gap)) / 2);
+  border-radius: 9px;
+  background: var(--accent);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+  transition: translate 0.24s var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1));
+}
+.imp-seg-thumb.right {
+  translate: calc(100% + var(--_gap)) 0;
+}
 .imp-seg button {
+  position: relative;
   flex: 1;
   min-width: 0;
   height: 32px;
   border-radius: 9px;
   font-size: 13px;
   color: var(--txt-dim);
+  transition: color 0.18s var(--ease-out, ease-out), transform 0.12s var(--ease-press, ease-out);
 }
 .imp-seg button.on {
-  background: var(--accent);
   color: #fff;
   font-weight: 600;
+}
+.imp-seg button:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.pc-form-enter-active,
+.pc-form-leave-active {
+  transition: opacity 0.18s var(--ease-out, ease-out), transform 0.18s var(--ease-out, ease-out);
+}
+.pc-form-enter-from,
+.pc-form-leave-to {
+  opacity: 0;
+  transform: translateY(-6px);
+}
+@media (prefers-reduced-motion: reduce) {
+  .pc-btn,
+  .imp-seg-thumb,
+  .imp-seg button,
+  .pc-form-enter-active,
+  .pc-form-leave-active {
+    transition: none !important;
+    transform: none !important;
+  }
 }
 .pc-keyrow {
   display: flex;

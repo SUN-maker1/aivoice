@@ -10,22 +10,10 @@ import { copyText } from '../lib/clipboard'
 
 const props = defineProps<{ cmd?: string; out?: string; ok?: boolean }>()
 
-const CMD_PREVIEW_LINES = 8
-const expanded = ref(false)
-
 const info = computed(() => buildCommandOutputPreview(props.cmd || '', props.out || ''))
 const lineCount = computed(() => cmdLines(props.out).length)
 const cleanCmd = computed(() => cleanCommandText(props.cmd))
 const kindLabel = computed(() => shellKindLabel(props.cmd, t('act.command')))
-const visibleHtml = computed(() =>
-  expanded.value ? info.value.htmlLines : info.value.htmlLines.slice(0, CMD_PREVIEW_LINES),
-)
-const visibleRaw = computed(() =>
-  expanded.value ? info.value.rawLines : info.value.rawLines.slice(0, CMD_PREVIEW_LINES),
-)
-const outMaxHeight = computed(() =>
-  lineCount.value > CMD_PREVIEW_LINES ? (expanded.value ? '440px' : '240px') : 'none',
-)
 
 function cmdLines(out?: string): string[] {
   return String(out || '').replace(/\r\n/g, '\n').split('\n').filter((l, i, a) => !(i === a.length - 1 && l === ''))
@@ -75,26 +63,17 @@ async function copyCmdText(text: string, key: string, ev?: Event) {
       </span>
     </div>
     <div class="cmd-out-box">
-      <div class="cmd-out-scroll code-surface" :class="{ 'is-code': info.isCode }" :style="{ maxHeight: outMaxHeight }">
+      <div class="cmd-out-scroll code-surface" :class="{ 'is-code': info.isCode }" :style="{ maxHeight: lineCount ? '440px' : 'none' }">
         <template v-if="lineCount">
           <template v-if="info.isCode">
-            <div v-for="(h, li) in visibleHtml" :key="li" class="cmd-out-ln has-no"><span class="cmd-out-no">{{ li + 1 }}</span><span class="cmd-out-code" v-html="h || ' '"></span></div>
+            <div v-for="(h, li) in info.htmlLines" :key="li" class="cmd-out-ln has-no"><span class="cmd-out-no">{{ li + 1 }}</span><span class="cmd-out-code" v-html="h || ' '"></span></div>
           </template>
           <template v-else>
-            <div v-for="(ln, li) in visibleRaw" :key="li" class="cmd-out-ln">{{ ln || ' ' }}</div>
+            <div v-for="(ln, li) in info.rawLines" :key="li" class="cmd-out-ln">{{ ln || ' ' }}</div>
           </template>
         </template>
         <div v-else class="cmd-out-empty">{{ t('act.noOutput') }}</div>
       </div>
-      <button
-        v-if="lineCount > CMD_PREVIEW_LINES"
-        type="button"
-        class="cmd-more-bar"
-        @click.stop="expanded = !expanded"
-      >
-        <span>{{ expanded ? t('收起') : t('act.moreLines', { n: String(lineCount - CMD_PREVIEW_LINES) }) }}</span>
-        <svg class="cmd-more-chev" :class="{ open: expanded }" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
-      </button>
     </div>
   </div>
 </template>
@@ -288,29 +267,5 @@ async function copyCmdText(text: string, key: string, ev?: Event) {
   font-size: 11.5px;
   color: var(--code-dim);
   padding: 3px 12px 4px;
-}
-.cmd-more-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  padding: 6px 11px;
-  border: 0;
-  border-top: 1px solid var(--code-border);
-  background: var(--code-bg-head);
-  color: var(--txt-dim);
-  font-size: 11px;
-  cursor: pointer;
-  transition: background 0.15s var(--ease), color 0.15s var(--ease);
-}
-.cmd-more-bar:hover {
-  color: var(--txt);
-  background: rgba(var(--w-rgb), 0.055);
-}
-.cmd-more-chev {
-  transition: transform 0.15s var(--ease);
-}
-.cmd-more-chev.open {
-  transform: rotate(180deg);
 }
 </style>

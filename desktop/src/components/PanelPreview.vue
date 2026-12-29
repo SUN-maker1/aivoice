@@ -61,6 +61,7 @@ const frame = ref<HTMLIFrameElement | null>(null)
 let stateTimer: number | undefined
 let playing = false
 let lastBrowserSeq = 0
+let lastBridgeId = ''
 
 /* ===== AI 操作状态条 + 用户接管（Kimi Code 式：AI 操作页面时给状态条，一键接管/交还） ===== */
 const takenOver = ref(false)
@@ -277,12 +278,17 @@ function dismissBlockers(w: any): string {
   return ''
 }
 
-function pushState() {
+let lastBridgeError = ''
+
+function pushState(reply = false) {
   // ws_preview 只带预览请求、不带 browser.conv_id；优先用服务端回传的 convId，再回退当前会话
   const convId = String(props.browser?.conv_id || props.request?.convId || activeConv()?.id || '')
   if (!convId) return
   const w = previewWin()
-  const st: Record<string, any> = { url: url.value || currentFile.value || '', error: '' }
+  const st: Record<string, any> = { url: url.value || currentFile.value || '', error: reply && lastBridgeError ? lastBridgeError : '' }
+  lastBridgeError = ''
+  if (lastBridgeId) st.bridge_id = lastBridgeId
+  if (reply) st.shot_done = true
   // 操作权状态：user=用户已接管（AI 动作被拦），ai=AI 操作中，idle=都没在动。
   // 模型用 ws_browser status 读回去，知道自己该不该继续发动作。
   st.control = takenOver.value ? 'user' : aiBusy.value ? 'ai' : 'idle'
@@ -313,31 +319,49 @@ function stopPlaying() {
   if (stateTimer) window.clearInterval(stateTimer)
   stateTimer = undefined
 }
-/** 截图右视图预览页并回传服务端（模型用 ws_browser view 读回来看）。 */
+/** 截图前等预览文档就绪并留首帧渲染时间，避免截到 about:blank 或 CDN 脚本未执行的白屏。 */
+async function waitPreviewSettled(w: Window, timeoutMs = 5000): Promise<void> {
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    try {
+      const d = w.document
+      if (d && d.readyState === 'complete' && d.body && d.body.children.length > 0) break
+    } catch { break }
+    await new Promise((r) => window.setTimeout(r, 120))
+  }
+  await new Promise((r) => window.setTimeout(r, 380))
+}
+
+/** 截图右视图预览页并回传服务端（模型用 ws_browser screenshot/view 单次调用即可看图）。 */
 async function captureAndPush() {
   const convId = String(props.browser?.conv_id || '')
   if (!convId) return
   const w = previewWin()
   if (!w || !w.document || !w.document.body) {
     toast(t('预览页还没加载，无法截图'))
+    await pushBrowserState(convId, { screenshot: '', shot_done: true, bridge_id: lastBridgeId || undefined, error: '预览页还没加载完成，无法截图' })
     return
   }
   try {
     const { default: html2canvas } = await import('html2canvas')
+    const scale = Math.min(1, 1280 / Math.max(1, w.innerWidth))
     const canvas = await html2canvas(w.document.documentElement, {
       backgroundColor: '#ffffff',
-      scale: 1,
+      scale,
       useCORS: true,
       logging: false,
       windowWidth: w.innerWidth,
       windowHeight: w.innerHeight,
     } as any)
-    const dataUrl = canvas.toDataURL('image/png')
-    const st: Record<string, any> = { screenshot: dataUrl }
-    void pushBrowserState(convId, st)
+    // JPEG 比无损 PNG 小数倍，视觉自检无需逐像素无损，避免多轮看图把上下文撑爆
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.86)
+    const st: Record<string, any> = { screenshot: dataUrl, shot_done: true }
+    if (lastBridgeId) st.bridge_id = lastBridgeId
+    await pushBrowserState(convId, st)
   } catch (e: any) {
     const msg = e?.message || t('截图失败')
     toast(t('截图失败：') + msg)
+    await pushBrowserState(convId, { screenshot: '', shot_done: true, bridge_id: lastBridgeId || undefined, error: msg }).catch(() => {})
   }
 }
 
@@ -478,19 +502,22 @@ async function applyBrowser(req: Record<string, any>) {
   if (!action) return
   if (req.seq && req.seq === lastBrowserSeq && action !== 'play') return
   if (req.seq) lastBrowserSeq = req.seq
+  lastBridgeId = String(req.bridge_id || '')
   const w = previewWin()
   if (!w || !w.document) {
-    pushState()
+    lastBridgeError = '预览页还没加载，或外部网址跨域无法注入'
+    pushState(true)
     toast(t('预览页还没加载，或外部网址跨域无法注入'))
     return
   }
-  // 用户已接管：只放行停止 / 截图，其余动作拦下并记日志，模型从 status 的 control=user 能看出来
-  if (takenOver.value && action !== 'stop' && action !== 'screenshot') {
+  // 用户已接管：只放行停止 / 截图（含 view），其余动作拦下并记日志，模型从 status 的 control=user 能看出来
+  if (takenOver.value && action !== 'stop' && action !== 'screenshot' && action !== 'view') {
     try {
       w.__aivoiceLogs = (Array.isArray(w.__aivoiceLogs) ? w.__aivoiceLogs : [])
         .concat(t('已拦截 AI 动作 {action}：用户接管中', { action })).slice(-60)
     } catch { /* 跨域忽略日志，状态照推 */ }
-    pushState()
+    lastBridgeError = '用户已接管预览页，AI 动作被拦下'
+    pushState(true)
     return
   }
   if (action === 'key' || action === 'click' || action === 'eval' || action === 'play') { markAiAction(); markActionTag(action) }
@@ -545,19 +572,21 @@ async function applyBrowser(req: Record<string, any>) {
       }, 350)
       playing = true
       if (stateTimer) window.clearInterval(stateTimer)
-      stateTimer = window.setInterval(pushState, 800)
+      stateTimer = window.setInterval(() => pushState(), 800)
     } else if (action === 'stop') {
       stopPlaying()
       lastAiAction.value = 0
-    } else if (action === 'screenshot') {
+    } else if (action === 'screenshot' || action === 'view') {
+      await waitPreviewSettled(w)
       await captureAndPush()
     }
   } catch (e: any) {
     const msg = e?.message || t('浏览器操作失败')
+    lastBridgeError = msg
     w.__aivoiceLogs = (Array.isArray(w.__aivoiceLogs) ? w.__aivoiceLogs : []).concat('ERROR ' + msg).slice(-60)
     toast(msg)
   }
-  pushState()
+  pushState(true)
 }
 
 function applyRequest() {

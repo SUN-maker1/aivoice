@@ -28,11 +28,13 @@ import {
   type RuntimeModel,
 } from './state'
 import { mdToHtml, extractCodeBlocks } from './md'
+import { createScrollFollow } from './scrollFollow'
 import { enqueueServerAudio, enqueueSpeechChunk, stopSpeaking, waitTtsIdle } from './tts'
-import { openSettings, apiHeaders, withToken, notifyOS, injectChatMessage } from './api'
+import { openSettings, apiHeaders, withToken, notifyOS, injectChatMessage, cancelChat } from './api'
 import { playDoneSound, playErrorSound } from './sound'
 import { shrinkDataUrl } from './images'
 import { activeModel, activeModelMeta, modelMeta } from './models'
+import { firstTokenWatchdogMs, FIRST_TOKEN_WATCHDOG_DEFAULT_MS } from './thinkWatchdog'
 import { t } from './i18n'
 import { setPanelTab } from './shell'
 import { retractTrailingCommentary } from './toolText'
@@ -67,68 +69,63 @@ function alertApproval(title: string, detail: string) {
   if (!document.hasFocus()) void notifyOS(title, String(detail || '').slice(0, 120))
 }
 
-let scrollRaf: number | null = null
-let scrollForce = false
-let scrollSmooth = false
-
-/* 程序化滚动标记：scrollToBottom 造成的滚动事件会让 onScroll 误判成「用户上滑」
-   而解除贴底（流式输出时表现=焦点不跟着输出走）。打了时间戳的滚动事件一律跳过。 */
-let progUntil = 0
-/** 最近一次流式内容增长的时刻：onScroll 据此区分「用户真上滑」和「markdown 重排导致的假上滑」 */
+const scrollFollow = createScrollFollow({
+  reducedMotion: () => matchMedia('(prefers-reduced-motion: reduce)').matches,
+})
 export let lastStreamGrowthAt = 0
 export function markProgrammaticScroll(ms = 160) {
-  progUntil = Date.now() + ms
+  scrollFollow.markProgrammatic(ms)
 }
 export function isProgrammaticScroll() {
-  return Date.now() < progUntil
+  return scrollFollow.isProgrammatic()
 }
 
-/**
- * 贴底钉住。关键点：同一帧里可能同时来了正文 / 思考链 / 任务清单 / ResizeObserver，
- * 不能因为「已经排了一帧」就把后面的强制请求丢掉——否则 force 调用被吞，stick 虽然
- * 还是 true，但视图会停在上一个位置，看起来就是「只显示最开始的输出内容」。
- */
-export function scrollToBottom(force?: boolean, smooth = false) {
+/** 非 force 只在 ui.stick 为 true 时滚底；rAF 执行前还会再查一次最新 stick。 */
+export function scrollToBottom(force = false, smooth = false) {
   const sc = document.querySelector<HTMLElement>('#scroller')
-  if (!sc) return
-  // 用户主动上滚后暂停跟随。原来 6 秒后会自动恢复贴底——但代码生成常持续几十秒到几分钟，
-  // 用户滚上去读一会儿就被强行拽回底部，表现为「内容一直反复回弹」。
-  // 现在：流式生成期间，用户上滚后不自动恢复，直到用户主动点「回到最新」(force=true)。
-  // 非流式（生成结束）保留短窗口兜底，避免边缘事件把 stick 误关后永远不跟随。
-  const paused = Date.now() - (ui.lastUserScrollAt || 0) < 6000
-  const suppress = state.streaming && !ui.stick && !force
-  if (!force && !ui.stick && (suppress || paused)) return
-  if (force) {
-    ui.stick = true
-    ui.lastUserScrollAt = 0
-    scrollForce = true
-    scrollSmooth = false // 强制请求要立刻钉到底，不能继续慢动作
-  }
-  if (smooth && !scrollForce) scrollSmooth = true
-  ui.jumpLatest = false
-  if (scrollRaf !== null) return
-  scrollRaf = requestAnimationFrame(() => {
-    scrollRaf = null
-    const animated = scrollSmooth && !matchMedia('(prefers-reduced-motion: reduce)').matches
-    scrollForce = false
-    scrollSmooth = false
-    markProgrammaticScroll()
-    sc.scrollTo({ top: sc.scrollHeight, behavior: animated ? 'smooth' : 'auto' })
-    // DOM 增长与滚动之间有时间差；补一刀确保真的贴到底，避免 onScroll 误判用户上滑。
-    requestAnimationFrame(() => {
-      if (!ui.stick) return
-      const gap = sc.scrollHeight - sc.scrollTop - sc.clientHeight
-      if (gap > (animated ? 4 : 1)) {
-        markProgrammaticScroll()
-        sc.scrollTop = sc.scrollHeight
-      }
-    })
+  const ok = scrollFollow.scrollToBottom(sc, {
+    force,
+    smooth,
+    getStick: () => ui.stick,
+    setStick: (v) => { ui.stick = v; if (v) ui.lastUserScrollAt = 0 },
   })
+  if (!ok) { updateJumpLatest(); return }
+  ui.jumpLatest = false
+}
+
+/** 用户明确向上滚动：立即停跟随、取消排队帧并终止正在进行的平滑滚动，直到用户主动回到底部或点「回到最新」。 */
+export function pauseFollowBottom() {
+  scrollFollow.stop()
+  ui.stick = false
+  ui.lastUserScrollAt = Date.now()
+  const sc = document.querySelector<HTMLElement>('#scroller')
+  if (sc && typeof sc.scrollTo === 'function') {
+    try { sc.scrollTo({ top: sc.scrollTop, behavior: 'auto' }) } catch { /* ignore */ }
+  }
+  updateJumpLatest()
 }
 
 export function updateJumpLatest() {
   const conv = activeConv()
   ui.jumpLatest = !ui.stick && !!(conv && conv.messages.length)
+}
+
+/** 按展开/收起或前插锚定算出的目标位置落滚动：取消未执行的跟随帧、显式设定 stick、程序滚动不触发上滚判定。 */
+export function applyScrollPlan(top: number, stick: boolean) {
+  scrollFollow.stop()
+  ui.stick = stick
+  ui.lastUserScrollAt = stick ? 0 : Date.now()
+  const sc = document.querySelector<HTMLElement>('#scroller')
+  if (sc) {
+    scrollFollow.markProgrammatic(240)
+    const maxTop = Math.max(0, sc.scrollHeight - sc.clientHeight)
+    const target = Math.max(0, Math.min(top, maxTop))
+    if (typeof sc.scrollTo === 'function') {
+      try { sc.scrollTo({ top: target, behavior: 'auto' }) } catch { sc.scrollTop = target }
+    }
+    if (Math.abs(sc.scrollTop - target) > 1) sc.scrollTop = target
+  }
+  updateJumpLatest()
 }
 
 /**
@@ -447,6 +444,15 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   let lastChars = 0 // tps 计时用的上次内容字符数
   let lastGrowAt = 0 // tps 计时用的上次内容增长时刻
   let gotEvent = false // 收到过任何 SSE 事件（含 task_id）：区分「服务器活着但模型慢」与「彻底卡死」
+  const effRunMode = opts.runMode || state.runMode
+  const baseThinking = usedModel
+    ? modelMeta(usedModel.provider, usedModel.model).thinking
+    : activeModelMeta().thinking
+  const effThinking = baseThinking !== 'auto'
+    ? baseThinking
+    : effRunMode === 'fast' ? 'low' : effRunMode === 'plan' ? 'high' : baseThinking
+  const firstTokWatchdogMs = firstTokenWatchdogMs(effThinking)
+  const firstTokSlowNoteMs = firstTokWatchdogMs > FIRST_TOKEN_WATCHDOG_DEFAULT_MS ? 60_000 : 40_000
   let watchdogFired = false // 首字看门狗主动断开：catch 里据此报错而不是当手动停止
   let wdRetry = false // 看门狗触发后自动切「极速」重试一次（Gemini 式自动降级，不让用户看到卡死）
   const secTimer = setInterval(() => {
@@ -474,16 +480,16 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       const cjk = (tailText.match(/[\u4e00-\u9fa5]/g) || []).length
       live.tps = Math.round((cjk * 0.7 + (chars - cjk) / 3.3) / activeSec)
     }
-    /* 首字看门狗：后端读超时 300s，不能让用户干等 5 分钟。
-       40s 零 token → 状态行明说「响应较慢」；150s 仍零 token → 主动断开报错（可重新生成）。 */
+    /* 首字看门狗：非 persistent 150s 零 token 主动断开；persistent 长任务档对齐后端单请求 30min 上限，
+       防止服务端首字 120s 内部重试时前端 150s 抢先断开并降级成「极速」模式。 */
     if (!firstTokAt && live.active) {
       const waited = Date.now() - t0
-      if (waited > 40_000) {
+      if (waited > firstTokSlowNoteMs) {
         live.note = gotEvent
           ? t('模型响应较慢（已等 {s}s），思考或排队中；可点停止重试', { s: String(Math.round(waited / 1000)) })
           : t('服务响应较慢（已等 {s}s）；可点停止重试', { s: String(Math.round(waited / 1000)) })
       }
-      if (waited > 150_000 && !watchdogFired) {
+      if (waited > firstTokWatchdogMs && !watchdogFired) {
         watchdogFired = true
         ctrl.abort()
       }
@@ -504,7 +510,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   let endStatus: 'done' | 'error' | 'stopped' = 'done'
   let sources: Source[] | null = null
   let toolImages: string[] | null = null
-  let wsFiles: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[] | null = null
+  let wsFiles: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffFull?: { t: string; s: string }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[] | null = null
   let usageInfo: Usage | null = null
   let raf: number | null = null
   let drainResolve: (() => void) | null = null
@@ -636,17 +642,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     // 插件中心「引用到对话」：随本条消息把技能名带给服务端（服务端直接注入技能全文），用后即清
     // 插件引用只是输入框标识，不当技能去服务端注入（插件名不是技能名）
     state.pendingSkill = null
-    const effRunMode = opts.runMode || state.runMode
-    // 思考档跟随模式：极速=低（快字优先）；规划=高（仅当用户没手动指定，方案质量优先）；代码=跟随模型设置
-    // 关键：用户显式选了 off/low/medium/high 时一律尊重，模式不越权覆盖——
-    // 原来极速模式无条件把 thinking 覆盖为 low，把用户明确选的「关思考」又打开了，
-    // 且实测 low 在部分网关比 off 更慢（off→none 真关、low→low 仍思考），「极速」反而更慢。
-    const baseThinking = usedModel
-      ? modelMeta(usedModel.provider, usedModel.model).thinking
-      : activeModelMeta().thinking
-    const effThinking = baseThinking !== 'auto'
-      ? baseThinking
-      : effRunMode === 'fast' ? 'low' : effRunMode === 'plan' ? 'high' : baseThinking
+    // effRunMode / baseThinking / effThinking 已上移至首字看门狗声明处计算（持久档看门狗阈值需读 effThinking）。
     // IDE 编辑器现场：当前打开的代码文件光标/选区随本轮带给后端（不写入历史，不同工作区不串带）
     const editorPayload = editorCtx.enabled && editorCtx.path && (!conv.ws || conv.ws === editorCtx.wsId)
       ? {
@@ -1446,7 +1442,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                       }
                       if (Array.isArray(tool.diff.lines) && tool.diff.lines.length && (changed || !f2.diff?.length)) {
                         f2.diff = tool.diff.lines
+                        f2.diffFull = Array.isArray(tool.diff.full) ? tool.diff.full : tool.diff.lines
                         f2.diffTruncated = !!tool.diff.truncated
+                        f2.diffFullTruncated = !!tool.diff.fullTruncated
                       }
                     }
                   }
@@ -1635,9 +1633,10 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       live.error = msg
       conv.messages.push(buildInterruptedMsg(full, msg, 'error'))
       saveStore(true)
-    } else if (err?.name === 'AbortError' && watchdogFired && !opts._wdRetried) {
-      // 首字看门狗第一次触发：不报错，自动切「极速」重发同一条（finally 里发起）。
-      // 用户看到的是「换了个快的方式重试」，而不是卡死或红色报错。
+    } else if (err?.name === 'AbortError' && watchdogFired && !opts._wdRetried && firstTokWatchdogMs === FIRST_TOKEN_WATCHDOG_DEFAULT_MS) {
+      // 首字看门狗第一次触发：不报错，自动切「极速」重发同一条（finally 里发起；persistent 档绝不自动降级）。
+      // 重发前必须先取消服务端原任务，否则原任务继续在后台跑并扣费，变成双份 token。
+      cancelChat(currentTaskId || null, conv.id)
       wdRetry = true
       endStatus = 'stopped'
       live.text = full
@@ -1649,9 +1648,12 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       if (state.activeTask === currentTaskId) state.activeTask = null
       toast(t('模型 150 秒没有响应，已自动切「极速」重试…'), 3500)
     } else if (err?.name === 'AbortError' && watchdogFired) {
-      // 首字看门狗主动断开：不是用户停止，按错误处理并给出可操作的下一步
+      // 首字看门狗主动断开：不是用户停止，按错误处理并给出可操作的下一步；同时取消服务端任务，避免后台继续扣费
+      cancelChat(currentTaskId || null, conv.id)
       endStatus = 'error'
-      const msg = t('模型 150 秒没有任何响应（可能在排队或已卡住），已自动断开。点「重新生成」重试，或切「极速」模式再发一次。')
+      const msg = firstTokWatchdogMs === FIRST_TOKEN_WATCHDOG_DEFAULT_MS
+        ? t('模型 150 秒没有任何响应（可能在排队或已卡住），已自动断开。点「重新生成」重试，或切「极速」模式再发一次。')
+        : t('持续档模型已等待 30 分钟仍未产出首个 token，已主动断开（未切换思考档）。可回复「继续」让任务接着推进。')
       errored = msg
       live.text = full
       live.note = ''

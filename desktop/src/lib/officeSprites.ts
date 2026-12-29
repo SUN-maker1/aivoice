@@ -20,6 +20,24 @@ export function shadeHex(hex: string, delta: number): string {
 
 type Grid = (string | null)[][]
 
+function applyGridOutline(g: Grid, color: string): void {
+  const H = g.length, W = g[0]!.length
+  const outSet = new Set<number>()
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (!g[y]![x]) continue
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx, ny = y + dy
+          if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue
+          if (!g[ny]![nx]) outSet.add(ny * W + nx)
+        }
+      }
+    }
+  }
+  for (const idx of outSet) g[Math.floor(idx / W)]![idx % W] = color
+}
+
 export function buildSpriteGrid(
   avatar: OfficeAvatar,
   dir: SpriteDir = 'down',
@@ -64,6 +82,152 @@ export function buildSpriteGrid(
   const P = (x: number, y: number, c: string) => px(x, y, c)
   const R = (x: number, y: number, w: number, h: number, c: string) => rect(x, y, w, h, c)
   const D = (cx: number, cy: number, rx: number, ry: number, c: string) => disc(cx, cy, rx, ry, c)
+
+  const species = avatar.species || (avatar.robot ? 'robot' : 'human')
+  if (species === 'cat' || species === 'dog' || species === 'penguin' || species === 'fox') {
+    const isPeng = species === 'penguin'
+    const fur = isPeng ? '#263248' : (avatar.skin || (species === 'cat' ? '#f2b36d' : species === 'dog' ? '#d99a4e' : '#e8793f'))
+    const furDark = shadeHex(fur, -26)
+    const furLight = shadeHex(fur, 24)
+    const belly = isPeng ? '#f6f8fc' : (species === 'fox' || species === 'dog' ? '#fbeed3' : furLight)
+    const outfit = avatar.shirt || '#4f86c6'
+    const outfitD = shadeHex(outfit, -24)
+    const band = avatar.accent || '#ffd166'
+    const ink = '#231f2e'
+    const f2 = ((frame % 4) + 4) % 4
+    const swing = sitting ? 0 : f2 === 1 ? 2 : f2 === 3 ? -2 : 0
+
+    // 尾巴（在身后）
+    if (species === 'cat') {
+      const side = dir === 'left' ? 22 : 6
+      R(side, 22 - swing, 3, 9, fur)
+      R(side - (side > 16 ? 1 : 0), 19 - swing, 4, 4, furDark)
+      P(side + (side > 16 ? 1 : -1), 18 - swing, furLight)
+    } else if (species === 'dog') {
+      D(dir === 'left' ? 23 : 8, 26, 3, 4, furLight)
+    } else if (species === 'fox') {
+      const tx = dir === 'left' ? 25 : 4
+      D(tx, 26, 4.5, 5, fur)
+      D(tx + (tx > 16 ? 1 : -1), 22, 3, 3, '#fff5e8')
+    }
+
+    // 小短腿与脚爪
+    if (dir === 'left' || dir === 'right') {
+      const s = dir === 'right' ? 1 : -1
+      R(14 + s * swing * 0.5, 28, 3, 4, furDark)
+      R(16 - s * swing * 0.5, 28, 3, 4, fur)
+      R(13 + s * swing * 0.5, 32, 4, 2, isPeng ? '#f59e2d' : furDark)
+      R(15 - s * swing * 0.5, 32, 4, 2, isPeng ? '#f59e2d' : furDark)
+    } else {
+      R(11, 28 + Math.max(0, swing), 4, 4, fur)
+      R(18, 28 + Math.max(0, -swing), 4, 4, furDark)
+      R(10, 31 + Math.max(0, swing), 5, 2, isPeng ? '#f59e2d' : furDark)
+      R(18, 31 + Math.max(0, -swing), 5, 2, isPeng ? '#f59e2d' : furDark)
+    }
+
+    // 身体：毛茸茸身体 + 工作小背心
+    D(16, 24, 7.5, 6, fur)
+    R(10, 22, 12, 8, outfit)
+    R(12, 22, 8, 2, shadeHex(outfit, 20))
+    R(13, 25, 6, 4, belly)
+    P(11, 27, outfitD); P(20, 27, outfitD)
+    // 小围巾/领结
+    R(10, 20, 12, 3, band)
+    if (dir !== 'up') { R(15, 22, 3, 3, band); P(15, 23, shadeHex(band, -30)) }
+
+    // 小翅膀/小爪子
+    if (isPeng) {
+      R(6, 21, 4, 8 + swing, furDark); R(22, 21, 4, 8 - swing, furDark)
+    } else if (sitting || mood === 'work') {
+      R(8, 22, 3, 5, furDark); R(21, 22, 3, 5, fur)
+      R(9, 26, 4, 3, furLight); R(19, 26, 4, 3, furLight)
+    } else {
+      R(6, 21 + swing, 3, 7, furDark); R(23, 21 - swing, 3, 7, fur)
+      R(6, 27 + swing, 3, 2, furLight); R(23, 27 - swing, 3, 2, furLight)
+    }
+
+    // 头部轮廓
+    if (species === 'penguin') {
+      D(16, 13, 7.6, 7.6, fur)
+      if (dir !== 'up') {
+        D(16, 14, 5.6, 5.4, '#f6f8fc')
+      } else {
+        D(16, 14, 5.5, 5, furDark)
+      }
+      // 头顶高光
+      R(12, 6, 6, 2, '#3d4d6b')
+    } else {
+      D(16, 14, 7.2, 6.8, fur)
+      R(10, 18, 12, 2, furDark)
+      if (dir !== 'up') { R(9, 15, 4, 3, belly); R(19, 15, 4, 3, belly) }
+      else { R(10, 16, 12, 3, furDark) }
+
+      // 耳朵（不同动物造型）
+      if (species === 'cat') {
+        for (const ex of [8, 20]) {
+          P(ex, 3, fur); R(ex - 1, 4, 3, 2, fur); R(ex - 2, 6, 5, 3, fur)
+        }
+        P(8, 5, '#f2a3b3'); P(20, 5, '#f2a3b3')
+        P(9, 6, '#f2a3b3'); P(19, 6, '#f2a3b3')
+      } else if (species === 'dog') {
+        R(6, 7, 4, 8, furDark); R(22, 7, 4, 8, furDark)
+        R(7, 6, 4, 3, fur); R(21, 6, 4, 3, fur)
+        R(7, 11, 2, 3, shadeHex(furDark, -12)); R(23, 11, 2, 3, shadeHex(furDark, -12))
+      } else if (species === 'fox') {
+        R(6, 3, 5, 7, fur); R(21, 3, 5, 7, fur)
+        P(6, 3, ink); P(7, 3, ink); R(6, 4, 3, 1, ink)
+        P(24, 3, ink); P(23, 3, ink); R(23, 4, 3, 1, ink)
+        P(8, 6, '#fff3e0'); P(22, 6, '#fff3e0')
+      }
+    }
+
+    // 五官（正面/侧面）
+    if (dir !== 'up') {
+      const eyeAt = (ex: number) => {
+        const ey = 13
+        if (mood === 'happy' || mood === 'love' || mood === 'celebrate') {
+          P(ex, ey + 1, ink); P(ex + 1, ey, ink); P(ex + 2, ey + 1, ink)
+        } else if (mood === 'sleep') R(ex, ey + 2, 3, 1, ink)
+        else if (mood === 'error') { P(ex, ey, ink); P(ex + 2, ey, ink); P(ex + 1, ey + 1, '#d9533f') }
+        else if (mood === 'thinking') R(ex, ey + 1, 2, 1, ink)
+        else { R(ex, ey, 2, 3, ink); P(ex, ey, '#ffffff') }
+      }
+      if (dir === 'down') { eyeAt(10); eyeAt(19) }
+      else if (dir === 'left') eyeAt(9)
+      else eyeAt(20)
+
+      // 鼻子/喙与胡须
+      if (species === 'penguin') {
+        R(14, 15, 4, 2, '#f59e2d'); P(15, 17, '#d9821c'); P(16, 17, '#d9821c')
+      } else {
+        R(15, 16, 3, 2, '#2b2438'); P(15, 16, '#5b4b5c')
+        if (mood === 'happy' || mood === 'love' || mood === 'celebrate') { P(14, 18, ink); P(18, 18, ink) }
+        if (species === 'cat') {
+          R(6, 16, 3, 1, ink); R(6, 18, 3, 1, ink)
+          R(23, 16, 3, 1, ink); R(23, 18, 3, 1, ink)
+          P(13, 15, '#f2a3b3'); P(19, 15, '#f2a3b3')
+        }
+      }
+      if (mood !== 'error') { P(9, 15, '#f2a3b3'); P(22, 15, '#f2a3b3') }
+    }
+
+    // 小配饰（眼镜/耳机/蝴蝶结）
+    const acc = avatar.accessory || 0
+    if (acc === 1 && dir !== 'up') {
+      const fc = '#3a3345'
+      const gl = (gx: number) => { R(gx, 12, 4, 1, fc); R(gx, 15, 4, 1, fc); P(gx, 13, fc); P(gx, 14, fc); P(gx + 3, 13, fc); P(gx + 3, 14, fc) }
+      if (dir === 'down') { gl(9); gl(18); R(13, 13, 5, 1, fc) }
+      else if (dir === 'left') gl(8)
+      else gl(19)
+    } else if (acc === 2) {
+      R(9, 4, 14, 2, '#3b3d52'); R(5, 11, 3, 6, band); R(24, 11, 3, 6, band)
+    } else if (acc === 3) {
+      D(10, 7, 2.5, 2, band); D(14, 7, 2.5, 2, band); P(12, 7, shadeHex(band, -30))
+    }
+
+    applyGridOutline(g, '#2b2438')
+    return g
+  }
 
   // —— 腿部与鞋（从脚尖位置往上算）——
   const legTop = sitting ? 27 : 27
@@ -300,27 +464,7 @@ export function buildSpriteGrid(
     }
   }
 
-  // 自动 1 像素外描边（8 邻域，让轮廓连贯）
-  const outSet = new Set<number>()
-  for (let y = 0; y < H; y++) {
-    for (let x = 0; x < W; x++) {
-      if (!g[y]![x]) continue
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const nx = x + dx
-          const ny = y + dy
-          if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue
-          if (!g[ny]![nx]) outSet.add(ny * W + nx)
-        }
-      }
-    }
-  }
-  for (const idx of outSet) {
-    const x = idx % W
-    const y = Math.floor(idx / W)
-    // 只给主体周边生成外描边（跳过离身体过远的孤立噪点）
-    g[y]![x] = outlineTarget
-  }
+  applyGridOutline(g, outlineTarget)
   return g
 }
 
@@ -349,7 +493,7 @@ export function getSpriteCanvas(
   sitting = false,
 ): HTMLCanvasElement | null {
   if (typeof document === 'undefined') return null
-  const key = JSON.stringify([avatar.robot, avatar.hair, avatar.outfit, avatar.skin, avatar.hairColor, avatar.shirt, avatar.accent, avatar.accessory || 0, dir, frame, mood, sitting ? 1 : 0])
+  const key = JSON.stringify([avatar.species || '', avatar.robot, avatar.hair, avatar.outfit, avatar.skin, avatar.hairColor, avatar.shirt, avatar.accent, avatar.accessory || 0, dir, frame, mood, sitting ? 1 : 0])
   const hit = canvasCache.get(key)
   if (hit) return hit
   const grid = buildSpriteGrid(avatar, dir, frame, mood, sitting)

@@ -1,0 +1,221 @@
+export interface ScrollTarget {
+  scrollTop: number
+  scrollHeight: number
+  clientHeight: number
+  scrollTo?: (opts: { top: number; behavior?: 'auto' | 'smooth' }) => void
+}
+
+export function bottomGap(m: { scrollTop: number; scrollHeight: number; clientHeight: number }): number {
+  return m.scrollHeight - m.scrollTop - m.clientHeight
+}
+
+/** 只有「跟随中」或用户显式 force 时才允许自动滚底；非 force 永不覆盖用户的暂停。 */
+export function shouldAutoScroll(stick: boolean, force = false): boolean {
+  return force || stick
+}
+
+/**
+ * 外层滚动事件对 stick 的更新：非用户手势（程序化滚动、布局抖动、内容回缩）一律不改 stick；
+ * 用户手势中哪怕只向上走了 0.5px 也立刻停跟随；用户主动向下滚回底部（≤20px）才恢复。
+ */
+export function nextStickAfterScroll(opts: { stick: boolean; gap: number; delta: number; userGesture: boolean }): boolean {
+  if (!opts.userGesture) return opts.stick
+  if (opts.delta < -0.5) return false
+  if (opts.gap <= 20 && opts.delta > 0) return true
+  return opts.stick
+}
+
+export function isScrollUpKey(key: string, shiftKey = false): boolean {
+  return key === 'PageUp' || key === 'Home' || key === 'ArrowUp' || (key === ' ' && shiftKey)
+}
+
+interface FollowOptions {
+  force?: boolean
+  smooth?: boolean
+  getStick: () => boolean
+  setStick: (v: boolean) => void
+}
+
+export function createScrollFollow(host: {
+  now?: () => number
+  requestFrame?: (cb: () => void) => number
+  cancelFrame?: (id: number) => void
+  reducedMotion?: () => boolean
+} = {}) {
+  const now = host.now || (() => Date.now())
+  const requestFrame = host.requestFrame || ((cb: () => void) => requestAnimationFrame(cb))
+  const cancelFrame = host.cancelFrame || ((id: number) => cancelAnimationFrame(id))
+  let raf: number | null = null
+  let forcePending = false
+  let smoothPending = false
+  let progUntil = 0
+
+  function markProgrammatic(ms = 160): void {
+    progUntil = now() + ms
+  }
+
+  function isProgrammatic(): boolean {
+    return now() < progUntil
+  }
+
+  /** 取消尚未执行的滚动帧与 smooth 标记；返回是否确实有未执行的帧被取消。 */
+  function stop(): void {
+    if (raf !== null) {
+      cancelFrame(raf)
+      raf = null
+    }
+    forcePending = false
+    smoothPending = false
+  }
+
+  function applyScroll(sc: ScrollTarget, behavior: 'auto' | 'smooth'): void {
+    markProgrammatic()
+    if (typeof sc.scrollTo === 'function') sc.scrollTo({ top: sc.scrollHeight, behavior })
+    else sc.scrollTop = sc.scrollHeight
+  }
+
+  /** 返回 false 表示被跟随状态拦截、没有发起任何滚动。 */
+  function scrollToBottom(sc: ScrollTarget | null, opts: FollowOptions): boolean {
+    if (!sc || !shouldAutoScroll(opts.getStick(), opts.force)) return false
+    if (opts.force) {
+      opts.setStick(true)
+      forcePending = true
+      smoothPending = false
+    }
+    if (opts.smooth && !forcePending) smoothPending = true
+    if (raf !== null) return true
+
+    raf = requestFrame(() => {
+      raf = null
+      const forced = forcePending
+      const animated = smoothPending && !(host.reducedMotion?.() ?? false)
+      forcePending = false
+      smoothPending = false
+      // 帧已排队后用户仍可能上滚：执行前必须重新读最新 stick
+      if (!forced && !opts.getStick()) return
+      applyScroll(sc, animated ? 'smooth' : 'auto')
+
+      requestFrame(() => {
+        if (animated || !opts.getStick()) return
+        if (bottomGap(sc) > 1) applyScroll(sc, 'auto')
+      })
+    })
+    return true
+  }
+
+  return { scrollToBottom, stop, markProgrammatic, isProgrammatic }
+}
+
+/* =====================================================================
+ * 展开/收起与前插内容的视口规则（纯函数，桌面/手机共用，Vitest 直测）
+ * 原则：
+ *  1. 点最底部（消息流末尾）的展开 → 视角往下走到底并保持贴底跟随；
+ *  2. 点对话中部的展开 → 只向下滚到能看清展开详情（不把标题顶出屏幕），
+ *     且不强行拽到全篇底部（解除 stick，防下一条流式 token 把视角拉走）；
+ *  3. 高度没变（不可展开行）→ 完全不动滚动与 stick；
+ *  4. 收起 → 不向下滚；原本贴底则继续钉底，否则保持标题位置稳定。
+ * ===================================================================== */
+
+export interface ToggleScrollInput {
+  scrollTop: number
+  clientHeight: number
+  scrollHeight: number
+  /** scroller 可视区域的屏幕 Y 边界（getBoundingClientRect 的 top / top+clientHeight） */
+  viewTop: number
+  viewBottom: number
+  /** 被点的标题行（summary / 按钮）切换后的屏幕 Y 边界 */
+  anchorTop: number
+  anchorBottom: number
+  /** 展开体所在容器（details / 卡片）切换后的底部屏幕 Y 坐标 */
+  contentBottom: number
+  heightBefore: number
+  heightAfter: number
+  wasStick: boolean
+}
+
+export interface ScrollPlan {
+  top: number
+  stick: boolean
+}
+
+export function planToggleScroll(input: ToggleScrollInput): ScrollPlan | null {
+  const maxTop = Math.max(0, input.scrollHeight - input.clientHeight)
+  const clamp = (v: number) => Math.max(0, Math.min(v, maxTop))
+  const delta = input.heightAfter - input.heightBefore
+  if (Math.abs(delta) < 1) return null
+
+  // 收起：不向下滚；原本贴底的继续钉底，否则维持 scrollTop（浏览器自动钳制上界）
+  if (delta < 0) {
+    if (input.wasStick) return { top: maxTop, stick: true }
+    return { top: clamp(input.scrollTop), stick: false }
+  }
+
+  // 内容底之下还有多少像素的消息流内容（排除容器自身底部 margin 的误差，留 96px 余量给尾部内边距）
+  const scrollContentBottomScreen = input.viewTop + (input.scrollHeight - input.scrollTop)
+  const belowContent = scrollContentBottomScreen - input.contentBottom
+  // 最底部展开：视角往最下面走（超大详情也保证标题行留在视口内）
+  const bottomSummarySafeTop = input.scrollTop + (input.anchorTop - input.viewTop - 8)
+  if (belowContent <= 96) {
+    const top = clamp(Math.min(maxTop, bottomSummarySafeTop))
+    return { top, stick: maxTop - top <= 20 }
+  }
+
+  const topInset = 8
+  const bottomInset = 14
+  const revealMax = Math.max(120, Math.min(input.clientHeight * 0.6, 420))
+  const desiredBottom = Math.min(input.contentBottom, input.anchorBottom + revealMax)
+  const needed = desiredBottom - (input.viewBottom - bottomInset)
+  // 向上最多允许把标题行顶到距视口顶 topInset 的位置；标题已偏上时也可向上轻推把它露全
+  const summarySafeTop = input.scrollTop + (input.anchorTop - input.viewTop - topInset)
+  let targetTop: number
+  if (needed <= 0) {
+    targetTop = input.anchorTop < input.viewTop + topInset ? Math.min(input.scrollTop, summarySafeTop) : input.scrollTop
+  } else {
+    targetTop = Math.min(input.scrollTop + needed, summarySafeTop)
+  }
+  targetTop = clamp(targetTop)
+  // 中部展开后若本就落在最底部附近，保持贴底；否则停跟随防止流式增量拽走视角
+  const stick = maxTop - targetTop <= 20
+  return { top: stick ? maxTop : targetTop, stick }
+}
+
+/** 上方插入/移除内容（加载更早消息 / 显示更早操作）时，让指定锚点元素在屏幕上的位置不动 */
+export function planAnchorKeepScroll(input: {
+  prevScrollTop: number
+  prevAnchorScreenTop: number
+  nextAnchorScreenTop: number
+  clientHeight: number
+  scrollHeight: number
+  wasStick: boolean
+}): ScrollPlan {
+  const maxTop = Math.max(0, input.scrollHeight - input.clientHeight)
+  const shift = input.nextAnchorScreenTop - input.prevAnchorScreenTop
+  const top = Math.max(0, Math.min(input.prevScrollTop + shift, maxTop))
+  const stick = input.wasStick && maxTop - top <= 20
+  return { top: stick ? maxTop : top, stick }
+}
+
+/**
+ * 滚轮事件是否由内层滚动容器消化（内层还有余量可朝该方向滚）。
+ * 内层还能滚时不解除外层贴底；内层滚到头后继续滚 → 交还给外层。
+ */
+export function innerScrollConsumesWheel(
+  target: EventTarget | null,
+  host: Element | null,
+  deltaY: number,
+  getStyle: (el: Element) => { overflowY: string } = (el) => getComputedStyle(el),
+): boolean {
+  if (!host || deltaY === 0 || !target || !(target as Element).closest) return false
+  let el: Element | null = target as Element
+  while (el && el !== host) {
+    if (host.contains(el)) {
+      const oy = getStyle(el).overflowY || ''
+      if (/^(auto|scroll|overlay)$/.test(oy) && el.scrollHeight - el.clientHeight > 1) {
+        if (deltaY < 0 && el.scrollTop > 1) return true
+        if (deltaY > 0 && el.scrollHeight - el.scrollTop - el.clientHeight > 1) return true
+      }
+    }
+    el = el.parentElement
+  }
+  return false
+}

@@ -32,7 +32,7 @@ const props = withDefaults(
   /** 本条消息引用过的技能名（对话记录里展示用了哪个技能） */
   skill?: string
   sources?: Source[] | null
-  wsFiles?: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[]
+  wsFiles?: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffFull?: { t: string; s: string }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
   error?: string
   streaming?: boolean
   thinking?: boolean
@@ -247,6 +247,8 @@ function hasDetail(row: OpsRow): boolean {
   // 失败行的原因收进展开体（Kimi Code 式：行内只留动作 + 文件名 + 尾部红状态图标）
   if (row.ok === false && row.meta) return true
   if (row.kind === '修改') return !!(row.diff && row.diff.length)
+  // 单文件读取行已显示路径与行范围，不再展开重复的代码片段
+  if (row.detail?.t === 'read') return false
   if (row.detail) return true
   if (row.kind === '思考' || row.kind === '过程') return thinkSegLines(row).length > 0
   return false
@@ -267,7 +269,9 @@ type OpsRow = {
   out?: string
   exit?: number
   diff?: { t: string; s: string; a?: number; b?: number }[]
+  diffFull?: { t: string; s: string; a?: number; b?: number }[]
   diffTruncated?: boolean
+  diffFullTruncated?: boolean
   /** 修改行的 +A -R 计数（Kimi Code 式「编辑 main.py +19 -2」） */
   added?: number
   removed?: number
@@ -302,6 +306,9 @@ const rowSegs = computed(() => {
   }
   return []
 })
+/** 空结果探查不进时间线：模型试错路径/关键词得到 0 命中，对用户没有信息量还会显得像出错 */
+const EMPTY_RESULT_RE = /^找到\s*0\s*个(?:文件|工具|处相关片段|条相关资料)|^已搜索.*?[（(]0\s*处[）)]|^已搜索「[^」]*」，0\s*条结果|^按需查找\s*·\s*0\s*个文件/
+
 const opsRows = computed<OpsRow[]>(() => {
   // 引用 liveSec（流式中每秒 +1）：让本 computed 每秒重算，
   // 否则没有事件进来的间隙里各行时长会冻结在最后一帧（看起来像卡死）
@@ -309,6 +316,7 @@ const opsRows = computed<OpsRow[]>(() => {
   const rows: OpsRow[] = []
   for (const a of props.activity || []) {
     if (a.kind === '清单') continue
+    if (EMPTY_RESULT_RE.test(a.label || '')) continue
     const p = actParts(a.label || '')
     // +N -N 计数只挂修改行：读取行同路径匹配到写入记录会错挂计数
     const wf =
@@ -331,7 +339,9 @@ const opsRows = computed<OpsRow[]>(() => {
       segText: a.kind === '进展' ? String(a.out || '') : undefined,
       exit: a.exit,
       diff: hardFail ? undefined : wf?.diff,
+      diffFull: hardFail ? undefined : wf?.diffFull,
       diffTruncated: hardFail ? undefined : wf?.diffTruncated,
+      diffFullTruncated: hardFail ? undefined : wf?.diffFullTruncated,
       added: hardFail ? undefined : (a.added ?? wf?.added),
       removed: hardFail ? undefined : (a.removed ?? wf?.removed),
       detail: a.detail ?? null,
@@ -485,8 +495,19 @@ function renderChunk(text: string, key: string): string {
 }
 /* AutoClaw 式修改卡：整段一次高亮（保住跨行注释/字符串状态），按内容缓存避免每秒重算 */
 const hlCache = new Map<string, string[]>()
-function diffHl(row: OpsRow): string[] {
-  const diff = row.diff || []
+/* 大 diff 默认只渲染前 1000 行，点「展开全部」就地展开 UI 明细里的完整行（不进模型上下文） */
+const diffExpanded = ref(new Set<string>())
+function activeDiffLines(row: OpsRow): OpsRow['diff'] {
+  return diffExpanded.value.has(row.target) && row.diffFull?.length ? row.diffFull : (row.diff || [])
+}
+function toggleDiffExpand(row: OpsRow) {
+  const next = new Set(diffExpanded.value)
+  if (next.has(row.target)) next.delete(row.target)
+  else next.add(row.target)
+  diffExpanded.value = next
+}
+function diffHl(row: OpsRow, lines?: OpsRow['diff']): string[] {
+  const diff = lines || row.diff || []
   const key = `${langOf(row.target || '')}|${row.target}|${diff.length}|${diff[0]?.s || ''}|${diff[diff.length - 1]?.s || ''}`
   const hit = hlCache.get(key)
   if (hit) return hit
@@ -759,6 +780,8 @@ const wlBodyLines = computed(() =>
     .map((s) => s.trim())
     .filter((s) => s && !/^(thinking|thought|思考)$/i.test(s)),
 )
+// 与桌面一致：只取尾部 80 行放进单个 .tt-pre，长思考不堆上千个 div 节点
+const wlTailText = computed(() => wlBodyLines.value.slice(-80).join('\n'))
 function wlScrollBody(force = false) {
   pinThinkBox(wlBody.value, force)
 }
@@ -1386,11 +1409,16 @@ const usageTitle = computed(() => {
                       </button>
                     </div>
                     <div class="ac-lines code-surface">
-                      <div v-for="(ln, j) in row.diff" :key="j" class="dl" :class="{ add: ln.t === '+', del: ln.t === '-', ctx: ln.t === ' ' }">
+                      <div v-for="(ln, j) in activeDiffLines(row)" :key="j" class="dl" :class="{ add: ln.t === '+', del: ln.t === '-', ctx: ln.t === ' ' }">
                         <span class="dl-sign">{{ ln.t === '-' ? '-' : ln.t === '+' ? '+' : '' }}</span>
-                        <span class="dl-code" v-html="diffHl(row)[j]"></span>
+                        <span class="dl-code" v-html="diffHl(row, activeDiffLines(row))[j]"></span>
                       </div>
-                      <div v-if="row.diffTruncated" class="dl more">… 改动超过 240 行已截断，点文件条目看完整文件</div>
+                      <div v-if="row.diffTruncated || row.diffFullTruncated || diffExpanded.has(row.target)" class="dl more">
+                        <button v-if="row.diffTruncated" type="button" class="dl-expand" @click.stop.prevent="toggleDiffExpand(row)">
+                          {{ diffExpanded.has(row.target) ? '收起' : `展开全部（共 ${row.diffFull?.length || 0} 行）` }}
+                        </button>
+                        <span v-else-if="row.diffFullTruncated">… 改动超过 5000 行已截断，点文件条目看完整文件</span>
+                      </div>
                     </div>
                   </div>
                 </template>
@@ -1424,7 +1452,7 @@ const usageTitle = computed(() => {
       <!-- AutoClaw 式实时状态行：收起 = 亮字标签 + 预览滚动扫光；点开下拉看完整实时输出 -->
       <details v-if="showWorkLive" class="work-live" @toggle="onWlToggle">
         <summary>
-          <DotMatrix16 :size="20" class="wl-dots" />
+          <span class="act-ico wl-ico" aria-hidden="true"><DotMatrix16 :size="14" class="wl-dots" /></span>
           <span class="wl-line">
             <span class="wl-label st-shimmer">{{ wlLabel }}</span>
             <span v-if="wlPreview" ref="wlDetail" class="wl-detail" :style="{ '--wl-shift': wlShift + 'px' }">
@@ -1434,7 +1462,7 @@ const usageTitle = computed(() => {
           <svg class="wl-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
         </summary>
         <div v-if="wlOpen" ref="wlBody" class="wl-body" @scroll.passive="onThinkBoxScroll" @wheel.passive="onThinkBoxWheel">
-          <div v-for="(line, i) in wlBodyLines" :key="i" class="tt-line">{{ line }}</div>
+          <div class="tt-pre">{{ wlTailText }}</div>
         </div>
       </details>
 
@@ -1639,6 +1667,14 @@ const usageTitle = computed(() => {
   font-size: 12px;
   line-height: 1.65;
   color: var(--txt-dim);
+}
+.tt-pre {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--txt-dim);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 .tt-line + .tt-line {
   margin-top: 3px;
@@ -2182,6 +2218,18 @@ const usageTitle = computed(() => {
   color: var(--txt-faint);
   white-space: normal;
 }
+.ac-lines .dl-expand {
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--accent);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background-color 0.16s var(--ease-out), border-color 0.16s var(--ease-out), transform 0.12s var(--ease-out);
+}
+.ac-lines .dl-expand:hover { border-color: var(--accent); }
+.ac-lines .dl-expand:active { transform: scale(0.97); }
 
 /* ===== 文件变更汇总卡（Kimi Code 式）：细标题条 + 扁平文件行，点行内联展开 diff ===== */
 .ws-card {
@@ -2507,16 +2555,17 @@ const usageTitle = computed(() => {
 }
 
 .work-live {
-  min-height: 22px;
-  margin: 0 0 8px;
+  margin: 1px 0 6px;
   font-size: 13px;
-  letter-spacing: 0.01em;
+  line-height: 1.5;
+  letter-spacing: 0;
 }
 .work-live > summary {
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
+  padding: 1px 0;
   cursor: pointer;
   list-style: none;
   user-select: none;
@@ -2524,15 +2573,22 @@ const usageTitle = computed(() => {
 .work-live > summary::-webkit-details-marker {
   display: none;
 }
+/* 图标槽与 .op-row .act-ico 同为 13px：「正在思考」文字起点与工具行文字严格对齐（13+8=21px） */
+.work-live .wl-ico {
+  width: 13px;
+  height: 14px;
+}
 .work-live .wl-dots {
-  margin-right: 4px;
+  margin-right: 0;
 }
 .work-live .wl-inner {
   opacity: 0.55;
 }
+/* 与 .op-row 一致：chevron 紧跟标签/预览内联排列，不甩到行最右 */
 .work-live .wl-line {
-  flex: 1 1 auto;
-  align-items: center;
+  flex: 0 1 auto;
+  max-width: calc(100% - 20px);
+  align-items: baseline;
 }
 .wl-chev {
   flex: none;
@@ -2656,7 +2712,7 @@ const usageTitle = computed(() => {
 }
 /* 预览暗字：超出即向左滚动（首尾各歇一拍），文字仍在流式增长，shift 跟着重算 */
 .wl-detail {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
@@ -3109,4 +3165,57 @@ const usageTitle = computed(() => {
 .wd-body svg text{font-family:var(--font-sans)}
 .wd-frame{display:block;width:100%;height:320px;border:0;background:var(--bg)}
 .inline-widget-slot{border:1px solid var(--line);border-radius:12px;background:var(--bg);margin:10px 0;overflow:hidden}
+
+/* ===== 操作明细展开/收起：平滑过渡（与桌面端一致） ===== */
+@supports selector(::details-content) {
+  .msg.assistant {
+    interpolate-size: allow-keywords;
+  }
+  .wf-agg::details-content,
+  .op-row::details-content,
+  .cg-item::details-content,
+  .ws-card::details-content,
+  .work-live::details-content {
+    block-size: 0;
+    opacity: 0;
+    overflow: clip;
+    transition:
+      block-size 280ms cubic-bezier(0.16, 1, 0.3, 1),
+      opacity 180ms cubic-bezier(0.16, 1, 0.3, 1),
+      content-visibility 280ms allow-discrete;
+  }
+  .wf-agg[open]::details-content,
+  .op-row[open]::details-content,
+  .cg-item[open]::details-content,
+  .ws-card[open]::details-content,
+  .work-live[open]::details-content {
+    block-size: auto;
+    opacity: 1;
+  }
+}
+.op-row .op-chev,
+.cg-item-chev,
+.wf-agg-chev,
+.ws-card .wc-chev,
+.wl-chev {
+  transition: transform 280ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.op-row > summary {
+  transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1), color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+@media (prefers-reduced-motion: reduce) {
+  .wf-agg::details-content,
+  .op-row::details-content,
+  .cg-item::details-content,
+  .ws-card::details-content,
+  .work-live::details-content,
+  .op-row .op-chev,
+  .cg-item-chev,
+  .wf-agg-chev,
+  .ws-card .wc-chev,
+  .wl-chev,
+  .op-row > summary {
+    transition: none;
+  }
+}
 </style>

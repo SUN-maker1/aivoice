@@ -128,4 +128,14 @@ describe('MessageRow 连续命令折叠组（Kimi 式默认收起）', () => {
     const w = mountAssistant([act('ls'), act('pwd'), act('whoami')])
     expect(w.find('.cmd-group-row summary .op-verb').text()).toBe('Ran 3 commands')
   })
+
+  it('单文件读取行不可展开；0 命中的空结果行不进时间线', () => {
+    const w = mountAssistant([
+      { kind: '查阅', label: '已读取 pyramid/index.html（第 570-569 行，共 542 行）', ok: true, ts: ++seq, secs: 1, detail: { t: 'read', path: 'pyramid/index.html', total: 542, from: 570, to: 569, snippet: '570\t...' } },
+      { kind: '查阅', label: '找到 0 个文件', ok: true, ts: ++seq, secs: 1, detail: { t: 'glob', pattern: 'render/scene/OrbitControls.js', files: [], truncated: false } },
+    ])
+    expect(w.findAll('.op-row')).toHaveLength(1)
+    expect(w.find('.op-row').classes()).toContain('no-detail')
+    expect(w.find('.op-row .op-chev').exists()).toBe(false)
+  })
 })

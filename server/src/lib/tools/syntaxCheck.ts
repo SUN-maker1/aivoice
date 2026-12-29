@@ -1,11 +1,11 @@
 // 写后语法校验门（对齐 ios/main.py 的 _syntax_check_on_write）：
 // 写完立刻做廉价语法检查，模型下一轮就能看到真实报错，而不是等整套构建跑完才发现写坏了。
 // 支持 py / json / js(mjs,cjs) / ts(tsx,vue)；无错返回 ''，有错返回给模型的提示文本。
+// JS/TS 用纯 JS 的 TypeScript 解析器 parseDiagnostics：不依赖 esbuild 原生二进制（安装版只单文件打包 server.cjs，外置 esbuild 会导致启动失败），
+// 也不把 esbuild JS API 打进来（它的 transformSync 在 bundle 内找不到原生可执行文件，曾把正常的 .js 全部误报成语法错误）。
 import { spawnSync } from 'node:child_process'
-import { extname, join } from 'node:path'
-import { writeFileSync, mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { transformSync } from 'esbuild'
+import { extname } from 'node:path'
+import ts from 'typescript'
 
 export function syntaxCheck(content: string, rel: string, base?: string): string {
   const ext = extname(rel).toLowerCase()
@@ -48,38 +48,38 @@ function jsonCheck(content: string): string {
   }
 }
 
-function jsCheck(content: string, rel: string, base?: string): string {
-  // node --check 对 ESM/CJS 都适用；用临时文件避免把源码拼进命令行
-  let tmp = ''
+function parseCheck(code: string, fileName: string, scriptKind: ts.ScriptKind, label: string): string {
   try {
-    tmp = mkdtempSync(join(tmpdir(), 'aivoice-jscheck-'))
-    const f = join(tmp, rel.endsWith('.mjs') ? 'check.mjs' : 'check.js')
-    writeFileSync(f, content, 'utf-8')
-    const p = spawnSync(process.execPath, ['--check', f], { encoding: 'utf-8', timeout: 10000, windowsHide: true })
-    if (p.status === 0) return ''
-    const err = String(p.stderr || p.stdout || '').trim()
-    return `JS 语法错误：\n${err.slice(0, 800)}`
-  } catch (e: any) { return '' }
-  finally { if (tmp) { try { rmSync(tmp, { recursive: true, force: true }) } catch { /* 忽略 */ } } }
+    const sf = ts.createSourceFile(fileName, code, ts.ScriptTarget.ES2022, true, scriptKind)
+    const diags = ((sf as unknown as { parseDiagnostics?: readonly ts.Diagnostic[] }).parseDiagnostics || [])
+      .filter((d) => d.category === ts.DiagnosticCategory.Error)
+    if (!diags.length) return ''
+    const lines = diags.slice(0, 4).map((d) => {
+      const msg = ts.flattenDiagnosticMessageText(d.messageText, '\n').slice(0, 300)
+      if (d.file && typeof d.start === 'number') {
+        const p = ts.getLineAndCharacterOfPosition(d.file, d.start)
+        return `（第 ${p.line + 1} 行第 ${p.character + 1} 列）${msg}`
+      }
+      return msg
+    })
+    return `${label}：\n${lines.join('\n')}`.slice(0, 1200)
+  } catch {
+    // 校验器自身异常绝不误伤写入
+    return ''
+  }
+}
+
+function jsCheck(content: string, rel: string, _base?: string): string {
+  return parseCheck(content, rel || 'a.js', ts.ScriptKind.JS, 'JS 语法错误')
 }
 
 function tsCheck(content: string, rel: string): string {
-  // esbuild transform 是毫秒级的语法检查（不做类型检查），支持 ts/tsx；vue 取 <script> 段
-  try {
-    let code = content
-    let loader: 'ts' | 'tsx' | 'js' = 'ts'
-    if (rel.endsWith('.vue')) {
-      const m = content.match(/<script[^>]*>([\s\S]*?)<\/script>/)
-      if (!m) return '' // 没有 script 段的 vue 模板不做检查
-      code = m[1] || ''
-      loader = /lang=["']ts["']/.test(content) ? 'ts' : 'js'
-    } else if (rel.endsWith('.tsx')) loader = 'tsx'
-    transformSync(code, { loader, target: 'es2022' })
-    return ''
-  } catch (e: any) {
-    const msg = String(e?.message || e)
-    const loc = e?.errors?.[0]?.location
-    const where = loc ? `（第 ${loc.line} 行第 ${loc.column} 列）` : ''
-    return `TS/JS 语法错误${where}：\n${msg.slice(0, 800)}`
+  if (rel.endsWith('.vue')) {
+    const m = content.match(/<script[^>]*>([\s\S]*?)<\/script>/)
+    if (!m) return ''
+    const kind = /lang=["']ts["']/i.test(m[0] || '') ? ts.ScriptKind.TS : ts.ScriptKind.JS
+    return parseCheck(m[1] || '', 'script.ts', kind, 'TS/JS 语法错误')
   }
+  const kind = rel.endsWith('.tsx') ? ts.ScriptKind.TSX : ts.ScriptKind.TS
+  return parseCheck(content, rel || 'a.ts', kind, 'TS/JS 语法错误')
 }

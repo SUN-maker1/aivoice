@@ -1,13 +1,14 @@
 // 本地工具单元测试：直接调 runTool，不起服务、不连真实模型、不烧 token。
 // 用法：node --import tsx test-tools.mjs   （或在 server/ 下 npx tsx test-tools.mjs）
 // 目的：给 TS 后端迁移建立「可回归的安全网」，每补一个工具就加一组断言。
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import Database from 'better-sqlite3'
 import { SessionStore } from './src/store.ts'
 import { runTool } from './src/tools.ts'
 import { archiveAppend } from './src/lib/agent/histarchive.ts'
+import { resolveTurnBaseMaxTokens, resolveStreamBudgetMs } from './src/lib/llm/thinkingWire.ts'
 
 let pass = 0, fail = 0
 const check = (label, cond, detail = '') => {
@@ -78,6 +79,30 @@ async function main() {
   check('编辑文件', r.ok !== false, JSON.stringify(r))
   r = await runTool('ws_read_file', { path: 'new.txt' }, ctx())
   check('回读编辑结果', /ONE/.test(r.for_model || ''))
+
+  console.log('\n== ws_write_file append=true 真追加 ==')
+  r = await runTool('ws_write_file', { path: 'append_part.txt', content: 'alpha\n' }, ctx())
+  check('分段首段写入', r.ok !== false, JSON.stringify(r))
+  r = await runTool('ws_write_file', { path: 'append_part.txt', content: 'beta\n', append: true }, ctx())
+  check('append=true 追加而非覆盖', r.ok !== false && (r.summary || '').includes('追加'), JSON.stringify(r))
+  const apTxt = readFileSync(join(root, 'append_part.txt'), 'utf-8')
+  check('两段内容都保留', apTxt === 'alpha\nbeta\n', JSON.stringify(apTxt))
+  r = await runTool('ws_write_file', { path: 'chunk.js', content: 'function calc(x) {\n  if (x > 0) {\n', append: true }, ctx())
+  check('追加未闭合代码段不报阻塞语法错', r.ok !== false && !r.syntax_error, JSON.stringify(r))
+  r = await runTool('ws_write_file', { path: 'chunk.js', content: '    return x + 1;\n  }\n  return 0;\n}\n', append: true }, ctx())
+  check('追加完整闭合后文件语法通过', r.ok !== false, JSON.stringify(r))
+  const jsChunk = readFileSync(join(root, 'chunk.js'), 'utf-8')
+  check('JS 分段合并完整保留', jsChunk.startsWith('function calc(x)') && jsChunk.includes('return 0;'), jsChunk)
+  r = await runTool('ws_write_file', { path: 'brand_new_append.txt', content: 'first', append: true }, ctx())
+  check('append=true 写入不存在文件自动创建', r.ok !== false && readFileSync(join(root, 'brand_new_append.txt'), 'utf-8') === 'first')
+
+  check('工作区编程 max_tokens 下限 32768 不被全局 8192 卡死', resolveTurnBaseMaxTokens({ bodyMaxTokens: 0, persistentLongTask: false, persistentMaxTokens: 65536, ctxTokens: 1_000_000, workspaceCoding: true, cfgMaxTokens: 8192 }) === 32768)
+  check('显式 body.max_tokens 永远优先不强抬', resolveTurnBaseMaxTokens({ bodyMaxTokens: 4096, persistentLongTask: false, persistentMaxTokens: 65536, ctxTokens: 1_000_000, workspaceCoding: true, cfgMaxTokens: 8192 }) === 4096)
+  check('纯聊天保留用户 cfg.max_tokens 设置', resolveTurnBaseMaxTokens({ bodyMaxTokens: 0, persistentLongTask: false, persistentMaxTokens: 65536, ctxTokens: 1_000_000, workspaceCoding: false, cfgMaxTokens: 8192 }) === 8192)
+  check('非 CU 工作区编程单次流总墙钟默认 15 分钟、纯聊天 5 分钟、显式覆盖优先',
+    resolveStreamBudgetMs({ overrideMs: 0, persistentLongTask: false, persistentBudgetMs: 300000, workspaceNonCu: true }) === 900_000 &&
+    resolveStreamBudgetMs({ overrideMs: 0, persistentLongTask: false, persistentBudgetMs: 300000, workspaceNonCu: false }) === 300_000 &&
+    resolveStreamBudgetMs({ overrideMs: 1_200_000, persistentLongTask: false, persistentBudgetMs: 300000, workspaceNonCu: true }) === 1_200_000)
 
   console.log('\n== ws_grep / ws_glob ==')
   r = await runTool('ws_grep', { pattern: 'gamma', path: '' }, ctx())

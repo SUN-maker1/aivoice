@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { state, ui, toast, theme, setTheme, type ThemeMode } from '../lib/state'
 import {
   postConfig, closeSettings, withToken, apiHeaders, loadProviders, saveToken, openModelSheet,
@@ -30,6 +30,7 @@ const saving = ref(false)
 /* 设置页分段 Tab：助手 / 费用 / 通知 / 扩展(MCP) / 通用 */
 type SettingsTab = 'assistant' | 'billing' | 'push' | 'mcp' | 'general'
 const tab = ref<SettingsTab>('assistant')
+const bodyEl = ref<HTMLElement | null>(null)
 const TABS: { id: SettingsTab; label: string }[] = [
   { id: 'assistant', label: '助手' },
   { id: 'billing', label: '费用' },
@@ -65,6 +66,7 @@ watch(
       mcpPollLeft = 20
       loadPresets()
       refreshMcp()
+      nextTick(() => { if (bodyEl.value) bodyEl.value.scrollTop = 0 })
     } else if (mcpPollTimer) {
       clearTimeout(mcpPollTimer)
       mcpPollTimer = null
@@ -86,6 +88,8 @@ watch(() => form.cu_custom_instructions, (val) => {
 
 // 切到「费用」页签时才去拉数据（要请求运营商接口，不必每次开设置都查一遍）
 watch(tab, (t) => {
+  // 切换页签时滚回顶部，避免沿用上一页的滚动位置
+  nextTick(() => { if (bodyEl.value) bodyEl.value.scrollTop = 0 })
   if (t === 'billing' && ui.settings) refreshBilling()
 })
 
@@ -406,8 +410,8 @@ async function importMcp() {
   mcpImporting.value = true
   try {
     const j = await importMcpServers(mcpJson.value)
-    const ok = j.results.filter((r) => r.ok)
-    const bad = j.results.filter((r) => !r.ok)
+    const ok = j.results.filter((r) => r.ok && r.connected !== false)
+    const bad = j.results.filter((r) => !r.ok || r.connected === false)
     if (ok.length) {
       toast(`已接入：${ok.map((r) => `${r.name}（${r.tools} 个工具）`).join('、')}`, 4200)
       mcpJson.value = ''
@@ -870,7 +874,7 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeSettings)
       <button class="save" :disabled="saving" @click="save">{{ saving ? '保存中…' : '保存' }}</button>
     </div>
 
-    <div class="sheet-body">
+    <div ref="bodyEl" class="sheet-body">
       <div class="tab-bar">
         <button v-for="t in TABS" :key="t.id" :class="{ on: tab === t.id }" @click="tab = t.id">{{ t.label }}</button>
       </div>
@@ -1191,7 +1195,8 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeSettings)
 
       <div class="section-title">添加服务器</div>
       <div class="field">
-        <div class="seg">
+        <div class="seg seg-mcp">
+          <span class="seg-mcp-thumb" :style="{ translate: `calc(${mcpAddMode === 'preset' ? 0 : mcpAddMode === 'json' ? 1 : 2} * (100% + 4px)) 0` }" aria-hidden="true"></span>
           <button :class="{ on: mcpAddMode === 'preset' }" @click="mcpAddMode = 'preset'">推荐</button>
           <button :class="{ on: mcpAddMode === 'json' }" @click="mcpAddMode = 'json'">粘贴 JSON</button>
           <button :class="{ on: mcpAddMode === 'manual' }" @click="startManual()">手动填写</button>
@@ -1433,6 +1438,35 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeSettings)
 .seg button:active {
   transform: scale(0.97);
 }
+/* MCP 添加方式：滑动胶囊（其余 .seg 保持原样） */
+.seg.seg-mcp {
+  position: relative;
+}
+.seg-mcp-thumb {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 4px;
+  width: calc((100% - 16px) / 3);
+  border-radius: 9px;
+  background: var(--accent);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+  transition: translate 0.24s var(--ease-spring, cubic-bezier(0.22, 1, 0.36, 1));
+}
+.seg.seg-mcp button {
+  position: relative;
+  background: transparent;
+}
+.seg.seg-mcp button.on {
+  background: transparent;
+  color: #fff;
+}
+@media (prefers-reduced-motion: reduce) {
+  .seg-mcp-thumb {
+    transition: none !important;
+  }
+}
 
 /* ---- 6 个页签：窄屏可横向滑动，不挤压文字 ---- */
 .mini-btn {
@@ -1641,9 +1675,21 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeSettings)
   border-radius: 14px;
   background: var(--surface);
   border: 1px solid var(--line);
+  transition: border-color 0.18s var(--ease-out, ease-out), opacity 0.2s var(--ease-out, ease-out);
+  animation: mcp-card-in 0.24s var(--ease-out, ease-out) both;
+}
+.mcp-card:hover {
+  border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
 }
 .mcp-card.off {
   opacity: 0.62;
+}
+@keyframes mcp-card-in {
+  from { opacity: 0; transform: translateY(5px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mcp-card { animation: none; transition: none; }
 }
 .mcp-head {
   display: flex;
@@ -1724,6 +1770,16 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeSettings)
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.16s var(--ease-out, ease-out), color 0.16s var(--ease-out, ease-out), transform 0.12s var(--ease-press, ease-out);
+}
+.mcp-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--txt);
+  transform: translateY(-1px);
+}
+.mcp-chip:active:not(:disabled) {
+  transform: scale(0.97);
 }
 .mcp-chip.on {
   background: var(--accent);

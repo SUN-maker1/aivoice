@@ -23,7 +23,7 @@ import { browserState, mergeBrowserState } from '../lib/tools/browserbridge.js'
 import { generateImages } from '../lib/integrations/imagegen.js'
 import type { SessionStore } from '../store.js'
 import { discoverProjectMcp, mergeMcp, validateEntry } from '../lib/integrations/mcpconfig.js'
-import { callMcpTool, closeMcp, listMcpTools } from '../lib/integrations/mcpClient.js'
+import { callMcpTool, closeMcp, listMcpTools, probeMcpServer } from '../lib/integrations/mcpClient.js'
 import { extractUploadTextAsync } from '../lib/tools/extract.js'
 import { renderPdfPage, pdfPageCount, resolveWidth } from '../lib/tools/pdfScan.js'
 import { pushWeb, ensureVapid } from '../lib/integrations/webpush.js'
@@ -419,12 +419,35 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
   })
 
   // ============ MCP ============
-  const mcpStatus = () => {
-    const cfg = loadConfig(store)
-    return { ok: true, running: true, servers: mergeMcp(cfg.mcp_servers || [], [], cfg.mcp_disabled || []) }
+  /** 把配置里的 MCP 条目补全成前端 McpServer 需要的形状（transport/status/tools/env_keys...）并实时探测状态 */
+  const mcpEnrich = async (srv: any, waitMs = 800) => {
+    const probe = await probeMcpServer(srv, { waitMs })
+    return {
+      ...srv,
+      transport: srv.url ? 'http' : 'stdio',
+      command: String(srv.command || ''),
+      args: Array.isArray(srv.args) ? srv.args.map(String) : [],
+      url: String(srv.url || ''),
+      env_keys: srv.env && typeof srv.env === 'object' ? Object.keys(srv.env) : [],
+      header_keys: srv.headers && typeof srv.headers === 'object' ? Object.keys(srv.headers) : [],
+      desc: srv.url ? String(srv.url) : `${String(srv.command || '')} ${(Array.isArray(srv.args) ? srv.args : []).join(' ')}`.trim().slice(0, 240),
+      status: probe.status,
+      error: probe.error,
+      tools: probe.tools,
+      log: [],
+      stderr: [],
+    }
   }
-  app.get('/api/mcp', (c) => c.json(mcpStatus(), 200, NO_STORE))
-  app.get('/api/mcp/all', (c) => c.json(mcpStatus().servers, 200, NO_STORE))
+  const mcpStatus = async () => {
+    const cfg = loadConfig(store)
+    const servers = mergeMcp(cfg.mcp_servers || [], [], cfg.mcp_disabled || [])
+    return { ok: true, running: true, servers: await Promise.all(servers.map((x: any) => mcpEnrich(x, 800))) }
+  }
+  app.get('/api/mcp', async (c) => c.json(await mcpStatus(), 200, NO_STORE))
+  app.get('/api/mcp/all', async (c) => {
+    const st = await mcpStatus()
+    return c.json({ ok: true, items: st.servers }, 200, NO_STORE)
+  })
   app.get('/api/mcp/discovered', (c) => {
     const wsId = q(c.req.query('ws_id'))
     const row = sessions.open().prepare('SELECT path FROM workspaces WHERE id=?').get(wsId) as any
@@ -436,46 +459,96 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     const r = validateEntry(b)
     return c.json({ ok: r.ok, error: r.err }, 200, NO_STORE)
   })
+  const mergeSecretKeys = (oldObj: any, newObj: any) => {
+    const out: Record<string, string> = {}
+    for (const [k, v] of Object.entries(newObj && typeof newObj === 'object' ? newObj : {})) {
+      const val = String(v ?? '')
+      out[k] = val === '' && oldObj && typeof oldObj === 'object' && oldObj[k] != null ? String(oldObj[k]) : val
+    }
+    return out
+  }
   app.post('/api/mcp/servers', async (c) => {
     const b = await bodyOf(c)
     const r = validateEntry(b)
     if (!r.ok) return c.json({ ok: false, error: r.err }, 400)
     const cfg = loadConfig(store)
     const servers = Array.isArray(cfg.mcp_servers) ? cfg.mcp_servers : []
-    servers.push({ ...b, enabled: true })
+    const idx = servers.findIndex((x: any) => x.name === b.name)
+    const replaced = idx >= 0
+    const old = replaced ? servers[idx] : {}
+    const entry: any = { ...b, enabled: replaced ? old.enabled !== false : true }
+    if (entry.env) entry.env = mergeSecretKeys(old.env, entry.env)
+    if (entry.headers) entry.headers = mergeSecretKeys(old.headers, entry.headers)
+    if (replaced) servers[idx] = entry
+    else servers.push(entry)
     cfg.mcp_servers = servers
     saveConfig(store, cfg)
-    return c.json({ ok: true }, 200, NO_STORE)
+    if (replaced) await closeMcp(b.name)
+    const waitMs = Math.min(15_000, Math.max(3000, Number(entry.timeout_ms) || 15_000))
+    const probe = await probeMcpServer(entry, { waitMs })
+    const connected = probe.status === 'running'
+    return c.json({
+      ok: true,
+      replaced,
+      connected,
+      error: connected ? '' : (probe.error || '连接超时（服务可能还在冷启动，稍后点「重连」）'),
+      status: probe.status,
+      tools: probe.tools.map((t: any) => t.name),
+    }, 200, NO_STORE)
   })
-  app.delete('/api/mcp/servers/:name', (c) => {
+  app.delete('/api/mcp/servers/:name', async (c) => {
+    const name = c.req.param('name')
     const cfg = loadConfig(store)
-    cfg.mcp_servers = (cfg.mcp_servers || []).filter((s: any) => s.name !== c.req.param('name'))
+    cfg.mcp_servers = (cfg.mcp_servers || []).filter((s: any) => s.name !== name)
     saveConfig(store, cfg)
+    await closeMcp(name)
     return c.json({ ok: true }, 200, NO_STORE)
   })
-  app.post('/api/mcp/servers/:name/toggle', (c) => {
+  app.post('/api/mcp/servers/:name/toggle', async (c) => {
+    const name = c.req.param('name')
     const cfg = loadConfig(store)
-    const s = (cfg.mcp_servers || []).find((x: any) => x.name === c.req.param('name'))
+    const s = (cfg.mcp_servers || []).find((x: any) => x.name === name)
     if (!s) return c.json({ ok: false, error: '服务器不存在' }, 404)
     s.enabled = !s.enabled
     saveConfig(store, cfg)
-    return c.json({ ok: true, enabled: s.enabled }, 200, NO_STORE)
+    if (!s.enabled) {
+      await closeMcp(name)
+      return c.json({ ok: true, enabled: false, connected: false, error: '' }, 200, NO_STORE)
+    }
+    const probe = await probeMcpServer(s, { waitMs: 5000 })
+    const connected = probe.status === 'running'
+    return c.json({ ok: true, enabled: true, connected, error: connected ? '' : (probe.error || '连接超时') }, 200, NO_STORE)
   })
   app.post('/api/mcp/servers/:name/verify', async (c) => {
     const cfg = loadConfig(store)
     const s = (cfg.mcp_servers || []).find((x: any) => x.name === c.req.param('name'))
-    if (!s) return c.json({ ok: false, error: '服务器不存在' }, 404, NO_STORE)
-    try {
-      const r = await listMcpTools(s)
-      return c.json({ ok: true, verified: true, tools: (r.tools || []).map((t: any) => t.name) }, 200, NO_STORE)
-    } catch (e: any) {
-      return c.json({ ok: false, verified: false, error: String(e?.message || e).slice(0, 300) }, 200, NO_STORE)
+    if (!s) return c.json({ ok: false, verified: false, error: '服务器不存在' }, 404, NO_STORE)
+    const t0 = Date.now()
+    const waitMs = Math.min(20_000, Math.max(3000, Number(s.timeout_ms) || 15_000))
+    const probe = await probeMcpServer(s, { waitMs })
+    const ms = Date.now() - t0
+    if (probe.status !== 'running') {
+      return c.json({ ok: false, verified: false, error: probe.error || '连接超时', ms, tools: [] }, 200, NO_STORE)
     }
+    return c.json({
+      ok: true,
+      verified: true,
+      tool: probe.tools[0]?.name || '',
+      ms,
+      tools: probe.tools.map((t: any) => t.name),
+    }, 200, NO_STORE)
   })
   app.post('/api/mcp/servers/:name/reconnect', async (c) => {
     const name = c.req.param('name')
     await closeMcp(name)
-    return c.json({ ok: true }, 200, NO_STORE)
+    const cfg = loadConfig(store)
+    const s = (cfg.mcp_servers || []).find((x: any) => x.name === name)
+    if (!s) return c.json({ ok: false, error: '服务器不存在', status: 'error', tools: [] }, 404, NO_STORE)
+    if (s.enabled === false) return c.json({ ok: false, error: '服务器已停用', status: 'stopped', tools: [] }, 200, NO_STORE)
+    const waitMs = Math.min(20_000, Math.max(3000, Number(s.timeout_ms) || 15_000))
+    const probe = await probeMcpServer(s, { waitMs })
+    const ok = probe.status === 'running'
+    return c.json({ ok, error: ok ? '' : (probe.error || '连接超时'), status: probe.status, tools: probe.tools.map((t: any) => t.name) }, 200, NO_STORE)
   })
   app.post('/api/mcp/servers/:name/scope', (c) => c.json({ ok: true }, 200, NO_STORE))
   /* 统一解析外部 MCP 配置，兼容这几种形态：
@@ -504,22 +577,33 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     if (bare.length) return { servers: bare, error: '' }
     return { servers: [], error: '配置里没有可用的 MCP 服务器（每个都需要 command 或 url）' }
   }
-  /* 并入 mcp_servers：重名跳过、缺 command/url 拒绝；返回前端约定的逐条结果
-     （不现场握手——连不上也保存，状态由列表轮询展示，避免导入被慢网络卡住） */
+  /* 并入 mcp_servers：重名跳过、缺 command/url 拒绝；返回逐条结果。
+     导入后对新条目做一次有界探测（最多 4 秒/个，并行），把工具数和连接错误如实带回前端。 */
   const mergeMcpServers = (cfg: any, servers: any[]) => {
     const list = Array.isArray(cfg.mcp_servers) ? cfg.mcp_servers : []
-    const results: { name: string; ok: boolean; error: string; tools: number }[] = []
+    const results: Array<{ name: string; ok: boolean; error: string; tools: number; connected?: boolean; added: boolean }> = []
     for (const s of servers) {
       const name = String(s.name || '').trim()
-      if (!name) { results.push({ name: '?', ok: false, error: '缺少名称', tools: 0 }); continue }
-      if (!s.command && !s.url) { results.push({ name, ok: false, error: '缺少 command 或 url', tools: 0 }); continue }
-      if (list.some((x: any) => x.name === name)) { results.push({ name, ok: true, error: '已存在，跳过', tools: 0 }); continue }
+      if (!name) { results.push({ name: '?', ok: false, error: '缺少名称', tools: 0, added: false }); continue }
+      if (!s.command && !s.url) { results.push({ name, ok: false, error: '缺少 command 或 url', tools: 0, added: false }); continue }
+      if (list.some((x: any) => x.name === name)) { results.push({ name, ok: true, error: '已存在，跳过', tools: 0, added: false }); continue }
       const { name: _drop, ...rest } = s
       list.push({ ...rest, name, enabled: s.enabled !== false })
-      results.push({ name, ok: true, error: '', tools: 0 })
+      results.push({ name, ok: true, error: '', tools: 0, added: true })
     }
     cfg.mcp_servers = list
     return results
+  }
+  const probeImported = async (cfg: any, results: Array<{ name: string; ok: boolean; error: string; tools: number; connected?: boolean; added: boolean }>) => {
+    await Promise.all(results.filter((r) => r.added).map(async (r) => {
+      const s = (cfg.mcp_servers || []).find((x: any) => x.name === r.name)
+      if (!s) return
+      const probe = await probeMcpServer(s, { waitMs: 4000 })
+      r.connected = probe.status === 'running'
+      r.tools = probe.tools.length
+      r.error = r.connected ? '' : (probe.error || '连接超时（已保存，稍后可点「重连」）')
+    }))
+    return results.map(({ added: _added, ...rest }) => rest)
   }
   app.post('/api/mcp/servers/import', async (c) => {
     const b = await bodyOf(c)
@@ -528,7 +612,8 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     const cfg = loadConfig(store)
     const results = mergeMcpServers(cfg, servers)
     saveConfig(store, cfg)
-    return c.json({ ok: true, results }, 200, NO_STORE)
+    const out = await probeImported(cfg, results)
+    return c.json({ ok: true, results: out }, 200, NO_STORE)
   })
   app.post('/api/mcp/servers/import-url', async (c) => {
     const b = await bodyOf(c)
@@ -543,7 +628,8 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     const cfg = loadConfig(store)
     const results = mergeMcpServers(cfg, servers)
     saveConfig(store, cfg)
-    return c.json({ ok: true, results }, 200, NO_STORE)
+    const out = await probeImported(cfg, results)
+    return c.json({ ok: true, results: out }, 200, NO_STORE)
   })
   app.post('/api/mcp/call', async (c) => {
     const b = await bodyOf(c)

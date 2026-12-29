@@ -293,12 +293,12 @@ export function renderTurnTrace(raw: any, opts: { maxChars?: number; now?: numbe
   if (!body) return ''
   const maxChars = opts.maxChars ?? 4000
   const clipped = body.length > maxChars ? body.slice(0, maxChars) + '\n…（已省略）' : body
-  return `<last_turn_trace>\n【上一轮工具轨迹（压缩）】以下是你上一轮实际调用过的工具与返回摘要。能从中找到答案就直接引用，不要重复调用同一工具；只有需要更完整内容时再定点读取。\n${clipped}\n</last_turn_trace>`
+  return `<last_turn_trace>\n【上一轮工具轨迹（压缩）】以下是你上一轮实际调用过的工具与返回摘要，供你参考定位；若需要最新内容、完整细节或要验证改动后的效果，可随时重新读取或执行。\n${clipped}\n</last_turn_trace>`
 }
 
 /**
  * 渲染成注入下一轮历史尾部的文本块。没有有效内容返回 ''。
- * 刻意写明「不要重复做 / 不要整文件重读」，把记忆变成行为约束，而不是一段背景描述。
+ * 提供事实性参考记录而非行为禁令，避免妨碍验证与二次检查。
  */
 export function renderWorkMemory(raw: any, opts: { maxChars?: number; now?: number } = {}): string {
   const mem = normalizeWorkMemory(raw)
@@ -340,7 +340,7 @@ export function renderWorkMemory(raw: any, opts: { maxChars?: number; now?: numb
     lines.push(`- 未完成清单：${mem.pendingTodo.join('；')}`)
   }
 
-  const head = '<work_memory>\n【跨轮工作记忆】以下是你在本会话此前轮次已经做过的事。不要重复读同一段、不要重跑已成功的命令；需要细节时按上面的行号/路径定点读取，不要整文件重读。\n'
+  const head = '<work_memory>\n【跨轮工作记忆】以下是本会话此前轮次已做过的操作记录，供你参考避免无谓重做；若文件已修改或需确认最新画面/状态，可按上面的路径自由重新读取或运行验证。\n'
   const tail = '\n</work_memory>'
   let body = lines.join('\n')
   const budget = maxChars - head.length - tail.length

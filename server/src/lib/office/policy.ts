@@ -89,6 +89,9 @@ export function officePermMode(body: Cfg): string | null {
 }
 
 export function officeToolGate(body: Cfg, name: string, args: Cfg = {}): { ok: boolean; reason: string } {
+  if (body?.office_meta_task === true && name === 'ask_choice') {
+    return { ok: false, reason: '当前是自动审阅/汇总收尾任务，禁止弹出向用户提问的卡片（无人值守会导致整单卡死）。请直接基于手头材料给出最终结论或 JSON，把不确定的地方写进风险或意见字段，不要再次调用 ask_choice。' }
+  }
   const mode = String(body?.office_perm_mode || '').trim().toLowerCase()
   if (mode === 'readonly' && !isOfficeReadOnlyTool(name, args)) {
     return { ok: false, reason: `该办公室角色处于「只读调研」权限，${name} 属于写操作，已被拦截。请把建议写进汇报交给主管或用户执行。` }
@@ -202,6 +205,101 @@ export function filterOfficeToolSpecs(specs: any[], body: Cfg): any[] {
     const name = String(t?.function?.name || '')
     return name ? officeToolGate(body, name, {}).ok : false
   })
+}
+
+export function foldStaleOfficeHistory<T extends Cfg>(selected: T[]): T[] {
+  const asstIdx = selected.map((m, i) => (m.role === 'assistant' ? i : -1)).filter((i) => i >= 0)
+  const keepFull = new Set(asstIdx.slice(-2))
+  return selected.map((m, i) => {
+    if (m.role !== 'assistant' || keepFull.has(i)) return m
+    const c = String(m.content || '')
+    if (c.length <= 1400) return m
+    return { ...m, content: c.slice(0, 900) + '\n…（较早交付细节已折叠，完整报告见原任务记录）…\n' + c.slice(-300) }
+  })
+}
+
+/** 当计划 JSON 因 max_tokens 被截断时，抢救数组中已完整闭合的 subtasks 对象（字符串感知的括号深度扫描）。 */
+export function salvagePartialPlan(text: string): Cfg | null {
+  const s = String(text || '')
+  const m = s.match(/"(?:subtasks|tasks)"\s*:\s*\[/)
+  if (!m || m.index === undefined) return null
+  const arrStart = s.indexOf('[', m.index)
+  if (arrStart < 0) return null
+  const objs: Cfg[] = []
+  let depth = 0, start = -1, inStr = false, esc = false
+  for (let i = arrStart + 1; i < s.length && objs.length < 8; i++) {
+    const ch = s[i]!
+    if (inStr) {
+      if (esc) esc = false
+      else if (ch === '\\') esc = true
+      else if (ch === '"') inStr = false
+      continue
+    }
+    if (ch === '"') { inStr = true; continue }
+    if (ch === '{') { if (depth === 0) start = i; depth++ }
+    else if (ch === '}') {
+      if (depth > 0) {
+        depth--
+        if (depth === 0 && start >= 0) {
+          try { const o = JSON.parse(s.slice(start, i + 1)); if (o && typeof o === 'object' && !Array.isArray(o)) objs.push(o) } catch { /* skip */ }
+          start = -1
+        }
+      }
+    } else if (ch === ']' && depth === 0) break
+  }
+  if (!objs.length) return null
+  let summary = ''
+  const sm = s.match(/"summary"\s*:\s*"((?:\\.|[^"\\])*)"/)
+  if (sm) { try { summary = JSON.parse('"' + sm[1] + '"') } catch { summary = sm[1] || '' } }
+  return { summary, subtasks: objs }
+}
+
+export interface OfficeRouteDomain { key: string; kw: RegExp; roleRe: RegExp; caps: string[] }
+export const OFFICE_ROUTE_DOMAINS: OfficeRouteDomain[] = [
+  { key: 'code', kw: /(后端|服务端|接口|API|数据库|SQL|算法|爬虫|微服务|鉴权|代码|编程|Python|Node\.js|Node|TypeScript|Go语言|Java)/i, roleRe: /(后端|架构|全栈|服务端)/, caps: ['files_write', 'shell'] },
+  { key: 'frontend', kw: /(前端|网页开发|页面开发|Vue|React|组件开发|H5|小程序|交互原型|前端页面|界面实现|落地页|官网搭建|Web页面|HTML)/i, roleRe: /(前端|原型)/, caps: ['files_write', 'shell'] },
+  { key: 'design', kw: /(UI|视觉|海报|配色|排版|图标设计|封面设计|设计稿|主视觉|品牌色|Logo|版式|界面风格|视觉规范)/i, roleRe: /(视觉|设计|UI)/i, caps: ['files_write', 'web'] },
+  { key: 'qa', kw: /(测试|审阅|验收|挑刺|代码审查|查bug|找bug|回归测试|缺陷排查|质量检查|跑测试)/i, roleRe: /(质量|测试|审阅|风控|核查|审校)/, caps: ['shell', 'files_read'] },
+  { key: 'research', kw: /(调研|竞品|查资料|检索|搜索资料|行业分析|趋势|政策|来源核实|数据分析|市场分析|文献|对比分析)/, roleRe: /(调研|分析|研究|数据)/, caps: ['web', 'kb'] },
+  { key: 'copy', kw: /(文案|宣传语|推文|小红书|公众号|广告语|slogan|演讲稿|口播稿|台词)/i, roleRe: /(文案|策划|内容创作|撰稿)/, caps: ['files_write', 'web'] },
+  { key: 'ops', kw: /(运维|部署上线|环境巡检|批处理|流水线|自动化脚本)/, roleRe: /(运维|自动化)/, caps: ['shell'] },
+]
+
+/** 自动分流纯函数：优先派给专长匹配且有相应工具能力的空闲非主管成员；跨多工种生产目标才交主管拆单。 */
+export function routeAutoDecision(
+  prompt: string,
+  chars: Array<Record<string, any>>,
+  opts: { runningIds?: Set<string>; managerId?: string } = {},
+): { mode: 'direct' | 'manager'; targetIds: string[]; reason: string } | null {
+  const text = String(prompt || '')
+  if (!text.trim() || !chars.length) return null
+  const matched = OFFICE_ROUTE_DOMAINS.filter((d) => d.kw.test(text))
+  const prodKeys = new Set(matched.map((d) => d.key).filter((k) => ['code', 'frontend', 'design'].includes(k)))
+  const strongPlan = /(全流程|端到端|拆解|分工|主管拆单|主管统筹|多角色|团队协作|跨部门|完整(项目|系统|产品|应用)|从(需求|产品|设计).{0,12}到)/
+  const multiCraft = prodKeys.size >= 2 && /(开发|实现|做一|做一个|搭建|设计并|落地|完成|产出)/.test(text)
+  if (strongPlan.test(text) || multiCraft) {
+    const pool = chars.map((c) => c.id)
+    return { mode: 'manager', targetIds: pool, reason: '多工种协作目标，交主管拆单并行推进' }
+  }
+  const nonMgr = chars.filter((c) => !c.isManager)
+  if (!nonMgr.length || !matched.length) return null
+  let best: (typeof chars)[number] | null = null
+  let bestScore = 0
+  for (const c of nonMgr) {
+    const roleText = `${c.role || ''} ${c.specialty || ''}`
+    const caps = Array.isArray(c.capabilities) ? c.capabilities : []
+    let score = 0
+    for (const d of matched) {
+      if (d.roleRe.test(String(c.role || ''))) score += 12
+      else if (d.roleRe.test(roleText)) score += 5
+      if (d.caps.some((cap) => caps.includes(cap))) score += 2
+    }
+    if (score <= 0) continue
+    if (opts.runningIds?.has(c.id)) score -= 3
+    if (score > bestScore) { bestScore = score; best = c }
+  }
+  if (best && bestScore >= 8) return { mode: 'direct', targetIds: [best.id], reason: `匹配专长工具能力：${best.name}` }
+  return null
 }
 
 export interface PlanCharacterRef {

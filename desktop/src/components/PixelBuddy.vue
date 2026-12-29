@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { t } from '../lib/i18n'
+import { starPetVisible, setStarPetVisible } from '../lib/starPet'
 
 /** 输入框右上角几何 AI 星灵桌宠：非动物形象，以 Gemini 四芒星 / Claude 星芒这类几何符号为原型的像素小精灵 */
 type PetMood = 'idle' | 'curious' | 'thinking' | 'working' | 'happy' | 'celebrate' | 'love' | 'sleepy'
@@ -18,10 +19,7 @@ const props = withDefaults(
   { streaming: false, text: '', variant: 'star4', tone: 'gemini', previewMood: '' },
 )
 
-const LS_KEY = 'aivoice.starPet'
-let saved = '1'
-try { saved = localStorage.getItem(LS_KEY) || '1' } catch { /* ignore */ }
-const visible = ref(saved !== '0')
+const visible = computed(() => starPetVisible.value)
 
 const overrideMood = ref<PetMood | null>(null)
 const bubbleText = ref('')
@@ -255,8 +253,7 @@ watch(() => props.text, (now, before) => {
 function hideBuddy(ev: Event) {
   ev.stopPropagation()
   clearTimeout(pressTimer)
-  visible.value = false
-  try { localStorage.setItem(LS_KEY, '0') } catch { /* ignore */ }
+  setStarPetVisible(false)
 }
 
 onBeforeUnmount(() => {

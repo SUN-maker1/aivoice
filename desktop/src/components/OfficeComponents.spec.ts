@@ -12,7 +12,7 @@ vi.mock('../lib/officeApi', () => ({
   connectOfficeEvents: vi.fn(() => () => {}),
   fetchOfficeState: vi.fn(async () => ({
     ok: true, settings: { teamName: '星河产品工坊', bulletin: '', ambient: true, lighting: 'day', concurrency: 3 },
-    characters: [], groups: [], tasks: [], deliverables: [], meetings: [], usageToday: { cost: 0, tokens: 0 },
+    characters: [], groups: [], tasks: [], deliverables: [], meetings: [], routines: [], blackboard: [], usageToday: { cost: 0, tokens: 0 },
     counts: { working: 0, needsYou: 0, idle: 0 },
   })),
   fetchOfficeMeta: vi.fn(async () => meta),
@@ -49,6 +49,19 @@ vi.mock('../lib/officeApi', () => ({
   officeFetchMeeting: vi.fn(),
   officeCancelMeeting: vi.fn(),
   officeMeetingToTasks: vi.fn(),
+  createOfficeRoutine: vi.fn(),
+  updateOfficeRoutine: vi.fn(),
+  deleteOfficeRoutine: vi.fn(),
+  runOfficeRoutineNow: vi.fn(),
+  officeReviewTask: vi.fn(),
+  officeReviewGroup: vi.fn(),
+  officeImportCharacters: vi.fn(),
+  officeGenerateBriefing: vi.fn(),
+  officeApplyTeamPreset: vi.fn(),
+  officePostBlackboard: vi.fn(),
+  officePinBlackboard: vi.fn(),
+  officeDeleteBlackboard: vi.fn(),
+  officeUpdateGroupReviewConfig: vi.fn(),
 }))
 
 const avatar = { robot: false, hair: 1, outfit: 1, skin: '#f6d2b8', hairColor: '#3b2733', shirt: '#e06d53', accent: '#ffd166', accessory: 0 }

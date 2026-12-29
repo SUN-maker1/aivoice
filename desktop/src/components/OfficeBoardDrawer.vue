@@ -1,19 +1,21 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
-import type { DeliverableCard, OfficeCharacter, OfficeGroup, OfficeTask, PlanDraftItem } from '../lib/officeTypes'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import type { DeliverableCard, OfficeBlackboardEntry, OfficeCharacter, OfficeGroup, OfficeRoutine, OfficeSettings, OfficeTask, PlanDraftItem } from '../lib/officeTypes'
 import { shortModelName, taskStatusMeta } from '../lib/officeTypes'
 import {
   fetchOfficeGroup, fetchOfficeTask, officeCancelGroup, officeCancelTask, officeReplanGroup,
-  officeRetryTask, officeStartGroup, officeUpdateGroupPlan, officeRetryGroupFailed,
+  officeRetryTask, officeStartGroup, officeUpdateGroupPlan, officeRetryGroupFailed, officeReviewGroup, officeReviewTask, officeUpdateGroupReviewConfig,
 } from '../lib/officeApi'
 import { toast } from '../lib/state'
 import Icon from './Icon.vue'
 import OfficeAvatarBadge from './OfficeAvatarBadge.vue'
 import OfficeWorktreeCard from './OfficeWorktreeCard.vue'
 import OfficeHandoffBar from './OfficeHandoffBar.vue'
+import OfficeRoutinesPanel from './OfficeRoutinesPanel.vue'
+import OfficeBlackboardPanel from './OfficeBlackboardPanel.vue'
 import { formatScopeText, groupCanRetryFailed, parseScopeText } from '../lib/officeCollab'
 
-type DrawerTab = 'tasks' | 'groups' | 'outbox'
+type DrawerTab = 'tasks' | 'groups' | 'brain' | 'outbox' | 'routines'
 
 const props = defineProps<{
   open: boolean
@@ -23,6 +25,12 @@ const props = defineProps<{
   characters: OfficeCharacter[]
   deliverables: DeliverableCard[]
   activeGroupId?: string
+  routines?: OfficeRoutine[]
+  workspaces?: Array<{ id: string; name: string }>
+  routinesEnabled?: boolean
+  blackboard?: OfficeBlackboardEntry[]
+  autoReview?: boolean
+  peerAssist?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -30,6 +38,7 @@ const emit = defineEmits<{
   'update:tab': [t: DrawerTab]
   openDeliverable: [payload: { taskId: string; index: number; name: string }]
   openCharacter: [id: string]
+  settingsUpdated: [s: OfficeSettings]
 }>()
 
 const query = ref('')
@@ -79,8 +88,24 @@ watch(
   },
 )
 
+// 任务详情弹窗与实时任务列表同步：SSE 更新状态/评审/返工后弹窗立即刷新（保留已拉取的完整长汇报与步骤）
+watch(
+  () => (detailTask.value ? props.tasks.find((t) => t.id === detailTask.value!.id) : null),
+  (live) => {
+    if (!live || !detailTask.value || detailTask.value.id !== live.id) return
+    const d = detailTask.value
+    detailTask.value = {
+      ...d, ...live,
+      report: (live.report?.length || 0) >= (d.report?.length || 0) ? live.report : d.report,
+      steps: (live.steps?.length || 0) >= (d.steps?.length || 0) ? live.steps : d.steps,
+    }
+  },
+  { deep: true },
+)
+
 watch(selectedGroupId, (id) => {
   planDirty.value = false
+  groupReviewOpen.value = false
   replanOpen.value = false
   if (id && props.tab === 'groups') void loadGroup(id)
 })
@@ -117,9 +142,121 @@ function groupStatusLabel(s: string) {
   return ({ planning: '主管拆单中', awaiting_plan: '待你确认开工', running: '协同执行中', done: '已完成', failed: '未完成', stopped: '已停止' } as Record<string, string>)[s] || s
 }
 
+const groupReviewOpen = ref(false)
+const groupReviewFeedback = ref('')
+const groupReviewIds = ref<string[]>([])
+const reviewBusy = ref(false)
+
+function openGroupReview() {
+  groupReviewOpen.value = !groupReviewOpen.value
+  if (groupReviewOpen.value) {
+    groupReviewFeedback.value = ''
+    groupReviewIds.value = liveSubtasks.value.filter((t) => t.status === 'done').map((t) => t.id)
+    if (!groupReviewIds.value.length) groupReviewIds.value = liveSubtasks.value.filter((t) => isTerminalStatus(t.status)).map((t) => t.id)
+  }
+}
+
+function isTerminalStatus(st: string) {
+  return ['done', 'failed', 'stopped', 'skipped'].includes(st)
+}
+
+function toggleGroupReviewPick(id: string) {
+  groupReviewIds.value = groupReviewIds.value.includes(id) ? groupReviewIds.value.filter((x) => x !== id) : [...groupReviewIds.value, id]
+}
+
+async function submitGroupApprove() {
+  const g = groupDetail.value
+  if (!g || reviewBusy.value) return
+  reviewBusy.value = true
+  try {
+    const ng = await officeReviewGroup(g.id, { approved: true })
+    groupDetail.value = ng
+    toast('整单已标记验收通过', { kind: 'success' })
+  } catch (e: any) { toast(e?.message || '操作失败', { kind: 'error' }) } finally { reviewBusy.value = false }
+}
+
+async function submitGroupRework() {
+  const g = groupDetail.value
+  if (!g || reviewBusy.value) return
+  if (!groupReviewIds.value.length) { toast('请至少勾选 1 个要返工的子任务', { kind: 'error' }); return }
+  reviewBusy.value = true
+  try {
+    const ng = await officeReviewGroup(g.id, { approved: false, feedback: groupReviewFeedback.value.trim(), taskIds: [...groupReviewIds.value] })
+    groupDetail.value = ng
+    groupReviewOpen.value = false
+    toast('已把选中的子任务退回返工，修改意见已注入执行上下文', { kind: 'success' })
+  } catch (e: any) { toast(e?.message || '退回失败', { kind: 'error' }) } finally { reviewBusy.value = false }
+}
+
+const detailReviewOpen = ref(false)
+const detailReviewFeedback = ref('')
+
+async function approveDetailTask() {
+  if (!detailTask.value || reviewBusy.value) return
+  reviewBusy.value = true
+  try {
+    detailTask.value = await officeReviewTask(detailTask.value.id, { approved: true })
+    toast('任务已标记验收通过', { kind: 'success' })
+  } catch (e: any) { toast(e?.message || '操作失败', { kind: 'error' }) } finally { reviewBusy.value = false }
+}
+
+async function reworkDetailTask() {
+  if (!detailTask.value || reviewBusy.value) return
+  reviewBusy.value = true
+  try {
+    detailTask.value = await officeReviewTask(detailTask.value.id, { approved: false, feedback: detailReviewFeedback.value.trim() })
+    detailReviewOpen.value = false
+    toast('已退回返工，修改意见将随本轮执行下发', { kind: 'success' })
+  } catch (e: any) { toast(e?.message || '退回失败', { kind: 'error' }) } finally { reviewBusy.value = false }
+}
+
+function openRoutinesTask(id: string) {
+  const found = props.tasks.find((t) => t.id === id)
+  if (found) openTaskDetail(found)
+  else fetchOfficeTask(id).then((t) => { if (t) openTaskDetail(t) }).catch(() => toast('任务记录不存在', { kind: 'error' }))
+}
+
+function openRoutinesGroup(id: string) {
+  activeGroupIdLocal(id)
+  emit('update:tab', 'groups')
+}
+
+const reviewCfgBusy = ref(false)
+const pinnedBoardCount = computed(() => (props.blackboard || []).filter((e) => e.pinned).length)
+
+async function toggleGroupAutoReview() {
+  const g = groupDetail.value
+  if (!g || reviewCfgBusy.value) return
+  reviewCfgBusy.value = true
+  try {
+    groupDetail.value = await officeUpdateGroupReviewConfig(g.id, { autoReview: !g.autoReview })
+    toast(groupDetail.value.autoReview ? '已开启该协同单的自动质检回环' : '已关闭该协同单的自动质检', { kind: 'info' })
+  } catch (e: any) { toast(e?.message || '设置失败', { kind: 'error' }) } finally { reviewCfgBusy.value = false }
+}
+
+async function changeGroupReviewer(ev: Event) {
+  const g = groupDetail.value
+  if (!g || reviewCfgBusy.value) return
+  reviewCfgBusy.value = true
+  try { groupDetail.value = await officeUpdateGroupReviewConfig(g.id, { reviewerId: (ev.target as HTMLSelectElement).value }) } finally { reviewCfgBusy.value = false }
+}
+
+async function setGroupMaxRounds(n: number) {
+  const g = groupDetail.value
+  if (!g || reviewCfgBusy.value) return
+  reviewCfgBusy.value = true
+  try { groupDetail.value = await officeUpdateGroupReviewConfig(g.id, { maxReviewRounds: n }) } finally { reviewCfgBusy.value = false }
+}
+
+function activeGroupIdLocal(id: string) {
+  selectedGroupId.value = id
+  void loadGroup(id)
+}
+
 function openTaskDetail(t: OfficeTask) {
   detailTask.value = t
   detailLoading.value = true
+  detailReviewOpen.value = false
   fetchOfficeTask(t.id).then((full) => { detailTask.value = full }).finally(() => { detailLoading.value = false })
 }
 
@@ -222,11 +359,19 @@ function fmtTime(ts?: number | null) {
   const d = new Date(ts)
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
+
+function onDetailKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape' && detailTask.value) detailTask.value = null
+}
+watch(() => props.open, (v) => { if (!v) detailTask.value = null })
+watch(() => props.tab, () => { detailTask.value = null })
+onMounted(() => window.addEventListener('keydown', onDetailKeydown))
+onBeforeUnmount(() => window.removeEventListener('keydown', onDetailKeydown))
 </script>
 
 <template>
   <Transition name="obd-slide">
-    <section v-if="open" class="obd-root">
+    <section v-if="open" class="obd-root" :class="{ 'obd-root-tall': tab === 'brain' || tab === 'routines', 'obd-groups-tall': tab === 'groups' }">
       <header class="obd-head">
         <div class="obd-tabs">
           <button :class="{ on: tab === 'tasks' }" @click="emit('update:tab', 'tasks')">
@@ -234,6 +379,12 @@ function fmtTime(ts?: number | null) {
           </button>
           <button :class="{ on: tab === 'groups' }" @click="emit('update:tab', 'groups')">
             <Icon name="share" :size="13" /> 协同单 <em>{{ groups.length }}</em>
+          </button>
+          <button :class="{ on: tab === 'brain' }" @click="emit('update:tab', 'brain')">
+            <Icon name="brain" :size="13" /> 大脑 <em>{{ pinnedBoardCount || (blackboard || []).length || '' }}</em>
+          </button>
+          <button :class="{ on: tab === 'routines' }" @click="emit('update:tab', 'routines')">
+            <Icon name="clock" :size="13" /> 排班 <em>{{ (routines || []).filter((r) => r.enabled).length || '' }}</em>
           </button>
           <button :class="{ on: tab === 'outbox' }" @click="emit('update:tab', 'outbox')">
             <Icon name="folder" :size="13" /> 成果收发台 <em>{{ deliverables.length }}</em>
@@ -243,7 +394,7 @@ function fmtTime(ts?: number | null) {
         <div v-if="tab === 'tasks'" class="obd-search">
           <input v-model="query" placeholder="搜索任务或成员…  卡片可拖到画布角色身上" />
         </div>
-        <div class="obd-hint">{{ tab === 'tasks' ? '拖到画布上某位角色身上即可把这件任务交给 TA' : tab === 'groups' ? '主管协同单可改负责人、指令与依赖后再开工' : '所有交付报告、HTML 预览与改动文件的真实入口' }}</div>
+        <div class="obd-hint">{{ tab === 'tasks' ? '拖到画布上某位角色身上即可把这件任务交给 TA' : tab === 'groups' ? '主管协同单可改负责人、指令与依赖后再开工' : tab === 'routines' ? '设定周期让成员自动值班巡检，到点自动派活，可暂停或立即跑一次' : tab === 'brain' ? '全团队共享的工作记忆黑板：你写的共识会实时同步给正在干活的同事' : '所有交付报告、HTML 预览与改动文件的真实入口' }}</div>
         <button class="obd-close" title="收起工作台" @click="emit('close')"><Icon name="chevron-down" :size="15" /></button>
       </header>
 
@@ -265,7 +416,7 @@ function fmtTime(ts?: number | null) {
               <div class="obd-tc-top">
                 <OfficeAvatarBadge :avatar="avatarOf(t.characterId)" :size="24" />
                 <span class="obd-tc-owner" @click.stop="emit('openCharacter', t.characterId)">{{ charName(t.characterId) }}</span>
-                <em class="obd-tc-mode">{{ t.kind === 'summary' ? '主管汇总' : t.groupId ? '协同' : '单发' }}</em>
+                <em class="obd-tc-mode">{{ t.isAssist ? '协作帮办' : t.kind === 'review' ? '质量审阅' : t.reworkCount ? `返工×${t.reworkCount}` : t.kind === 'summary' ? '主管汇总' : t.groupId ? '协同' : '单发' }}</em>
               </div>
               <h4>{{ t.title }}</h4>
               <p v-if="t.status === 'failed' && t.error" class="err">{{ t.error }}</p>
@@ -299,6 +450,12 @@ function fmtTime(ts?: number | null) {
               </div>
               <div class="obd-gd-btns">
                 <button v-if="groupCanRetryFailed({ ...groupDetail, subtasks: liveSubtasks })" class="soft retry" :disabled="busyGroup" @click="retryFailedGroup">↻ 一键补跑未成功项</button>
+                <template v-if="groupDetail.status === 'done'">
+                  <button v-if="groupDetail.reviewStatus !== 'approved'" class="soft ok" :disabled="reviewBusy" @click="submitGroupApprove">✓ 验收通过</button>
+                  <span v-else class="obd-approved-tag">已验收 ✓</span>
+                  <button class="soft warn" @click="openGroupReview">退回返工</button>
+                </template>
+                <button v-if="groupDetail.mode === 'manager'" class="soft" :class="{ on: groupDetail.autoReview }" :disabled="reviewCfgBusy" title="开启后子任务先经质量审阅员挑刺，不合格自动退回返工再汇总" @click="toggleGroupAutoReview">质检回环：{{ groupDetail.autoReview ? '开' : '关' }}</button>
                 <button v-if="['planning', 'running', 'awaiting_plan'].includes(groupDetail.status)" class="ghost danger" @click="cancelGroup(groupDetail)">取消协同</button>
                 <template v-if="groupDetail.status === 'awaiting_plan'">
                   <button class="soft" @click="replanOpen = !replanOpen">重新拆</button>
@@ -360,8 +517,37 @@ function fmtTime(ts?: number | null) {
               </div>
             </div>
 
+            <div v-if="groupReviewOpen && groupDetail.status === 'done'" class="obd-group-review-bar">
+              <b>退回返工设置</b>
+              <textarea v-model="groupReviewFeedback" rows="2" placeholder="写清这次哪里要改（例如：登录流程补充异常态文案、图表配色再柔和些）…会注入返工任务上下文" />
+              <div class="obd-gr-picks">
+                <span class="muted">选择返工子任务：</span>
+                <button v-for="t in liveSubtasks" :key="t.id" type="button" class="obd-gr-chip" :class="{ on: groupReviewIds.includes(t.id), dis: !isTerminalStatus(t.status) }" @click="isTerminalStatus(t.status) && toggleGroupReviewPick(t.id)">
+                  {{ groupReviewIds.includes(t.id) ? '✓ ' : '' }}{{ t.title.slice(0, 14) }}{{ t.reworkCount ? `（已返工${t.reworkCount}次）` : '' }}
+                </button>
+              </div>
+              <div class="obd-gr-btns">
+                <button class="soft" @click="groupReviewOpen = false">取消</button>
+                <button class="primary warn-btn" :disabled="reviewBusy || !groupReviewIds.length" @click="submitGroupRework">{{ reviewBusy ? '处理中…' : `退回所选 ${groupReviewIds.length} 项并立即返工` }}</button>
+              </div>
+            </div>
+
             <!-- 执行与结果 DAG -->
-            <div v-else class="obd-dag-wrap">
+            <div v-if="groupDetail.mode === 'manager' && groupDetail.autoReview && groupDetail.status !== 'awaiting_plan'" class="obd-ar-strip">
+              <span>质量审阅员</span>
+              <select class="obd-ar-sel" :value="groupDetail.reviewerId || ''" :disabled="reviewCfgBusy" @change="changeGroupReviewer">
+                <option value="">自动指派质量部成员</option>
+                <option v-for="c in characters" :key="c.id" :value="c.id">{{ c.name }} · {{ c.role }}</option>
+              </select>
+              <span class="obd-ar-rnd-lab">返工轮数上限</span>
+              <button type="button" class="obd-ar-pill" :class="{ on: (groupDetail.maxReviewRounds || 1) === 1 }" @click="setGroupMaxRounds(1)">1 轮</button>
+              <button type="button" class="obd-ar-pill" :class="{ on: groupDetail.maxReviewRounds === 2 }" @click="setGroupMaxRounds(2)">2 轮</button>
+            </div>
+            <div v-if="groupDetail.status !== 'awaiting_plan'" class="obd-dag-wrap">
+              <div v-if="groupDetail.reviewSummary" class="obd-review-banner" :class="{ pass: groupDetail.reviewPassed }">
+                <span>{{ groupDetail.reviewPassed ? '✓' : '↻' }} {{ groupDetail.reviewSummary }}</span>
+                <button v-if="groupDetail.reviewTaskId" type="button" @click="openRoutinesTask(groupDetail.reviewTaskId!)">查看审阅报告 →</button>
+              </div>
               <div v-if="groupDetail.summary" class="obd-g-summary">协同思路：{{ groupDetail.summary }}</div>
               <div class="obd-dag-grid">
                 <article v-for="(t, i) in liveSubtasks" :key="t.id" class="obd-dag-node" @click="openTaskDetail(t)">
@@ -370,6 +556,10 @@ function fmtTime(ts?: number | null) {
                     <OfficeAvatarBadge :avatar="avatarOf(t.characterId)" :size="24" />
                     <b>{{ charName(t.characterId) }}</b>
                     <span class="mini-status" :class="'st-' + t.status">{{ taskStatusMeta(t.status).label }}</span>
+                  </div>
+                  <div class="obd-review-badges">
+                    <em v-if="t.reworkCount" class="rw">返工 ×{{ t.reworkCount }}</em>
+                    <em v-if="t.reviewStatus === 'approved'" class="ok">已验收 ✓</em>
                   </div>
                   <div class="obd-dn-title">{{ t.title }}</div>
                   <div v-if="t.dependsOn?.length" class="obd-dn-deps">
@@ -402,8 +592,29 @@ function fmtTime(ts?: number | null) {
         </div>
       </div>
 
+      <OfficeBlackboardPanel
+        v-else-if="tab === 'brain'"
+        :items="blackboard"
+        :characters="characters"
+        :auto-review="autoReview"
+        :peer-assist="peerAssist"
+        @settings-updated="emit('settingsUpdated', $event)"
+        @open-task="openRoutinesTask"
+      />
+
+      <OfficeRoutinesPanel
+        v-else-if="tab === 'routines'"
+        :routines="routines"
+        :characters="characters"
+        :workspaces="workspaces"
+        :routines-enabled="routinesEnabled"
+        @open-task="openRoutinesTask"
+        @open-group="openRoutinesGroup"
+        @settings-updated="emit('settingsUpdated', $event)"
+      />
+
       <!-- 成果收发台 -->
-      <div v-else class="obd-outbox">
+      <div v-else-if="tab === 'outbox'" class="obd-outbox">
         <div v-if="!deliverables.length" class="obd-outbox-empty">
           <Icon name="folder" :size="32" />
           <p>收发台还是空的。成员完成任务后，汇报、HTML 预览和改动文件都会落到这里。</p>
@@ -453,7 +664,7 @@ function fmtTime(ts?: number | null) {
               <span>{{ s.done ? '✓' : '•' }}</span>{{ s.text }}
             </div>
             <template v-if="detailTask.report">
-              <div class="obd-tm-sub">汇报</div>
+              <div class="obd-tm-sub">{{ detailTask.kind === 'review' ? '质检结论' : detailTask.kind === 'summary' ? '汇总汇报' : '汇报' }}</div>
               <pre class="obd-pre report">{{ detailTask.report }}</pre>
             </template>
             <div v-if="detailTask.deliverables?.length" class="obd-ocr-items">
@@ -461,10 +672,30 @@ function fmtTime(ts?: number | null) {
             </div>
             <OfficeWorktreeCard v-if="detailTask.worktree || detailTask.useWorktree" :task-id="detailTask.id" :worktree="detailTask.worktree" @updated="(w) => { if (detailTask) detailTask = { ...detailTask, worktree: w } }" />
             <OfficeHandoffBar :task="detailTask" :tasks="tasks" :characters="characters" @select-task="openTaskDetail" @handoff-created="openTaskDetail" />
+            <div v-if="detailTask.kind !== 'review' && isTerminalStatus(detailTask.status)" class="obd-tm-review">
+              <div class="obd-rv-row">
+                <b>交付验收</b>
+                <span v-if="detailTask.reworkCount" class="obd-tag-rw">第 {{ detailTask.reworkCount }} 次返工后交付</span>
+                <span v-if="detailTask.reviewStatus === 'approved'" class="obd-tag-ok">已验收 ✓</span>
+              </div>
+              <div v-if="detailTask.reviews?.length" class="obd-rv-list">
+                <div v-for="(rv, ri) in detailTask.reviews.slice().reverse().slice(0, 3)" :key="ri" class="obd-rv-item" :class="{ no: !rv.approved }">
+                  <span>{{ rv.approved ? '✓ 通过' : '↩ 退回' }} · {{ rv.reviewer }}</span><p>{{ rv.feedback }}</p>
+                </div>
+              </div>
+              <div v-if="detailReviewOpen" class="obd-rv-form">
+                <input v-model="detailReviewFeedback" placeholder="写清修改要求（例如：再精简一半字数、补上对比表）…" @keydown.enter="reworkDetailTask" />
+                <button class="soft warn-btn" :disabled="reviewBusy" @click="reworkDetailTask">确认返工</button>
+              </div>
+            </div>
           </div>
           <div class="obd-tm-foot">
             <button v-if="detailTask.status === 'running' || detailTask.status === 'queued'" class="ghost danger" @click="cancelDetailTask">停止任务</button>
-            <button v-else class="soft" @click="retryDetailTask">↻ 重试此任务</button>
+            <template v-if="detailTask.kind !== 'review' && isTerminalStatus(detailTask.status)">
+              <button class="soft ok" :disabled="reviewBusy" @click="approveDetailTask">✓ 验收通过</button>
+              <button class="soft warn" @click="detailReviewOpen = !detailReviewOpen; detailReviewFeedback = ''">退回返工</button>
+              <button class="soft" :disabled="reviewBusy" @click="retryDetailTask">↻ 重试此任务</button>
+            </template>
             <button class="soft" @click="emit('openCharacter', detailTask.characterId); detailTask = null">找 {{ charName(detailTask.characterId) }} 私聊</button>
           </div>
         </div>
@@ -476,7 +707,8 @@ function fmtTime(ts?: number | null) {
 
 <style scoped>
 .obd-root {
-  height: 290px;
+  height: clamp(190px, 33vh, 290px);
+  margin-bottom: 6px;
   flex: none;
   display: flex; flex-direction: column;
   background: var(--bg);
@@ -489,14 +721,22 @@ function fmtTime(ts?: number | null) {
 .obd-slide-enter-active, .obd-slide-leave-active { transition: opacity 0.2s, transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1); }
 .obd-slide-enter-from, .obd-slide-leave-to { opacity: 0; transform: translateY(14px); }
 
-.obd-head { display: flex; align-items: center; gap: 12px; padding: 7px 12px; border-bottom: 1px solid var(--line); flex: none; }
-.obd-tabs { display: flex; gap: 4px; }
+.obd-root { container-type: inline-size; }
+.obd-head { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--line); flex: none; min-width: 0; }
+.obd-tabs { display: flex; gap: 4px; min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.obd-tabs::-webkit-scrollbar { display: none; }
 .obd-tabs button {
   display: inline-flex; align-items: center; gap: 5px; padding: 5px 10px; border-radius: 8px;
   border: none; background: transparent; color: var(--txt-dim); font-size: 12px; cursor: pointer;
+  white-space: nowrap; flex: none;
+}
+@container (max-width: 720px) {
+  .obd-hint, .obd-search { display: none; }
+  .obd-tabs { flex: 1 1 auto; }
+  .obd-tabs button { padding: 5px 8px; font-size: 11.5px; }
 }
 .obd-tabs button.on { background: var(--surface-2); color: var(--txt); font-weight: 600; }
-.obd-tabs em { font-style: normal; font-size: 10px; color: var(--accent); }
+.obd-tabs em { font-style: normal; font-size: 11px; color: var(--accent); }
 .obd-search input { width: 210px; padding: 5px 9px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--txt); font-size: 11px; outline: none; }
 .obd-hint { font-size: 10.5px; color: var(--txt-dim); flex: 1; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .obd-close { width: 26px; height: 26px; border-radius: 7px; border: none; background: transparent; color: var(--txt-dim); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex: none; }
@@ -514,10 +754,10 @@ function fmtTime(ts?: number | null) {
 .obd-tcard[draggable='true']:active { cursor: grabbing; }
 .obd-tc-top { display: flex; align-items: center; gap: 6px; }
 .obd-tc-owner { font-size: 11px; font-weight: 600; flex: 1; }
-.obd-tc-mode { font-style: normal; font-size: 9.5px; color: var(--txt-dim); background: var(--surface-2); padding: 1px 5px; border-radius: 5px; }
-.obd-tcard h4 { margin: 6px 0 4px; font-size: 11.5px; line-height: 1.45; font-weight: 600; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.obd-tc-mode { font-style: normal; font-size: 11px; color: var(--txt-dim); background: var(--surface-2); padding: 1px 5px; border-radius: 5px; }
+.obd-tcard h4 { margin: 6px 0 5px; font-size: 12.5px; line-height: 1.45; font-weight: 600; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .obd-tcard p.err { margin: 0 0 4px; color: #e76f51; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.obd-tc-foot { display: flex; justify-content: space-between; font-size: 9.5px; color: var(--txt-dim); margin-top: 4px; }
+.obd-tc-foot { display: flex; justify-content: space-between; font-size: 11px; color: var(--txt-dim); margin-top: 4px; }
 .obd-col-empty { text-align: center; font-size: 10.5px; color: var(--txt-dim); padding: 14px 0; }
 
 .obd-groups { flex: 1; min-height: 0; display: flex; }
@@ -536,12 +776,15 @@ function fmtTime(ts?: number | null) {
 .gs-failed { background: rgba(231,111,81,0.18); color: #e76f51; }
 
 .obd-gdetail { flex: 1; min-width: 0; overflow-y: auto; padding: 10px 14px; position: relative; }
-.obd-gd-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
-.obd-gd-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.obd-gd-title b { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 460px; }
-.obd-gd-btns { display: flex; gap: 6px; }
+.obd-root.obd-groups-tall { height: clamp(230px, 40vh, 340px); }
+.obd-gd-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 10px; margin-bottom: 8px; }
+.obd-gd-title { display: flex; flex: 1 1 160px; align-items: center; gap: 8px; min-width: 0; }
+.obd-gd-title b { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 460px; min-width: 0; }
+.obd-gd-title .g-status { flex: none; }
+.obd-gd-btns { display: flex; flex-wrap: wrap; gap: 6px; flex: none; }
 .obd-gd-btns button, .obd-plan-foot button, .obd-replan-bar button {
   padding: 5px 12px; border-radius: 8px; font-size: 11.5px; font-weight: 600; cursor: pointer; border: 1px solid var(--line);
+  white-space: nowrap; flex: none;
 }
 .obd-gd-btns .primary, .obd-replan-bar .primary { background: var(--accent); color: #fff; border-color: var(--accent); }
 .obd-gd-btns .soft, .obd-plan-foot button.soft { background: var(--surface-2); color: var(--txt); }
@@ -639,4 +882,46 @@ function fmtTime(ts?: number | null) {
 .obd-pr-scope span { font-size: 10.5px; color: var(--txt-dim); flex: none; }
 .obd-pr-scope input { flex: 1; min-width: 0; height: 26px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--txt); font-size: 11px; padding: 0 8px; }
 .obd-gd-btns .retry { border-color: rgba(224,159,62,0.5); color: #d48c1e; }
+.obd-approved-tag { font-size: 11px; font-weight: 700; color: #3fa65a; padding: 0 6px; }
+.obd-gd-btns .soft.ok { color: #3fa65a; border-color: rgba(107,203,119,0.4); }
+.obd-gd-btns .soft.warn { color: #d48c1e; border-color: rgba(224,159,62,0.45); }
+.obd-group-review-bar { margin: 8px 12px 0; padding: 10px 12px; border-radius: 11px; background: rgba(224,159,62,0.08); border: 1px solid rgba(224,159,62,0.35); display: flex; flex-direction: column; gap: 7px; }
+.obd-group-review-bar b { font-size: 12px; color: #d48c1e; }
+.obd-group-review-bar textarea { width: 100%; box-sizing: border-box; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--txt); padding: 7px 9px; font-size: 12px; resize: vertical; }
+.obd-gr-picks { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.obd-gr-picks .muted { font-size: 11px; color: var(--txt-dim); margin-right: 4px; }
+.obd-gr-chip { padding: 3px 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--bg); color: var(--txt-dim); font-size: 10.5px; cursor: pointer; }
+.obd-gr-chip.on { border-color: #e09f3e; background: rgba(224,159,62,0.14); color: var(--txt); font-weight: 600; }
+.obd-gr-chip.dis { opacity: 0.45; cursor: not-allowed; }
+.obd-gr-btns { display: flex; justify-content: flex-end; gap: 7px; }
+.warn-btn { background: #d48c1e !important; color: #fff !important; border-color: #d48c1e !important; }
+.obd-review-badges { display: flex; gap: 5px; margin-top: 5px; min-height: 0; }
+.obd-review-badges em { font-size: 9.5px; font-style: normal; padding: 1px 5px; border-radius: 5px; }
+.obd-review-badges em.rw { color: #9b5de5; background: rgba(155,93,229,0.13); font-weight: 700; }
+.obd-review-badges em.ok { color: #3fa65a; background: rgba(107,203,119,0.14); font-weight: 700; }
+.obd-tm-review { margin-top: 10px; padding: 9px 10px; border-radius: 11px; background: var(--surface); border: 1px solid var(--line); }
+.obd-rv-row { display: flex; align-items: center; gap: 7px; font-size: 11.5px; flex-wrap: wrap; }
+.obd-tag-rw { font-size: 10px; color: #9b5de5; font-weight: 600; }
+.obd-tag-ok { font-size: 10px; color: #3fa65a; font-weight: 700; }
+.obd-rv-list { margin-top: 7px; display: flex; flex-direction: column; gap: 5px; }
+.obd-rv-item { padding: 6px 8px; border-radius: 7px; background: rgba(107,203,119,0.07); font-size: 10.5px; }
+.obd-rv-item.no { background: rgba(224,159,62,0.09); }
+.obd-rv-item span { font-weight: 600; color: var(--txt-dim); font-size: 10px; }
+.obd-rv-item p { margin: 2px 0 0; line-height: 1.45; }
+.obd-rv-form { display: flex; gap: 5px; margin-top: 8px; }
+.obd-rv-form input { flex: 1; min-width: 0; height: 29px; border-radius: 7px; border: 1px solid var(--line); background: var(--bg); color: var(--txt); padding: 0 8px; font-size: 11.5px; }
+.obd-tm-foot .soft.ok { color: #3fa65a; border-color: rgba(107,203,119,0.4); }
+.obd-tm-foot .soft.warn { color: #d48c1e; border-color: rgba(224,159,62,0.4); }
+.obd-gd-btns .soft.on { border-color: rgba(77,182,163,0.55); color: #3fa65a; background: rgba(77,182,163,0.12); }
+.obd-ar-strip { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; padding: 8px 14px 0; font-size: 11px; color: var(--txt-dim); }
+.obd-ar-strip span { white-space: nowrap; flex: none; }
+.obd-ar-pill { white-space: nowrap; flex: none; }
+.obd-ar-sel { height: 25px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--txt); font-size: 11px; padding: 0 6px; max-width: 210px; }
+.obd-ar-rnd-lab { margin-left: 6px; font-size: 10.5px; }
+.obd-ar-pill { height: 24px; padding: 0 8px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--txt-dim); font-size: 10.5px; cursor: pointer; }
+.obd-ar-pill.on { border-color: #4db6a3; color: #3fa65a; font-weight: 600; }
+.obd-review-banner { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; padding: 7px 10px; border-radius: 9px; background: rgba(224,159,62,0.1); border: 1px solid rgba(224,159,62,0.3); color: #d48c1e; font-size: 11px; flex-wrap: wrap; }
+.obd-review-banner.pass { background: rgba(107,203,119,0.1); border-color: rgba(107,203,119,0.3); color: #3fa65a; }
+.obd-review-banner button { border: none; background: transparent; color: var(--accent); font-size: 10.5px; font-weight: 600; cursor: pointer; }
+.obd-root.obd-root-tall { height: clamp(290px, 48vh, 420px); }
 </style>

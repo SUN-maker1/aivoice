@@ -44,6 +44,9 @@ if ('serviceWorker' in navigator) {
 document.addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement | null)?.closest?.('.code-copy') as HTMLElement | null
   if (!btn) return
+  // 按钮在 summary 内时：不阻止默认行为会把折叠块一起点开/收起
+  e.preventDefault()
+  e.stopPropagation()
   const block = btn.closest('.code-block')
   const rows = block?.querySelectorAll('.code-lc')
   const text = rows?.length

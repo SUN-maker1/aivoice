@@ -42,6 +42,15 @@ const many = await runTool('ws_batch', { calls: Array.from({ length: 10 }, () =>
 check('最多执行 8 项', many.batch?.length === 8)
 check('计划模式保留只读编排', selectToolSpec({ tools: true, ws_id: 'wsbatch', _plan_active: true }).some((t) => t.function.name === 'ws_batch'))
 
+const badRead = await runTool('ws_batch', { calls: [{ tool: 'ws_read_file', args: { path: 'missing_nope.txt' } }] }, ctx)
+check('子工具失败回真实错误文本而不是 undefined',
+  badRead.batch?.[0]?.ok === false && !badRead.for_model.includes('undefined') && /不存在|未找到|missing_nope/.test(badRead.for_model),
+  badRead.for_model)
+const badTool = await runTool('ws_batch', { calls: [{ args: {} }] }, ctx)
+check('子项缺 tool 字段时给出格式与可用工具提示', badTool.batch?.[0]?.ok === false && badTool.for_model.includes('{tool, args}') && !badTool.for_model.includes('undefined'))
+const aliasCall = await runTool('ws_batch', { calls: [{ name: 'ws_read_file', arguments: { path: 'a.txt' } }] }, ctx)
+check('兼容 name/arguments 字段别名', aliasCall.batch?.[0]?.ok === true && aliasCall.for_model.includes('alpha'))
+
 store.close()
 console.log(`\n=== 结果：${pass} 通过 / ${fail} 失败 ===`)
 setTimeout(() => { try { rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }) } catch {}; process.exit(fail ? 1 : 0) }, 100)

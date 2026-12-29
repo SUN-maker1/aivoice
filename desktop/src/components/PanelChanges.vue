@@ -247,7 +247,7 @@ function sendAnnotate(idx: number) {
             </div>
           </div>
         </template>
-        <div v-if="view.truncated" class="dl more">{{ t('… 改动超过 240 行已截断，点右上角图标看完整文件') }}</div>
+        <div v-if="view.truncated" class="dl more">{{ t('… 改动超过 1000 行已截断，点右上角图标看完整文件') }}</div>
       </div>
       <div v-else class="pcv-none">{{ t('这次写入没有留下行级 diff（可能是新文件或未记录），点右上角看完整文件。') }}</div>
     </template>

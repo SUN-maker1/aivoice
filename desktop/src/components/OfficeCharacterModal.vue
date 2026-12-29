@@ -6,6 +6,7 @@ import { createWorkspace, pickFolderNative } from '../lib/api'
 import { toast } from '../lib/state'
 import Icon from './Icon.vue'
 import { formatScopeText, parseScopeText } from '../lib/officeCollab'
+import { buildCharacterRecipe, safeRecipeFilename, OFFICE_DEPT_PRESETS } from '../lib/officePhase3'
 import OfficeAvatarPreview from './OfficeAvatarPreview.vue'
 import OfficeAvatarBadge from './OfficeAvatarBadge.vue'
 
@@ -33,6 +34,41 @@ const PALETTES = [
   { shirt: '#64748b', accent: '#fbbf24', hairColor: '#1f2937', skin: '#e9c4a8' },
 ]
 
+const SPECIES_LIST = [
+  { key: 'human', label: '人类同事', sub: '发型肤色穿搭自由组合' },
+  { key: 'robot', label: '机器人', sub: '金属外壳 LED 面罩' },
+  { key: 'cat', label: '猫咪', sub: '尖耳胡须翘尾巴' },
+  { key: 'dog', label: '柴犬', sub: '奶油嘴筒卷尾巴' },
+  { key: 'penguin', label: '企鹅', sub: '圆滚滚白肚皮橙喙' },
+  { key: 'fox', label: '小狐狸', sub: '尖耳白腮蓬蓬尾' },
+] as const
+
+const FUR_PRESETS: Record<string, { skin: string; shirt: string; accent: string }> = {
+  cat: { skin: '#f2b36d', shirt: '#4f86c6', accent: '#ffd166' },
+  dog: { skin: '#d99a4e', shirt: '#3fa77a', accent: '#f06b53' },
+  penguin: { skin: '#263248', shirt: '#e06d53', accent: '#ffd166' },
+  fox: { skin: '#e8793f', shirt: '#4f86c6', accent: '#9ad1ff' },
+}
+
+function currentSpecies(): string {
+  return form.avatar.species || (form.avatar.robot ? 'robot' : 'human')
+}
+
+function speciesLabel(): string {
+  return SPECIES_LIST.find((x) => x.key === currentSpecies())?.label || '像素角色'
+}
+
+function setSpecies(key: string) {
+  form.avatar.species = key as any
+  form.avatar.robot = key === 'robot'
+  const preset = FUR_PRESETS[key]
+  if (preset) {
+    form.avatar.skin = preset.skin
+    form.avatar.shirt = preset.shirt
+    form.avatar.accent = preset.accent
+  }
+}
+
 const HAIRS = ['清爽短发', '齐耳波波头', '元气丸子头', '柔顺长发', '刺猬短发', '活力棒球帽']
 const OUTFITS = ['休闲帽衫', '利落西装', '条纹毛衣', '机能工装', '背带马甲']
 const ACCS = ['无配饰', '圆框眼镜', '无线耳机', '蝴蝶发夹']
@@ -57,9 +93,9 @@ function cloneInit(): Record<string, any> {
     isManager: false, model: '', providerId: '', thinking: 'low', lockModel: false, temperature: null,
     contextTurns: 16, contextMaxTokens: 24000,
     contextSources: { persona: true, bulletin: true, history: true, taskPacket: true, memories: true },
-    permission: 'auto', capabilities: ['files_read'], customTools: [], wsId: '', maxRounds: 16,
+    permission: 'auto', capabilities: ['files_read'], customTools: [], wsId: '', department: '', maxRounds: 16,
     deskIndex: props.defaultDesk ?? null,
-    avatar: { robot: false, hair: 0, outfit: 0, skin: '#f3cdb0', hairColor: '#3b2f35', shirt: '#5b8def', accent: '#ffd166', accessory: 0 },
+    avatar: { robot: false, species: 'human', hair: 0, outfit: 0, skin: '#f3cdb0', hairColor: '#3b2f35', shirt: '#5b8def', accent: '#ffd166', accessory: 0 },
     social: { chatty: 0.4, sociable: 0.55 },
   }
   const init = props.initial
@@ -67,6 +103,8 @@ function cloneInit(): Record<string, any> {
   const merged = { ...base, ...JSON.parse(JSON.stringify(init)) }
   merged.contextSources = { ...base.contextSources, ...(init.contextSources || {}) }
   merged.avatar = { ...base.avatar, ...(init.avatar || {}) }
+  merged.avatar.species = merged.avatar.species || (merged.avatar.robot ? 'robot' : 'human')
+  merged.avatar.robot = merged.avatar.species === 'robot'
   merged.social = { ...base.social, ...(init.social || {}) }
   return merged
 }
@@ -102,10 +140,22 @@ function applyPalette(p: (typeof PALETTES)[number]) {
 }
 
 function randomLook() {
-  applyPalette(PALETTES[Math.floor(Math.random() * PALETTES.length)]!)
-  form.avatar.robot = Math.random() < 0.3
+  const pool = ['human', 'human', 'robot', 'cat', 'dog', 'penguin', 'fox']
+  const sp = pool[Math.floor(Math.random() * pool.length)]!
+  setSpecies(sp)
+  if (sp === 'human') applyPalette(PALETTES[Math.floor(Math.random() * PALETTES.length)]!)
+  else if (sp === 'robot') {
+    form.avatar.skin = '#c9d6e8'
+    form.avatar.shirt = PALETTES[Math.floor(Math.random() * PALETTES.length)]!.shirt
+    form.avatar.accent = PALETTES[Math.floor(Math.random() * PALETTES.length)]!.accent
+  } else {
+    // 动物角色随机小背心与围巾配色，保留自然毛色
+    const p = PALETTES[Math.floor(Math.random() * PALETTES.length)]!
+    form.avatar.shirt = p.shirt
+    form.avatar.accent = p.accent
+  }
   form.avatar.hair = Math.floor(Math.random() * 6)
-  form.avatar.outfit = form.avatar.robot ? 3 : Math.floor(Math.random() * 5)
+  form.avatar.outfit = sp === 'robot' ? 3 : Math.floor(Math.random() * 5)
   form.avatar.accessory = Math.floor(Math.random() * 4)
 }
 
@@ -141,6 +191,20 @@ async function bindLocalFolder() {
   }
 }
 
+function exportCurrentRecipe() {
+  const recipe = buildCharacterRecipe({ ...form, avatar: { ...form.avatar } } as unknown as OfficeCharacter)
+  const blob = new Blob([JSON.stringify(recipe, null, 2)], { type: 'application/json' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = safeRecipeFilename(String(form.name || '角色'))
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1500)
+  toast('角色配方已导出为 .json，可在团队设置里一键导入回来', { kind: 'success' })
+}
+
 async function submit() {
   errMsg.value = ''
   if (!String(form.name).trim()) {
@@ -165,7 +229,7 @@ async function submit() {
       contextTurns: Number(form.contextTurns) || 16, contextMaxTokens: Number(form.contextMaxTokens) || 24000,
       contextSources: { ...form.contextSources },
       permission: form.permission, capabilities: [...form.capabilities], customTools,
-      wsId: form.wsId || '', writeScopes: parseScopeText(writeScopesText.value), maxRounds: Number(form.maxRounds) || 16,
+      wsId: form.wsId || '', department: String(form.department || '').trim(), writeScopes: parseScopeText(writeScopesText.value), maxRounds: Number(form.maxRounds) || 16,
       deskIndex: form.deskIndex === null || form.deskIndex === undefined || form.deskIndex === '' ? null : Number(form.deskIndex),
       avatar: { ...form.avatar },
       social: { ...form.social },
@@ -199,7 +263,7 @@ async function submit() {
         <!-- 左侧实时预览 -->
         <aside class="ocm-preview">
           <div class="ocm-stage-card">
-            <div class="ocm-preview-tag">{{ form.avatar.robot ? '机械生命体' : '像素小人' }} · 实时预览</div>
+            <div class="ocm-preview-tag">{{ speciesLabel() }} · 实时预览</div>
             <OfficeAvatarPreview :avatar="form.avatar" :mood="step === 2 ? 'thinking' : 'idle'" />
             <div class="ocm-pv-name">{{ form.name || '未命名成员' }}</div>
             <div class="ocm-pv-role">{{ form.role || '团队成员' }}</div>
@@ -207,8 +271,8 @@ async function submit() {
 
           <div class="ocm-quick-row">
             <button class="ocm-mini-btn" @click="randomLook"><Icon name="refresh" :size="13" /> 随机搭配</button>
-            <button class="ocm-mini-btn" @click="form.avatar.robot = !form.avatar.robot">
-              {{ form.avatar.robot ? '变成人类' : '变成机器人' }}
+            <button class="ocm-mini-btn" @click="randomLook">
+              换个物种试试
             </button>
           </div>
 
@@ -258,22 +322,22 @@ async function submit() {
               <label class="ocm-field"><span>名字</span><input v-model="form.name" maxlength="24" placeholder="例如：林夕" /></label>
               <label class="ocm-field"><span>职务 / 头衔</span><input v-model="form.role" maxlength="40" placeholder="例如：UI 视觉设计" /></label>
             </div>
+            <label class="ocm-field"><span>所属部门（方便按部门筛选与批量派活，可自定义）</span><input v-model="form.department" list="ocm-dept-list" maxlength="20" placeholder="如：研发部（留空按职务自动归类）" /><datalist id="ocm-dept-list"><option v-for="d in OFFICE_DEPT_PRESETS" :key="d" :value="d" /></datalist></label>
             <div class="ocm-field">
-              <span>身体形态</span>
-              <div class="ocm-seg-cards two">
-                <button :class="{ on: !form.avatar.robot }" @click="form.avatar.robot = false"><b>人类同事</b><small>发型、肤色与穿搭自由组合</small></button>
-                <button :class="{ on: form.avatar.robot }" @click="form.avatar.robot = true"><b>机器人伙伴</b><small>金属外壳、LED 表情与发光天线</small></button>
+              <span>物种形态（人类、机器人、萌宠任选）</span>
+              <div class="ocm-species-grid">
+                <button v-for="sp in SPECIES_LIST" :key="sp.key" type="button" :class="{ on: currentSpecies() === sp.key }" @click="setSpecies(sp.key)">
+                  <b>{{ sp.label }}</b><small>{{ sp.sub }}</small>
+                </button>
               </div>
             </div>
-            <template v-if="!form.avatar.robot">
-              <div class="ocm-field">
-                <span>发型</span>
-                <div class="ocm-chip-grid">
-                  <button v-for="(h, i) in HAIRS" :key="h" :class="{ on: form.avatar.hair === i }" @click="form.avatar.hair = i">{{ h }}</button>
-                </div>
+            <div v-if="currentSpecies() === 'human'" class="ocm-field">
+              <span>发型</span>
+              <div class="ocm-chip-grid">
+                <button v-for="(h, i) in HAIRS" :key="h" :class="{ on: form.avatar.hair === i }" @click="form.avatar.hair = i">{{ h }}</button>
               </div>
-            </template>
-            <div class="ocm-field">
+            </div>
+            <div v-if="currentSpecies() === 'human'" class="ocm-field">
               <span>服装</span>
               <div class="ocm-chip-grid five">
                 <button v-for="(o, i) in OUTFITS" :key="o" :class="{ on: form.avatar.outfit === i }" @click="form.avatar.outfit = i">{{ o }}</button>
@@ -286,10 +350,10 @@ async function submit() {
               </div>
             </div>
             <div class="ocm-colors">
-              <label><span>发色 / 头盔色</span><input v-model="form.avatar.hairColor" type="color" /></label>
-              <label><span>肤色 / 金属色</span><input v-model="form.avatar.skin" type="color" /></label>
-              <label><span>上衣主色</span><input v-model="form.avatar.shirt" type="color" /></label>
-              <label><span>点缀色</span><input v-model="form.avatar.accent" type="color" /></label>
+              <label v-if="currentSpecies() === 'human'"><span>发色</span><input v-model="form.avatar.hairColor" type="color" /></label>
+              <label><span>{{ currentSpecies() === 'human' ? '肤色' : currentSpecies() === 'robot' ? '外壳色' : '毛色' }}</span><input v-model="form.avatar.skin" type="color" :disabled="currentSpecies() === 'penguin'" /></label>
+              <label><span>{{ currentSpecies() === 'human' ? '上衣主色' : currentSpecies() === 'robot' ? '机身配色' : '小背心颜色' }}</span><input v-model="form.avatar.shirt" type="color" /></label>
+              <label><span>点缀 / 围巾色</span><input v-model="form.avatar.accent" type="color" /></label>
             </div>
           </div>
 
@@ -436,6 +500,7 @@ async function submit() {
         <span v-else class="ocm-foot-tip">{{ mode === 'create' ? '创建后立即出现在办公室工位上' : '保存后从下一次任务起生效' }}</span>
         <div class="ocm-foot-r">
           <button class="ocm-btn ghost" @click="emit('close')">取消</button>
+          <button v-if="mode === 'edit'" class="ocm-btn ghost" type="button" title="把当前设定导出为 .json 角色配方文件" @click="exportCurrentRecipe">导出配方</button>
           <button v-if="step < 3" class="ocm-btn primary" @click="step++">下一步 · {{ steps[step + 1] }}</button>
           <button v-else class="ocm-btn primary" :disabled="saving" @click="submit">
             {{ saving ? '保存中…' : mode === 'create' ? '创建并入驻工位' : '保存全部设定' }}
@@ -654,4 +719,10 @@ async function submit() {
   .ocm-chip-grid { grid-template-columns: repeat(3, 1fr); }
   .ocm-two { grid-template-columns: 1fr; }
 }
+
+.ocm-species-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
+.ocm-species-grid button { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; padding: 9px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); color: var(--txt); cursor: pointer; text-align: left; }
+.ocm-species-grid button.on { border-color: var(--accent); background: rgba(var(--accent-rgb), 0.1); }
+.ocm-species-grid b { font-size: 12.5px; }
+.ocm-species-grid small { font-size: 10.5px; color: var(--txt-dim); line-height: 1.3; }
 </style>

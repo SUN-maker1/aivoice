@@ -111,3 +111,9 @@ export function opRowStableKey(
   }
   return `${base}|${dup}`
 }
+
+/** 过程行窗口切片：长任务几百步工具调用时默认只挂载最后 limit 行，hidden 为已折叠行数。 */
+export function windowToolRows<T>(rows: readonly T[], limit = 50, expanded = false): { rows: T[]; hidden: number } {
+  if (limit <= 0 || expanded || rows.length <= limit) return { rows: [...rows], hidden: 0 }
+  return { rows: rows.slice(rows.length - limit), hidden: rows.length - limit }
+}

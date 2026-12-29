@@ -65,7 +65,7 @@ async function main() {
   check('合并时间戳取新', merged.ts === mem.ts)
   const text = renderWorkMemory(merged, { now: 2000 })
   check('渲染包含改动/读取/命令/失败/待办', /已改动文件/.test(text) && /已读文件/.test(text) && /已跑命令/.test(text) && /失败尝试/.test(text) && /未完成清单/.test(text), text)
-  check('渲染含行为约束指令', /不要重复读/.test(text) && /<work_memory>/.test(text))
+  check('渲染含参考提示与记录块', /供你参考避免无谓重做/.test(text) && /<work_memory>/.test(text))
   check('空记忆返回空串', renderWorkMemory(null) === '' && renderWorkMemory(emptyWorkMemory(2000), { now: 2000 }) === '')
   check('超过 7 天不再注入', renderWorkMemory(merged, { now: 900 + 8 * 86400 }) === '')
   const long = { ts: 2000, modified: Array.from({ length: 12 }, (_, i) => ({ path: `very/long/path/file_${i}.ts`, added: 1, removed: 1 })), reads: [], commands: [], failures: [], pendingTodo: [] }
@@ -83,7 +83,7 @@ async function main() {
   const manyTrace = buildTurnTrace(Array.from({ length: 20 }, (_, i) => ({ name: 'ws_read_file', args: { path: `f${i}.ts` }, result: 'x'.repeat(400) })), { maxChars: 1500 })
   check('超长轨迹保留最近几步并标明省略', manyTrace.length <= 1600 && /更早的 \d+ 步已省略/.test(manyTrace) && /f19\.ts/.test(manyTrace), `len=${manyTrace.length}`)
   const renderedTrace = renderTurnTrace({ ts: 2000, text: trace }, { now: 2100 })
-  check('渲染成 <last_turn_trace> 块', renderedTrace.includes('<last_turn_trace>') && renderedTrace.includes('不要重复调用'))
+  check('渲染成 <last_turn_trace> 块（参考而非禁令）', renderedTrace.includes('<last_turn_trace>') && renderedTrace.includes('供你参考定位'))
   check('轨迹超 24 小时不注入 / 空轨迹返回空', renderTurnTrace({ ts: 2000, text: trace }, { now: 2000 + 90000 }) === '' && renderTurnTrace(null) === '' && renderTurnTrace({ ts: 2000, text: '' }, { now: 2000 }) === '')
 
   console.log('\n== budgetToolResult 工具结果预算 ==')
@@ -100,7 +100,7 @@ async function main() {
   console.log('\n== 工具目录瘦身 ==')
   const lean = selectToolSpec({ tools: true, ws_id: 'wsm' })
   const search = lean.find((t) => t.function.name === 'ws_tool_search')
-  check('核心常驻集为 22 个（含 show_widget 与精简 cu_desktop 等）', CORE_TOOL_NAMES.size === 22, String(CORE_TOOL_NAMES.size))
+  check('核心常驻集为 24 个（含 show_widget、视觉自检 ws_preview/ws_browser 与精简 cu_desktop 等）', CORE_TOOL_NAMES.size === 24, String(CORE_TOOL_NAMES.size))
   check('半成品工具不进默认目录', !/ws_worktree|ws_team|ws_workflow|ws_channel|ws_notify/.test(search.function.description), search.function.description)
   check('常用扩展工具仍可检索', /ws_agent/.test(search.function.description) && /ws_git/.test(search.function.description))
   check('全量模式仍包含被隐藏工具', selectToolSpec({ tools: true, ws_id: 'wsm', tool_full: true }).some((t) => t.function.name === 'ws_team'))
@@ -115,10 +115,13 @@ async function main() {
   r = await runTool('ws_edit_file', { path: 'src/demo.js', edits: [{ old: 'function a() {\n  return 1\n}', new: 'function a() {\n  return 2\n}' }] }, ctx())
   check('edit 唯一匹配正常生效', r.ok !== false, JSON.stringify(r).slice(0, 200))
 
-  // grep 限流：造 80 个命中，确认截断并给提示
+  // grep 限流：造 80 个命中，模型侧只给前 60 条，UI 明细全量 80 条不省略
   writeFileSync(join(root, 'src', 'many.txt'), Array.from({ length: 80 }, (_, i) => `needle line ${i + 1}`).join('\n'), 'utf-8')
   r = await runTool('ws_grep', { pattern: 'needle' }, ctx())
-  check('grep 命中上限 60 并提示缩小范围', /已截断/.test(r.summary || '') && /仅显示前 60 条/.test(r.for_model || ''), r.summary)
+  check('grep 模型侧上限 60，UI 明细全量不省略',
+    /以下为前 60 处/.test(r.for_model || '') && /已在界面完整展示/.test(r.for_model || '') &&
+    r.detail?.matches === 80 && r.detail?.truncated === false && r.detail?.files?.[0]?.lines?.length === 80,
+    (r.for_model || '').slice(-120))
 
   r = await runTool('ws_run_command', { command: 'node -e "console.error(\'Error: boom happened\'); process.exit(2)"' }, ctx())
   check('run_command 失败时首条报错置顶', r.ok === false && /首条报错：.*Error: boom happened/.test(r.for_model || ''), r.for_model)

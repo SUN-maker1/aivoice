@@ -276,12 +276,6 @@ function onSendClick() {
   else doSend()
 }
 
-function onFocus() {
-  // 在历史消息里点输入框时，回到最新消息（带缓动），避免卡在半截
-  ui.stick = true
-  scrollToBottom(true, true)
-}
-
 /* 输入框内 / 斜杠命令：只在行首或空白后触发，手机端点选执行 */
 const slashOpen = ref(false)
 const slashFrom = ref(0)
@@ -556,7 +550,7 @@ async function pickPerm(v: WsPerm) {
         <svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14" /></svg>
       </button>
 
-      <textarea ref="ta" id="input" v-model="text" rows="1" placeholder="给 AI 发消息…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" @input="onTextInput" @keydown="onEnter" @focus="onFocus" @paste="onPaste"></textarea>
+      <textarea ref="ta" id="input" v-model="text" rows="1" placeholder="给 AI 发消息…" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" @input="onTextInput" @keydown="onEnter" @paste="onPaste"></textarea>
       <div v-if="slashOpen" class="slash-menu" role="listbox" aria-label="斜杠命令">
         <button v-for="c in slashCmds" :key="c.id" class="slash-item" @mousedown.prevent="runSlash(c.id)">
           <span class="slash-cmd">{{ c.label }}</span><span class="slash-hint">{{ c.hint }}</span>
@@ -969,9 +963,8 @@ async function pickPerm(v: WsPerm) {
   background-position: 0% 50%;
   -webkit-mask-image: linear-gradient(90deg, transparent 0, #000 14%, #000 86%, transparent 100%);
   mask-image: linear-gradient(90deg, transparent 0, #000 14%, #000 86%, transparent 100%);
-  opacity: 0.34;
-  transition: opacity 0.45s ease;
-  animation: cp-ai-line-flow 10s ease-in-out infinite alternate;
+  opacity: 0;
+  transition: opacity 0.35s ease;
 }
 .cp-ai-glow {
   position: absolute;
@@ -985,18 +978,17 @@ async function pickPerm(v: WsPerm) {
   background: linear-gradient(90deg, rgba(91, 141, 239, 0.55), rgba(125, 134, 242, 0.52), rgba(165, 126, 230, 0.5), rgba(91, 141, 239, 0.55));
   background-size: 240% 100%;
   filter: blur(26px);
-  opacity: 0.1;
+  opacity: 0;
   transform: scaleY(1);
-  transition: opacity 0.6s ease, transform 0.6s ease;
-  animation: cp-ai-aura-drift 12s ease-in-out infinite alternate;
+  transition: opacity 0.45s ease, transform 0.45s ease;
 }
 .composer-inner:focus-within .cp-ai-line {
-  opacity: 0.6;
-  animation-duration: 8s;
+  opacity: 0.5;
+  animation: cp-ai-line-flow 8s ease-in-out infinite alternate;
 }
 .composer-inner:focus-within .cp-ai-glow {
-  opacity: 0.2;
-  transform: scaleY(1.18);
+  opacity: 0.16;
+  transform: scaleY(1.14);
 }
 .composer-inner.ai-streaming .cp-ai-line {
   opacity: 0.72;
@@ -1008,9 +1000,9 @@ async function pickPerm(v: WsPerm) {
   transform: scaleY(1.3);
   animation: cp-ai-aura-softpulse 5s ease-in-out infinite, cp-ai-aura-drift 9s linear infinite alternate;
 }
-[data-theme='light'] .cp-ai-line { opacity: 0.4; }
-[data-theme='light'] .composer-inner:focus-within .cp-ai-line { opacity: 0.65; }
-[data-theme='light'] .cp-ai-glow { opacity: 0.12; }
+[data-theme='light'] .cp-ai-line { opacity: 0; }
+[data-theme='light'] .composer-inner:focus-within .cp-ai-line { opacity: 0.5; }
+[data-theme='light'] .cp-ai-glow { opacity: 0; }
 [data-theme='light'] .composer-inner:focus-within .cp-ai-glow { opacity: 0.2; }
 [data-theme='light'] .composer-inner.ai-streaming .cp-ai-glow { opacity: 0.26; }
 @keyframes cp-ai-line-flow {

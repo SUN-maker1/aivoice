@@ -10,7 +10,9 @@ import { state, ui, codeView, loadStore, saveStore, newConv, activeConv, syncToS
 import { loadConfig, closeAll, saveToken, openWsSheet, startPairHeartbeat } from './lib/api'
 
 
-import { sendMessage, scrollToBottom, updateJumpLatest, isProgrammaticScroll, resumeStoredTasks } from './lib/chat'
+import { sendMessage, scrollToBottom, pauseFollowBottom, updateJumpLatest, applyScrollPlan, resumeStoredTasks } from './lib/chat'
+import { bottomGap, innerScrollConsumesWheel, isScrollUpKey, nextStickAfterScroll, planAnchorKeepScroll } from './lib/scrollFollow'
+import { cancelDisclosureScroll, handleDisclosureClick } from './lib/disclosureScroll'
 import { loadArtifacts, addArtifact } from './lib/artifacts'
 
 
@@ -152,7 +154,31 @@ const windowExpanded = ref(0)
 const visibleMessages = computed(() => windowMessages(messages.value, windowExpanded.value).items)
 const hasEarlier = computed(() => windowMessages(messages.value, windowExpanded.value).hasEarlier)
 function loadEarlier() {
+  const sc = document.getElementById('scroller')
+  // 锚定当前第一条已渲染消息（Vue key 稳定，前插后同一 DOM 节点只是位置下移），保持它在屏幕上的位置不动
+  const anchor = document.querySelector<HTMLElement>('#messages .msg')
+  const prevTop = sc?.scrollTop ?? 0
+  const prevAnchorY = anchor?.getBoundingClientRect().top ?? 0
+  // 前插内容会让旧行整体下移：本次跳过 FLIP（否则 transform 过渡会把旧行往下推一遍再瞬移）
+  flipSkip = true
   windowExpanded.value += MESSAGE_WINDOW_CAP
+  const restore = () => {
+    if (!sc || !anchor) return
+    const plan = planAnchorKeepScroll({
+      prevScrollTop: prevTop,
+      prevAnchorScreenTop: prevAnchorY,
+      nextAnchorScreenTop: anchor.getBoundingClientRect().top,
+      clientHeight: sc.clientHeight,
+      scrollHeight: sc.scrollHeight,
+      wasStick: false,
+    })
+    applyScrollPlan(plan.top, plan.stick)
+    lastScrollTop = sc.scrollTop
+  }
+  nextTick(() => {
+    restore()
+    requestAnimationFrame(restore)
+  })
 }
 const msgKey = createMessageKeys<object>()
 
@@ -295,134 +321,104 @@ async function submitToken() {
 
 
 let lastScrollTop = 0
+let userGestureUntil = 0
+let scrollbarDragging = false
+let touchY: number | null = null
 
+function markUserGesture(ms = 700) {
+  userGestureUntil = Date.now() + ms
+}
 
-let lastScrollHeight = 0
+function hasUserGesture() {
+  return scrollbarDragging || Date.now() < userGestureUntil
+}
 
+function stopOuterFollow() {
+  pauseFollowBottom()
+  lastScrollTop = document.getElementById('scroller')?.scrollTop ?? lastScrollTop
+  updateJumpLatest()
+}
 
 function onScroll(e: Event) {
-
-
   const sc = e.target as HTMLElement
-
-
-  const sh = sc.scrollHeight
-
-
-  // 两类「假上滑」必须忽略，否则流式输出会被它们解除贴底（焦点不跟输出走）：
-
-
-  // 1. 程序自己打的滚动（scrollToBottom 打了时间戳）
-
-
-  // 2. 内容回缩——流式 markdown 重排/代码块闭合会让 scrollHeight 变小，
-
-
-  //    浏览器把 scrollTop 钳小，数值上跟「用户往上滚」一模一样
-
-
-  const shrink = lastScrollHeight > 0 && sh < lastScrollHeight - 1
-
-
-  lastScrollHeight = sh
-
-
-  if (isProgrammaticScroll() || shrink) {
-
-
-    lastScrollTop = sc.scrollTop
-
-
-    updateJumpLatest()
-
-
-    return
-
-
+  if (!sc) return
+  const top = sc.scrollTop
+  const delta = top - lastScrollTop
+  const next = nextStickAfterScroll({
+    stick: ui.stick,
+    gap: bottomGap({ scrollTop: top, scrollHeight: sc.scrollHeight, clientHeight: sc.clientHeight }),
+    delta,
+    userGesture: hasUserGesture(),
+  })
+  if (next !== ui.stick) {
+    if (!next) pauseFollowBottom()
+    else { ui.stick = true; ui.lastUserScrollAt = 0 }
   }
-
-
-  const gap = sh - sc.scrollTop - sc.clientHeight
-
-
-  // WorkBuddy 式滚动跟随：只要用户上滚就停住、正文继续在后台输出，绝不弹回底部。
-  // 只有用户自己滚到「正在输出的最新部分」（距底 ≤16px）才恢复跟随。
-  // 原来 near 用 90px：上滚不到 90px 仍算 near，内容增长/锚定带来的任意一次向下小抖动
-  // 就把 stick 设回 true，于是「一滚就弹到最新」。
-  const delta = sc.scrollTop - lastScrollTop
-
-
-  // 假上滑已由 isProgrammaticScroll + shrink + 12px 阈值三道挡住，不再苛求时间窗
-  const goingUp = delta < -12
-
-
-  if (goingUp) {
-
-
-    ui.stick = false
-
-
-    ui.lastUserScrollAt = Date.now()
-
-
-  } else if (gap <= 16 && delta > 0) {
-
-
-    // 真正滚到最底部（正在输出处）才恢复跟随
-    ui.stick = true
-
-
-    ui.lastUserScrollAt = 0
-
-
-  }
-
-
-  lastScrollTop = sc.scrollTop
-
-
+  lastScrollTop = top
   updateJumpLatest()
-
-
 }
-
 
 function onWheel(e: WheelEvent) {
-
-
+  markUserGesture()
+  cancelDisclosureScroll()
   if (e.deltaY >= 0) return
-
-
-  // 滚轮向上 = 用户明确想离开底部：无条件解除外层贴底跟随。
-  // code-body / 思考详情等内层滚动区会自动接管滚动，解除 stick 不干扰它们；
-  // 原来「内层还能滚就 return」会让外层 stick 保持 true，流式输出时整页被
-  // scrollToBottom 反复拽回底部，表现为「在代码块里往上滚也动不了」。
-  ui.stick = false
-
-
-  ui.lastUserScrollAt = Date.now()
-
-
+  const sc = document.getElementById('scroller')
+  // 内层滚动区（代码块 / 思考详情 / 命令输出）还能向上滚时交给内层，不解除外层贴底；内层到顶才交还外层
+  if (innerScrollConsumesWheel(e.target, sc, e.deltaY)) return
+  stopOuterFollow()
 }
 
+/** 点开/收起操作明细时的视口规则（桌面与手机一致）：
+ *  - 点最底部（消息流末尾）的展开 → 视角往最下面走并贴底跟随；
+ *  - 点中部的展开 → 只向下滚到能看清展开详情，不把标题顶出视口，也不拽到全篇底部；
+ *  - 点不可展开行 / summary 内的复制预览按钮 → 不动滚动也不停跟随；
+ *  - 「显示更早」类上方前插 → 锚点元素在屏幕上原地不动；
+ *  - 高度过渡期间平滑跟滚，用户一滚轮/触摸立即停。 */
+function onMessagesClick(e: MouseEvent) {
+  handleDisclosureClick(e)
+}
 
+function onScrollerPointerDown(e: PointerEvent) {
+  const sc = document.getElementById('scroller')
+  if (!sc) return
+  const r = sc.getBoundingClientRect()
+  if (e.clientX >= r.right - 16) {
+    scrollbarDragging = true
+    markUserGesture(1500)
+  }
+}
 
+function onPointerRelease() {
+  if (scrollbarDragging) markUserGesture(500)
+  scrollbarDragging = false
+}
 
+function onScrollerTouchStart(e: TouchEvent) {
+  touchY = e.touches[0]?.clientY ?? null
+  markUserGesture(1000)
+}
+
+function onScrollerTouchMove(e: TouchEvent) {
+  cancelDisclosureScroll()
+  const y = e.touches[0]?.clientY
+  if (y === undefined || touchY === null) return
+  markUserGesture(1000)
+  if (y - touchY > 4) stopOuterFollow()
+  touchY = y
+}
+
+function onFollowKeydown(e: KeyboardEvent) {
+  cancelDisclosureScroll()
+  if (e.ctrlKey || e.metaKey || e.altKey || isTyping(e.target)) return
+  if (!isScrollUpKey(e.key, e.shiftKey)) return
+  markUserGesture(1000)
+  stopOuterFollow()
+}
 
 watch(
-
-
   () => state.activeId,
-
-
   () => nextTick(() => scrollToBottom(true)),
-
-
 )
-
-
-
-
 
 function onEdit(index: number, content: string, images?: string[]) {
 
@@ -958,7 +954,15 @@ onMounted(async () => {
   const scrollerEl = document.getElementById('scroller')
 
 
-  if (scrollerEl) scrollerEl.addEventListener('wheel', onWheel, { passive: true })
+  if (scrollerEl) {
+    scrollerEl.addEventListener('wheel', onWheel, { passive: true, capture: true })
+    scrollerEl.addEventListener('pointerdown', onScrollerPointerDown, { passive: true })
+    scrollerEl.addEventListener('touchstart', onScrollerTouchStart, { passive: true })
+    scrollerEl.addEventListener('touchmove', onScrollerTouchMove, { passive: true })
+  }
+  window.addEventListener('pointerup', onPointerRelease, { passive: true })
+  window.addEventListener('pointercancel', onPointerRelease, { passive: true })
+  window.addEventListener('keydown', onFollowKeydown)
 
 
 
@@ -973,7 +977,7 @@ onMounted(async () => {
     messagesRO = new ResizeObserver(() => {
 
 
-      if (state.streaming && ui.stick) scrollToBottom(false)
+      if (liveHere.value && ui.stick) scrollToBottom(false)
 
 
     })
@@ -1022,7 +1026,15 @@ onUnmounted(() => {
   const scrollerEl0 = document.getElementById('scroller')
 
 
-  if (scrollerEl0) scrollerEl0.removeEventListener('wheel', onWheel)
+  if (scrollerEl0) {
+    scrollerEl0.removeEventListener('wheel', onWheel, true)
+    scrollerEl0.removeEventListener('pointerdown', onScrollerPointerDown)
+    scrollerEl0.removeEventListener('touchstart', onScrollerTouchStart)
+    scrollerEl0.removeEventListener('touchmove', onScrollerTouchMove)
+  }
+  window.removeEventListener('pointerup', onPointerRelease)
+  window.removeEventListener('pointercancel', onPointerRelease)
+  window.removeEventListener('keydown', onFollowKeydown)
 
 
   composerRO?.disconnect()
@@ -1058,7 +1070,7 @@ onUnmounted(() => {
   <div class="app-body">
 
 
-  <Sidebar />
+  <Sidebar v-if="shell.page !== 'office'" />
   <SkydiveInlineOverlay />
 
 
@@ -1129,7 +1141,7 @@ onUnmounted(() => {
       <Welcome v-if="!hasMessages && !liveHere" />
 
 
-      <div id="messages" :class="{ 'conv-fade': convFading }">
+      <div id="messages" :class="{ 'conv-fade': convFading }" @click.passive="onMessagesClick">
 
         <!-- 长会话窗口化：更早的消息按需加载，避免一次挂载几百条把界面拖卡 -->
         <button v-if="hasEarlier" class="load-earlier" @click="loadEarlier">{{ t('加载更早的消息') }}</button>

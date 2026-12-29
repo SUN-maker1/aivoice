@@ -105,7 +105,7 @@ async function main() {
     check('A1 缓存键格式 aivoice-<conv>-<model>', r1.prompt_cache_key === 'aivoice-conv_pa-mock-model', String(r1.prompt_cache_key))
     check('A1 system 是字符串且不含概览', typeof r1.messages[0].content === 'string' && !r1.messages[0].content.includes('目录结构'), String(r1.messages[0].content || '').slice(0, 120))
     check('A1 概览在尾部（首绑注入）', lastUser1.includes('工作区目录结构'), lastUser1.slice(-200))
-    check('A1 默认 16 个核心工具（含精简 cu_desktop 与 show_widget）', Array.isArray(r1.tools) && r1.tools.length === 16, String(r1.tools?.length))
+    check('A1 默认 18 个核心工具（含精简 cu_desktop、视觉自检工具与 show_widget）', Array.isArray(r1.tools) && r1.tools.length === 18, String(r1.tools?.length))
 
     await chat(base, H, {
       conv_id: 'conv_pa', ws_id: ws.id,

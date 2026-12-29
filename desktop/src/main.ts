@@ -74,6 +74,9 @@ if (uiUpdated) {
 document.addEventListener('click', (e) => {
   const btn = (e.target as HTMLElement | null)?.closest?.('.code-copy') as HTMLElement | null
   if (!btn) return
+  // 按钮在 <summary class="code-head"> 内时：不阻止默认行为会把折叠代码块一起点开/收起
+  e.preventDefault()
+  e.stopPropagation()
   const block = btn.closest('.code-block')
   let text = ''
   if (block) {

@@ -95,10 +95,10 @@ async function main() {
     r = await runTool('ws_grep', { pattern: 'MZ', path: 'fw.bin' }, ctx())
     check('ws_grep 直接搜二进制给出明确提示', r.ok === false && /二进制文件/.test(r.for_model || ''), r.for_model)
 
-    console.log('\n== 大输出截断提示 ==')
+    console.log('\n== 大输出：UI 明细全量 / 模型侧精简 ==')
     r = await runTool('ws_run_command', { command: 'node -e "console.log(\'A\'.repeat(9000))"' }, ctx())
-    check('截断提示带重定向引导', /输出过大/.test(r.output || '') && /重定向到工作区文件/.test(r.output || ''), (r.output || '').slice(0, 300))
-    check('截断后总长仍受控', (r.output || '').length <= 4100, String((r.output || '').length))
+    check('模型侧截断提示带重定向引导', /输出过大/.test(r.for_model || '') && /重定向到工作区文件/.test(r.for_model || ''), (r.for_model || '').slice(0, 300))
+    check('UI 输出不省略，模型侧总长仍受控', (r.output || '').length === 9000 && (r.for_model || '').length <= 4600, `ui=${(r.output || '').length} model=${(r.for_model || '').length}`)
 
     console.log('\n== ws_toolchain 记住的目录真正进入命令 PATH ==')
     const probeDir = join(root, 'aivoice-path-probe-dir')

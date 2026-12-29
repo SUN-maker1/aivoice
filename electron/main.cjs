@@ -951,6 +951,29 @@ async function startBackend(p) {
     app.quit();
     return;
   }
+  // persistent 长任务（本机连续跑数小时）期间阻止系统休眠，任务全部结束后释放；屏幕仍可自动关闭省电。
+  if (typeof srv.setPersistentKeepAwakeHook === 'function') {
+    const { powerSaveBlocker } = require('electron');
+    let keepAwakeBlockerId = null;
+    srv.setPersistentKeepAwakeHook((active) => {
+      try {
+        if (active && keepAwakeBlockerId === null) {
+          keepAwakeBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+        } else if (!active && keepAwakeBlockerId !== null) {
+          if (powerSaveBlocker.isStarted(keepAwakeBlockerId)) powerSaveBlocker.stop(keepAwakeBlockerId);
+          keepAwakeBlockerId = null;
+        }
+      } catch { /* 防休眠能力异常不影响任务 */ }
+    });
+    app.on('before-quit', () => {
+      try {
+        if (keepAwakeBlockerId !== null && powerSaveBlocker.isStarted(keepAwakeBlockerId)) {
+          powerSaveBlocker.stop(keepAwakeBlockerId);
+        }
+      } catch { /* ignore */ }
+      keepAwakeBlockerId = null;
+    });
+  }
   try {
     const running = await srv.startServer({
       dataDir,

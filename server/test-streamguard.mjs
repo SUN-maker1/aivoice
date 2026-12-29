@@ -78,6 +78,37 @@ const upstream = createServer(async (req, res) => {
     return
   }
 
+  if (mode === 'empty-twice') {
+    const n = requests.filter((r) => r.mode === 'empty-twice').length
+    if (n <= 2) {
+      res.write(sseChunk({ reasoning_content: '第' + n + '轮超长思考烧光输出额度' }))
+      res.write(sseChunk({}, 'length'))
+      res.write(usageChunk(200, 16000))
+      res.write('data: [DONE]\n\n')
+      res.end()
+      return
+    }
+    res.write(sseChunk({ content: '关思考后直接交付代码' }, 'stop'))
+    res.write(usageChunk(200, 5000))
+    res.write('data: [DONE]\n\n')
+    res.end()
+    return
+  }
+
+  if (mode === 'eof-no-finish') {
+    const n = requests.filter((r) => r.mode === 'eof-no-finish').length
+    if (n === 1) {
+      res.write(sseChunk({ reasoning_content: '网关中途断开只吐了思考没有结束标记' }))
+      res.end()
+      return
+    }
+    res.write(sseChunk({ content: '提前EOF重试后恢复成功' }, 'stop'))
+    res.write(usageChunk(200, 30))
+    res.write('data: [DONE]\n\n')
+    res.end()
+    return
+  }
+
   if (mode === 'strict-cache') {
     res.write(sseChunk({ content: '剥离缓存参数后成功' }, 'stop'))
     res.write(usageChunk())
@@ -170,8 +201,35 @@ async function main() {
     evs = await runChat(base, H, 'conv_empty')
     const emptyCalls = requests.filter((r) => r.mode === 'empty-length')
     check('首轮空回复触发 empty_reply_retry', evs.some((e) => e.status === 'empty_reply_retry'), JSON.stringify(evs.map((e) => e.status)))
-    check('续答自动降到 low 思考档', emptyCalls.length === 2 && emptyCalls[1].body.reasoning_effort === 'low', JSON.stringify(emptyCalls.map((c) => c.body.reasoning_effort)))
+    check('空正文(length)先保持 high 原档并抬高 max_tokens 续答（不再直接降 low）',
+      emptyCalls.length === 2 && emptyCalls[1].body.reasoning_effort === 'high'
+      && Number(emptyCalls[1].body.max_tokens || 0) > Number(emptyCalls[0].body.max_tokens || 0),
+      JSON.stringify(emptyCalls.map((c) => ({ effort: c.body.reasoning_effort, max_tokens: c.body.max_tokens }))))
     check('续答产出最终结论', evs.some((e) => e.delta === '降档后的最终结论'), JSON.stringify(evs))
+
+    console.log('\n== 连续两次思考烧光额度后关思考(off)兜底 ==')
+    mode = 'empty-twice'
+    requests.length = 0
+    evs = await runChat(base, H, 'conv_empty_twice')
+    const twiceCalls = requests.filter((r) => r.mode === 'empty-twice')
+    const hasAdjacentUser = (msgs) => msgs.some((m, i) => i > 0 && m.role === 'user' && msgs[i - 1].role === 'user')
+    check('两次 high 仍空后第 3 次切 reasoning_effort=none 直接产出正文',
+      twiceCalls.length === 3 && twiceCalls[0].body.reasoning_effort === 'high' && twiceCalls[1].body.reasoning_effort === 'high' && twiceCalls[2].body.reasoning_effort === 'none'
+      && evs.some((e) => e.delta === '关思考后直接交付代码') && !evs.some((e) => e.error),
+      JSON.stringify({ efforts: twiceCalls.map((c) => c.body.reasoning_effort), err: evs.find((e) => e.error)?.error }))
+    check('三次请求 messages 均无连续相邻 user（角色交替未被破坏）',
+      twiceCalls.every((c) => !hasAdjacentUser(c.body.messages)),
+      JSON.stringify(twiceCalls.map((c) => c.body.messages.map((m) => m.role))))
+
+    console.log('\n== 只吐思考无 finish_reason 的提前 EOF 识别为断流重试 ==')
+    mode = 'eof-no-finish'
+    requests.length = 0
+    evs = await runChat(base, H, 'conv_eof_no_finish')
+    check('提前 EOF 不走进 empty_body，按断流自动重试并拿到正文',
+      requests.filter((r) => r.mode === 'eof-no-finish').length === 2
+      && evs.some((e) => e.status === 'stream_stalled' && e.reason === 'stream_eof_no_finish')
+      && evs.some((e) => e.delta === '提前EOF重试后恢复成功') && !evs.some((e) => e.error),
+      JSON.stringify({ calls: requests.length, statuses: evs.map((e) => e.status || e.error || (e.delta ? `d:${String(e.delta).slice(0, 10)}` : '')) }))
 
     console.log('\n== Prompt Cache 键与严格中转站兼容 ==')
     mode = 'strict-cache'

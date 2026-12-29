@@ -59,7 +59,7 @@ async function submitCustom() {
 function openCustom() {
   customOpen.value = true
   picked.value = '' // 写了自己的答案就别再沿用预设方案，避免误发
-  nextTick(() => ta.value?.focus())
+  nextTick(() => ta.value?.focus({ preventScroll: true }))
 }
 
 function cancel() {

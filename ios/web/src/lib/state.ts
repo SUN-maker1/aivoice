@@ -46,7 +46,7 @@ export interface Msg {
   /** 本轮非正常结束：用户手动停止 / 出错中断（下一轮发「1/继续」时注入断点上下文） */
   interrupted?: 'stopped' | 'error'
   /** 本轮回答里 AI 读/写过的工作区文件（点开进代码阅读器） */
-  wsFiles?: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[]
+  wsFiles?: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffFull?: { t: string; s: string }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
   /** 本条消息引用过的技能名（插件中心引用后随消息落库，用于对话记录里展示） */
   skill?: string
   /** 思考模型的推理过程（可折叠展示） */
@@ -403,7 +403,7 @@ export const live = reactive({
   /** 思考分段：两次工具调用之间的思考各算一段（时间线里的「思考过程 · Ns」行） */
   thinkSegs: [] as { sec: number; at: number; text?: string; tl?: number; commentary?: boolean }[],
   /** 本轮已读/写的工作区文件（含 diff 行级数据，时间线里的修改行靠它下拉展开） */
-  wsFiles: null as { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[] | null,
+  wsFiles: null as { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffFull?: { t: string; s: string }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[] | null,
   /** 有 bash 命令正在执行（后台 Bash 芯片的「运行中」态） */
   bashRunning: false,
   /** 有文件正在被 AI 编辑（消息区「编辑中…」行 + 蓝点） */

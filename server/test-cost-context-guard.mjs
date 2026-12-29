@@ -307,8 +307,11 @@ async function main() {
     console.log('\n== E2E 思考档保持当前设置不被暗改 ==')
     evs = await collectChat(base, H, { conv_id: 'c_think', model: 'm-think', thinking: 'high', messages: [{ role: 'user', content: '纯聊天不绑工作区' }] })
     const effs = thinkBodies.map((b) => b.reasoning_effort)
-    check('纯聊天 high 不被暗降 low；空回复当次恢复 low 后下一轮回到 high',
-      JSON.stringify(effs) === JSON.stringify(['high', 'high', 'low', 'high']) && evs.some((e) => e.delta === '思考档保持成功'), JSON.stringify(effs))
+    check('纯聊天 high 不被暗降 low；空正文(length)先保持 high 抬高 max_tokens 续答，下一轮仍 high',
+      JSON.stringify(effs) === JSON.stringify(['high', 'high', 'high', 'high'])
+      && Number(thinkBodies[2]?.max_tokens || 0) > Number(thinkBodies[1]?.max_tokens || 0)
+      && evs.some((e) => e.delta === '思考档保持成功'),
+      JSON.stringify({ effs, maxTokens: thinkBodies.map((b) => b.max_tokens) }))
     const diskCfg = JSON.parse(readFileSync(cfgFile, 'utf-8'))
     check('磁盘 config.json 的模型 thinking 字段完全未被改动',
       diskCfg.providers.find((p) => p.id === 'pt')?.model_meta?.['m-think']?.thinking === 'high'

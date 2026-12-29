@@ -101,7 +101,7 @@ export interface Msg {
 
   /** 本轮回答里 AI 读/写过的工作区文件（点开进代码阅读器） */
 
-  wsFiles?: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[]
+  wsFiles?: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffFull?: { t: string; s: string }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
 
   /** 本条消息引用过的技能名（对话记录里展示用了哪个技能） */
   skill?: string
@@ -1053,7 +1053,7 @@ export interface LiveState {
 
   /** 本轮已读/写的工作区文件（含 diff 行级数据，时间线里的修改行靠它下拉展开） */
 
-  wsFiles: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffTruncated?: boolean }[] | null
+  wsFiles: { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffFull?: { t: string; s: string }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[] | null
 
   /** 有 bash 命令正在执行（后台 Bash 芯片的「运行中」态） */
 

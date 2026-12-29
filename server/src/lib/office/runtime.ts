@@ -1,13 +1,13 @@
 // Office 常驻角色与任务运行时：状态存 SQLite，工作执行复用 chat.ts 完整主循环。
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
-import { basename, join, resolve, sep } from 'node:path'
+import { readdirSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
+import { extname, basename, join, resolve, sep } from 'node:path'
 import { loadConfig, normalizeConfig, providerModelMeta, type ConfigStore } from '../../config.js'
 import type { SessionStore } from '../../store.js'
 import { estTokens, estimateCost, inferCtx, providerForModel, thinkingParams } from '../../llm.js'
 import { llmOnceDetailed } from '../llm/llmonce.js'
 import { isQuotaExhausted } from '../../failover.js'
-import { confirmRouteHandler, answerChoiceRouteHandler } from '../../tools.js'
+import { confirmRouteHandler, answerChoiceRouteHandler, isPendingCardOpen, onPendingCardResolved } from '../../tools.js'
 import { startServerChatRun } from '../../chat.js'
 import { OfficeRepository } from './store.js'
 import {
@@ -16,7 +16,7 @@ import {
   normalizeOfficePlan,
   officeToolGate,
   resolveCapabilityTools,
-  selectOfficeHistory,
+  selectOfficeHistory, foldStaleOfficeHistory, salvagePartialPlan, routeAutoDecision,
   writeScopesOverlap,
   type NormalizedOfficePlan,
   type PlanCharacterRef,
@@ -28,6 +28,26 @@ import {
   mergeOfficeWorktree,
   readOfficeWorktreeDiff,
 } from './worktrees.js'
+import {
+  buildDailyBriefingData,
+  computeRoutineNextRun,
+  computeCharAchievements,
+  defaultDepartmentFor,
+  renderBriefingHtml,
+  renderBriefingMarkdown,
+  sanitizeDepartment,
+  sanitizeRecipeList,
+  sanitizeRoutineInput,
+} from './phase3.js'
+import {
+  buildBoardPromptRules,
+  buildReviewPrompt,
+  extractBlackboardLines, extractPeerAssistRequests, buildPeerAssistPromptRule,
+  formatBlackboardBrief,
+  OFFICE_SOP_PRESETS,
+  parseReviewVerdict,
+  sanitizeBoardInput,
+} from './brain.js'
 
 type Cfg = Record<string, any>
 type Stores = { cfg: ConfigStore; sessions: SessionStore }
@@ -64,7 +84,7 @@ export const OFFICE_CHARACTER_TEMPLATES = [
     key: 'data', name: '顾一', role: '数据分析', specialty: '表格分析、指标拆解、用数据验证假设',
     persona: '你是数据分析专家。先看数据来源和口径，再用表格/脚本核实，结论必须带数据支撑，不编造数字。',
     permission: 'readonly', capabilities: ['files_read', 'kb'], thinking: 'medium',
-    avatar: { robot: false, hair: 4, outfit: 1, skin: '#f2c9aa', hairColor: '#2e2a35', shirt: '#3b8ea5', accent: '#a8e6ff' },
+    avatar: { robot: false, species: 'cat', hair: 4, outfit: 1, skin: '#f2b36d', hairColor: '#2e2a35', shirt: '#3b8ea5', accent: '#a8e6ff' },
     catchphrase: ['先看数据口径', '我拉张表算一下', '这个趋势有意思'],
   },
   {
@@ -85,7 +105,7 @@ export const OFFICE_CHARACTER_TEMPLATES = [
     key: 'legal', name: '慎言', role: '审校与风控', specialty: '合同与文本审校、逻辑挑刺、风险清单',
     persona: '你是严谨的审校与风控顾问。逐条核对事实、措辞和风险点，按严重程度列出问题与修改建议，不替用户做最终拍板。',
     permission: 'readonly', capabilities: ['files_read', 'kb', 'web'], thinking: 'medium',
-    avatar: { robot: false, hair: 0, outfit: 1, skin: '#ecc7ab', hairColor: '#3f3a36', shirt: '#5c6b73', accent: '#d4a373' },
+    avatar: { robot: false, species: 'penguin', hair: 0, outfit: 1, skin: '#263248', hairColor: '#3f3a36', shirt: '#5c6b73', accent: '#d4a373' },
     catchphrase: ['这一条有风险', '措辞要再严谨些', '边界情况不能漏'],
   },
 ]
@@ -125,7 +145,7 @@ function defaultCharacters(): Cfg[] {
       persona: '你是 UI/UX 设计师唐棠。重视层级、留白、色彩一致性和微交互细节，产出具体可落地的设计规范或前端界面，不写空泛形容词。',
       permission: 'auto', capabilities: ['files_read', 'files_write', 'web'], thinking: 'medium',
       speechStyle: '有审美直觉，也讲用户感受', catchphrase: ['这个留白舒服多了', '配色想再温柔一点', '先画个草图看看'],
-      avatar: { robot: false, hair: 3, outfit: 2, skin: '#f7d8c4', hairColor: '#533445', shirt: '#9b72cf', accent: '#ff9ec4' },
+      avatar: { robot: false, species: 'fox', hair: 3, outfit: 2, skin: '#e8793f', hairColor: '#533445', shirt: '#9b72cf', accent: '#ff9ec4' },
       social: { chatty: 0.55, sociable: 0.7 },
     },
     {
@@ -134,7 +154,7 @@ function defaultCharacters(): Cfg[] {
       persona: '你是苏禾，一个行动派前端机器人。擅长把设计快速变成能跑、好看的页面或原型，写完必跑构建检查，遇到报错自己先修。',
       permission: 'auto', capabilities: ['files_read', 'files_write', 'shell'], thinking: 'low',
       speechStyle: '元气、利落、行动派', catchphrase: ['马上拼个原型！', '跑起来看看效果', '这个动效交给我'],
-      avatar: { robot: true, hair: 0, outfit: 3, skin: '#d4efe9', hairColor: '#2b4f4a', shirt: '#4db6a3', accent: '#8ff5d2' },
+      avatar: { robot: true, species: 'robot', hair: 0, outfit: 3, skin: '#d4efe9', hairColor: '#2b4f4a', shirt: '#4db6a3', accent: '#8ff5d2' },
       social: { chatty: 0.5, sociable: 0.65 },
     },
     {
@@ -143,7 +163,7 @@ function defaultCharacters(): Cfg[] {
       persona: '你是调研分析师齐墨。多渠道交叉核实信息，标注来源链接，区分事实与推测；只读调研不改文件，报告结构清晰重点前置。',
       permission: 'readonly', capabilities: ['files_read', 'web', 'kb'], thinking: 'low',
       speechStyle: '冷静客观，注明出处', catchphrase: ['我去查查资料', '这条信息得核实下', '找到两个关键来源'],
-      avatar: { robot: false, hair: 4, outfit: 4, skin: '#ecc19d', hairColor: '#23384a', shirt: '#3d9ab5', accent: '#a9ecff' },
+      avatar: { robot: false, species: 'cat', hair: 4, outfit: 4, skin: '#f2b36d', hairColor: '#23384a', shirt: '#3d9ab5', accent: '#a9ecff' },
       social: { chatty: 0.35, sociable: 0.5 },
     },
     {
@@ -152,7 +172,7 @@ function defaultCharacters(): Cfg[] {
       persona: '你是质量与审阅工程师安然。以挑出问题为己任，检查边界条件、异常路径、回归风险和验证证据；只报告有依据的问题，没发现问题就明确说。',
       permission: 'auto', capabilities: ['files_read', 'shell'], thinking: 'low',
       speechStyle: '细致、犀利但友善', catchphrase: ['我来挑挑刺', '这个边界测过吗', '再跑一遍回归看看'],
-      avatar: { robot: false, hair: 2, outfit: 4, skin: '#f4cfb3', hairColor: '#4b3527', shirt: '#d99b3d', accent: '#ffe29a' },
+      avatar: { robot: false, species: 'dog', hair: 2, outfit: 4, skin: '#d99a4e', hairColor: '#4b3527', shirt: '#d99b3d', accent: '#ffe29a' },
       social: { chatty: 0.4, sociable: 0.55 },
     },
   ]
@@ -202,12 +222,18 @@ export function sanitizeOfficeCharacterInput(body: Cfg, existing?: Cfg): Cfg {
     ord: Number(prev.ord || body.ord || 0),
     name,
     role: String(body.role ?? prev.role ?? '团队成员').trim().slice(0, 40) || '团队成员',
+    department: sanitizeDepartment(body.department ?? prev.department, { role: String(body.role ?? prev.role ?? ''), isManager: !!(body.isManager ?? prev.isManager) }),
     specialty: String(body.specialty ?? prev.specialty ?? '').trim().slice(0, 200),
     persona: String(body.persona ?? prev.persona ?? '').trim().slice(0, 5000),
     speechStyle: String(body.speechStyle ?? prev.speechStyle ?? '').trim().slice(0, 120),
     catchphrase: Array.isArray(body.catchphrase) ? body.catchphrase.map((s: unknown) => String(s).slice(0, 30)).filter(Boolean).slice(0, 8) : (prev.catchphrase || []),
-    avatar: {
-      robot: !!(av.robot ?? prev.avatar?.robot),
+    avatar: (() => {
+      const spSet = new Set(['human', 'robot', 'cat', 'dog', 'penguin', 'fox'])
+      const rawSp = String(av.species || (av.robot ?? prev.avatar?.robot ? 'robot' : 'human'))
+      const species = spSet.has(rawSp) ? rawSp : 'human'
+      return {
+      robot: species === 'robot',
+      species,
       hair: clampInt(av.hair ?? prev.avatar?.hair, 0, 5, 0),
       outfit: clampInt(av.outfit ?? prev.avatar?.outfit, 0, 4, 0),
       skin: hexColor(av.skin ?? prev.avatar?.skin, '#f3cdb0'),
@@ -215,7 +241,8 @@ export function sanitizeOfficeCharacterInput(body: Cfg, existing?: Cfg): Cfg {
       shirt: hexColor(av.shirt ?? prev.avatar?.shirt, '#5b8def'),
       accent: hexColor(av.accent ?? prev.avatar?.accent, '#ffd166'),
       accessory: clampInt(av.accessory ?? prev.avatar?.accessory, 0, 3, 0),
-    },
+      }
+    })(),
     deskIndex,
     isManager: !!(body.isManager ?? prev.isManager),
     model: String(body.model ?? prev.model ?? '').trim().slice(0, 120),
@@ -257,11 +284,24 @@ export class OfficeRuntime {
   private runningByChar = new Map<string, string>()
   private activeRuns = new Map<string, { cancel: () => void; inject: (t: string) => void }>()
   private toolPathQueues = new Map<string, Map<string, string[]>>()
+  private toolPathById = new Map<string, Map<string, string>>()
   private planTokens = new Map<string, { cancelled: boolean }>()
   private summaryInFlight = new Set<string>()
   private subs = new Set<(ev: Cfg) => void>()
   private flushTimers = new Map<string, NodeJS.Timeout>()
   private kicking = false
+  private routines = new Map<string, Cfg>()
+  private routineTimer: NodeJS.Timeout | null = null
+  private kickTimer: NodeJS.Timeout | null = null
+  private unsubPendingCardResolved: (() => void) | null = null
+  private runTokens = new Map<string, symbol>()
+  private routineInFlight = new Set<string>()
+  private routineTaskLinks = new Map<string, string>()
+  private routineGroupLinks = new Map<string, string>()
+  private disposed = false
+  private blackboard = new Map<string, Cfg>()
+  private boardInjectedAt = new Map<string, number>()
+  private reviewInFlight = new Set<string>()
   settings: Cfg
 
   constructor(
@@ -279,8 +319,16 @@ export class OfficeRuntime {
       bulletin: '先读现有材料再动手；改动要说清文件与验证结果；多人协作时不越界改别人负责的文件。',
       ambient: true,
       lighting: 'day',
-      concurrency: 3,
+      concurrency: 6, peerAssist: true,
+      routinesEnabled: true,
+      autoReview: false,
+      floorTheme: 'cream',
     })
+    if (this.settings.routinesEnabled === undefined) this.settings.routinesEnabled = true
+    if (this.settings.autoReview === undefined) this.settings.autoReview = false
+    if (!this.settings.floorTheme) this.settings.floorTheme = 'cream'
+    if (this.settings.peerAssist === undefined) this.settings.peerAssist = true
+    if (!this.settings.concurrencyCustom && Number(this.settings.concurrency) === 3) this.settings.concurrency = 6
     if (!this.chars.size) {
       for (const c of this.repo.loadCharacters()) this.chars.set(c.id, c)
     }
@@ -312,8 +360,8 @@ export class OfficeRuntime {
         g.status = 'failed'
         g.error = g.error || '服务重启，拆单已中断，请重新交办'
         this.repo.saveGroup(g)
-      } else if (g.status === 'running' && (g.taskIds || []).some((id: string) => this.tasks.get(id)?.status !== undefined && !isTerminalTask(this.tasks.get(id)!.status))) {
-        g.status = 'stopped'
+      } else if (g.status === 'running') {
+        g.status = 'stopped'; g.error = g.error || '服务重启，协同已暂停，可在协同单中补跑或重新交办'; g.phaseText = '服务重启后已暂停'; g.finishedAt = now
         this.repo.saveGroup(g)
       }
       this.groups.set(g.id, g)
@@ -328,12 +376,49 @@ export class OfficeRuntime {
       this.meetings.set(m.id, m)
     }
     for (const c of this.chars.values()) {
+      if (!c.department) c.department = defaultDepartmentFor(c)
       this.charRt.set(c.id, this.newCharRt(c))
       this.repo.saveCharacter(c)
     }
-    // 定时检查是否有「所有上游已完成但尚无新事件触发」的任务需要解锁
-    const timer = setInterval(() => this.kick(), 4000)
-    timer.unref?.()
+    const bootNow = Date.now()
+    for (const r of this.repo.loadRoutines()) {
+      // 服务重启不补跑早已错过的排班，直接顺延到下一个未来时间点，避免启动瞬间集中扣费
+      if (r.enabled && (!Number(r.nextRunAt) || Number(r.nextRunAt) < bootNow - 60_000)) r.nextRunAt = computeRoutineNextRun(r, bootNow)
+      if (r.lastStatus === 'running') { r.lastStatus = ''; r.lastMessage = '服务重启，上次执行记录已重置'; r.activeTaskIds = []; r.activeGroupId = '' }
+      this.routines.set(r.id, r)
+    }
+    for (const e of this.repo.loadBlackboard(80)) this.blackboard.set(e.id, e)
+    // 定时检查是否有「所有上游已完成但尚无新事件触发」的任务需要解锁，并清理已在别处处理的确认卡
+    this.kickTimer = setInterval(() => { this.pruneStalePendingCards(); this.kick() }, 4000)
+    this.kickTimer.unref?.()
+    this.unsubPendingCardResolved = onPendingCardResolved((cardId) => {
+      for (const [charId, rt] of this.charRt.entries()) {
+        if (rt.pendingCard?.id === cardId) { this.clearCharPendingCard(charId); break }
+      }
+    })
+    this.routineTimer = setInterval(() => this.tickRoutines(), 10_000)
+    this.routineTimer.unref?.()
+  }
+
+  dispose(): void {
+    this.disposed = true
+    this.unsubPendingCardResolved?.()
+    this.unsubPendingCardResolved = null
+    this.runTokens.clear()
+    if (this.routineTimer) clearInterval(this.routineTimer)
+    if (this.kickTimer) clearInterval(this.kickTimer)
+    this.routineTimer = null
+    this.kickTimer = null
+    for (const timer of this.flushTimers.values()) clearTimeout(timer)
+    this.flushTimers.clear()
+    for (const stop of this.meetingStops.values()) stop.stopped = true
+    for (const run of this.activeRuns.values()) { try { run.cancel() } catch {} }
+    this.activeRuns.clear()
+    this.runningByChar.clear()
+  }
+
+  private charView(c: Cfg): Cfg {
+    return { ...c, department: c.department || defaultDepartmentFor(c), achievements: computeCharAchievements(c), runtime: this.charRt.get(c.id) }
   }
 
   private newCharRt(c: Cfg): CharRuntimeState {
@@ -375,6 +460,7 @@ export class OfficeRuntime {
     t.updatedAt = Date.now()
     this.repo.saveTask(t)
     this.emit({ type: 'task', task: t })
+    this.checkRoutineLinksForTask(t.id)
   }
 
   private emitGroup(g: Cfg): void {
@@ -382,6 +468,7 @@ export class OfficeRuntime {
     g.updatedAt = Date.now()
     this.repo.saveGroup(g)
     this.emit({ type: 'group', group: g })
+    this.checkRoutineLinksForGroup(g.id)
   }
 
   private emitMeeting(m: Cfg): void {
@@ -415,7 +502,7 @@ export class OfficeRuntime {
       }
     } catch { /* ignore */ }
     const tasks = [...this.tasks.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 80)
-      .map((t) => ({ ...t, report: String(t.report || '').slice(0, 800), liveText: '', steps: (t.steps || []).slice(-6) }))
+      .map((t) => ({ ...t, report: String(t.report || '').slice(0, 800), liveText: '', steps: (t.steps || []).slice(-6), runLogs: (t.runLogs || []).slice(-2).map((r: Cfg) => ({ ...r, output: String(r.output || '').slice(-800) })) }))
     const groups = [...this.groups.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 50)
       .map((g) => ({ ...g, finalReport: String(g.finalReport || '').slice(0, 2000) }))
     const deliverables: Cfg[] = []
@@ -427,10 +514,10 @@ export class OfficeRuntime {
         items: t.deliverables,
       })
     }
-    const chars = this.listCharactersOrdered().map((c) => ({ ...c, runtime: this.charRt.get(c.id) }))
+    const chars = this.listCharactersOrdered().map((c) => this.charView(c))
     const meetings = [...this.meetings.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).slice(0, 20)
     return {
-      ok: true, settings: this.settings, characters: chars, groups, tasks, deliverables, meetings,
+      ok: true, settings: this.settings, characters: chars, groups, tasks, deliverables, meetings, routines: this.listRoutines(), blackboard: this.listBlackboard(),
       usageToday: { cost: Number(costToday.toFixed(4)), tokens: tokensToday },
       counts: {
         working: chars.filter((c) => (c.runtime?.taskId && ['thinking', 'research', 'writing', 'command', 'executing'].includes(c.runtime.phase)) || c.runtime?.phase === 'meeting').length,
@@ -493,8 +580,8 @@ export class OfficeRuntime {
     this.chars.set(c.id, c)
     this.repo.saveCharacter(c, c.ord)
     this.charRt.set(c.id, this.newCharRt(c))
-    this.emit({ type: 'character_full', character: { ...c, runtime: this.charRt.get(c.id) } })
-    return { ...c, runtime: this.charRt.get(c.id) }
+    this.emit({ type: 'character_full', character: this.charView(c) })
+    return this.charView(c)
   }
 
   createFromTemplate(key: string): Cfg {
@@ -518,12 +605,12 @@ export class OfficeRuntime {
         occupant.deskIndex = prev.deskIndex ?? null
         occupant.updatedAt = Date.now()
         this.repo.saveCharacter(occupant)
-        this.emit({ type: 'character_full', character: { ...occupant, runtime: this.charRt.get(occupant.id) } })
+        this.emit({ type: 'character_full', character: this.charView(occupant) })
       }
     }
     if (c.isManager && !prev.isManager) {
       for (const other of this.chars.values()) {
-        if (other.id !== id && other.isManager) { other.isManager = false; this.repo.saveCharacter(other); this.emit({ type: 'character_full', character: { ...other, runtime: this.charRt.get(other.id) } }) }
+        if (other.id !== id && other.isManager) { other.isManager = false; this.repo.saveCharacter(other); this.emit({ type: 'character_full', character: this.charView(other) }) }
       }
       this.settings.managerId = c.id
       this.repo.setKv('settings', this.settings)
@@ -537,7 +624,7 @@ export class OfficeRuntime {
     rt.model = c.model || loadConfig(this.stores.cfg).model || ''
     rt.contextWindow = this.contextWindowFor(c)
     this.charRt.set(id, rt)
-    const view = { ...c, runtime: rt }
+    const view = this.charView(c)
     this.emit({ type: 'character_full', character: view })
     return view
   }
@@ -576,13 +663,17 @@ export class OfficeRuntime {
     if (typeof body.teamName === 'string') this.settings.teamName = body.teamName.trim().slice(0, 40) || '我的 AI 办公室'
     if (typeof body.bulletin === 'string') this.settings.bulletin = body.bulletin.slice(0, 4000)
     if (typeof body.ambient === 'boolean') this.settings.ambient = body.ambient
+    if (typeof body.routinesEnabled === 'boolean') this.settings.routinesEnabled = body.routinesEnabled
+    if (typeof body.autoReview === 'boolean') this.settings.autoReview = body.autoReview
+    if (typeof body.floorTheme === 'string' && ['cream', 'mint', 'cafe', 'cyber'].includes(body.floorTheme)) this.settings.floorTheme = body.floorTheme
+    if (typeof body.peerAssist === 'boolean') this.settings.peerAssist = body.peerAssist
     if (typeof body.lighting === 'string' && ['day', 'sunset', 'night'].includes(body.lighting)) this.settings.lighting = body.lighting
-    if (Number.isFinite(Number(body.concurrency))) this.settings.concurrency = clampInt(body.concurrency, 1, 6, 3)
+    if (Number.isFinite(Number(body.concurrency))) { this.settings.concurrency = clampInt(body.concurrency, 1, 8, 6); this.settings.concurrencyCustom = true }
     if (typeof body.managerId === 'string' && this.chars.has(body.managerId)) {
       this.settings.managerId = body.managerId
       for (const c of this.chars.values()) {
         const want = c.id === body.managerId
-        if (!!c.isManager !== want) { c.isManager = want; this.repo.saveCharacter(c); this.emit({ type: 'character_full', character: { ...c, runtime: this.charRt.get(c.id) } }) }
+        if (!!c.isManager !== want) { c.isManager = want; this.repo.saveCharacter(c); this.emit({ type: 'character_full', character: this.charView(c) }) }
       }
     }
     this.repo.setKv('settings', this.settings)
@@ -597,7 +688,7 @@ export class OfficeRuntime {
     if (!note) throw new Error('记忆内容为空')
     c.memoryNotes = [{ id: idGen('mn'), text: note, ts: Date.now() }, ...(c.memoryNotes || [])].slice(0, 40)
     this.repo.saveCharacter(c)
-    this.emit({ type: 'character_full', character: { ...c, runtime: this.charRt.get(characterId) } })
+    this.emit({ type: 'character_full', character: this.charView(c) })
     return c
   }
 
@@ -606,7 +697,7 @@ export class OfficeRuntime {
     if (!c) throw new Error('角色不存在')
     c.memoryNotes = (c.memoryNotes || []).filter((n: Cfg) => n.id !== noteId)
     this.repo.saveCharacter(c)
-    this.emit({ type: 'character_full', character: { ...c, runtime: this.charRt.get(characterId) } })
+    this.emit({ type: 'character_full', character: this.charView(c) })
   }
 
   clearHistory(characterId: string): void {
@@ -655,7 +746,8 @@ export class OfficeRuntime {
     if (memText) briefParts.push(memText)
     const brief = briefParts.join('\n\n')
     const history = cs.history === false ? [] : this.repo.loadMessages(characterId, 300)
-    const { selected, dropped } = selectOfficeHistory(history, c.contextTurns, c.contextMaxTokens, estTokens)
+    const { selected: selRaw, dropped } = selectOfficeHistory(history, c.contextTurns, c.contextMaxTokens, estTokens)
+    const selected = foldStaleOfficeHistory(selRaw)
     const seg = (key: string, label: string, content: string, extra: Cfg = {}) => ({
       key, label, tokens: content ? estTokens(content) : 0, chars: content.length, content: content.slice(0, 1200), ...extra,
     })
@@ -711,15 +803,32 @@ export class OfficeRuntime {
     } else {
       if (targetIds.length === 1) { resolvedMode = 'direct'; resolvedTargets = targetIds }
       else if (targetIds.length > 1) {
-        const complex = prompt.length > 80 || /拆解|协作|分工|一起|然后|并且|同时|全流程|方案/.test(prompt)
-        resolvedMode = complex ? 'manager' : 'parallel'
+        const wantPlan = /(拆解|分工规划|主管拆单|主管统筹|先规划再|多阶段依赖)/.test(prompt)
+        resolvedMode = wantPlan ? 'manager' : 'parallel'
         resolvedTargets = targetIds
       } else {
-        resolvedMode = 'direct'
-        resolvedTargets = [this.getManagerId()]
+        const decision = routeAutoDecision(prompt, chars, { runningIds: new Set(this.runningByChar.keys()), managerId: this.getManagerId() })
+        if (decision?.mode === 'manager') {
+          resolvedMode = 'manager'; resolvedTargets = decision.targetIds
+        } else if (decision?.mode === 'direct') {
+          resolvedMode = 'direct'; resolvedTargets = decision.targetIds
+        } else {
+          resolvedMode = 'direct'
+          resolvedTargets = [this.getManagerId()]
+        }
       }
     }
-    const poolIds = mode === 'manager' ? (targetIds.length ? targetIds : chars.map((c) => c.id)) : resolvedTargets
+    // 写文件/生成网页代码意图若自动落到无 files_write 权限的角色（如只读主管），自动改派给可写成员防权限拒绝与返工空转
+    const wantsFileWrite = /(写|生成|做|实现|开发|画|制作|导出|保存).*(网页|页面|html|脚本|代码|文件|程序|游戏|工具|应用|3d|3D|渲染图|图表|表格)/.test(prompt) || /\.(html|htm|py|js|ts|vue|css)/i.test(prompt)
+    const canWriteFile = (c: Cfg) => Array.isArray(c.capabilities) && c.capabilities.includes('files_write') && c.permission !== 'readonly'
+    if (wantsFileWrite && !targetIds.length && (resolvedMode === 'direct' || resolvedMode === 'parallel')) {
+      const cur = resolvedTargets.map((id) => this.chars.get(id)).filter((c): c is Cfg => !!c)
+      if (cur.length && !cur.some(canWriteFile)) {
+        const writer = chars.find((c) => canWriteFile(c) && /前端|后端|开发|工程|全栈|自动化|运维/.test(c.role || '')) || chars.find(canWriteFile)
+        if (writer) { resolvedMode = 'direct'; resolvedTargets = [writer.id] }
+      }
+    }
+    const poolIds = resolvedMode === 'manager' ? (targetIds.length ? targetIds : resolvedTargets.length ? resolvedTargets : chars.map((c) => c.id)) : resolvedTargets
     const labelMap: Cfg = { direct: '定向指派', broadcast: '同文广播', parallel: '并行分派', manager: '主管协同' }
     return {
       mode: resolvedMode,
@@ -757,6 +866,9 @@ export class OfficeRuntime {
       id: idGen('grp'), mode: r.mode === 'parallel' ? 'parallel' : r.mode === 'broadcast' ? 'broadcast' : 'manager',
       prompt, title: prompt.split('\n')[0]!.slice(0, 60), summary: '', status: r.mode === 'manager' ? 'planning' : 'running',
       confirmPlan: input.confirmPlan === true, candidateIds: r.targetIds, managerId: r.managerId,
+      autoReview: input.autoReview !== undefined ? input.autoReview === true : this.settings.autoReview === true,
+      reviewerId: String(input.reviewerId || ''), maxReviewRounds: Math.max(1, Math.min(2, Number(input.maxReviewRounds) || 1)),
+      reviewRound: 0, reviewCount: 0, autoReworkCount: 0, reviewSummary: '', reviewPassed: false, reviewTaskId: '',
       taskIds: [], summaryTaskId: '', finalReport: '', error: '', planDraft: [],
       wsId: String(input.wsId || ''), useWorktree: input.useWorktree === true, createdAt: Date.now(), updatedAt: Date.now(), finishedAt: null,
     }
@@ -794,7 +906,8 @@ export class OfficeRuntime {
       steps: [], report: '', liveText: '', error: '', files: [], deliverables: [],
       usage: null, model: this.chars.get(init.characterId)?.model || '', thinking: this.chars.get(init.characterId)?.thinking || 'auto',
       wsId: init.wsId || this.chars.get(init.characterId)?.wsId || '',
-      attempt: 1, createdAt: now, startedAt: null, finishedAt: null, updatedAt: now,
+      attempt: 1, reworkCount: 0, lastFeedback: '', lastReportSnapshot: '', reviews: [], reviewStatus: '',
+      createdAt: now, startedAt: null, finishedAt: null, updatedAt: now,
     }
   }
 
@@ -842,6 +955,8 @@ export class OfficeRuntime {
         const rt = this.charRt.get(mgr.id)
         if (rt?.phase === 'error') this.patchCharRt(mgr.id, { phase: 'idle', activityText: '待命中' }, '')
       }, 8000)
+    } finally {
+      this.planTokens.delete(groupId)
     }
   }
 
@@ -868,7 +983,7 @@ export class OfficeRuntime {
         { role: 'system', content: sys },
         { role: 'user', content: attempt === 0 ? userBase : `${userBase}\n\n（上次输出无法解析为 JSON，请严格只输出一个合法 JSON 对象。）` },
       ], {
-        model, provider: prov || undefined, maxTokens: 2400, timeoutMs: 90_000,
+        model, provider: prov || undefined, maxTokens: 4096, timeoutMs: 90_000,
         extraBody: thinkingParams(model, attempt === 1 ? 'off' : level),
         onUsage: (u) => { usage = u as Cfg },
       })
@@ -889,6 +1004,11 @@ export class OfficeRuntime {
         return normalizeOfficePlan(extractJsonObject(res.text), { pool, all: pool, maxTasks: 6, fallbackSummary: g.prompt.slice(0, 120) })
       } catch (e: any) {
         lastErr = e?.message || String(e)
+        // 输出超长被 max_tokens 截断时，抢救其中已完整闭合的子任务，避免整组失败或额外重试一次拆单
+        try {
+          const salvaged = salvagePartialPlan(res.text)
+          if (salvaged) return normalizeOfficePlan(salvaged, { pool, all: pool, maxTasks: 6, fallbackSummary: g.prompt.slice(0, 120) })
+        } catch { /* 抢救失败走下一次严格重试 */ }
       }
     }
     throw new Error(lastErr || '主管未给出有效拆单')
@@ -946,11 +1066,13 @@ export class OfficeRuntime {
       g.taskIds.push(t.id)
     }
     g.planDraft = []
+    g.reviewCount = 0; g.autoReworkCount = 0; g.reviewRound = 0; g.reviewPassed = false; g.reviewSummary = ''; g.reviewTaskId = ''
     g.status = 'running'
     this.emitGroup(g)
     for (const t of created) this.emitTask(t)
     const mgr = this.chars.get(g.managerId)
     if (mgr) this.patchCharRt(mgr.id, { phase: 'idle', activityText: '统筹跟进中' }, '任务已分派，大家开工吧')
+    this.kick()
   }
 
   private kick(): void {
@@ -958,7 +1080,7 @@ export class OfficeRuntime {
     this.kicking = true
     const skippedNow: Cfg[] = []
     try {
-      const maxC = clampInt(this.settings.concurrency, 1, 6, 3)
+      const maxC = clampInt(this.settings.concurrency, 1, 8, 6)
       while (this.activeRuns.size < maxC) {
         const queued = [...this.tasks.values()].filter((t) => t.status === 'queued').sort((a, b) => a.createdAt - b.createdAt)
         let started = false
@@ -967,8 +1089,11 @@ export class OfficeRuntime {
           if (g && (g.status === 'stopped' || g.status === 'failed' || g.status === 'awaiting_plan' || g.status === 'planning')) continue
           const deps = (t.dependsOn || []).map((id: string) => this.tasks.get(id)).filter(Boolean)
           if (deps.some((d: Cfg) => ['failed', 'stopped', 'skipped'].includes(d.status))) {
-            t.status = 'skipped'; t.finishedAt = Date.now()
+            t.status = 'skipped'; t.phase = 'skipped'; t.finishedAt = Date.now(); t.waitingReason = ''
+            t.activityText = '上游未完成，已跳过'
             t.error = '上游任务未成功完成，本步骤已自动跳过'
+            const curRtSkip = this.charRt.get(t.characterId)
+            if (curRtSkip && curRtSkip.taskId === t.id) this.patchCharRt(t.characterId, { phase: 'idle', activityText: '待命中', taskId: null, groupId: null, pendingCard: null }, '')
             this.emitTask(t)
             skippedNow.push(t)
             started = true
@@ -1075,25 +1200,47 @@ export class OfficeRuntime {
     } catch { return '' }
   }
 
-  private launchChatForTask(t: Cfg, c: Cfg, execWsId: string): void {
+  private launchChatForTask(t: Cfg, c: Cfg, execWsId: string, continuation?: { supplements: string[]; prevReport: string }): void {
+    const isReview = t.kind === 'review'
+    const isSummary = t.kind === 'summary'
+    const isMetaTask = isReview || isSummary
+    const isAssist = t.isAssist === true
+    const noHistory = isMetaTask || isAssist
     const upstream = (t.dependsOn || []).map((id: string) => this.tasks.get(id)).filter((x: Cfg | undefined): x is Cfg => !!x)
     const upstreamText = upstream.length
-      ? upstream.map((u: Cfg) => `### 来自 ${this.chars.get(u.characterId)?.name || '同事'} 的「${u.title}」\n${(u.report || u.error || '（无正文）').slice(0, 4500)}`).join('\n\n')
+      ? upstream.map((u: Cfg) => `### 来自 ${this.chars.get(u.characterId)?.name || '同事'} 的「${u.title}」\n${(u.report || u.error || '（无正文）').slice(0, 4000)}`).join('\n\n')
       : ''
-    const promptParts = [`【本次任务】\n${t.prompt}`]
-    if (t.expected) promptParts.push(`【验收标准 / 期望产出】\n${t.expected}`)
-    if (upstreamText) promptParts.push(`【上游同事交接给你的成果】\n${upstreamText}`)
-    if (t.groupId && this.groups.get(t.groupId)) promptParts.push(`【协同总目标】\n${this.groups.get(t.groupId)!.prompt}`)
-    const userContent = promptParts.join('\n\n')
+    // 只把普通工作对话（非审阅/汇总元任务）喂给后续任务模型，避免巨型审阅清单与 JSON 污染角色日常历史
+    const rawHistory = c.contextSources?.history === false ? [] : this.repo.loadMessages(c.id, 300)
+    const workHistory = rawHistory.filter((m) => (m.kind || this.tasks.get(m.taskId)?.kind || 'work') === 'work')
+    const { selected: selRaw } = noHistory || c.contextSources?.history === false ? { selected: [] as Cfg[] } : selectOfficeHistory(workHistory, c.contextTurns, c.contextMaxTokens, estTokens)
+    const selected = foldStaleOfficeHistory(selRaw)
+    const prevReportInHistory = !isMetaTask && (t.reworkCount || 0) > 0 && selected.some((m: Cfg) => m.role === 'assistant' && m.taskId === t.id)
 
-    const history = c.contextSources?.history === false ? [] : this.repo.loadMessages(c.id, 300)
-    const { selected } = selectOfficeHistory(history, c.contextTurns, c.contextMaxTokens, estTokens)
-    const messages: any[] = selected.map((m) => ({ role: 'user' === m.role ? 'user' : 'assistant', content: m.content }))
+    const promptParts: string[] = []
+    if (!isMetaTask && (t.reworkCount || 0) > 0 && t.lastFeedback) {
+      // 返工历史里已有首轮任务指令和上一版报告时，本轮只发修改意见与简短原目标提醒，不再重复塞全文快照
+      promptParts.push(`【第 ${t.reworkCount} 次返工修改要求】以下是本轮退回的修改意见，请在上一版基础上逐条解决并给出完整的修订版交付（不要只复述修改说明）：\n${t.lastFeedback}`)
+      promptParts.push(`【原任务要求回顾】\n${String(t.prompt || '').slice(0, 1200)}`)
+      if (!prevReportInHistory && t.lastReportSnapshot) promptParts.push(`【上一版交付内容（供对照修改）】\n${t.lastReportSnapshot}`)
+    } else {
+      promptParts.push(`【本次任务】\n${t.prompt}`)
+      if (t.expected) promptParts.push(`【验收标准 / 期望产出】\n${t.expected}`)
+    }
+    if (upstreamText) promptParts.push(`【上游同事交接给你的成果】\n${upstreamText}`)
+    if (t.groupId && this.groups.get(t.groupId) && !isMetaTask) promptParts.push(`【协同总目标】\n${this.groups.get(t.groupId)!.prompt}`)
+    let userContent = promptParts.join('\n\n')
+
+    let messages: any[] = selected.map((m: Cfg) => ({ role: 'user' === m.role ? 'user' : 'assistant', content: m.content }))
+    if (continuation) {
+      messages = [{ role: 'user', content: t.prompt }, { role: 'assistant', content: continuation.prevReport.slice(0, 5000) }]
+      userContent = `【老板迟到送达的现场补充 · 请合并进最终交付】你刚才已交付一版（见上方 assistant 内容），但以下补充在那次输出前没来得及进入模型上下文。请结合你的上一版与这些补充直接输出修订后的最终完整交付：\n${continuation.supplements.join('\n').slice(0, 4000)}`
+    }
     messages.push({ role: 'user', content: userContent })
 
     const briefParts: string[] = []
     if (c.contextSources?.bulletin !== false && this.settings.bulletin) briefParts.push(`【团队项目简报】\n${this.settings.bulletin}`)
-    const memText = this.memoryTextFor(c, t.prompt)
+    const memText = noHistory ? '' : this.memoryTextFor(c, t.prompt)
     if (memText) briefParts.push(memText)
     if (Array.isArray(t.writeScopes) && t.writeScopes.length) {
       briefParts.push(`【本任务文件写入范围】你只能新建或修改以下范围内的文件：${t.writeScopes.join('、')}。超出范围的内容请写进汇报交给负责该部分的同学，不要硬改。`)
@@ -1101,8 +1248,18 @@ export class OfficeRuntime {
     if (t.worktree) {
       briefParts.push(`【独立工作树环境】你当前工作目录是一个隔离的 git worktree（分支 ${t.worktree.branch}）。直接在里面正常读写和运行命令即可，完成后系统会自动在该分支提交；请勿执行 git checkout/git switch 切换分支，也严禁 git push。`)
     }
+    if (!isReview) {
+      const bbBrief = formatBlackboardBrief([...this.blackboard.values()], this.chars)
+      if (bbBrief) briefParts.push(`【团队共享大脑 · 共享黑板】以下是你与同事共享的工作记忆与最新约定/发现，请遵循以保持一致：\n${bbBrief}`)
+      briefParts.push(buildBoardPromptRules())
+      if (t.kind === 'work' && !isAssist && !isSummary && this.settings.peerAssist !== false) {
+        const roster = [...this.chars.values()].filter((x) => x.id !== c.id).slice(0, 7).map((x) => `${x.name}(${x.role})`).join('、')
+        if (roster) briefParts.push(buildPeerAssistPromptRule(roster))
+      }
+    }
 
-    const toolsAllow = resolveCapabilityTools(c.capabilities, c.customTools)
+    const allTools = resolveCapabilityTools(c.capabilities, c.customTools)
+    const toolsAllow = isMetaTask ? allTools.filter((t) => t !== 'ask_choice') : allTools
     const body: Cfg = {
       conv_id: `office_${c.id}`,
       messages,
@@ -1110,27 +1267,35 @@ export class OfficeRuntime {
       model_locked: !!(c.model && c.lockModel),
       thinking: c.thinking || undefined,
       temperature: c.temperature ?? undefined,
-      ws_id: execWsId || undefined,
-      tools: toolsAllow.length > 0,
+      ws_id: isSummary ? undefined : (execWsId || undefined),
+      tools: isSummary ? false : toolsAllow.length > 0,
       tool_allow: toolsAllow,
-      office_perm_mode: c.permission,
+      office_meta_task: isMetaTask,
+      office_perm_mode: isReview ? 'readonly' : c.permission,
       office_task_id: t.id,
       office_owner_name: c.name,
       write_scopes: Array.isArray(t.writeScopes) ? t.writeScopes : [],
       office_ws_base: this.workspacePathOf(execWsId),
-      office_persona: c.contextSources?.persona === false ? '' : this.personaTextFor(c),
+      office_persona: isMetaTask || c.contextSources?.persona === false ? '' : this.personaTextFor(c),
       context_brief: briefParts.join('\n\n'),
-      max_rounds: c.maxRounds || 16,
-      max_tokens: 8192,
+      max_rounds: isReview ? 3 : (isSummary || isAssist) ? 4 : (c.maxRounds || 16),
+      max_tokens: isReview ? 2048 : isSummary ? 4096 : 8192,
+      token_soft: isReview || isSummary ? 100_000 : 400_000,
+      token_hard: isReview || isSummary ? 150_000 : 600_000,
     }
 
-    this.repo.addMessage({ id: idGen('msg'), characterId: c.id, taskId: t.id, role: 'user', content: t.prompt })
+    const userLogContent = (!isMetaTask && (t.reworkCount || 0) > 0) ? `【第 ${t.reworkCount} 次返工意见】${t.lastFeedback}`.slice(0, 4000) : String(t.prompt || '').slice(0, 8000)
+    if (!continuation) this.repo.addMessage({ id: idGen('msg'), characterId: c.id, taskId: t.id, role: 'user', content: userLogContent, meta: { kind: t.kind || 'work' } })
     this.toolPathQueues.set(t.id, new Map())
+    const runToken = Symbol(t.id)
+    this.runTokens.set(t.id, runToken)
     const run = this.chatRunner(body, (ev) => this.handleChatEvent(t.id, c.id, ev))
     this.runningByChar.set(c.id, t.id)
     this.activeRuns.set(t.id, { cancel: run.cancel, inject: run.inject })
 
     void run.promise.then(async (res) => {
+      if (this.runTokens.get(t.id) !== runToken) return
+      this.runTokens.delete(t.id)
       const latest = this.tasks.get(t.id)
       if (!latest) {
         this.activeRuns.delete(t.id)
@@ -1139,13 +1304,21 @@ export class OfficeRuntime {
       }
       latest.liveText = res.text || latest.liveText || ''
       latest.report = (res.text || '').trim() || (latest.report || '')
+      let attemptTok = 0
+      let attemptCost = 0
       if (res.usage) {
-        latest.usage = {
+        const curU: Cfg = {
           prompt: Number(res.usage.prompt) || 0, completion: Number(res.usage.completion) || 0,
           cached: Number(res.usage.cached) || 0, cost: res.usage.cost != null ? Number(res.usage.cost) : null,
           model: res.usage.model || latest.model, provider: res.usage.provider_label || res.usage.provider || '',
           thinking: res.usage.thinking_applied || latest.thinking,
         }
+        attemptTok = curU.prompt + curU.completion
+        attemptCost = Number(curU.cost || 0)
+        const p = latest.usagePrior
+        latest.usage = p
+          ? { ...curU, prompt: (Number(p.prompt) || 0) + curU.prompt, completion: (Number(p.completion) || 0) + curU.completion, cached: (Number(p.cached) || 0) + curU.cached, cost: p.cost != null || curU.cost != null ? (Number(p.cost) || 0) + (Number(curU.cost) || 0) : null }
+          : curU
       }
       if (res.cancelled || latest.status === 'stopped') {
         latest.status = 'stopped'
@@ -1155,6 +1328,22 @@ export class OfficeRuntime {
         latest.error = cleanError(res.error || latest.error) || '执行失败'
       } else {
         latest.status = 'done'
+      }
+      let boardPosted = 0
+      let pendingPeerRequests: Array<{ targetCharId: string; targetName: string; request: string }> = []
+      if (latest.status === 'done' && latest.kind === 'work' && !latest.isAssist) {
+        const ex = extractPeerAssistRequests(latest.report, [...this.chars.values()], c.id)
+        latest.report = ex.cleanedReport
+        pendingPeerRequests = ex.requests
+      }
+      if (latest.status === 'done' && latest.kind !== 'review') {
+        const { cleanedReport, items } = extractBlackboardLines(latest.report)
+        if (items.length) {
+          latest.report = cleanedReport
+          for (const it of items) {
+            try { const pr = this.postBlackboard({ kind: it.kind, text: it.text, pinned: false }, { fromAgent: true, characterId: latest.characterId, taskId: latest.id }); if (!pr.deduped) boardPosted++ } catch { /* 单条忽略 */ }
+          }
+        }
       }
       latest.finishedAt = Date.now()
       latest.phase = latest.status
@@ -1178,12 +1367,39 @@ export class OfficeRuntime {
         } catch { /* 收尾异常不影响任务结果 */ }
       }
 
+      // 老板手动现场补充若因模型已写最终答案而未被消费，最多自动补续答一次把补充真正落实（防「显示已送达实际没读」）
+      if (attemptTok || attemptCost) {
+        c.stats = c.stats || { done: 0, failed: 0, tokens: 0, cost: 0 }
+        c.stats.tokens += attemptTok
+        c.stats.cost = Number((Number(c.stats.cost || 0) + attemptCost).toFixed(4))
+      }
+      const leftoverSupp = Array.isArray(latest.pendingUserSupplements) ? latest.pendingUserSupplements.filter(Boolean) : []
+      latest.pendingUserSupplements = []
+      if (latest.status !== 'stopped' && !res.cancelled && leftoverSupp.length && !latest.injectContinued && latest.kind !== 'review' && !latest.isAssist) {
+        latest.injectContinued = true
+        latest.status = 'running'
+        latest.phase = 'thinking'
+        if (latest.usage) latest.usagePrior = { prompt: latest.usage.prompt || 0, completion: latest.usage.completion || 0, cached: latest.usage.cached || 0, cost: latest.usage.cost ?? null }
+        this.repo.saveCharacter(c)
+        this.repo.saveTask(latest)
+        this.emitTask(latest)
+        this.launchChatForTask(latest, c, latest.execWsId || execWsId, { supplements: leftoverSupp, prevReport: latest.report || t.liveText || '已完成初版' })
+        return
+      }
       this.activeRuns.delete(t.id)
+      this.toolPathById.delete(t.id)
       if (this.runningByChar.get(c.id) === t.id) this.runningByChar.delete(c.id)
 
       if (latest.status === 'done') {
         this.writeOutbox(latest)
-        this.patchCharRt(c.id, { phase: 'celebrate', activityText: latest.worktree ? '工作树成果待合并' : '刚完成一单', taskId: null, groupId: null, pendingCard: null }, (latest.report.split('\n')[0] || '任务完成啦').slice(0, 36))
+        let doneBubble = boardPosted > 0 ? `已把 ${boardPosted} 条新发现贴上团队黑板` : (latest.report.split('\n')[0] || '任务完成啦').slice(0, 36)
+        if (latest.kind === 'review') {
+          const rv = parseReviewVerdict(latest.report || '', 99)
+          doneBubble = rv
+            ? (rv.pass ? `审阅通过：${(rv.summary || '质量达标').slice(0, 24)}` : `审阅意见：${(rv.summary || '有修改项需返工').slice(0, 22)}`)
+            : '审阅完成，已进入主管汇总'
+        }
+        this.patchCharRt(c.id, { phase: 'celebrate', activityText: latest.kind === 'review' ? '质量审阅完成' : (latest.worktree ? '工作树成果待合并' : '刚完成一单'), taskId: null, groupId: null, pendingCard: null }, doneBubble)
         const timer = setTimeout(() => {
           const cur = this.charRt.get(c.id)
           if (cur && !cur.taskId && cur.phase === 'celebrate') this.patchCharRt(c.id, { phase: 'idle', activityText: '待命中' })
@@ -1203,21 +1419,23 @@ export class OfficeRuntime {
         }
       }
       if (latest.report) {
-        this.repo.addMessage({ id: idGen('msg'), characterId: c.id, taskId: latest.id, role: 'assistant', content: latest.report.slice(0, 16000) })
+        this.repo.addMessage({ id: idGen('msg'), characterId: c.id, taskId: latest.id, role: 'assistant', content: latest.report.slice(0, 4000), meta: { kind: latest.kind || 'work' } })
       }
-      const tok = (latest.usage?.prompt || 0) + (latest.usage?.completion || 0)
       c.stats = c.stats || { done: 0, failed: 0, tokens: 0, cost: 0 }
       if (latest.status === 'done') c.stats.done++
       else if (latest.status === 'failed') c.stats.failed++
-      c.stats.tokens += tok
-      c.stats.cost = Number((Number(c.stats.cost || 0) + Number(latest.usage?.cost || 0)).toFixed(4))
       this.repo.saveCharacter(c)
       this.emitTask(latest)
       this.emit({ type: 'task_done', taskId: latest.id, characterId: c.id, groupId: latest.groupId, status: latest.status })
       this.afterTaskSettled(latest)
+      try { this.handlePeerAssistCompletion(latest, pendingPeerRequests) } catch { /* 协作派生失败不影响原任务交付 */ }
     }).catch((e: any) => {
+      if (this.runTokens.get(t.id) !== runToken) return
+      this.runTokens.delete(t.id)
       this.activeRuns.delete(t.id)
+      this.toolPathById.delete(t.id)
       if (this.runningByChar.get(c.id) === t.id) this.runningByChar.delete(c.id)
+      if (!this.runningByChar.has(c.id)) this.patchCharRt(c.id, { phase: 'idle', activityText: '待命中', taskId: null, groupId: null, pendingCard: null }, '')
       const latest = this.tasks.get(t.id)
       if (latest) {
         latest.status = 'failed'; latest.error = cleanError(e?.message || e); latest.finishedAt = Date.now()
@@ -1231,16 +1449,18 @@ export class OfficeRuntime {
     const t = this.tasks.get(taskId)
     if (!t || isTerminalTask(t.status)) return
     if (ev.status === 'turn_reset' || ev.reset) t.liveText = ''
+    if (ev.status === 'injected' && Array.isArray(t.pendingUserSupplements)) {
+      const tx = String(ev.text || '')
+      const idx = tx ? t.pendingUserSupplements.indexOf(tx) : 0
+      if (idx >= 0 && idx < t.pendingUserSupplements.length) t.pendingUserSupplements.splice(idx, 1)
+      else if (t.pendingUserSupplements.length && !tx) t.pendingUserSupplements.shift()
+    }
     if (ev.status === 'llm_first_token') {
       if (t.phase !== 'thinking') { t.phase = 'thinking'; this.patchCharRt(charId, { phase: 'thinking', activityText: '模型正在思考…' }) }
       return
     }
     if (typeof ev.delta === 'string' && ev.status !== 'commentary') {
       t.liveText = (t.liveText || '').concat(ev.delta).slice(-10000)
-      const pending = this.charRt.get(charId)?.pendingCard
-      if (pending) {
-        this.patchCharRt(charId, { pendingCard: null })
-      }
       this.scheduleStreamFlush(taskId, charId)
       return
     }
@@ -1260,6 +1480,9 @@ export class OfficeRuntime {
         const arr = q.get(name) || []
         arr.push(String(ts.path))
         q.set(name, arr)
+        const idMap = this.toolPathById.get(taskId) || new Map<string, string>()
+        if (ts.id) idMap.set(String(ts.id), String(ts.path))
+        this.toolPathById.set(taskId, idMap)
       }
       this.patchCharRt(charId, { phase: t.phase, activityText: String(t.activityText).slice(0, 40), pendingCard: null }, undefined)
       this.emitTask(t)
@@ -1269,20 +1492,35 @@ export class OfficeRuntime {
       const tool = ev.tool
       if (tool.status === 'running') return
       const steps: Cfg[] = t.steps || []
+      let matchedStep = false
       for (let i = steps.length - 1; i >= 0; i--) {
         const st = steps[i]!
         if (!st.done && st.name === String(tool.name || '')) {
           st.done = true; st.ok = tool.ok !== false
           if (tool.summary) st.text = String(tool.summary).slice(0, 90)
+          matchedStep = true
           break
         }
       }
-      if (tool.ok !== false && (tool.name === 'ws_write_file' || tool.name === 'ws_edit_file' || tool.name === 'ws_replace_in_files')) {
-        const q = this.toolPathQueues.get(taskId)?.get(String(tool.name || ''))
-        const p = q?.shift() || ''
-        if (p && !t.files.includes(p)) t.files.push(p)
+      const tName = String(tool.name || '')
+      if (['ws_write_file', 'ws_edit_file', 'ws_replace_in_files'].includes(tName)) {
+        let p = String(tool.path || '') || ''
+        if (!p && tool.id) p = this.toolPathById.get(taskId)?.get(String(tool.id)) || ''
+        if (!p) { const q = this.toolPathQueues.get(taskId)?.get(tName); p = q?.shift() || '' }
+        // 即便工具因写后检查提示 ok:false，文件只要已落盘（summary 以「已写入/已编辑」开头）也属于真实产出
+        const writtenOnDisk = tool.ok !== false || /^(已写入|已编辑)/.test(String(tool.summary || ''))
+        if (p && writtenOnDisk && !t.files.includes(p)) t.files.push(p)
       }
-      if (!tool.ok && tool.summary) {
+      if (tName === 'ws_run_command' && !tool.quiet && (tool.output !== undefined || tool.cmd !== undefined)) {
+        t.runLogs = [...(Array.isArray(t.runLogs) ? t.runLogs : []), {
+          cmd: String(tool.cmd || '').slice(0, 200),
+          output: String(tool.output || '').slice(-3000),
+          exit: tool.exit != null && Number.isFinite(Number(tool.exit)) ? Number(tool.exit) : (tool.ok === false ? 1 : 0),
+          ts: Date.now(),
+        }].slice(-5)
+      }
+      // 只有没找到对应工具步时才补记失败行，避免同一次失败出现两条红叉
+      if (!tool.ok && tool.summary && !matchedStep) {
         t.steps.push({ ts: Date.now(), name: 'note', text: String(tool.summary).slice(0, 100), done: true, ok: false })
       }
       this.emitTask(t)
@@ -1339,70 +1577,181 @@ export class OfficeRuntime {
       this.flushTimers.delete(taskId)
       const t = this.tasks.get(taskId)
       if (!t || isTerminalTask(t.status)) return
-      this.emit({ type: 'task_stream', taskId, characterId: charId, liveText: t.liveText || '', phase: t.phase })
+      const pc = this.charRt.get(charId)?.pendingCard
+      if (pc && !isPendingCardOpen(pc.id)) this.clearCharPendingCard(charId)
+      this.emit({ type: 'task_stream', taskId, characterId: charId, liveText: (t.liveText || '').slice(-4000), phase: t.phase })
     }, 180)
     timer.unref?.()
     this.flushTimers.set(taskId, timer)
   }
 
+  private spawnPeerAssists(parent: Cfg, reqs: Array<{ targetCharId: string; targetName: string; request: string }>): void {
+    if (this.disposed || this.settings.peerAssist === false || !reqs.length) return
+    const existingChildren = [...this.tasks.values()].filter((t) => t.assistParentId === parent.id)
+    if (existingChildren.length >= 2) return
+    let groupCount = parent.groupId ? [...this.tasks.values()].filter((t) => t.assistGroupId === parent.groupId).length : 0
+    const parentChar = this.chars.get(parent.characterId)
+    for (const r of reqs.slice(0, 2)) {
+      if (existingChildren.length >= 2) break
+      if (parent.groupId && groupCount >= 4) break
+      if (!this.chars.has(r.targetCharId) || r.targetCharId === parent.characterId) continue
+      const dup = existingChildren.some((x) => x.assistTargetId === r.targetCharId && String(x.assistRequest || '').slice(0, 30) === r.request.slice(0, 30))
+      if (dup) continue
+      const helper = this.chars.get(r.targetCharId)!
+      const prompt = `【同事协作求助】你的同事 ${parentChar?.name || '同事'}（${parentChar?.role || ''}）在执行任务「${parent.title}」时向你发出具体求助，请用你自己的专长与工具帮他完成这一项支持：\n${r.request}\n\n【背景：原任务要求】\n${String(parent.prompt || '').slice(0, 800)}\n\n【对方当前阶段成果参考】\n${String(parent.report || '').slice(0, 1500)}\n\n请直接给出可直接整合使用的明确产出（不要再次发起求助，不要替对方修改未授权文件范围外的内容）。`
+      const st = this.newTask({
+        characterId: r.targetCharId, title: `协作帮办·${parentChar?.name || '同事'}求助`, prompt, expected: '给同事可直接采用的协作成果', mode: 'direct',
+        groupId: '', wsId: parent.wsId || helper.wsId || '',
+      })
+      st.isAssist = true
+      st.assistParentId = parent.id
+      st.assistGroupId = parent.groupId || ''
+      st.assistTargetId = r.targetCharId
+      st.assistRequest = r.request
+      this.emitTask(st)
+      existingChildren.push(st)
+      groupCount++
+      this.emit({ type: 'peer_assist', phase: 'start', taskId: st.id, helperId: r.targetCharId, helperName: helper.name, requesterId: parent.characterId, requesterName: parentChar?.name || '同事', request: r.request.slice(0, 80) })
+    }
+    if (existingChildren.length) this.kick()
+  }
+
+  private handlePeerAssistCompletion(t: Cfg, pendingPeerReqs: Array<{ targetCharId: string; targetName: string; request: string }>): void {
+    if (this.disposed) return
+    if (t.isAssist) {
+      const parent = t.assistParentId ? this.tasks.get(t.assistParentId) : null
+      const requesterName = parent ? (this.chars.get(parent.characterId)?.name || '同事') : '同事'
+      if (t.status === 'done' && t.report.trim()) {
+        const oneLine = t.report.replace(/\s+/g, ' ').slice(0, 150)
+        try { this.postBlackboard({ kind: '发现', text: `${requesterName} 的求助（${(t.assistRequest || '').slice(0, 40)}）→ ${this.chars.get(t.characterId)?.name || '同事'}：${oneLine}` }, { fromAgent: true, characterId: t.characterId, taskId: t.id }) } catch {}
+        this.emit({ type: 'peer_assist', phase: 'done', taskId: t.id, helperId: t.characterId, helperName: this.chars.get(t.characterId)?.name || '同事', requesterId: parent?.characterId || '', requesterName, request: String(t.assistRequest || '').slice(0, 80) })
+      } else if (t.status === 'failed') {
+        this.emit({ type: 'peer_assist', phase: 'failed', taskId: t.id, helperId: t.characterId, helperName: this.chars.get(t.characterId)?.name || '同事', requesterId: parent?.characterId || '', requesterName, request: String(t.assistRequest || '').slice(0, 80) })
+      }
+      return
+    }
+    if (t.kind === 'work' && !t.isAssist && t.status === 'done' && pendingPeerReqs?.length) this.spawnPeerAssists(t, pendingPeerReqs)
+  }
+
+  private openSummaryTask(g: Cfg): Cfg | null {
+    for (const t of this.tasks.values()) {
+      if (t.kind === 'summary' && t.groupId === g.id && !isTerminalTask(t.status)) return t
+    }
+    return null
+  }
+
+  private settleGroupStatus(g: Cfg, subs: Cfg[]): void {
+    const okCount = subs.filter((s: Cfg) => s.status === 'done').length
+    const allOk = subs.length > 0 && okCount === subs.length
+    g.status = allOk ? 'done' : 'failed'
+    g.phaseText = allOk
+      ? (g.autoReview !== false && g.reviewPassed === false && !!g.reviewSummary ? '已完成（有未达标项，见审阅说明）' : '已完成')
+      : (okCount > 0 ? `部分完成 ${okCount}/${subs.length} · 可补跑未完成任务` : '未完成')
+    if (!allOk) g.error = g.error || `${subs.length - okCount} 个子任务未成功交付（失败 / 停止 / 跳过）`
+    g.finishedAt = Date.now()
+  }
+
   private afterTaskSettled(t: Cfg): void {
     if (t.kind === 'summary') {
-      const g = this.groups.get(t.groupId)
-      if (g && !g.finishedAt) {
-        g.summaryTaskId = t.id
-        g.finalReport = t.report || (t.error ? `汇总未完成：${t.error}` : '')
+      this.summaryInFlight.delete(t.groupId || '')
+      const g = t.groupId ? this.groups.get(t.groupId) : null
+      if (g && g.status !== 'stopped' && !g.finishedAt && t.id === g.summaryTaskId) {
         const subs: Cfg[] = (g.taskIds || []).map((id: string) => this.tasks.get(id)).filter(Boolean)
-        const okCount = subs.filter((s: Cfg) => s.status === 'done').length
-        g.status = okCount > 0 ? 'done' : 'failed'
-        if (!okCount && !g.error) g.error = '所有子任务均未成功完成，详情见各成员汇报'
-        g.finishedAt = Date.now()
-        this.summaryInFlight.delete(g.id)
-        this.emitGroup(g)
-        this.emit({ type: 'group_done', groupId: g.id, characterId: g.managerId, status: g.status })
+        // 若还有子任务或审阅在跑（例如新一轮返工已开始），旧汇总不得覆盖当前协同状态
+        if (!this.reviewInFlight.has(g.id) && subs.every((s: Cfg) => isTerminalTask(s.status))) {
+          g.finalReport = t.report || (t.error ? `汇总未完成：${t.error}\n\n` : '') + subs.filter((s: Cfg) => s.report).map((s: Cfg) => `【${s.title}】\n${s.report}`).join('\n\n---\n\n')
+          this.settleGroupStatus(g, subs)
+          this.emitGroup(g)
+          this.emit({ type: 'group_done', groupId: g.id, characterId: g.managerId, status: g.status })
+        }
       }
       this.kick()
+      return
+    }
+    if (t.kind === 'review') {
+      const g = t.groupId ? this.groups.get(t.groupId) : null
+      if (g) this.reviewInFlight.delete(g.id)
+      if (g) this.finishAutoReview(g, t)
       return
     }
     const groupIds = new Set<string>()
     for (const g of this.groups.values()) {
       if ((g.taskIds || []).includes(t.id)) groupIds.add(g.id)
     }
-    for (const gid of groupIds) {
-      const g = this.groups.get(gid)
-      if (!g || g.status === 'stopped' || g.finishedAt) continue
-      const subs: Cfg[] = (g.taskIds || []).map((id: string) => this.tasks.get(id)).filter(Boolean)
-      if (!subs.length || !subs.every((s: Cfg) => isTerminalTask(s.status))) continue
-      const okCount = subs.filter((s: Cfg) => s.status === 'done').length
-      if (g.mode === 'manager' && okCount > 0 && !this.summaryInFlight.has(g.id)) {
-        this.summaryInFlight.add(g.id)
-        const mgr = this.chars.get(g.managerId) || this.managerChar()
-        if (mgr) {
-          g.status = 'running'
-          g.phaseText = '主管正在汇总验收…'
-          this.emitGroup(g)
-          const digest = subs.map((s: Cfg) => `### ${s.title}（${this.chars.get(s.characterId)?.name || ''} · ${s.status}）\n${(s.report || s.error || '无产出').slice(0, 5000)}`).join('\n\n')
-          const st = this.newTask({
-            characterId: mgr.id, groupId: g.id, kind: 'summary', mode: 'manager',
-            title: `汇总验收：${g.title}`,
-            prompt: `【用户原始目标】\n${g.prompt}\n\n你刚才安排团队并行/协同完成了下面的子任务，现在请作为负责人做最终汇总验收：整合可交付成果、指出仍存在的风险或未通过项、给用户一份精炼清楚的总汇报。如果子任务已经产出完整可用的文档/代码，直接整合引用，不要无意义重写。\n\n${digest}`,
-            expected: '面向用户的最终交付汇报',
-            wsId: g.wsId || '',
-          })
-          g.summaryTaskId = st.id
-          this.emitTask(st)
-          this.emitGroup(g)
-          this.kick()
-          continue
-        }
-      }
-      g.status = okCount > 0 ? 'done' : 'failed'
-      if (g.status === 'failed') g.error = '团队没有子任务成功完成'
-      g.finalReport = subs.filter((s: Cfg) => s.report).map((s: Cfg) => `【${s.title}】\n${s.report}`).join('\n\n---\n\n')
-      g.finishedAt = Date.now()
-      this.emitGroup(g)
-      this.emit({ type: 'group_done', groupId: g.id, characterId: g.managerId, status: g.status })
-    }
+    for (const gid of groupIds) { const g = this.groups.get(gid); if (g) g.subRev = (Number(g.subRev) || 0) + 1; this.evaluateGroupCompletion(gid) }
     this.kick()
+  }
+
+  private taskWorkspaceBase(t: Cfg): string {
+    const wsId = t.execWsId || t.wsId || this.chars.get(t.characterId)?.wsId || ''
+    const baseRaw = t.worktree && !t.worktree.cleaned && t.worktree.path ? t.worktree.path : this.workspacePathOf(String(wsId))
+    return baseRaw ? resolve(baseRaw) : ''
+  }
+
+  private resultKindOf(name: string, isReport = false): 'html' | 'md' | 'csv' | 'code' | 'report' {
+    if (isReport) return 'report'
+    const low = String(name || '').toLowerCase()
+    if (low.endsWith('.html') || low.endsWith('.htm')) return 'html'
+    if (low.endsWith('.csv') || low.endsWith('.tsv')) return 'csv'
+    if (low.endsWith('.md') || low.endsWith('.markdown')) return 'md'
+    return 'code'
+  }
+
+  /** 给成果速览窗与旧任务补全文件用的统一成果清单：网页 > 结果报告 > CSV 表格 > 代码 > 汇报文档。 */
+  getTaskResult(taskId: string): Cfg | null {
+    const t = this.tasks.get(taskId)
+    if (!t) return null
+    const items: Cfg[] = []
+    const seenNames = new Set<string>()
+    const push = (it: Cfg) => {
+      const key = `${it.source}:${it.source === 'deliverable' ? it.index : encodeURIComponent(it.relPath || it.name)}`
+      items.push({ ...it, key })
+      seenNames.add(String(it.name).toLowerCase())
+    }
+    for (const d of (t.deliverables || [])) {
+      push({ key: '', name: d.name, kind: d.kind === 'html' ? 'html' : d.kind === 'report' ? 'report' : this.resultKindOf(d.name), source: 'deliverable', index: d.index, relPath: d.path || '', size: d.size })
+    }
+    const base = this.taskWorkspaceBase(t)
+    const wsId = t.execWsId || t.wsId || this.chars.get(t.characterId)?.wsId || ''
+    if (base && existsSync(base)) {
+      try {
+        const exts = new Set(['.html', '.htm', '.md', '.markdown', '.csv', '.tsv', '.json', '.js', '.mjs', '.cjs', '.ts', '.py', '.css', '.txt'])
+        const extras = readdirSync(base)
+          .filter((name) => !name.startsWith('.') && name !== 'package-lock.json' && exts.has(extname(name).toLowerCase()) && !seenNames.has(name.toLowerCase()))
+          .map((name) => ({ name, st: statSync(join(base, name)) }))
+          .filter((x) => x.st.isFile() && x.st.size <= 4 * 1024 * 1024)
+          .sort((a, b) => b.st.mtimeMs - a.st.mtimeMs)
+          .slice(0, 16)
+        for (const f of extras) push({ name: f.name, kind: this.resultKindOf(f.name), source: 'workspace', relPath: f.name, size: f.st.size })
+      } catch { /* ignore */ }
+    }
+    const order: Record<string, number> = { html: 0, md: 1, csv: 2, code: 3, report: 4 }
+    const sorted = [...items].sort((a, b) => (order[a.kind] ?? 5) - (order[b.kind] ?? 5) || String(a.name).localeCompare(String(b.name)))
+    sorted.forEach((it, i) => { it.key = `r${i}` })
+    return {
+      ok: true, taskId: t.id, title: t.title, status: t.status, report: t.report || '', runLogs: t.runLogs || [],
+      wsId: String(wsId || ''), items: sorted,
+    }
+  }
+
+  getTaskResultContent(taskId: string, key: string): Cfg | null {
+    const res = this.getTaskResult(taskId)
+    const item = res?.items?.find((x: Cfg) => x.key === key)
+    if (!res || !item) return { ok: false, error: '成果文件不存在' }
+    if (item.source === 'deliverable') {
+      const d = this.getDeliverableContent(taskId, Number(item.index) || 0)
+      if (!d || d.ok === false) return d
+      const kind = item.kind === 'report' ? 'report' : this.resultKindOf(d.name || item.name)
+      return { ...d, kind }
+    }
+    const t = this.tasks.get(taskId)!
+    const base = this.taskWorkspaceBase(t)
+    const rel = String(item.relPath || item.name)
+    const p = resolve(base, rel)
+    if (!base || !(p.startsWith(base + sep)) || !existsSync(p)) return { ok: false, error: '文件不在工作目录或已被移动' }
+    const st = statSync(p)
+    if (!st.isFile() || st.size > 4 * 1024 * 1024) return { ok: false, error: '文件过大或不是普通文件' }
+    return { ok: true, name: item.name, kind: item.kind, content: readFileSync(p, 'utf8'), path: rel, wsId: res.wsId, relPath: rel, taskTitle: res.title }
   }
 
   private writeOutbox(t: Cfg): void {
@@ -1422,9 +1771,34 @@ export class OfficeRuntime {
         writeFileSync(htmlFile, html, 'utf8')
         items.push({ name: '交互预览.html', kind: 'html', index: items.length, size: Buffer.byteLength(html), storedPath: htmlFile })
       }
+      const seenRel = new Set<string>()
       for (const p of (t.files || []).slice(0, 20)) {
-        items.push({ name: basename(p), kind: 'file', index: items.length, path: p })
+        const normP = String(p).replace(/\\/g, '/')
+        if (seenRel.has(normP)) continue
+        seenRel.add(normP)
+        items.push({ name: basename(normP), kind: /\.html?$/i.test(normP) ? 'html' : 'file', index: items.length, path: normP })
       }
+      // 补收脚本运行过程中生成的工作区文件（例如 node analyze.js 写出的 summary.md）
+      try {
+        const wsId = t.execWsId || t.wsId || this.chars.get(t.characterId)?.wsId || ''
+        const baseRaw = t.worktree && !t.worktree.cleaned && t.worktree.path ? t.worktree.path : this.workspacePathOf(String(wsId))
+        const base = baseRaw ? resolve(baseRaw) : ''
+        const startMs = Number(t.startedAt || t.createdAt || 0) - 5000
+        if (base && existsSync(base)) {
+          const exts = new Set(['.html', '.htm', '.md', '.csv', '.tsv', '.json', '.js', '.mjs', '.cjs', '.ts', '.py', '.txt'])
+          const found = readdirSync(base)
+            .filter((name) => !name.startsWith('.') && name !== 'package-lock.json' && exts.has(extname(name).toLowerCase()))
+            .map((name) => ({ name, st: statSync(join(base, name)) }))
+            .filter((x) => x.st.isFile() && x.st.mtimeMs >= startMs && x.st.size <= 4 * 1024 * 1024)
+            .sort((a, b) => b.st.mtimeMs - a.st.mtimeMs)
+          for (const f of found) {
+            if (items.length >= 14 || seenRel.has(f.name)) continue
+            seenRel.add(f.name)
+            items.push({ name: f.name, kind: /\.html?$/i.test(f.name) ? 'html' : 'file', index: items.length, path: f.name })
+          }
+        }
+      } catch { /* 目录扫描失败不影响已有交付 */ }
+      items.forEach((it, i) => { it.index = i })
       t.deliverables = items
       this.repo.saveTask(t)
     } catch { /* 产物落盘失败不影响任务完成 */ }
@@ -1439,7 +1813,7 @@ export class OfficeRuntime {
       const outDir = resolve(join(this.stores.sessions.getDataDir(), 'office_outbox'))
       const p = resolve(String(item.storedPath))
       if (p.startsWith(outDir + sep) && existsSync(p)) filePath = p
-    } else if (item.kind === 'file' && item.path) {
+    } else if ((item.kind === 'file' || item.kind === 'html') && item.path) {
       const wsId = t.execWsId || t.wsId || this.chars.get(t.characterId)?.wsId || ''
       const baseRaw = t.worktree && !t.worktree.cleaned && t.worktree.path ? t.worktree.path : this.workspacePathOf(String(wsId))
       const base = resolve(String(baseRaw || ''))
@@ -1450,29 +1824,89 @@ export class OfficeRuntime {
     const st = statSync(filePath)
     if (st.size > 4 * 1024 * 1024) return { ok: false, error: '文件超过 4MB，请到文件夹中直接查看', item }
     const content = readFileSync(filePath, 'utf8')
-    return { ok: true, name: item.name, kind: item.kind, content, path: item.path || filePath, taskTitle: t.title }
+    const wsId = t.execWsId || t.wsId || this.chars.get(t.characterId)?.wsId || ''
+    return { ok: true, name: item.name, kind: item.kind === 'html' ? 'html' : item.kind, content, path: item.path || filePath, taskTitle: t.title, wsId: item.storedPath ? '' : String(wsId), relPath: item.storedPath ? '' : String(item.path || '') }
+  }
+
+  deleteTask(taskId: string): void {
+    const t = this.tasks.get(taskId)
+    if (!t) return
+    if (t.status === 'running' || this.activeRuns.has(taskId)) throw new Error('任务正在执行中，请先停止再删除')
+    if (t.status === 'queued') { t.status = 'stopped'; t.phase = 'stopped'; t.finishedAt = Date.now(); this.repo.saveTask(t) }
+    this.tasks.delete(taskId)
+    this.repo.deleteTasks([taskId])
+    for (const g of this.groups.values()) {
+      const idx = (g.taskIds || []).indexOf(taskId)
+      if (idx >= 0) {
+        g.taskIds = g.taskIds.filter((id: string) => id !== taskId)
+        if (g.summaryTaskId === taskId) g.summaryTaskId = ''
+        this.emitGroup(g)
+      }
+    }
+    this.emit({ type: 'task_deleted', taskId, groupId: t.groupId || '' })
+    this.kick()
+  }
+
+  clearTasks(mode = 'finished'): Cfg {
+    const ids: string[] = []
+    for (const t of [...this.tasks.values()]) {
+      if (t.status === 'running' || this.activeRuns.has(t.id)) continue
+      if (mode === 'done' ? t.status === 'done' : isTerminalTask(t.status)) { ids.push(t.id); this.tasks.delete(t.id) }
+    }
+    if (ids.length) {
+      const set = new Set(ids)
+      this.repo.deleteTasks(ids)
+      for (const g of this.groups.values()) {
+        const before = (g.taskIds || []).length
+        g.taskIds = (g.taskIds || []).filter((id: string) => !set.has(id))
+        if (g.taskIds.length !== before) {
+          if (g.summaryTaskId && set.has(g.summaryTaskId)) g.summaryTaskId = ''
+          this.emitGroup(g)
+        }
+      }
+      for (const id of ids) {
+        const timer = this.flushTimers.get(id)
+        if (timer) { clearTimeout(timer); this.flushTimers.delete(id) }
+      }
+      this.emit({ type: 'tasks_cleared', taskIds: ids, count: ids.length })
+      this.kick()
+    }
+    return { ok: true, removed: ids.length }
   }
 
   cancelTask(taskId: string): boolean {
     const t = this.tasks.get(taskId)
     if (!t || isTerminalTask(t.status)) return false
     if (t.status === 'queued') {
-      t.status = 'stopped'; t.finishedAt = Date.now(); t.error = '已取消排队'
+      t.status = 'stopped'; t.phase = 'stopped'; t.finishedAt = Date.now(); t.error = '已取消排队'; t.activityText = '已取消排队'
+      const curRt = this.charRt.get(t.characterId)
+      if (curRt && curRt.taskId === t.id) this.patchCharRt(t.characterId, { phase: 'idle', activityText: '待命中', taskId: null, groupId: null, pendingCard: null }, '')
       this.emitTask(t)
       this.afterTaskSettled(t)
       return true
     }
-    t.status = 'stopped'; t.error = '已手动停止'
+    // 先作废本次运行代号并立即释放角色/并发槽，不等底层流慢吞吞收尾；晚到的旧回调会被 runTokens 拦截
+    this.runTokens.delete(taskId)
+    const r = this.activeRuns.get(taskId)
+    this.activeRuns.delete(taskId)
+    if (this.runningByChar.get(t.characterId) === taskId) this.runningByChar.delete(t.characterId)
+    t.status = 'stopped'; t.phase = 'stopped'; t.error = '已手动停止'; t.finishedAt = t.finishedAt || Date.now(); t.activityText = '已手动停止'
     const rt = this.charRt.get(t.characterId)
     if (rt?.pendingCard) {
       const pc = rt.pendingCard
-      if (pc.kind === 'confirm') confirmRouteHandler({ id: pc.id, ok: false })
-      else answerChoiceRouteHandler({ id: pc.id, custom: '任务已被用户停止' })
       rt.pendingCard = null
+      try {
+        if (pc.kind === 'confirm') confirmRouteHandler({ id: pc.id, ok: false })
+        else answerChoiceRouteHandler({ id: pc.id, custom: '任务已被用户停止' })
+      } catch { /* ignore */ }
     }
-    const r = this.activeRuns.get(taskId)
-    r?.cancel()
+    try { r?.cancel() } catch { /* cancel 异常不影响槽位释放 */ }
+    const curRt = this.charRt.get(t.characterId)
+    if (curRt && (curRt.taskId === t.id || curRt.phase !== 'meeting')) {
+      this.patchCharRt(t.characterId, { phase: 'idle', activityText: '已停止', taskId: null, groupId: null, pendingCard: null }, '')
+    }
     this.emitTask(t)
+    this.afterTaskSettled(t)
     return true
   }
 
@@ -1481,7 +1915,7 @@ export class OfficeRuntime {
     if (!g) throw new Error('协同单不存在')
     const tok = this.planTokens.get(groupId)
     if (tok) tok.cancelled = true
-    for (const tid of [...(g.taskIds || []), g.summaryTaskId].filter(Boolean)) this.cancelTask(tid)
+    for (const t of [...this.tasks.values()]) if (t.groupId === groupId) this.cancelTask(t.id)
     g.status = 'stopped'
     g.finishedAt = Date.now()
     this.emitGroup(g)
@@ -1513,6 +1947,7 @@ export class OfficeRuntime {
     const r = this.activeRuns.get(taskId)
     if (t.status === 'running' && r) {
       r.inject(msg)
+      t.pendingUserSupplements = [...(Array.isArray(t.pendingUserSupplements) ? t.pendingUserSupplements : []), msg].slice(-10)
       t.steps = t.steps || []
       t.steps.push({ ts: Date.now(), name: 'user_inject', text: `现场补充：${msg.slice(0, 80)}`, done: true, ok: true })
       this.emitTask(t)
@@ -1531,15 +1966,21 @@ export class OfficeRuntime {
     if (!t) throw new Error('任务不存在')
     if (!isTerminalTask(t.status) || this.activeRuns.has(taskId)) throw new Error('任务还在执行中')
     t.status = 'queued'; t.phase = 'queued'; t.error = ''; t.report = ''; t.liveText = ''
-    t.steps = []; t.files = []; t.deliverables = []; t.waitingReason = ''; t.worktree = null; t.execWsId = ''; t.finishedAt = null; t.attempt = (t.attempt || 1) + 1
+    t.steps = []; t.files = []; t.deliverables = []; t.waitingReason = ''; t.worktree = null; t.execWsId = ''; t.startedAt = null; t.finishedAt = null; t.attempt = (t.attempt || 1) + 1
     if (t.groupId) {
       const g = this.groups.get(t.groupId)
       if (g) {
-        g.status = 'running'; g.finishedAt = null; g.error = ''; g.summaryTaskId = ''
+        const isSummaryRetry = t.kind === 'summary'
+        const openSum = this.openSummaryTask(g)
+        if (openSum && openSum.id !== t.id) this.cancelTask(openSum.id)
+        this.summaryInFlight.delete(g.id)
+        g.status = 'running'; g.finishedAt = null; g.error = ''; g.summaryTaskId = isSummaryRetry ? t.id : ''
+        g.reviewPassed = false; g.phaseText = isSummaryRetry ? '主管正在汇总验收…' : '补跑未完成任务中…'
+        if (isSummaryRetry) this.summaryInFlight.add(g.id)
         for (const sid of (g.taskIds || [])) {
           const s = this.tasks.get(sid)
           if (s && s.status === 'skipped') {
-            s.status = 'queued'; s.error = ''; s.finishedAt = null
+            s.status = 'queued'; s.phase = 'queued'; s.error = ''; s.finishedAt = null; s.waitingReason = ''
             this.emitTask(s)
           }
         }
@@ -1554,12 +1995,28 @@ export class OfficeRuntime {
   ackCard(taskId: string, cardId: string): void {
     const t = this.tasks.get(taskId)
     const charId = t?.characterId || [...this.charRt.entries()].find(([, rt]) => rt.pendingCard?.id === cardId)?.[0] || ''
+    this.clearCharPendingCard(charId)
+  }
+
+  private clearCharPendingCard(charId: string): void {
     const rt = this.charRt.get(charId)
-    if (rt?.pendingCard && (!cardId || rt.pendingCard.id === cardId)) {
-      rt.pendingCard = null
-      rt.phase = t && !isTerminalTask(t.status) ? 'thinking' : 'idle'
-      rt.activityText = rt.taskId ? '继续执行中…' : '待命中'
-      this.emitChar(charId)
+    if (!rt?.pendingCard) return
+    rt.pendingCard = null
+    rt.phase = rt.taskId ? 'thinking' : 'idle'
+    rt.activityText = rt.taskId ? '继续执行中…' : '待命中'
+    const tid = rt.taskId
+    const t = tid ? this.tasks.get(tid) : null
+    if (t && !isTerminalTask(t.status) && t.phase === 'waiting_human') {
+      t.phase = 'thinking'
+      t.activityText = rt.activityText
+      this.emitTask(t)
+    }
+    this.emitChar(charId)
+  }
+
+  private pruneStalePendingCards(): void {
+    for (const [charId, rt] of this.charRt.entries()) {
+      if (rt.pendingCard && !isPendingCardOpen(rt.pendingCard.id)) this.clearCharPendingCard(charId)
     }
   }
 
@@ -1619,13 +2076,17 @@ export class OfficeRuntime {
     if (!g) throw new Error('协同单不存在')
     const badTasks: Cfg[] = (g.taskIds || []).map((id: string) => this.tasks.get(id)).filter((t: Cfg | undefined): t is Cfg => !!t && ['failed', 'stopped', 'skipped'].includes(t.status))
     if (!badTasks.length) throw new Error('该协同组里没有需要补跑的失败/跳过任务')
+    const openSum = this.openSummaryTask(g)
+    if (openSum) this.cancelTask(openSum.id)
     for (const t of badTasks) {
       t.status = 'queued'; t.phase = 'queued'; t.error = ''; t.report = ''; t.liveText = ''
       t.steps = []; t.deliverables = []; t.waitingReason = ''; t.worktree = null; t.execWsId = ''
-      t.finishedAt = null; t.attempt = (t.attempt || 1) + 1
+      t.startedAt = null; t.finishedAt = null; t.attempt = (t.attempt || 1) + 1
       this.emitTask(t)
     }
     g.status = 'running'; g.finishedAt = null; g.error = ''; g.summaryTaskId = ''; g.finalReport = ''
+    g.reviewPassed = false; g.reviewCount = 0; g.autoReworkCount = 0; g.reviewRound = 0; g.reviewSummary = ''
+    g.phaseText = '补跑未完成任务中…'
     this.summaryInFlight.delete(groupId)
     this.emitGroup(g)
     this.kick()
@@ -1946,6 +2407,645 @@ export class OfficeRuntime {
     }
     void this.planGroup(group.id, `会议已经讨论过方向，请直接根据纪要中的行动项拆解 2~6 个可执行子任务，附带给每位执行者参考的完整会议背景。`)
     return { ok: true, group, mode: 'replan' }
+  }
+
+  // —— Phase 3：定时排班值班 ——
+  listRoutines(): Cfg[] {
+    return [...this.routines.values()].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0)).map((r) => ({ ...r }))
+  }
+
+  private saveAndEmitRoutine(r: Cfg): void {
+    r.updatedAt = Date.now()
+    this.routines.set(r.id, r)
+    this.repo.saveRoutine(r)
+    this.emit({ type: 'routine', routine: { ...r } })
+  }
+
+  createRoutine(body: Cfg): Cfg {
+    const r = sanitizeRoutineInput(body, this.chars, null)
+    this.saveAndEmitRoutine(r)
+    return { ...r }
+  }
+
+  updateRoutine(id: string, body: Cfg): Cfg {
+    const prev = this.routines.get(id)
+    if (!prev) throw new Error('排班不存在')
+    const next = sanitizeRoutineInput({ ...prev, ...body, id }, this.chars, prev)
+    if (next.enabled && !prev.enabled) {
+      next.consecutiveErrors = 0
+      if (next.lastStatus === 'circuit_paused' || next.lastStatus === 'quota_paused') next.lastStatus = ''
+    }
+    this.saveAndEmitRoutine(next)
+    return { ...next }
+  }
+
+  deleteRoutine(id: string): void {
+    if (!this.routines.has(id)) throw new Error('排班不存在')
+    this.routines.delete(id)
+    this.repo.deleteRoutine(id)
+    this.emit({ type: 'routine_deleted', routineId: id })
+  }
+
+  tickRoutines(nowMs = Date.now()): void {
+    if (this.disposed || this.settings.routinesEnabled === false) return
+    const maxC = clampInt(this.settings.concurrency, 1, 8, 6)
+    for (const r of this.routines.values()) {
+      if (!r.enabled || !Number(r.nextRunAt) || Number(r.nextRunAt) > nowMs) continue
+      if (this.routineInFlight.has(r.id)) continue
+      r.nextRunAt = computeRoutineNextRun(r, nowMs)
+      if (this.activeRuns.size >= maxC) {
+        r.nextRunAt = nowMs + 60_000
+        r.lastMessage = '办公室并发槽已满，本轮自动顺延 1 分钟'
+        this.saveAndEmitRoutine(r)
+        continue
+      }
+      this.saveAndEmitRoutine(r)
+      void this.executeRoutine(r.id, 'auto').catch(() => {})
+    }
+  }
+
+  async runRoutineNow(id: string): Promise<Cfg> {
+    return this.executeRoutine(id, 'manual')
+  }
+
+  private async executeRoutine(id: string, trigger: 'auto' | 'manual'): Promise<Cfg> {
+    const r = this.routines.get(id)
+    if (!r) throw new Error('排班不存在')
+    if (trigger === 'auto' && (this.settings.routinesEnabled === false || !r.enabled)) return { ...r }
+    const stillRunning = r.lastStatus === 'running' && (r.activeTaskIds || []).some((tid: string) => {
+      const t = this.tasks.get(tid)
+      return t && !isTerminalTask(t.status)
+    }) || (r.activeGroupId && this.groups.get(r.activeGroupId) && !this.groups.get(r.activeGroupId)!.finishedAt)
+    if (this.routineInFlight.has(id) || stillRunning) {
+      if (trigger === 'auto') { r.nextRunAt = computeRoutineNextRun(r, Date.now()); this.saveAndEmitRoutine(r); return { ...r } }
+      throw new Error('该排班上一轮任务还在执行中，请等本轮完成后再手动触发')
+    }
+
+    this.routineInFlight.add(id)
+    r.lastRunAt = Date.now()
+    r.runCount = Number(r.runCount || 0) + 1
+    r.lastStatus = 'running'
+    r.lastMessage = trigger === 'manual' ? '手动触发，正在下发…' : '排班到点自动下发…'
+    r.lastTaskId = ''
+    r.lastGroupId = ''
+    r.activeTaskIds = []
+    r.activeGroupId = ''
+    this.saveAndEmitRoutine(r)
+
+    const dispatchMode = r.mode === 'direct' ? 'direct' : r.mode
+    try {
+      const res = await this.dispatch({
+        mode: dispatchMode, targetIds: r.targetIds, prompt: r.prompt, wsId: r.wsId,
+        useWorktree: r.useWorktree === true, confirmPlan: r.confirmPlan === true,
+      })
+      const cur = this.routines.get(id)
+      if (!cur) return { ok: false }
+      if (res.groupId) {
+        cur.lastGroupId = res.groupId
+        cur.activeGroupId = res.groupId
+        this.routineGroupLinks.set(res.groupId, id)
+        cur.lastMessage = r.confirmPlan ? '正在拆单（已开启先审协同单，拆好后等你确认）' : '已自动下发协同任务，正在执行…'
+        this.saveAndEmitRoutine(cur)
+        this.checkRoutineLinksForGroup(res.groupId)
+        const g = this.groups.get(res.groupId)
+        if (g?.mode !== 'manager' && Array.isArray(g?.taskIds)) cur.activeTaskIds = [...g.taskIds]
+        this.saveAndEmitRoutine(cur)
+      } else if (res.taskId) {
+        cur.lastTaskId = res.taskId
+        cur.activeTaskIds = [res.taskId]
+        this.routineTaskLinks.set(res.taskId, id)
+        this.saveAndEmitRoutine(cur)
+        this.checkRoutineLinksForTask(res.taskId)
+      } else {
+        this.settleRoutineOutcome(cur, false, '下发接口未返回有效任务标识', 'failed')
+      }
+      return { ...this.routines.get(id)! }
+    } catch (e: any) {
+      const cur = this.routines.get(id)
+      this.routineInFlight.delete(id)
+      if (cur) this.settleRoutineOutcome(cur, false, cleanError(e?.message || String(e)), 'failed')
+      return cur ? { ...cur } : { ok: false }
+    }
+  }
+
+  private checkRoutineLinksForTask(taskId: string): void {
+    const rid = this.routineTaskLinks.get(taskId)
+    if (!rid) return
+    const t = this.tasks.get(taskId)
+    if (!t || !isTerminalTask(t.status)) return
+    this.routineTaskLinks.delete(taskId)
+    const r = this.routines.get(rid)
+    if (!r) return
+    r.lastTaskId = taskId
+    r.activeTaskIds = (r.activeTaskIds || []).filter((id: string) => id !== taskId)
+    const remaining = (r.activeTaskIds || []).some((id: string) => {
+      const x = this.tasks.get(id)
+      return x && !isTerminalTask(x.status)
+    })
+    if (remaining || r.lastStatus !== 'running') { this.saveAndEmitRoutine(r); return }
+    this.routineInFlight.delete(rid)
+    const ok = t.status === 'done'
+    this.settleRoutineOutcome(r, ok, ok ? (t.report || '本轮排班完成').split('\n')[0]!.slice(0, 120) : (t.error || `本轮排班状态：${t.status}`), t.status === 'done' ? 'done' : t.status)
+  }
+
+  private checkRoutineLinksForGroup(groupId: string): void {
+    const rid = this.routineGroupLinks.get(groupId)
+    if (!rid) return
+    const g = this.groups.get(groupId)
+    if (!g) return
+    const r = this.routines.get(rid)
+    if (!r) { this.routineGroupLinks.delete(groupId); return }
+    if (g.status === 'awaiting_plan') {
+      this.routineGroupLinks.delete(groupId)
+      this.routineInFlight.delete(rid)
+      r.lastStatus = 'awaiting_plan'
+      r.lastMessage = '已自动拆好协同单，等你确认后开工（本轮不计成败）'
+      r.consecutiveErrors = 0
+      this.saveAndEmitRoutine(r)
+      return
+    }
+    if (!g.finishedAt || !['done', 'failed', 'stopped'].includes(g.status)) return
+    this.routineGroupLinks.delete(groupId)
+    this.routineInFlight.delete(rid)
+    r.lastGroupId = groupId
+    const subs: Cfg[] = (g.taskIds || []).map((id: string) => this.tasks.get(id)).filter(Boolean)
+    const okCount = subs.filter((s) => s.status === 'done').length
+    const ok = g.status === 'done' && (subs.length === 0 || okCount > 0)
+    this.settleRoutineOutcome(r, ok, ok ? `本轮协同完成 ${okCount}/${subs.length} 项` : (g.error || '本轮协同未成功完成'), ok ? 'done' : 'failed')
+  }
+
+  private settleRoutineOutcome(r: Cfg, ok: boolean, message: string, status: string): void {
+    r.lastStatus = status
+    r.lastMessage = String(message || '').slice(0, 300)
+    this.routineInFlight.delete(r.id)
+    if (ok) {
+      r.successCount = Number(r.successCount || 0) + 1
+      r.consecutiveErrors = 0
+    } else {
+      r.failCount = Number(r.failCount || 0) + 1
+      r.consecutiveErrors = Number(r.consecutiveErrors || 0) + 1
+      if (isQuotaError(r.lastMessage)) {
+        r.enabled = false
+        r.lastStatus = 'quota_paused'
+        r.lastMessage = `遇到模型额度不足，已自动暂停该排班防扣费空转：${r.lastMessage.slice(0, 120)}`
+      } else if (r.consecutiveErrors >= 3) {
+        r.enabled = false
+        r.lastStatus = 'circuit_paused'
+        r.lastMessage = `连续 ${r.consecutiveErrors} 次执行未成功，已自动暂停排班。排查原因后重新开启即可恢复。`
+      }
+    }
+    this.saveAndEmitRoutine(r)
+  }
+
+  // —— Phase 3：验收通过 / 退回返工闭环 ——
+  private requeueTaskForRework(t: Cfg, feedback: string): void {
+    const u0 = t.usage
+    if (u0 && (u0.prompt || u0.completion)) {
+      const p = t.usagePrior || { prompt: 0, completion: 0, cached: 0, cost: null }
+      t.usagePrior = {
+        prompt: (Number(p.prompt) || 0) + (Number(u0.prompt) || 0),
+        completion: (Number(p.completion) || 0) + (Number(u0.completion) || 0),
+        cached: (Number(p.cached) || 0) + (Number(u0.cached) || 0),
+        cost: p.cost != null || u0.cost != null ? (Number(p.cost) || 0) + (Number(u0.cost) || 0) : null,
+      }
+    }
+    t.lastReportSnapshot = String(t.report || '').slice(0, 3000)
+    t.lastFeedback = feedback
+    t.reworkCount = Number(t.reworkCount || 0) + 1
+    t.attempt = Number(t.attempt || 1) + 1
+    t.reviewStatus = 'rejected'
+    t.status = 'queued'; t.phase = 'queued'; t.error = ''; t.report = ''; t.liveText = ''
+    t.steps = []; t.files = []; t.deliverables = []; t.waitingReason = ''; t.worktree = null; t.execWsId = ''
+    t.startedAt = null; t.finishedAt = null
+    this.patchCharRt(t.characterId, { phase: 'research', activityText: '收到修改意见，排队等返工…', taskId: null, groupId: t.groupId || null, pendingCard: null }, `收到修改意见：${feedback}`.slice(0, 48), 'alert')
+    this.emitTask(t)
+  }
+
+  reviewTask(taskId: string, body: Cfg): Cfg {
+    const t = this.tasks.get(taskId)
+    if (!t) throw new Error('任务不存在')
+    if (!isTerminalTask(t.status) || this.activeRuns.has(taskId)) throw new Error('任务还在执行或排队中，请等交付后再验收')
+    const approved = body.approved === true
+    const feedback = String(body.feedback || '').trim().slice(0, 4000) || (approved ? '验收通过，符合预期。' : '未达预期：请对照验收标准核查完整性、准确性后重点改进再提交。')
+    const reviewer = String(body.reviewer || '用户拍板').slice(0, 30)
+    t.reviews = [...(t.reviews || []), { ts: Date.now(), reviewer, approved, feedback }].slice(-10)
+    t.reviewStatus = approved ? 'approved' : 'rejected'
+    if (approved) {
+      this.emitTask(t)
+      this.patchCharRt(t.characterId, { activityText: '成果已验收通过' }, '验收通过啦，谢谢认可！')
+      this.emit({ type: 'review', taskId, characterId: t.characterId, approved: true, feedback })
+      return t
+    }
+
+    this.requeueTaskForRework(t, feedback)
+    if (t.groupId) {
+      const g = this.groups.get(t.groupId)
+      if (g) {
+        const openSum = this.openSummaryTask(g)
+        if (openSum) this.cancelTask(openSum.id)
+        this.summaryInFlight.delete(g.id)
+        g.status = 'running'; g.finishedAt = null; g.error = ''; g.summaryTaskId = ''
+        g.reviewPassed = false; g.reviewCount = 0; g.autoReworkCount = 0; g.reviewRound = 0; g.reviewTaskId = ''
+        g.phaseText = '人工退回返工中…'
+        for (const sid of (g.taskIds || [])) {
+          const s = this.tasks.get(sid)
+          if (s && s.status === 'skipped') {
+            s.status = 'queued'; s.phase = 'queued'; s.error = ''; s.finishedAt = null; s.waitingReason = ''
+            this.emitTask(s)
+          }
+        }
+        this.emitGroup(g)
+      }
+    }
+    this.emit({ type: 'rework', taskId, characterId: t.characterId, feedback })
+    this.kick()
+    return t
+  }
+
+  reviewGroup(groupId: string, body: Cfg): Cfg {
+    const g = this.groups.get(groupId)
+    if (!g) throw new Error('协同单不存在')
+    const approved = body.approved === true
+    const feedback = String(body.feedback || '').trim().slice(0, 4000)
+    const subs: Cfg[] = (g.taskIds || []).map((id: string) => this.tasks.get(id)).filter(Boolean)
+    if (approved) {
+      g.reviewStatus = 'approved'
+      g.reviewFeedback = feedback || '整单验收通过'
+      for (const s of subs) if (s.status === 'done') { s.reviewStatus = 'approved'; this.emitTask(s) }
+      this.emitGroup(g)
+      return this.getGroupDetail(groupId)!
+    }
+
+    let targets: Cfg[] = Array.isArray(body.taskIds) && body.taskIds.length
+      ? subs.filter((s) => body.taskIds.includes(s.id))
+      : subs.filter((s) => ['done', 'failed', 'stopped', 'skipped'].includes(s.status))
+    targets = targets.filter((s) => isTerminalTask(s.status) && !this.activeRuns.has(s.id))
+    if (!targets.length) throw new Error('没有处于已完成/已结束状态的可返工子任务')
+    const fb = feedback || '整单审阅未通过，请结合验收标准与本任务职责重点改进后重新提交。'
+    g.reviewStatus = 'rejected'
+    g.reviewFeedback = fb
+    for (const t of targets) this.requeueTaskForRework(t, fb)
+    const openSum = this.openSummaryTask(g)
+    if (openSum) this.cancelTask(openSum.id)
+    this.summaryInFlight.delete(groupId)
+    g.status = 'running'; g.finishedAt = null; g.error = ''; g.summaryTaskId = ''
+    g.reviewPassed = false; g.reviewCount = 0; g.autoReworkCount = 0; g.reviewRound = 0; g.reviewTaskId = ''
+    g.phaseText = '人工退回返工中…'
+    // 被跳过且未被选中的下游一并重新排队
+    for (const s of subs) {
+      if (s.status === 'skipped' && !targets.some((x) => x.id === s.id)) {
+        s.status = 'queued'; s.phase = 'queued'; s.error = ''; s.finishedAt = null; s.waitingReason = ''
+        this.emitTask(s)
+      }
+    }
+    this.emitGroup(g)
+    this.kick()
+    return this.getGroupDetail(groupId)!
+  }
+
+  // —— Phase 3：角色/团队配方导入 ——
+  importRecipes(raw: unknown): Cfg[] {
+    const freeCount = 8 - this.chars.size
+    if (freeCount <= 0) throw new Error('8 个工位都已满员，请先移除一位成员再导入配方')
+    const recipes = sanitizeRecipeList(raw, freeCount)
+    const wsExists = (id: string) => {
+      if (!id) return false
+      try { return !!this.stores.sessions.open().prepare('SELECT id FROM workspaces WHERE id=?').get(id) } catch { return false }
+    }
+    const names = new Set([...this.chars.values()].map((c) => c.name))
+    const created: Cfg[] = []
+    for (const item of recipes) {
+      const baseName = String(item.name).slice(0, 20)
+      let nm = baseName
+      for (let n = 2; names.has(nm); n++) nm = `${baseName}·${n}`.slice(0, 24)
+      names.add(nm)
+      const wsId = wsExists(String(item.wsId || '')) ? String(item.wsId) : ''
+      created.push(this.createCharacter({ ...item, id: '', name: nm, wsId, deskIndex: null, isManager: false }))
+    }
+    return created
+  }
+
+  // —— Phase 3：今日站报（本地 0 token 汇总 + 可选 1 次模型润色 + HTML 海报入成果台） ——
+  async generateBriefing(opts: Cfg = {}): Promise<Cfg> {
+    const mgr = (opts.characterId && this.chars.get(String(opts.characterId))) || this.managerChar()
+    if (!mgr) throw new Error('办公室还没有成员，请先招募成员')
+    const st = this.getState()
+    const data = buildDailyBriefingData({
+      teamName: this.settings.teamName,
+      now: Date.now(),
+      characters: st.characters, tasks: [...this.tasks.values()],
+      groups: [...this.groups.values()], meetings: [...this.meetings.values()],
+      usageToday: st.usageToday,
+    })
+    let md = renderBriefingMarkdown(data)
+    let polished = false
+    if (opts.polish === true) {
+      const cfg = loadConfig(this.stores.cfg)
+      const model = mgr.model || cfg.model || ''
+      const prov = providerForModel(cfg, model, mgr.providerId || undefined)
+      const usageList: Cfg[] = []
+      const res = await llmOnceDetailed(this.stores.cfg, cfg, [
+        { role: 'system', content: '你是团队主管，请把下面这份办公室站报原始数据润色成一份结构清晰、有重点、有行动指向的团队日报（Markdown 格式，保留全部关键数字、成员战况表和交付清单，不要编造数据，不要写客套废话）。' },
+        { role: 'user', content: md },
+      ], {
+        model, provider: prov || undefined, maxTokens: 2200, timeoutMs: 90_000,
+        extraBody: { temperature: 0.4, ...thinkingParams(model, 'low') },
+        onUsage: (u) => { usageList.push(u as unknown as Cfg) },
+      })
+      if (!res.error && res.text && res.text.trim().length >= 20) {
+        md = `${res.text.trim()}\n\n---\n*由 ${mgr.name} 在本地真实统计基础上润色生成（${data.dateStr}）。*`
+        polished = true
+        try {
+          const lastU = usageList.length ? usageList[usageList.length - 1]! : (res.usage as Cfg || {})
+          const p = Number(lastU.prompt || 0)
+          const c = Number(lastU.completion || 0)
+          this.stores.sessions.logUsage({
+            ts: Date.now() / 1000, provider: String(prov?.name || prov?.id || ''), model,
+            prompt: p, completion: c, cached: Number(lastU.cached || 0), cost: 0, rounds: 1, conv_id: `office_briefing_${Date.now()}`, kind: 'office_briefing',
+          })
+        } catch { /* 记账失败不影响报告 */ }
+      } else {
+        md += `\n\n> 注：主管模型润色未完成（${cleanError(res.error || '模型返回为空').slice(0, 80)}），以上为实时统计原文。`
+      }
+    }
+
+    const t = this.newTask({
+      characterId: mgr.id, title: `今日团队站报 · ${data.dateStr}`,
+      prompt: '一键汇总今日办公室任务、交付成果、花费开销与风险卡点生成站报',
+      expected: 'Markdown 站报与 HTML 站报海报', mode: 'briefing', wsId: '',
+    })
+    t.status = 'done'; t.phase = 'done'; t.report = md; t.startedAt = Date.now(); t.finishedAt = Date.now()
+    this.tasks.set(t.id, t)
+    this.repo.saveTask(t)
+    this.writeOutbox(t)
+    const html = renderBriefingHtml({ ...data, now: Date.now() })
+    const outDir = join(this.stores.sessions.getDataDir(), 'office_outbox')
+    mkdirSync(outDir, { recursive: true })
+    const htmlFile = join(outDir, `${t.id}-briefing.html`)
+    writeFileSync(htmlFile, html, 'utf8')
+    const items: Cfg[] = Array.isArray(t.deliverables) ? t.deliverables : []
+    if (items[0]) items[0] = { ...items[0], name: '站报全文.md' }
+    items.push({ name: '站报海报.html', kind: 'html', index: items.length, size: Buffer.byteLength(html), storedPath: htmlFile })
+    t.deliverables = items
+    this.repo.saveTask(t)
+    this.emitTask(t)
+    this.patchCharRt(mgr.id, { phase: 'celebrate', activityText: '今日站报已出', taskId: null, groupId: null }, '今日团队站报整理好啦，快看成果台！')
+    return { ok: true, taskId: t.id, htmlIndex: items.length - 1, report: md, polished, deliverables: t.deliverables, briefing: data }
+  }
+
+  // —— 共享大脑黑板 ——
+  listBlackboard(): Cfg[] {
+    return [...this.blackboard.values()].sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (b.ts - a.ts)).map((e) => ({ ...e }))
+  }
+
+  postBlackboard(body: Cfg, opts: Cfg = {}): Cfg {
+    const clean = sanitizeBoardInput(body)
+    const fromAgent = !!opts.fromAgent
+    const cid = fromAgent ? String(opts.characterId || '') : ''
+    const authorName = fromAgent ? (this.chars.get(cid)?.name || '同事') : String(body.authorName || '你（老板）').slice(0, 24)
+    if (fromAgent) {
+      const norm = (v: unknown) => String(v || '').trim().replace(/\s+/g, ' ').toLowerCase()
+      const dup = [...this.blackboard.values()].find((e) => norm(e.text) === norm(clean.text))
+      if (dup) {
+        dup.ts = Date.now()
+        if (cid) { dup.authorCharId = cid; dup.authorName = authorName }
+        this.repo.saveBlackboardEntry(dup)
+        this.emit({ type: 'blackboard', entry: { ...dup } })
+        return { ...dup, deliveredTo: 0, deduped: true }
+      }
+    }
+    const entry: Cfg = {
+      id: idGen('bd'), kind: clean.kind, text: clean.text, pinned: clean.pinned,
+      authorCharId: cid, authorName, taskId: String(opts.taskId || ''), sopKey: String(body.sopKey || ''), ts: Date.now(),
+    }
+    this.blackboard.set(entry.id, entry)
+    this.repo.saveBlackboardEntry(entry)
+    this.repo.pruneBlackboard(50)
+    const keepIds = new Set([...this.blackboard.values()].sort((a, b) => (Number(b.pinned) - Number(a.pinned)) || (b.ts - a.ts)).slice(0, 60).map((x) => x.id))
+    for (const id of [...this.blackboard.keys()]) if (!keepIds.has(id)) this.blackboard.delete(id)
+    this.emit({ type: 'blackboard', entry: { ...entry } })
+    const deliveredTo = this.broadcastBoardToRunning(entry)
+    return { ...entry, deliveredTo }
+  }
+
+  toggleBlackboardPin(id: string, pinned?: boolean): Cfg {
+    const e = this.blackboard.get(id)
+    if (!e) throw new Error('黑板条目不存在')
+    e.pinned = pinned === undefined ? !e.pinned : !!pinned
+    this.repo.saveBlackboardEntry(e)
+    this.emit({ type: 'blackboard', entry: { ...e } })
+    return { ...e }
+  }
+
+  deleteBlackboard(id: string): void {
+    if (!this.blackboard.has(id)) throw new Error('黑板条目不存在')
+    this.blackboard.delete(id)
+    this.repo.deleteBlackboardEntry(id)
+    this.emit({ type: 'blackboard_deleted', boardId: id })
+  }
+
+  private broadcastBoardToRunning(entry: Cfg): number {
+    if (this.disposed) return 0
+    let delivered = 0
+    const now = Date.now()
+    const tip = `【团队黑板实时同步 · ${entry.kind}】${entry.authorName} 刚更新：「${entry.text}」。与你当前任务相关请参考遵循，无关可忽略继续干活。`.slice(0, 260)
+    for (const [taskId, run] of this.activeRuns.entries()) {
+      const t = this.tasks.get(taskId)
+      if (!t || t.status !== 'running' || t.kind === 'review') continue
+      if (entry.taskId && entry.taskId === taskId) continue // 自己刚产出的条目不给自己发
+      const last = this.boardInjectedAt.get(taskId) || 0
+      if (now - last < 20_000) continue // 每个运行中任务最多每 20 秒插播一次黑板，防刷屏
+      try { run.inject(tip); this.boardInjectedAt.set(taskId, now); delivered++ } catch { /* 注入失败不影响 */ }
+    }
+    return delivered
+  }
+
+  // —— 自动质检回环（质量审阅 → 退回返工 → 复审/主管汇总） ——
+  updateGroupReviewConfig(groupId: string, body: Cfg): Cfg {
+    const g = this.groups.get(groupId)
+    if (!g) throw new Error('协同单不存在')
+    if (typeof body.autoReview === 'boolean') g.autoReview = body.autoReview
+    if (typeof body.reviewerId === 'string') g.reviewerId = this.chars.has(body.reviewerId) ? body.reviewerId : ''
+    if (Number.isFinite(Number(body.maxReviewRounds))) g.maxReviewRounds = Math.max(1, Math.min(2, Math.trunc(Number(body.maxReviewRounds))))
+    this.emitGroup(g)
+    return this.getGroupDetail(groupId)!
+  }
+
+  private pickAutoReviewer(g: Cfg): Cfg | null {
+    if (g.reviewerId && this.chars.has(g.reviewerId) && !this.runningByChar.has(g.reviewerId)) return this.chars.get(g.reviewerId)!
+    const candidates = [...this.chars.values()].filter((c) => !this.runningByChar.has(c.id))
+    const qa = candidates.find((c) => c.department === '质量部' || /质量|审阅|测试|核查/.test(c.role || ''))
+    return qa || this.managerChar() || candidates[0] || null
+  }
+
+  private startAutoReview(g: Cfg): void {
+    const reviewer = this.pickAutoReviewer(g)
+    if (!reviewer) { g.reviewPassed = true; this.evaluateGroupCompletion(g.id); return }
+    this.reviewInFlight.add(g.id)
+    g.status = 'running'
+    g.phaseText = `${reviewer.name} 正在进行质量审阅…`
+    this.emitGroup(g)
+    const subs: Cfg[] = (g.taskIds || []).map((id: string) => this.tasks.get(id)).filter(Boolean)
+    const prompt = buildReviewPrompt(g, subs, reviewer.name, (id) => this.chars.get(id)?.name || '成员')
+    const st = this.newTask({
+      characterId: reviewer.id, groupId: g.id, kind: 'review', mode: 'review',
+      title: `质量审阅第 ${(g.reviewCount || 0) + 1} 轮：${g.title.slice(0, 30)}`,
+      prompt, expected: '严格 JSON 审阅结论', wsId: g.wsId || reviewer.wsId || '',
+    })
+    g.reviewCount = (g.reviewCount || 0) + 1
+    g.reviewRound = g.reviewCount
+    g.reviewTaskId = st.id
+    this.emitTask(st)
+    this.emitGroup(g)
+    this.kick()
+  }
+
+  private finishAutoReview(g: Cfg, reviewTask: Cfg): void {
+    this.reviewInFlight.delete(g.id)
+    g.reviewedSubRev = Number(g.subRev || 0)
+    if (g.status === 'stopped' || g.finishedAt) return
+    const subs: Cfg[] = (g.taskIds || []).map((id: string) => this.tasks.get(id)).filter(Boolean)
+    const verdict = reviewTask.status === 'done' ? parseReviewVerdict(reviewTask.report || reviewTask.liveText || '', subs.length) : null
+    if (!verdict) {
+      g.reviewSummary = reviewTask.status !== 'done'
+        ? `质量审阅未完成（${reviewTask.error || '已停止'}），已直接转主管汇总，未强制拦截`
+        : '审阅结论格式未按 JSON 返回，为防误伤已直接转主管汇总'
+      g.reviewPassed = true
+      this.emitGroup(g)
+      this.evaluateGroupCompletion(g.id)
+      return
+    }
+    if (verdict.pass) {
+      g.reviewPassed = true
+      g.reviewSummary = verdict.summary || '质量审阅通过'
+      this.emitGroup(g)
+      this.emit({ type: 'auto_review', groupId: g.id, pass: true, round: g.reviewCount || 1, summary: g.reviewSummary })
+      this.evaluateGroupCompletion(g.id)
+      return
+    }
+
+    const maxRework = g.maxReviewRounds || 1
+    const doneReworks = Number(g.autoReworkCount || 0)
+    const targets: Cfg[] = []
+    for (const f of verdict.fixes) {
+      const sub = subs[f.index]
+      if (sub && !targets.some((x) => x.id === sub.id)) targets.push(sub)
+    }
+    for (const s of subs) {
+      if (s.status !== 'done' && !targets.some((x) => x.id === s.id)) targets.push(s)
+    }
+    if (doneReworks >= maxRework) {
+      // 自动返工已达上限：不再做一轮无人复检的额外重做，带未达标风险说明直接转主管汇总
+      g.reviewPassed = false
+      g.reviewSummary = `${verdict.summary}（自动返工 ${doneReworks} 轮已达上限仍未完全达标，转主管汇总）`
+      g.status = 'running'; g.finishedAt = null
+      this.emitGroup(g)
+      this.emit({ type: 'auto_review', groupId: g.id, pass: false, round: g.reviewCount || 1, count: 0, summary: verdict.summary, exhausted: true })
+      this.evaluateGroupCompletion(g.id)
+      return
+    }
+
+    const openSum = this.openSummaryTask(g)
+    if (openSum) this.cancelTask(openSum.id)
+    this.summaryInFlight.delete(g.id)
+    g.autoReworkCount = doneReworks + 1
+    g.reviewPassed = false
+    g.reviewSummary = `${verdict.summary}（退回 ${targets.length} 项第 ${g.autoReworkCount}/${maxRework} 轮自动返工中…）`
+    for (const sub of targets) {
+      if (!isTerminalTask(sub.status)) continue
+      const fix = verdict.fixes.find((f) => subs[f.index]?.id === sub.id)
+      this.requeueTaskForRework(sub, fix?.feedback || '上一轮交付未达标，请补齐关键内容后重新交付')
+    }
+    for (const s of subs) {
+      if (s.status === 'skipped' && !targets.some((x) => x.id === s.id)) {
+        s.status = 'queued'; s.phase = 'queued'; s.error = ''; s.finishedAt = null; s.waitingReason = ''
+        this.emitTask(s)
+      }
+    }
+    g.status = 'running'; g.finishedAt = null; g.summaryTaskId = ''
+    g.phaseText = '正在按审阅意见返工…'
+    this.emitGroup(g)
+    this.emit({ type: 'auto_review', groupId: g.id, pass: false, round: g.reviewCount || 1, count: targets.length, summary: verdict.summary })
+    this.kick()
+  }
+
+  private evaluateGroupCompletion(gid: string): void {
+    const g = this.groups.get(gid)
+    if (!g || g.status === 'stopped' || g.finishedAt) return
+    if (this.reviewInFlight.has(g.id)) return
+    const subs: Cfg[] = (g.taskIds || []).map((id: string) => this.tasks.get(id)).filter(Boolean)
+    if (!subs.length || !subs.every((s: Cfg) => isTerminalTask(s.status))) return
+    if (this.openSummaryTask(g)) return
+    const okCount = subs.filter((s: Cfg) => s.status === 'done').length
+    const maxRework = g.maxReviewRounds || 1
+    const subsChangedSinceReview = (g.reviewCount || 0) === 0 || (g.reviewedSubRev || 0) !== (g.subRev || 0)
+    if (g.mode === 'manager' && okCount > 0 && g.autoReview === true && !g.reviewPassed && !this.summaryInFlight.has(g.id) && subsChangedSinceReview && (g.reviewCount || 0) <= maxRework) {
+      this.startAutoReview(g)
+      return
+    }
+    if (g.mode === 'manager' && okCount > 0 && !this.summaryInFlight.has(g.id)) {
+      this.summaryInFlight.add(g.id)
+      const mgr = this.chars.get(g.managerId) || this.managerChar()
+      if (mgr) {
+        g.status = 'running'; g.finishedAt = null
+        if (g.reviewSummary) g.reviewSummary = g.reviewPassed
+          ? g.reviewSummary.replace('自动返工中…', '自动返工与复检已通过')
+          : g.reviewSummary.replace('自动返工中…', '自动返工结束（未复检通过）')
+        g.phaseText = '主管正在汇总验收…'
+        this.emitGroup(g)
+        const digest = subs.map((s: Cfg) => `### ${s.title}（${this.chars.get(s.characterId)?.name || ''} · ${s.status}）\n${(s.report || s.error || '无产出').slice(0, 3500)}`).join('\n\n').slice(0, 24000)
+        const st = this.newTask({
+          characterId: mgr.id, groupId: g.id, kind: 'summary', mode: 'manager',
+          title: `汇总验收：${g.title}`,
+          prompt: `【用户原始目标】\n${g.prompt}\n\n你刚才安排团队并行/协同完成了下面的子任务，现在请作为负责人做最终汇总验收：整合可交付成果、指出仍存在的风险或未通过项、给用户一份精炼清楚的总汇报。如果子任务已经产出完整可用的文档/代码，直接整合引用，不要无意义重写。请直接给出最终汇总，严禁调用 ask_choice 或向用户追问，遗留问题直接写进「风险与待确认」小节即可。\n\n${digest}`,
+          expected: '面向用户的最终交付汇报',
+          wsId: g.wsId || '',
+        })
+        g.summaryTaskId = st.id
+        this.emitTask(st)
+        this.emitGroup(g)
+        this.kick()
+        return
+      }
+      this.summaryInFlight.delete(g.id)
+    }
+    g.finalReport = subs.filter((s: Cfg) => s.report).map((s: Cfg) => `【${s.title}】\n${s.report}`).join('\n\n---\n\n')
+    this.settleGroupStatus(g, subs)
+    this.emitGroup(g)
+    this.emit({ type: 'group_done', groupId: g.id, characterId: g.managerId, status: g.status })
+    this.kick()
+  }
+
+  // —— SOP 专业团队模板一键成团 ——
+  applyTeamPreset(key: string): Cfg {
+    const preset = OFFICE_SOP_PRESETS.find((p) => p.key === key)
+    if (!preset) throw new Error('找不到该团队 SOP 模板')
+    const hasManagerBefore = !!this.getManagerId()
+    const names = new Set([...this.chars.values()].map((c) => c.name))
+    const created: Cfg[] = []
+    const reused: Cfg[] = []
+    const skipped: string[] = []
+    for (const m of preset.members as Cfg[]) {
+      if (names.has(m.name)) {
+        reused.push([...this.chars.values()].find((c) => c.name === m.name)!)
+        continue
+      }
+      if (this.chars.size >= 8) { skipped.push(m.name); continue }
+      const c = this.createCharacter({ ...m, id: '', deskIndex: null, isManager: !!m.isManager && !hasManagerBefore })
+      created.push(c)
+      names.add(c.name)
+    }
+    for (const e of this.blackboard.values()) {
+      if (e.sopKey) { e.sopKey = ''; e.pinned = false; this.repo.saveBlackboardEntry(e); this.emit({ type: 'blackboard', entry: { ...e } }) }
+    }
+    this.postBlackboard({ kind: '约定', text: preset.charter, pinned: true, authorName: `${preset.name} · SOP`, sopKey: preset.key }, {})
+    if (preset.autoReview) this.updateSettings({ autoReview: true })
+    return {
+      ok: true,
+      preset: { key: preset.key, name: preset.name, autoReview: preset.autoReview },
+      created: created.map((c) => c.name), reused: reused.map((c) => c.name), skipped,
+      totalCharacters: this.chars.size,
+    }
   }
 }
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 工具调用结构化明细卡片（Kimi Code 式布局）：
- *  - grep：按文件分组，文件头 + 行号 + 命中行高亮（截图 1 样式）
+ *  - grep：按文件分组，文件头 + 行号 + 命中行纯文本（不高亮、不省略）
  *  - glob：文件清单
  *  - read：路径 + 行范围 + 代码片段（带复制）
  *  - reqres：请求 / 结果 两个对照块（带复制，截图 3 样式）
@@ -97,26 +97,6 @@ const parsedReq = computed(() => {
   return blocks.length ? { scalars, blocks } : null
 })
 
-function esc(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-}
-
-/** 命中行高亮：pattern 是合法正则直接用；否则退化成字面量匹配 */
-function hlLine(text: string, pattern: string): string {
-  const e = esc(text)
-  if (!pattern) return e
-  try {
-    return e.replace(new RegExp(pattern, 'gi'), (m) => `<mark>${m}</mark>`)
-  } catch {
-    try {
-      const lit = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-      return e.replace(new RegExp(lit, 'gi'), (m) => `<mark>${m}</mark>`)
-    } catch {
-      return e
-    }
-  }
-}
-
 async function copy(s: string, ev: MouseEvent) {
   ev.preventDefault()
   ev.stopPropagation()
@@ -140,7 +120,7 @@ async function copy(s: string, ev: MouseEvent) {
       <div v-if="grepRows.length" class="td-matches">
         <div v-for="(m, i) in grepRows" :key="i" class="td-match">
           <span class="td-mref" :title="m.path">{{ m.path }}:{{ m.n }}</span>
-          <span class="td-mtext" v-html="hlLine(m.text, d.pattern)"></span>
+          <span class="td-mtext">{{ m.text }}</span>
         </div>
       </div>
       <div v-if="d.files.some((f) => f.more)" class="td-more">{{ t('td.moreInFile', { n: String(d.files.reduce((s, f) => s + (f.more || 0), 0)) }) }}</div>
@@ -333,12 +313,11 @@ async function copy(s: string, ev: MouseEvent) {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--code-dim);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
   min-width: 0;
 }
-/* grep 扁平行列表（Kimi Code GrepTool 式）：path:line 淡灰 + 文本单行省略，无横向分割线 */
+/* grep 扁平行列表（Kimi Code GrepTool 式）：path:line 淡灰 + 文本，完整换行不省略、不高亮 */
 .td-matches {
   display: flex;
   flex-direction: column;
@@ -356,17 +335,16 @@ async function copy(s: string, ev: MouseEvent) {
 }
 .td-mref {
   flex: none;
-  max-width: 45%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  max-width: 48%;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
   color: var(--txt-faint);
 }
 .td-mtext {
+  flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
   color: var(--code-text);
 }
 .td-match:hover .td-mref,
@@ -377,9 +355,8 @@ async function copy(s: string, ev: MouseEvent) {
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--txt);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
   min-width: 0;
 }
 .td-file-meta {
@@ -419,15 +396,6 @@ async function copy(s: string, ev: MouseEvent) {
   white-space: pre-wrap;
   word-break: break-all;
   min-width: 0;
-}
-.td-code mark,
-.td-mtext mark {
-  /* 命中高亮：柔和的主题强调色下划线 + 极淡底色，取代刺眼的黄光 */
-  background: rgba(var(--accent-rgb), 0.14);
-  color: var(--accent-text);
-  border-bottom: 1px solid rgba(var(--accent-rgb), 0.55);
-  border-radius: 2px;
-  padding: 0 1px;
 }
 .td-more {
   padding: 2px 0 0 42px;

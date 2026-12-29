@@ -1,5 +1,8 @@
+export type OfficeSpecies = 'human' | 'robot' | 'cat' | 'dog' | 'penguin' | 'fox'
+
 export interface OfficeAvatar {
   robot: boolean
+  species?: OfficeSpecies
   hair: number
   outfit: number
   skin: string
@@ -37,11 +40,31 @@ export interface CharRuntime {
   updatedAt: number
 }
 
+export interface OfficeAchievementTrophy {
+  id: string
+  label: string
+  desc: string
+  color: string
+  icon: string
+}
+
+export interface OfficeCharAchievements {
+  level: number
+  title: string
+  color: string
+  nextTitle: string | null
+  nextAt: number | null
+  prevMin: number
+  trophies: OfficeAchievementTrophy[]
+}
+
 export interface OfficeCharacter {
   id: string
   ord?: number
   name: string
   role: string
+  department?: string
+  achievements?: OfficeCharAchievements
   specialty: string
   persona: string
   speechStyle?: string
@@ -76,7 +99,9 @@ export type TaskStatus = 'queued' | 'running' | 'done' | 'failed' | 'stopped' | 
 export interface OfficeTask {
   id: string
   groupId: string
-  kind: 'work' | 'summary'
+  kind: 'work' | 'summary' | 'review'
+  isAssist?: boolean
+  assistParentId?: string
   characterId: string
   title: string
   prompt: string
@@ -91,6 +116,7 @@ export interface OfficeTask {
   error: string
   files: string[]
   deliverables: Array<{ name: string; kind: 'report' | 'html' | 'file'; index: number; path?: string; size?: number }>
+  runLogs?: Array<{ cmd: string; output: string; exit?: number | null; ts: number }>
   usage: null | { prompt: number; completion: number; cached: number; cost: number | null; model: string; provider: string; thinking: string }
   model: string
   thinking: string
@@ -100,6 +126,11 @@ export interface OfficeTask {
   waitingReason?: string
   execWsId?: string
   worktree?: OfficeWorktreeInfo | null
+  reworkCount?: number
+  lastFeedback?: string
+  lastReportSnapshot?: string
+  reviewStatus?: '' | 'approved' | 'rejected'
+  reviews?: Array<{ ts: number; reviewer: string; approved: boolean; feedback: string }>
   attempt: number
   createdAt: number
   startedAt: number | null
@@ -161,6 +192,58 @@ export interface OfficeGroup {
   finishedAt?: number | null
   subtasks?: OfficeTask[]
   summaryTask?: OfficeTask | null
+  reviewStatus?: string
+  reviewFeedback?: string
+  autoReview?: boolean
+  reviewerId?: string
+  maxReviewRounds?: number
+  reviewRound?: number
+  reviewCount?: number
+  autoReworkCount?: number
+  reviewSummary?: string
+  reviewTaskId?: string
+  reviewPassed?: boolean
+}
+
+export interface OfficeBlackboardEntry {
+  id: string
+  kind: string
+  text: string
+  pinned: boolean
+  authorCharId: string
+  authorName: string
+  taskId: string
+  sopKey?: string
+  ts: number
+}
+
+export interface OfficeRoutine {
+  id: string
+  name: string
+  prompt: string
+  mode: 'direct' | 'manager' | 'broadcast' | 'auto'
+  targetIds: string[]
+  wsId: string
+  scheduleType: 'interval' | 'daily'
+  intervalMinutes: number
+  dailyTime: string
+  enabled: boolean
+  useWorktree: boolean
+  confirmPlan: boolean
+  lastRunAt: number | null
+  nextRunAt: number
+  runCount: number
+  successCount: number
+  failCount: number
+  consecutiveErrors: number
+  lastStatus: string
+  lastMessage: string
+  lastTaskId: string
+  lastGroupId: string
+  activeTaskIds?: string[]
+  activeGroupId?: string
+  createdAt: number
+  updatedAt: number
 }
 
 export interface OfficeMeetingTurn {
@@ -202,6 +285,20 @@ export interface OfficeSettings {
   lighting: 'day' | 'sunset' | 'night'
   concurrency: number
   managerId?: string
+  routinesEnabled?: boolean
+  autoReview?: boolean
+  peerAssist?: boolean
+  floorTheme?: 'cream' | 'mint' | 'cafe' | 'cyber'
+}
+
+export interface OfficeResultItem {
+  key: string
+  name: string
+  kind: 'html' | 'md' | 'csv' | 'code' | 'report'
+  source: 'deliverable' | 'workspace'
+  index?: number
+  relPath?: string
+  size?: number
 }
 
 export interface DeliverableCard {
@@ -222,6 +319,8 @@ export interface OfficeState {
   tasks: OfficeTask[]
   deliverables: DeliverableCard[]
   meetings?: OfficeMeeting[]
+  routines?: OfficeRoutine[]
+  blackboard?: OfficeBlackboardEntry[]
   usageToday: { cost: number; tokens: number }
   counts: { working: number; needsYou: number; idle: number }
 }

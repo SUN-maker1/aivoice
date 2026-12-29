@@ -14,6 +14,24 @@ const html77 = ['<!DOCTYPE html>', '<html><body>']
 const reqres = (req: string, res: string) =>
   ({ t: 'reqres', title: 'files › write_file', ok: true, req, res }) as any
 
+describe('ToolDetail grep 明细（不高亮、不省略回归）', () => {
+  it('命中行纯文本渲染，无 <mark> 高亮，全部文件与行完整展示', () => {
+    const longLine = 'const x = ' + 'A'.repeat(400)
+    const detail = {
+      t: 'grep', pattern: 'const x', matches: 2, moreFiles: 0, truncated: false,
+      files: [
+        { path: 'src/very/deep/nested/folder/with/a/long/file/name.ts', count: 1, total: 120, lines: [{ n: 12, text: longLine }] },
+        { path: 'src/other.ts', count: 1, total: 30, lines: [{ n: 5, text: 'const x = 1' }] },
+      ],
+    } as any
+    const w = mount(ToolDetail, { props: { detail } })
+    expect(w.findAll('mark')).toHaveLength(0)
+    expect(w.findAll('.td-match')).toHaveLength(2)
+    expect(w.find('.td-mtext').text()).toBe(longLine)
+    expect(w.findAll('.td-more')).toHaveLength(0)
+  })
+})
+
 describe('ToolDetail reqres 明细（截断回归）', () => {
   it('完整 req：字段级展示、content 代码块不再「内容已截断」', () => {
     const req = JSON.stringify({ path: 'scene.html', content: html77 })

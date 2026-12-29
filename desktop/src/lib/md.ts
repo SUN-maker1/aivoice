@@ -63,7 +63,6 @@ const FENCE_DOT: Record<string, string> = {
   ps1: '#89e051', c: '#8c8c8c', h: '#8c8c8c', cpp: '#f34b7d', java: '#b07219', go: '#00add8',
   rs: '#dea584', swift: '#f05138', sql: '#e38c00', yml: '#cb171e', yaml: '#cb171e', text: '#6e7681', txt: '#6e7681',
 }
-const CODE_MAX_ROWS = 400
 
 /** 代码块是否可预览：语言/内容是 html|svg，且源码已闭合。
  *  流式写码时刚吐出 <!doctype> 就给按钮会显示半成品，所以要求出现闭合标签。
@@ -84,14 +83,11 @@ function preHtml(rawCode: string, lang: string, hlCache?: StreamHLCache): string
   // 流式渲染传入增量缓存：开放代码块逐帧重扫全部行是滚动卡顿主源，只重扫变化的行
   const rows = hlCache ? highlightLinesStream(rawCode, hlLang, hlCache) : highlightLines(rawCode, hlLang)
   const total = rows.length
-  const shown = rows.slice(0, CODE_MAX_ROWS)
-  const body = shown
+  // 代码块完整渲染，不省略行；长块靠 .code-body 滚动查看
+  const body = rows
     .map((h, i) => `<div class="code-row"><span class="code-ln">${i + 1}</span><span class="code-lc">${h || ' '}</span></div>`)
     .join('')
-  const more =
-    total > shown.length
-      ? `<div class="code-more">${escapeHtml(t('…还有 {n} 行未显示（完整内容看文件或点复制）', { n: String(total - shown.length) }))}</div>`
-      : ''
+  const more = ''
   const label = hlLang === 'txt' ? 'TEXT' : hlLang.toUpperCase()
   // html / svg 成品且源码闭合才给「预览」按钮（流式半成品不该能预览）
   const canPreview = canPreviewCode(rawCode, lang)

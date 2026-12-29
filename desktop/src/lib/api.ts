@@ -1132,7 +1132,7 @@ export async function loadMarket(force = false): Promise<MarketIndex> {
 export async function loadMcp(): Promise<McpServer[]> {
   try {
     const { body } = await jsonFetch('/api/mcp')
-    return Array.isArray(body) ? body : []
+    return Array.isArray(body) ? body : (Array.isArray(body?.servers) ? body.servers : [])
   } catch {
     return []
   }
@@ -1141,7 +1141,7 @@ export async function loadMcp(): Promise<McpServer[]> {
 export async function loadMcpPresets(): Promise<McpPreset[]> {
   try {
     const { body } = await jsonFetch('/api/mcp/presets')
-    return Array.isArray(body) ? body : []
+    return Array.isArray(body) ? body : (Array.isArray(body?.presets) ? body.presets : [])
   } catch {
     return []
   }
@@ -1149,14 +1149,14 @@ export async function loadMcpPresets(): Promise<McpPreset[]> {
 
 /** 添加/更新服务器。连不上也已经保存了，调用方根据 ok / error 分别提示。 */
 export async function saveMcpServer(payload: McpServerPayload) {
-  return postJson<{ ok: boolean; error: string; replaced: boolean; status: string; tools: string[] }>(
+  return postJson<{ ok: boolean; connected?: boolean; error: string; replaced: boolean; status: string; tools: string[] }>(
     '/api/mcp/servers',
     payload,
   )
 }
 
 export async function importMcpServers(text: string) {
-  return postJson<{ ok: boolean; results: { name: string; ok: boolean; error: string; tools: number }[] }>(
+  return postJson<{ ok: boolean; results: { name: string; ok: boolean; connected?: boolean; error: string; tools: number }[] }>(
     '/api/mcp/servers/import',
     { text },
   )
@@ -1164,7 +1164,7 @@ export async function importMcpServers(text: string) {
 
 /** 从链接导入 MCP 服务器（链接指向 mcpServers 风格的 JSON） */
 export async function importMcpFromUrl(url: string) {
-  return postJson<{ ok: boolean; results: { name: string; ok: boolean; error: string; tools: number }[] }>(
+  return postJson<{ ok: boolean; results: { name: string; ok: boolean; connected?: boolean; error: string; tools: number }[] }>(
     '/api/mcp/servers/import-url',
     { url },
   )
@@ -1555,13 +1555,13 @@ export interface McpEntry { name: string; scope?: string; source?: string; enabl
 export async function loadMcpAll(wsId: string): Promise<McpEntry[]> {
   try {
     const { body } = await jsonFetch(`/api/mcp/all?ws_id=${encodeURIComponent(wsId)}`)
-    return body?.items || []
+    return Array.isArray(body) ? body : (body?.items || body?.servers || [])
   } catch { return [] }
 }
 export async function loadDiscoveredMcp(wsId: string): Promise<McpEntry[]> {
   try {
     const { body } = await jsonFetch(`/api/mcp/discovered?ws_id=${encodeURIComponent(wsId)}`)
-    return body?.items || []
+    return Array.isArray(body) ? body : (body?.items || body?.servers || [])
   } catch { return [] }
 }
 export function validateMcpApi(entry: McpEntry) {

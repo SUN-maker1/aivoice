@@ -413,7 +413,7 @@ function onOffice() {
         <Icon name="plus" :size="16" />
         <span>{{ t('nav.newChat') }}</span>
       </button>
-      <button class="sb-nav-item sb-office-entry" :class="{ on: shell.page === 'office' }" title="AI 角色办公室：自己的团队、工位与协同办公" @click="onOffice">
+      <button class="sb-nav-item" :class="{ on: shell.page === 'office' }" title="AI 角色办公室：自己的团队、工位与协同办公" @click="onOffice">
         <Icon name="office" :size="16" />
         <span>AI 办公室</span>
       </button>
@@ -794,8 +794,6 @@ function onOffice() {
   background: rgba(var(--w-rgb), 0.09);
   color: var(--accent-text);
 }
-.sb-office-entry .ico { color: #e07a5f; }
-.sb-office-entry.on { background: rgba(224, 122, 95, 0.12); color: #e07a5f; }
 .sb-nav-item .dot {
   flex: none;
   width: 7px;

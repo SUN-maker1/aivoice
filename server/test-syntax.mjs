@@ -21,6 +21,7 @@ function main() {
 
   console.log('\n== JavaScript ==')
   check('正确 js 无错', syntaxCheck('const x = () => 1;\nconsole.log(x());', 'a.js') === '')
+  check('ESM import 的 .js 无扩展上下文不误报', syntaxCheck("import fs from 'node:fs'; export const read = (p) => fs.readFileSync(p, 'utf8');\n", 'analyze.js') === '')
   const jsErr = syntaxCheck('function ( {', 'bad.js')
   check('语法错 js 报错', /语法错误|SyntaxError|Unexpected/.test(jsErr), jsErr)
 
