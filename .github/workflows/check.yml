@@ -8,7 +8,10 @@ on:
 
 jobs:
   check:
-    runs-on: windows-latest
+    # 固定 windows-2022：windows-latest 已切 VS 18 + Python 3.15，node-gyp 无法识别导致 better-sqlite3 编译失败
+    runs-on: windows-2022
+    env:
+      npm_config_msvs_version: 2022
     steps:
       - uses: actions/checkout@v4
 
