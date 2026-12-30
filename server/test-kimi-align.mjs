@@ -179,6 +179,10 @@ async function main() {
   const thCustom = computeCompactThresholds(200000, { triggerRatio: 0.9, reservedTokens: 30000 })
   check('Kimi 压缩触发线公式：used + reserved >= max 与 ratio 软线取小且参数越界回默认',
     th.triggerAt === Math.min(Math.floor(128000 * 0.82), 128000 - 25600) && thCustom.triggerAt === 170000, JSON.stringify({ th, thCustom }))
+  const thBig = computeCompactThresholds(1_000_000)
+  const thBigCustom = computeCompactThresholds(1_000_000, { maxTriggerTokens: 500_000 })
+  check('上游自报 1M 上下文时默认压缩触发线封顶 24 万，显式 maxTriggerTokens 可覆盖且小窗口不变',
+    thBig.triggerAt === 240_000 && thBigCustom.triggerAt === 500_000 && th.triggerAt === 102_400, JSON.stringify({ thBig, thBigCustom }))
 
   check('摘要质量分类：额度 / 截断(length) / 过短 / HTTP / 正常 分类准确',
     classifySummaryAttempt({ status: 429, error: 'insufficient_quota', inputChars: 1000 }).kind === 'quota'

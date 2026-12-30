@@ -29,11 +29,11 @@ const PREVIEW_W_MIN = 520
 function previewDefault() {
   return Math.max(PREVIEW_W_MIN, Math.min(860, Math.round((typeof window === 'undefined' ? 1280 : window.innerWidth) * 0.52)))
 }
-/** 面板上限：放大态放宽到 1120，其余（含普通态的预览）统一封顶 640、给左栏留 700。
+/** 面板上限：普通态最多占窗口宽 78% 且给侧栏+中栏留 ≥680px（不再硬顶 640）；放大态去掉 1120 硬顶，只给中栏+最小侧栏留 540px。
  *  zoomed 用显式布尔传参：load() 阶段 shell 尚未初始化，本函数必须是纯函数、不能读 shell。 */
 function panelMax(zoomed = false): number {
   const w = typeof window === 'undefined' ? 1280 : window.innerWidth
-  return zoomed ? Math.max(PREVIEW_W_MIN, Math.min(1120, w - 560)) : Math.max(320, Math.min(640, w - 700))
+  return zoomed ? Math.max(PREVIEW_W_MIN, w - 540) : Math.max(320, Math.min(Math.round(w * 0.78), w - 680))
 }
 
 function load(): {
@@ -54,7 +54,7 @@ function load(): {
     const codeSub: CodeSub = j.codeSub === 'git' || j.tab === 'git' ? 'git' : j.codeSub === 'checkpoints' || j.tab === 'checkpoints' ? 'checkpoints' : 'changes'
     const rawTab = j.tab === 'changes' || j.tab === 'git' || j.tab === 'checkpoints' ? 'code' : j.tab
     const tab: PanelTab = rawTab === 'code' || rawTab === 'terminal' || rawTab === 'todo' || rawTab === 'preview' || rawTab === 'agents' || rawTab === 'artifacts' || rawTab === 'computer' ? rawTab : 'files'
-    const panelW = Math.min(640, Math.max(320, Math.round(Number(j.panelW) || (tab === 'computer' ? 440 : PANEL_W_DEFAULT))))
+    const panelW = Math.min(panelMax(false), Math.max(320, Math.round(Number(j.panelW) || (tab === 'computer' ? 440 : PANEL_W_DEFAULT))))
     // 放大态宽度：老版本没有 previewW 时用「窗口宽度的一半左右」起步
     const previewW = Math.min(panelMax(true), Math.max(320, Math.round(Number(j.previewW) || previewDefault())))
     const previewZoom = j.previewZoom === true
@@ -180,34 +180,59 @@ function sbMax() {
   const panel = shell.panel ? panelWidth() : 0
   return Math.max(SB_W_MIN, Math.min(SB_W_MAX, window.innerWidth - panel - 520))
 }
-function applySbW() {
+let lastRootSbW = ''
+function applySbW(targetEl?: HTMLElement | null) {
   const w = Math.min(dragSbW ?? shell.sbW, sbMax())
-  document.documentElement.style.setProperty('--sb-w', w + 'px')
+  if (targetEl) {
+    // 拖拽过程只改侧栏元素自身的 CSS 变量（继承范围限于该子树），避免写 :root 触发全文档自定义属性重算
+    const v = w + 'px'
+    if (targetEl.style.getPropertyValue('--sb-w') !== v) targetEl.style.setProperty('--sb-w', v)
+    return
+  }
+  const v = w + 'px'
+  if (lastRootSbW !== v) {
+    lastRootSbW = v
+    document.documentElement.style.setProperty('--sb-w', v)
+  }
 }
 applySbW()
 
 /** 拖拽/复位侧栏宽度：208–380px，且永远给中栏留够可读宽度。
  *  persist=false 用于拖拽过程（只改 CSS 变量，不写响应式字段也不落盘，避免每帧触发组件重渲染） */
-export function setSbW(w: number, persist = true) {
+export function setSbW(w: number, persist = true, targetEl?: HTMLElement | null) {
   const v = Math.round(Math.min(Math.max(w, SB_W_MIN), sbMax()))
   if (!persist) {
     dragSbW = v
-    applySbW()
+    applySbW(targetEl)
     return
   }
   dragSbW = null
   shell.sbW = v
+  if (targetEl) targetEl.style.removeProperty('--sb-w')
   applySbW()
   persistShell()
 }
 
 /* 面板宽度：写进 CSS 变量立即生效。窄窗口（≤1180）撤掉内联值，交给媒体查询收紧，避免挤压聊天区 */
-export function applyPanelW() {
+let lastRootPanelW: string | null = null
+export function applyPanelW(targetEl?: HTMLElement | null) {
   if (window.innerWidth <= 1180) {
-    document.documentElement.style.removeProperty('--panel-w')
+    if (lastRootPanelW !== null) {
+      lastRootPanelW = null
+      document.documentElement.style.removeProperty('--panel-w')
+    }
+    if (targetEl) targetEl.style.removeProperty('--panel-w')
     return
   }
-  document.documentElement.style.setProperty('--panel-w', panelWidth() + 'px')
+  const v = panelWidth() + 'px'
+  if (targetEl) {
+    if (targetEl.style.getPropertyValue('--panel-w') !== v) targetEl.style.setProperty('--panel-w', v)
+    return
+  }
+  if (lastRootPanelW !== v) {
+    lastRootPanelW = v
+    document.documentElement.style.setProperty('--panel-w', v)
+  }
 }
 /** 标签切换 / 深链等直接改 shell.tab 的地方，必须同步一次布局宽度 */
 export function applyLayout() {
@@ -235,18 +260,19 @@ window.addEventListener('resize', () => {
   applySbW()
 })
 
-/** 拖拽调宽：预览与其它页签共用 panelW（封顶 640）；只有放大态才改 previewW（可拉到 1120）。
+/** 拖拽调宽：预览与其它页签共用 panelW（上限 panelMax(false)，可达窗口宽 78%）；放大态才改 previewW（上限 panelMax(true)）。
  *  左栏宽度由 applySbW 自动收紧。persist=false 用于拖拽过程（松手才落盘）。 */
-export function setPanelW(w: number, persist = true) {
+export function setPanelW(w: number, persist = true, targetEl?: HTMLElement | null) {
   const zoomed = shell.tab === 'preview' && shell.previewZoom
   const v = Math.round(Math.min(Math.max(w, 320), panelMax(zoomed)))
   if (!persist) {
     dragPanelW = v
-    applyPanelW()
-    applySbW()
+    applyPanelW(targetEl)
+    applySbW() // 内部去重：值没变时零 DOM 写入
     return
   }
   dragPanelW = null
+  if (targetEl) targetEl.style.removeProperty('--panel-w')
   if (zoomed) {
     shell.previewW = v
     // 放大态下拖窄到上限以下就退出放大，回到统一的 panelW 体系

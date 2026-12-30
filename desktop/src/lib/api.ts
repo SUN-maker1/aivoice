@@ -21,6 +21,22 @@ export function saveToken(token: string) {
   else localStorage.removeItem('aivoice.token')
 }
 
+/** 本机回环免口令启动：挂载前先向服务端换取真实 token（供 WS 与预览继续走原 tokenOk 校验）。 */
+export async function bootstrapLocalToken(): Promise<boolean> {
+  try {
+    const res = await fetch('/api/local-bootstrap', { cache: 'no-store' })
+    if (!res.ok) return false
+    const j = await res.json()
+    const tok = String(j?.token || '').trim()
+    if (j?.ok && tok) {
+      saveToken(tok)
+      ui.tokenPrompt = false
+      return true
+    }
+  } catch { /* 非本机回环或服务端未就绪时走原口令流程 */ }
+  return false
+}
+
 async function jsonFetch(url: string, init?: RequestInit) {
   const res = await fetch(url, { cache: 'no-store', ...init, headers: apiHeaders(init?.headers as Record<string, string>) })
   let body: any = null
@@ -222,6 +238,26 @@ export async function saveProvider(payload: {
     body: JSON.stringify(payload),
   })
   if (!res.ok || !body?.ok) throw new Error(body?.error || t('保存失败'))
+  return body
+}
+
+export async function getWorkbuddyStatus() {
+  const { res, body } = await jsonFetch('/api/workbuddy/status')
+  if (!res.ok || !body?.ok) throw new Error(body?.error || `WorkBuddy AI 状态查询失败 (${res.status})`)
+  return body
+}
+
+export async function enableWorkbuddyProvider(activate = false) {
+  const { res, body } = await jsonFetch('/api/workbuddy/enable', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ activate }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '接入 WorkBuddy AI 失败')
+  await loadProviders()
+  const cfg = await jsonFetch('/api/config')
+  if (cfg.body) state.cfg = cfg.body
+  if (body.provider?.id) state.openGroups.add(body.provider.id)
   return body
 }
 
@@ -1440,12 +1476,14 @@ export async function gitLog(wsId: string, limit = 20): Promise<{ ok: boolean; e
 export interface Hook {
   id: string
   name: string
-  event: 'pre_tool' | 'post_tool'
+  event: 'pre_tool' | 'post_tool' | 'file_changed'
   matcher: string
   command: string
   timeout: number
   enabled: boolean
   ts?: number
+  paths?: string[]
+  ws_id?: string
 }
 export interface SlashCommand {
   id: string

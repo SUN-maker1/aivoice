@@ -12,6 +12,7 @@ import { drawScreenContent, drawSideScreenContent } from './officeScreens'
 import { normalizeOfficeAvatar } from './officeAvatarParts'
 import type { SpriteMood } from './officeSprites'
 import type { SafeInsets } from './officePanelLayout'
+import { OFFICE_PIVOT_BOUNDS, clampPivotOnFloor, computeSafeFocusPosition, computeTopView, interpolateOffsetOnSphere } from './officeCamera'
 
 export interface OfficeStage3DCallbacks {
   onSelect?: (charId: string, opts?: { additive?: boolean; double?: boolean }) => void
@@ -388,7 +389,6 @@ export class OfficeStage3D {
   private settings: OfficeSettings = { teamName: 'AI 办公室', bulletin: '', ambient: true, lighting: 'day', concurrency: 3 }
   private selected = new Set<string>()
   private hoveredId = ''
-  private safeInsets: Partial<SafeInsets> = {}
 
   private screens = new Map<number, DeskScreen>()
   private screenGlowLights = new Map<number, THREE.PointLight>()
@@ -412,7 +412,7 @@ export class OfficeStage3D {
   private lastFrame = 0
   private ro: ResizeObserver | null = null
 
-  private camTween: { fromPos: THREE.Vector3; toPos: THREE.Vector3; fromTarget: THREE.Vector3; toTarget: THREE.Vector3; start: number; dur: number } | null = null
+  private camTween: { fromOffset: THREE.Vector3; toOffset: THREE.Vector3; fromTarget: THREE.Vector3; toTarget: THREE.Vector3; start: number; dur: number } | null = null
   private pointerDown = { x: 0, y: 0, t: 0 }
   private raycaster = new THREE.Raycaster()
   private disposed = false
@@ -442,15 +442,19 @@ export class OfficeStage3D {
     this.scene.environmentIntensity = 0.24
     pmrem.dispose()
 
-    this.camera = new THREE.PerspectiveCamera(34, w / h, 0.1, 120)
+    this.camera = new THREE.PerspectiveCamera(45, w / h, 0.1, 120)
     this.controls = new OrbitControls(this.camera, this.renderer.domElement)
     this.controls.enableDamping = true
-    this.controls.dampingFactor = 0.08
+    this.controls.dampingFactor = 0.12
+    this.controls.rotateSpeed = 0.75
+    this.controls.panSpeed = 0.85
+    this.controls.zoomSpeed = 0.9
     this.controls.minDistance = 3.2
     this.controls.maxDistance = 34
     this.controls.maxPolarAngle = Math.PI * 0.46 // 不允许钻到地板下
-    this.controls.minPolarAngle = Math.PI * 0.14
-    this.controls.screenSpacePanning = true
+    this.controls.minPolarAngle = Math.PI * 0.1
+    this.controls.screenSpacePanning = false // 贴地平移：支点不往半空飘
+    this.controls.addEventListener('start', () => this.cancelCamTween())
 
     this.buildLights()
     this.buildRoom()
@@ -1334,15 +1338,24 @@ export class OfficeStage3D {
 
   private update(dt: number, now: number) {
     const t = now / 1000
-    // 相机平滑补间
+    // 相机平滑补间：球面插值 + 补间期间关阻尼避免残余惯性拉扯，结束后恢复阻尼
     if (this.camTween) {
       const k = Math.min(1, (now - this.camTween.start) / this.camTween.dur)
       const ease = 1 - Math.pow(1 - k, 3)
-      this.camera.position.lerpVectors(this.camTween.fromPos, this.camTween.toPos, ease)
       this.controls.target.lerpVectors(this.camTween.fromTarget, this.camTween.toTarget, ease)
-      if (k >= 1) this.camTween = null
+      const off = interpolateOffsetOnSphere(this.camTween.fromOffset, this.camTween.toOffset, ease)
+      this.camera.position.copy(this.controls.target).add(off)
+      if (k >= 1) {
+        this.camTween = null
+        this.controls.enableDamping = true
+      } else {
+        this.controls.enableDamping = false
+      }
+    } else if (!this.controls.enableDamping) {
+      this.controls.enableDamping = true
     }
     this.controls.update()
+    clampPivotOnFloor(this.controls.target, this.camera.position, OFFICE_PIVOT_BOUNDS)
 
     const alpha = 1 - Math.pow(0.002, dt)
     const camPos = this.camera.position
@@ -1888,31 +1901,30 @@ export class OfficeStage3D {
   }
 
   private applySafeInsets() {
-    const w = Math.max(160, this.container.clientWidth || 800)
-    const h = Math.max(160, this.container.clientHeight || 520)
-    const l = Math.max(0, Math.min(w * 0.4, Number(this.safeInsets.left) || 0))
-    const r = Math.max(0, Math.min(w * 0.4, Number(this.safeInsets.right) || 0))
-    const top = Math.max(0, Number(this.safeInsets.top) || 0)
-    const bot = Math.max(0, Number(this.safeInsets.bottom) || 0)
-    if (l || r || top || bot) {
-      const cxOff = (r - l) / 2
-      const cyOff = (bot - top) / 2
-      this.camera.setViewOffset(w, h, cxOff, cyOff, w, h)
-    } else {
-      this.camera.clearViewOffset()
-    }
+    // 不再用 setViewOffset 做偏心投影（会让画面中心与旋转支点错位），屏幕中心即旋转中心
+    this.camera.clearViewOffset()
   }
 
-  setSafeInsets(insets: Partial<SafeInsets>): void {
-    this.safeInsets = insets || {}
+  setSafeInsets(_insets: Partial<SafeInsets>): void {
     this.applySafeInsets()
+  }
+
+  private cancelCamTween() {
+    this.camTween = null
+    this.controls.enableDamping = true
   }
 
   // —— 对外相机与特效 API（与 2D OfficeStage 对齐） ——
   private tweenCamera(toPos: THREE.Vector3, toTarget: THREE.Vector3, dur = 750) {
+    const fromTarget = this.controls.target.clone()
+    const tTarget = toTarget.clone()
+    clampPivotOnFloor(tTarget, toPos, OFFICE_PIVOT_BOUNDS)
+    this.controls.enableDamping = false
     this.camTween = {
-      fromPos: this.camera.position.clone(), toPos,
-      fromTarget: this.controls.target.clone(), toTarget,
+      fromOffset: this.camera.position.clone().sub(fromTarget),
+      toOffset: toPos.clone().sub(tTarget),
+      fromTarget,
+      toTarget: tTarget,
       start: performance.now(), dur,
     }
   }
@@ -1922,13 +1934,18 @@ export class OfficeStage3D {
     const toPos = new THREE.Vector3(9.8, 11.6, 15.4)
     const toTarget = new THREE.Vector3(0, 1.0, -0.5)
     if (instant) {
+      this.cancelCamTween()
       this.camera.position.copy(toPos)
       this.controls.target.copy(toTarget)
       this.controls.update()
-      this.camTween = null
     } else {
       this.tweenCamera(toPos, toTarget, 700)
     }
+  }
+
+  topView(): void {
+    const v = computeTopView()
+    this.tweenCamera(v.position, v.target, 700)
   }
 
   zoomBy(factor: number): void {
@@ -1943,11 +1960,8 @@ export class OfficeStage3D {
     const a = this.actors.get(charId)
     if (!a) return
     const p = a.rig.root.position.clone()
-    // 斜后方近景：看到角色后背 + 面前的屏幕
-    const toTarget = new THREE.Vector3(p.x, 1.15, p.z - 0.35)
-    const toPos = new THREE.Vector3(p.x + 3.9, 4.4, p.z + 5.8)
-    this.tweenCamera(toPos, toTarget, 800)
-    // 顺便让角色短暂转头看看镜头？保持工作中背对电脑，仅拉近视角（更自然）
+    const safe = computeSafeFocusPosition(p, this.camera.position)
+    this.tweenCamera(safe.position, safe.target, 700)
   }
 
   focusMeeting(): void {
@@ -2072,7 +2086,7 @@ export class OfficeStage3D {
     el.addEventListener('pointerdown', (e) => {
       this.pointerDown = { x: e.clientX, y: e.clientY, t: performance.now() }
       el.style.cursor = 'grabbing'
-      this.camTween = null // 用户手动接管相机
+      this.cancelCamTween() // 用户手动接管相机（同时恢复阻尼）
     })
     el.addEventListener('pointermove', (e) => {
       if (e.buttons) return

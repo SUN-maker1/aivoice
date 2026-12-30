@@ -1,11 +1,16 @@
 <script setup lang="ts">
 /** 手机端命令详情卡：与单条命令行、命令折叠组子项共用，底色走纯中性灰变量。 */
 import { computed } from 'vue'
-import { buildCommandOutputPreview } from '../lib/codePreview'
+import { buildCommandOutputPreview, termLineSegs } from '../lib/codePreview'
+
+function escText(v: string): string {
+  return v.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
 
 const props = defineProps<{ cmd?: string; out?: string; ok?: boolean }>()
 
 const info = computed(() => buildCommandOutputPreview(props.cmd || '', props.out || ''))
+const plainSegs = computed(() => info.value.displayLines.map((ln) => termLineSegs(ln || ' ')))
 </script>
 
 <template>
@@ -15,11 +20,14 @@ const info = computed(() => buildCommandOutputPreview(props.cmd || '', props.out
     <div class="cmd-sec">输出</div>
     <div class="cmd-pre-body code-surface" :class="{ 'is-code': info.isCode }">
       <template v-if="info.isCode">
-        <div v-for="(h, li) in info.htmlLines" :key="li" class="cmd-m-ln has-no"><span class="cmd-m-no">{{ li + 1 }}</span><span class="cmd-m-code" v-html="h || ' '"></span></div>
+        <div v-for="(ln, li) in info.rawLines" :key="li" class="cmd-m-ln has-no"><span class="cmd-m-no">{{ info.nos[li] ?? li + 1 }}</span><span class="cmd-m-code" v-html="info.htmlLines[li] || escText(ln || ' ')"></span></div>
       </template>
       <template v-else>
         <div v-if="!info.rawLines.length" class="cmd-m-plain">{{ out || '（无输出）' }}</div>
-        <div v-else v-for="(ln, li) in info.rawLines" :key="li" class="cmd-m-plain">{{ ln || ' ' }}</div>
+        <div v-else v-for="(segs, li) in plainSegs" :key="li" class="cmd-m-plain" :class="{ 'has-no': info.gutter }">
+          <template v-if="info.gutter"><span class="cmd-m-no">{{ info.nos[li] || '' }}</span><span><span v-for="(s, si) in segs" :key="si" :class="{ wch: s.wide }">{{ s.t }}</span></span></template>
+          <template v-else><span v-for="(s, si) in segs" :key="si" :class="{ wch: s.wide }">{{ s.t }}</span></template>
+        </div>
       </template>
     </div>
   </div>
@@ -59,6 +67,7 @@ const info = computed(() => buildCommandOutputPreview(props.cmd || '', props.out
 }
 .cmd-sec { padding: 10px 12px 4px; font-size: 12px; font-weight: 600; color: var(--txt-dim); }
 .cmd-pre-body {
+  tab-size: 4;
   margin: 0 12px 11px;
   padding: 6px 0 8px;
   border: 1px solid var(--code-border);
@@ -86,5 +95,8 @@ const info = computed(() => buildCommandOutputPreview(props.cmd || '', props.out
 }
 .cmd-m-code { flex: none; padding-right: 16px; font: inherit; line-height: inherit; color: var(--code-text); white-space: pre; }
 .cmd-m-plain { box-sizing: border-box; min-height: 20px; padding: 0 12px; width: 100%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cmd-m-plain .wch { display: inline-block; width: 2ch; text-align: center; }
+.cmd-m-plain.has-no { display: flex; padding: 0; align-items: flex-start; }
+.cmd-m-ln.has-no { }
 .cmd-pre-body.is-code .cmd-m-plain { width: max-content; min-width: 100%; white-space: pre; }
 </style>

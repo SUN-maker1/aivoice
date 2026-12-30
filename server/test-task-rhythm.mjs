@@ -27,6 +27,12 @@ check('只读问答题（含把空格替换成什么）不误判为修改，不�
     && classifyTaskRhythm('运行 npm run build 确认能过。不要改任何代码。', true) === null)
 check('带「改完只回答改了什么」的写任务仍正常识别为精准小改',
   classifyTaskRhythm('把 slugify 里的字符改成下划线，不要动别的地方，改完只回答改了什么', true) === 'quick-edit')
+check('飞机拆解图/爆炸图等三维拆解创作归为视觉任务（拿到视觉预算与看图门禁）',
+  classifyTaskRhythm('帮我生成一个飞机的拆解图 是那种各个零件可以拆开的 一个个元器件可以单独拿下来 组装上去 要特别细致的 具体到各个元件 而不是大体 不要看我工程内任何文件 然后可以单独弄一个文件夹 文件夹名字是版本号', true) === 'visual'
+    && classifyTaskRhythm('做一个汽车发动机爆炸图 可交互旋转', true) === 'visual'
+    && classifyTaskRhythm('做一个三维机械臂展示和立体模型预览', true) === 'visual')
+check('代码逻辑「拆解」不误判为视觉拆解图',
+  classifyTaskRhythm('帮我拆解一下这个函数的结构逻辑并写成 markdown 说明', true) !== 'visual')
 
 console.log(`\n=== 结果：${pass} 通过 / ${fail} 失败 ===`)
 process.exit(fail ? 1 : 0)

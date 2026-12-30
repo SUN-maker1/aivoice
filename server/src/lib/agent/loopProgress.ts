@@ -50,10 +50,10 @@ export function trackReadNovelty(lines: string[], seen: Set<string>, maxTrack = 
   return { count, ratio: count / uniqHashes.length }
 }
 
-/** 有效读取进展阈值：大半是未读新行，或大重叠批次里有 ≥25 行真新增；换名重叠重读/空 EOF 不算。 */
+/** 有效读取进展阈值：大半是新行，或窗口移动带来足够多（≥50 行）真新增；微调重叠切片不再轻易重置无进展计数。 */
 export function isNovelReadProgress(lines: string[], seen: Set<string>): boolean {
   const { count, ratio } = trackReadNovelty(lines, seen)
-  return count >= 25 || ratio >= 0.5
+  return count >= 50 || ratio >= 0.5 || (count >= 30 && ratio >= 0.35)
 }
 
 /** shell 里把内容写进 tmp_* 切片文件（绕过写文件进展判定的绕路行为）。 */

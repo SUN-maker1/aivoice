@@ -315,11 +315,17 @@ async function main() {
       JSON.stringify({ calls: stripCalls.length, statuses: evs.map((e) => e.status || e.error) }))
 
     console.log('\n== tool_prep 实时写入参数流与过渡句即时归档 ==')
+    const ep1 = buildToolPrepInfo('ws_edit_file', '{"path":"a.js","edits":[{"old":"const a = 1\\nconst b = 2","new":"const a = 3"},{"old":"let c = 4')
+    const ep2 = buildToolPrepInfo('ws_edit_file', '{"path":"a.js","edits":[{"old":"const a = 1\\nconst b = 2","new":"const a = 3"},{"old":"let c = 4","new":"let c = 5\\nlet d = 6')
     check('部分 JSON 字符串字段解析（转义/未闭合 Unicode/末尾反斜杠）',
       extractPartialJsonString('{"path":"pyramid/index.html","content":"a\\"b\\n第二行', 'content') === 'a"b\n第二行'
       && extractPartialJsonString('{"content":"abc\\u00', 'content') === 'abc'
       && extractPartialJsonString('{"content":"abc\\', 'content') === 'abc'
       && buildToolPrepInfo('ws_write_file', '{"path":"p.html","content":"x\\ny"}')?.lines === 2)
+    check('ws_edit_file 多段替换预览跟随当前正在流的字段（流第二处 old 时不再卡在第一处 new）',
+      ep1?.field === 'old' && ep1?.editIndex === 2 && ep1?.tail === 'let c = 4'
+      && ep2?.field === 'new' && ep2?.editIndex === 2 && ep2?.lines === 2 && ep2?.tail.includes('let d = 6'),
+      JSON.stringify({ ep1, ep2 }))
     mode = 'tool-prep-stream'
     requests.length = 0
     evs = await runChat(base, H, 'conv_tool_prep', { ws_id: 'ws1', tools: true })

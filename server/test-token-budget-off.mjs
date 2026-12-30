@@ -28,7 +28,7 @@ const upstream = createServer(async (req, res) => {
   callsByModel.set(model, n)
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' })
   const usage = { prompt_tokens: 50_000, completion_tokens: 50 } // 无缓存：每轮都是全额新鲜输入，26 轮累计 130 万（旧软/硬闸 60 万/120 万都会触发）
-  const hasTools = Array.isArray(body.tools) && body.tools.length > 0
+  const hasTools = Array.isArray(body.tools) && body.tools.length > 0 && body.tool_choice !== 'none'
   if (hasTools && n <= 26) {
     res.write(sseChunk({ tool_calls: [{ index: 0, id: `c_${model}_${n}`, type: 'function', function: { name: 'ws_run_command', arguments: JSON.stringify({ command: `echo step_${n}`, kind: 'cmd' }) } }] }, 'tool_calls'))
   } else {

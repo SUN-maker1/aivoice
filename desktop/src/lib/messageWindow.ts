@@ -31,3 +31,17 @@ export function createMessageKeys<T extends object>() {
     return k
   }
 }
+
+import { toRaw } from 'vue'
+
+/** 流式占位消息与最终落库消息共用同一个渲染 key（WeakMap 存储，不参与 JSON 序列化；
+ *  统一 toRaw 键：reactive 数组读出的代理对象与 push 时的原对象映射到同一键）。 */
+const FIXED_KEYS = new WeakMap<object, string>()
+
+export function setFixedMessageKey(m: object, key: string) {
+  FIXED_KEYS.set(toRaw(m), key)
+}
+
+export function fixedMessageKeyOf(m: object): string | undefined {
+  return FIXED_KEYS.get(toRaw(m))
+}

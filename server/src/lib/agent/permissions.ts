@@ -20,7 +20,7 @@ const ALIAS: Record<string, PermMode> = {
 
 const RO_CMD_RE = /^\s*(?:ls|dir|pwd|echo|whoami|uname|date|which|where|head|tail|wc|stat|tree|cat|type|more|less|rg|grep|find|git\s+(?:status|log|diff|show|branch|remote|rev-parse|blame)|python(?:\w*)\s+(?:--version|-V)|node\s+(?:--version|-v)|npm\s+(?:--version|-v)|(?:make|cmake|gcc|g\+\+|clang)\s+--version|ver|cmd\s\/c\s+(?:dir|ver))\b/i
 const DANGEROUS_CMD_RE = /(?:\brm\s+-rf?\b|\bdel\s+\/[sfq]\b|\brd\s+\/s\s+\/q\b|\bformat\s+[a-z]:|\bshutdown\b|\breboot\b|\bStop-Computer\b|\bRestart-Computer\b|\bFormat-Volume\b|Remove-Item\s+.*-Recurse|\bgit\s+push\s+.*--force|\bgit\s+reset\s+--hard\b|\bdd\s+if=|\bmkfs\b)/i
-const SENSITIVE_PATH_RE = /(?:^|[\s\\/'\"=])(?:\.env(?:\.[^\\/]+)?|\.npmrc|\.netrc|\.git-credentials|id_(?:rsa|dsa|ecdsa|ed25519)|\.ssh[\\/]|\.aws[\\/]|credentials\.json|secrets?\.(?:json|ya?ml)|[\w./-]+\.pem|[\w./-]+\.pfx)(?:$|[\s\\/'\"])/i
+const SENSITIVE_PATH_RE = /(?:^|[\s\\/'\"=])(?:\.env(?:\.[^\\/]+)?|\.npmrc|\.netrc|\.git-credentials|id_(?:rsa|dsa|ecdsa|ed25519)|\.ssh[\\/]|\.aws[\\/]|credentials\.json|config\.json|secrets?\.(?:json|ya?ml)|[\w./-]+\.pem|[\w./-]+\.pfx)(?:$|[\s\\/'\"])/i
 
 const sessionApproved = new Map<string, Set<string>>()
 let loader: (() => Record<string, any>) | null = null

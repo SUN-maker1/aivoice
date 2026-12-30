@@ -12,6 +12,8 @@ import {
   deleteProvider,
   updateProviderModels,
   saveModelMeta,
+  getWorkbuddyStatus,
+  enableWorkbuddyProvider,
 } from '../lib/api'
 import { useSheetDrag } from '../lib/sheetDrag'
 import { CAP_INFO, CAP_KEYS, CAP_LEGEND, THINK_INFO, THINK_LEVELS, fmtCtx, modelMeta } from '../lib/models'
@@ -22,6 +24,9 @@ const addBoxFor = ref<string | null>(null)
 const addModelName = ref('')
 const refreshing = ref<string | null>(null)
 const saving = ref(false)
+const wbStatus = ref<any>(null)
+const wbEnabling = ref(false)
+const wbHasProvider = computed(() => state.providers.some((p: any) => p.workbuddy === 'ai' || p.id === 'workbuddy-ai'))
 const keyVisible = ref(false)
 // 正在展开“能力与参数”的模型（providerId|model）
 const metaFor = ref<string | null>(null)
@@ -66,6 +71,7 @@ watch(
       showForm.value = false
       filter.value = ''
       loadProviders()
+      void loadWbStatus()
     }
   },
 )
@@ -99,6 +105,29 @@ function startEdit(prov: any) {
   form.initialModel = ''
   keyVisible.value = false
   showForm.value = true
+}
+
+async function loadWbStatus() {
+  try {
+    wbStatus.value = await getWorkbuddyStatus()
+  } catch {
+    wbStatus.value = null
+  }
+}
+
+async function doEnableWorkbuddy() {
+  if (wbEnabling.value) return
+  wbEnabling.value = true
+  try {
+    const j = await enableWorkbuddyProvider(false)
+    const fm = j.freeModels?.length ? j.freeModels : j.models || []
+    toast('已接入 WorkBuddy AI：' + fm.slice(0, 3).join('、') + ' 等模型，返回列表点选即可使用')
+    await loadWbStatus()
+  } catch (e: any) {
+    toast('接入失败：' + (e?.message || String(e)))
+  } finally {
+    wbEnabling.value = false
+  }
 }
 
 function applyPreset(p: (typeof presets)[number]) {
@@ -448,6 +477,22 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeModelSheet)
           <h3>{{ state.editingProvider ? '编辑运营商' : '添加运营商' }}</h3>
           <p>填入服务商提供的 OpenAI 兼容接口信息。保存后可自动获取模型，也可以逐个手动添加。</p>
         </div>
+        <div class="wb-free-card">
+          <div class="wb-free-head">
+            <b>WorkBuddy AI 免费额度模型</b>
+            <span class="wb-free-tag">本机登录免 Key</span>
+          </div>
+          <p class="wb-free-desc">复用本机已登录的 WorkBuddy AI 账号免费额度（Hy4.1 flash 等 x0.00 模型），支持工具调用、思考与看图，经电脑端本地服务自动中转。</p>
+          <div v-if="wbStatus?.freeModels?.length" class="wb-free-models">{{ wbStatus.freeModels.join(' · ') }}</div>
+          <div v-if="wbStatus && !wbStatus.installed" class="wb-free-warn">电脑端未检测到 WorkBuddy AI 登录信息，请先在电脑打开并登录 WorkBuddy AI。</div>
+          <div class="wb-free-actions">
+            <button type="button" class="wb-free-btn" :disabled="wbEnabling || (wbStatus && !wbStatus.installed)" @click="doEnableWorkbuddy">
+              {{ wbEnabling ? '正在接入…' : wbHasProvider ? '更新 WorkBuddy 模型' : '一键接入免费模型' }}
+            </button>
+            <span v-if="wbHasProvider" class="wb-free-added">已添加，可在列表中直接选用</span>
+          </div>
+        </div>
+
         <div class="provider-presets">
           <span>快速填入常用服务</span>
           <div class="preset-chips">
@@ -502,3 +547,16 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeModelSheet)
     </div>
   </div>
 </template>
+
+<style scoped>
+.wb-free-card { margin: 12px 0; padding: 12px 14px; border: 1px solid rgba(0, 146, 115, 0.28); border-radius: 12px; background: rgba(0, 146, 115, 0.07); }
+.wb-free-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.wb-free-tag { font-size: 12px; color: #009273; font-weight: 600; }
+.wb-free-desc { margin: 8px 0 6px; font-size: 12.5px; line-height: 1.55; opacity: 0.85; }
+.wb-free-models { font-size: 12px; font-family: ui-monospace, Consolas, monospace; opacity: 0.75; word-break: break-all; }
+.wb-free-warn { margin-top: 6px; font-size: 12px; color: #d97706; }
+.wb-free-actions { margin-top: 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.wb-free-btn { padding: 7px 14px; border-radius: 8px; border: none; background: #009273; color: #fff; font-weight: 600; cursor: pointer; }
+.wb-free-btn:disabled { opacity: 0.55; cursor: default; }
+.wb-free-added { font-size: 12px; color: #009273; }
+</style>

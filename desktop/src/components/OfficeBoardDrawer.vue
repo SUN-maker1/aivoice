@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { DeliverableCard, OfficeBlackboardEntry, OfficeCharacter, OfficeGroup, OfficeRoutine, OfficeSettings, OfficeTask, PlanDraftItem } from '../lib/officeTypes'
 import { shortModelName, taskStatusMeta } from '../lib/officeTypes'
 import {
-  fetchOfficeGroup, fetchOfficeTask, officeCancelGroup, officeCancelTask, officeReplanGroup,
+  fetchOfficeGroup, fetchOfficeTask, officeCancelGroup, officeCancelTask, officeDeleteTask, officeReplanGroup,
   officeRetryTask, officeStartGroup, officeUpdateGroupPlan, officeRetryGroupFailed, officeReviewGroup, officeReviewTask, officeUpdateGroupReviewConfig,
 } from '../lib/officeApi'
 import { toast } from '../lib/state'
@@ -31,6 +31,7 @@ const props = defineProps<{
   blackboard?: OfficeBlackboardEntry[]
   autoReview?: boolean
   peerAssist?: boolean
+  embedded?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -38,6 +39,7 @@ const emit = defineEmits<{
   'update:tab': [t: DrawerTab]
   openDeliverable: [payload: { taskId: string; index: number; name: string }]
   openCharacter: [id: string]
+  openTask: [task: OfficeTask]
   settingsUpdated: [s: OfficeSettings]
 }>()
 
@@ -253,7 +255,21 @@ function activeGroupIdLocal(id: string) {
   void loadGroup(id)
 }
 
+const confirmDelId = ref('')
+
+async function removeCard(t: OfficeTask) {
+  if (t.status === 'running' || t.status === 'queued') { toast('任务还在运行或排队，请先停止再删除', { kind: 'info' }); return }
+  if (confirmDelId.value !== t.id) {
+    confirmDelId.value = t.id
+    window.setTimeout(() => { if (confirmDelId.value === t.id) confirmDelId.value = '' }, 2600)
+    return
+  }
+  confirmDelId.value = ''
+  try { await officeDeleteTask(t.id) } catch (e: any) { toast(e?.message || '删除失败', { kind: 'error' }) }
+}
+
 function openTaskDetail(t: OfficeTask) {
+  if (props.embedded) { emit('openTask', t); return }
   detailTask.value = t
   detailLoading.value = true
   detailReviewOpen.value = false
@@ -373,7 +389,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onDetailKeydown))
   <Transition name="obd-slide">
     <section v-if="open" class="obd-root" :class="{ 'obd-root-tall': tab === 'brain' || tab === 'routines', 'obd-groups-tall': tab === 'groups' }">
       <header class="obd-head">
-        <div class="obd-tabs">
+        <div v-if="!embedded" class="obd-tabs">
           <button :class="{ on: tab === 'tasks' }" @click="emit('update:tab', 'tasks')">
             <Icon name="layers" :size="13" /> 任务看板 <em>{{ tasks.length }}</em>
           </button>
@@ -392,10 +408,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onDetailKeydown))
         </div>
 
         <div v-if="tab === 'tasks'" class="obd-search">
-          <input v-model="query" placeholder="搜索任务或成员…  卡片可拖到画布角色身上" />
+          <input v-model="query" placeholder="搜索任务或成员…" />
         </div>
-        <div class="obd-hint">{{ tab === 'tasks' ? '拖到画布上某位角色身上即可把这件任务交给 TA' : tab === 'groups' ? '主管协同单可改负责人、指令与依赖后再开工' : tab === 'routines' ? '设定周期让成员自动值班巡检，到点自动派活，可暂停或立即跑一次' : tab === 'brain' ? '全团队共享的工作记忆黑板：你写的共识会实时同步给正在干活的同事' : '所有交付报告、HTML 预览与改动文件的真实入口' }}</div>
-        <button class="obd-close" title="收起工作台" @click="emit('close')"><Icon name="chevron-down" :size="15" /></button>
+        <div class="obd-hint">{{ embedded && tab === 'tasks' ? '点击卡片在右侧抽屉查看实时进度与成果' : tab === 'tasks' ? '拖到画布上某位角色身上即可把这件任务交给 TA' : tab === 'groups' ? '主管协同单可改负责人、指令与依赖后再开工' : tab === 'routines' ? '设定周期让成员自动值班巡检，到点自动派活，可暂停或立即跑一次' : tab === 'brain' ? '全团队共享的工作记忆黑板：你写的共识会实时同步给正在干活的同事' : '所有交付报告、HTML 预览与改动文件的真实入口' }}</div>
+        <button class="obd-close" :title="embedded ? '返回办公室（或点顶部「办公室」标签）' : '收起工作台'" @click="emit('close')"><Icon :name="embedded ? 'close' : 'chevron-down'" :size="15" /></button>
       </header>
 
       <!-- 任务看板 -->
@@ -417,6 +433,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onDetailKeydown))
                 <OfficeAvatarBadge :avatar="avatarOf(t.characterId)" :size="24" />
                 <span class="obd-tc-owner" @click.stop="emit('openCharacter', t.characterId)">{{ charName(t.characterId) }}</span>
                 <em class="obd-tc-mode">{{ t.isAssist ? '协作帮办' : t.kind === 'review' ? '质量审阅' : t.reworkCount ? `返工×${t.reworkCount}` : t.kind === 'summary' ? '主管汇总' : t.groupId ? '协同' : '单发' }}</em>
+                <button v-if="t.status !== 'running' && t.status !== 'queued'" class="obd-tc-del" :class="{ sure: confirmDelId === t.id }" :title="confirmDelId === t.id ? '再次点击确认删除' : '删除这条记录'" @click.stop="removeCard(t)">{{ confirmDelId === t.id ? '确认' : '×' }}</button>
               </div>
               <h4>{{ t.title }}</h4>
               <p v-if="t.status === 'failed' && t.error" class="err">{{ t.error }}</p>
@@ -737,27 +754,32 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onDetailKeydown))
 }
 .obd-tabs button.on { background: var(--surface-2); color: var(--txt); font-weight: 600; }
 .obd-tabs em { font-style: normal; font-size: 11px; color: var(--accent); }
-.obd-search input { width: 210px; padding: 5px 9px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--txt); font-size: 11px; outline: none; }
+.obd-search input { width: 240px; padding: 5px 9px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--txt); font-size: 11px; outline: none; }
 .obd-hint { font-size: 10.5px; color: var(--txt-dim); flex: 1; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .obd-close { width: 26px; height: 26px; border-radius: 7px; border: none; background: transparent; color: var(--txt-dim); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; flex: none; }
 .obd-close:hover { background: var(--surface); color: var(--txt); }
 
-.obd-kanban { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; padding: 10px 12px; }
-.obd-col { display: flex; flex-direction: column; min-height: 0; background: var(--surface); border-radius: 11px; padding: 7px; }
+.obd-kanban { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; padding: 12px; overflow: hidden; }
+.obd-col { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); border-radius: 11px; padding: 8px; overflow: hidden; }
 .obd-col-head { display: flex; align-items: center; gap: 6px; padding: 2px 4px 7px; font-size: 11.5px; }
 .obd-col-head i { width: 7px; height: 7px; border-radius: 50%; }
-.obd-col-head b { flex: 1; }
-.obd-col-head span { font-size: 10.5px; color: var(--txt-dim); }
+.obd-col-head b { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12.5px; }
+.obd-col-head span { font-size: 10.5px; color: var(--txt-dim); flex: none; padding: 0 5px; border-radius: 6px; background: rgba(128,128,128,0.1); }
 .obd-col-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
-.obd-tcard { background: var(--bg); border: 1px solid var(--line); border-radius: 9px; padding: 8px 9px; cursor: pointer; transition: border-color 0.15s, transform 0.15s; }
+.obd-tcard { min-width: 0; background: var(--bg); border: 1px solid var(--line); border-radius: 9px; padding: 8px 9px; cursor: pointer; transition: border-color 0.15s, transform 0.15s; }
 .obd-tcard:hover { border-color: var(--accent); transform: translateY(-1px); }
 .obd-tcard[draggable='true']:active { cursor: grabbing; }
-.obd-tc-top { display: flex; align-items: center; gap: 6px; }
-.obd-tc-owner { font-size: 11px; font-weight: 600; flex: 1; }
-.obd-tc-mode { font-style: normal; font-size: 11px; color: var(--txt-dim); background: var(--surface-2); padding: 1px 5px; border-radius: 5px; }
+.obd-tc-top { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.obd-tc-del { flex: none; min-width: 20px; height: 20px; padding: 0 4px; border: none; border-radius: 5px; background: transparent; color: var(--txt-dim); font-size: 12px; cursor: pointer; transition: background .15s, color .15s, transform .15s; }
+.obd-tc-del:hover { background: rgba(239,68,68,0.12); color: #ef4444; }
+.obd-tc-del.sure { background: #ef4444; color: #fff; font-size: 10px; }
+.obd-tc-del:active { transform: scale(.92); }
+.obd-tc-owner { font-size: 11.5px; font-weight: 600; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.obd-tc-mode { flex: none; white-space: nowrap; font-style: normal; font-size: 10px; color: var(--txt-dim); background: var(--surface-2); padding: 1px 4px; border-radius: 5px; }
 .obd-tcard h4 { margin: 6px 0 5px; font-size: 12.5px; line-height: 1.45; font-weight: 600; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .obd-tcard p.err { margin: 0 0 4px; color: #e76f51; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.obd-tc-foot { display: flex; justify-content: space-between; font-size: 11px; color: var(--txt-dim); margin-top: 4px; }
+.obd-tc-foot { display: flex; justify-content: space-between; gap: 8px; font-size: 10.5px; color: var(--txt-dim); margin-top: 4px; }
+.obd-tc-foot span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .obd-col-empty { text-align: center; font-size: 10.5px; color: var(--txt-dim); padding: 14px 0; }
 
 .obd-groups { flex: 1; min-height: 0; display: flex; }

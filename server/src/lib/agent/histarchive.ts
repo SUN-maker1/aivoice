@@ -4,6 +4,7 @@
 // 不必重跑昂贵命令，也不必把原文塞回上下文。
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
+import { createHash } from 'node:crypto'
 
 const DIR_NAME = 'compact_archive'
 /** 单行 JSON 的 content 上限：超大工具输出截断留标记，防止存档文件滚到几百 MB */
@@ -42,6 +43,87 @@ export interface ArchiveAppendResult {
   appended: number
   /** 追加后存档总行数 */
   total: number
+  /** 本次请求覆盖的消息在存档中的最早行号（含此前已存档命中，供 recall 指针） */
+  firstAny?: number
+  /** 本次请求覆盖的消息在存档中的最晚行号 */
+  lastAny?: number
+}
+
+function fmtArchiveMsg(m: any, scopeTag?: string): { role: string; text: string } {
+  const role = String(m?.role || '?')
+  let text = typeof m?.content === 'string' ? m.content : JSON.stringify(m?.content ?? '')
+  if (Array.isArray(m?.tool_calls) && m.tool_calls.length) {
+    text += `\n[tool_calls] ${m.tool_calls.map((tc: any) => `${tc?.function?.name || ''}(${String(tc?.function?.arguments || '').slice(0, 300)})`).join('; ')}`
+  }
+  if (text.length > MAX_LINE_CHARS) text = `${text.slice(0, MAX_LINE_CHARS)}\n…（本条已截断，原文过长）`
+  return { role, text: scopeTag ? text : text }
+}
+function msgHash(role: string, text: string): string {
+  return createHash('md5').update(role + '\u0001' + text).digest('hex')
+}
+
+/** 每个存档文件维护 hash -> 行号 映射（懒加载解析现有 JSONL；append 后增量更新），避免按行数 slice(prev) 在混合来源/非单调 dropped 下错位 */
+const HASH_INDEX = new Map<string, Map<string, number>>()
+function hashIdxFor(path: string): Map<string, number> {
+  let m = HASH_INDEX.get(path)
+  if (m) return m
+  m = new Map()
+  if (existsSync(path)) {
+    try {
+      const lines = readFileSync(path, 'utf-8').split('\n')
+      for (let i = 0; i < lines.length; i++) {
+        const ln = lines[i]
+        if (!ln || !ln.trim()) continue
+        try {
+          const o = JSON.parse(ln)
+          const h = msgHash(String(o.role || '?'), String(o.text || ''))
+          if (!m.has(h)) m.set(h, i + 1)
+        } catch { /* 跳过坏行 */ }
+      }
+    } catch { /* ignore */ }
+  }
+  HASH_INDEX.set(path, m)
+  return m
+}
+
+function appendItemsDedup(dataDir: string, path: string, items: any[], scopeTag?: string): ArchiveAppendResult {
+  const prev = countLines(path) // 以真实文件行数为准（多 store 实例/并发会话也不会错账）
+  if (!items || !items.length) return { first: 0, appended: 0, total: prev }
+  const hmap = hashIdxFor(path)
+  if (hmap.size < prev) {
+    // 外部写过但内存索引未覆盖（例如外部文件被替换）：按文件行数保守去重
+  }
+  const toWrite: Array<{ n: number; role: string; text: string }> = []
+  const lineNums: number[] = []
+  for (const m of items) {
+    const { role, text } = fmtArchiveMsg(m, scopeTag)
+    const h = msgHash(role, text)
+    const exist = hmap.get(h)
+    if (exist && exist <= prev + toWrite.length) {
+      lineNums.push(exist)
+      continue
+    }
+    const n = prev + toWrite.length + 1
+    toWrite.push({ n, role, text })
+    hmap.set(h, n)
+    lineNums.push(n)
+  }
+  if (!toWrite.length) {
+    COUNTS.set(path, prev)
+    LOOP_COUNTS.set(path, prev)
+    return { first: 0, appended: 0, total: prev, firstAny: Math.min(...lineNums), lastAny: Math.max(...lineNums) }
+  }
+  try {
+    if (existsSync(path) && statSync(path).size > MAX_FILE_BYTES) return { first: 0, appended: 0, total: prev }
+    mkdirSync(archiveDir(dataDir), { recursive: true })
+    const lines = toWrite.map((o) => JSON.stringify(scopeTag ? { ...o, scope: scopeTag } : o))
+    appendFileSync(path, lines.join('\n') + '\n', 'utf-8')
+    COUNTS.set(path, prev + toWrite.length)
+    LOOP_COUNTS.set(path, prev + toWrite.length)
+    return { first: toWrite[0]!.n, appended: toWrite.length, total: prev + toWrite.length, firstAny: Math.min(...lineNums), lastAny: Math.max(...lineNums) }
+  } catch {
+    return { first: 0, appended: 0, total: prev }
+  }
 }
 
 /**
@@ -49,28 +131,7 @@ export interface ArchiveAppendResult {
  * 头部，只追加尾部增量；同一批消息重复调用是幂等的。单条消息一行 JSON：{n, role, text}。
  */
 export function archiveAppend(dataDir: string, convId: string, dropped: any[]): ArchiveAppendResult {
-  const path = archivePath(dataDir, convId)
-  const prev = knownCount(path)
-  const fresh = dropped.slice(prev)
-  if (!fresh.length) return { first: 0, appended: 0, total: prev }
-  try {
-    if (existsSync(path) && statSync(path).size > MAX_FILE_BYTES) return { first: 0, appended: 0, total: prev }
-    mkdirSync(archiveDir(dataDir), { recursive: true })
-    const lines = fresh.map((m, i) => {
-      const role = String(m?.role || '?')
-      let text = typeof m?.content === 'string' ? m.content : JSON.stringify(m?.content ?? '')
-      if (Array.isArray(m?.tool_calls) && m.tool_calls.length) {
-        text += `\n[tool_calls] ${m.tool_calls.map((tc: any) => `${tc?.function?.name || ''}(${String(tc?.function?.arguments || '').slice(0, 300)})`).join('; ')}`
-      }
-      if (text.length > MAX_LINE_CHARS) text = `${text.slice(0, MAX_LINE_CHARS)}\n…（本条已截断，原文过长）`
-      return JSON.stringify({ n: prev + i + 1, role, text })
-    })
-    appendFileSync(path, lines.join('\n') + '\n', 'utf-8')
-    COUNTS.set(path, prev + fresh.length)
-    return { first: prev + 1, appended: fresh.length, total: prev + fresh.length }
-  } catch {
-    return { first: 0, appended: 0, total: prev }
-  }
+  return appendItemsDedup(dataDir, archivePath(dataDir, convId), dropped)
 }
 
 export interface ArchiveEntry {
@@ -119,27 +180,7 @@ function knownLoopCount(path: string): number {
 
 /** 把本轮内被压缩移出的完整消息组追加进轮内存档（每次只传「本次新裁出的段」一次） */
 export function archiveAppendLoop(dataDir: string, convId: string, items: any[]): ArchiveAppendResult {
-  const path = loopArchivePath(dataDir, convId)
-  const prev = knownLoopCount(path)
-  if (!items || !items.length) return { first: 0, appended: 0, total: prev }
-  try {
-    if (existsSync(path) && statSync(path).size > MAX_FILE_BYTES) return { first: 0, appended: 0, total: prev }
-    mkdirSync(archiveDir(dataDir), { recursive: true })
-    const lines = items.map((m, i) => {
-      const role = String(m?.role || '?')
-      let text = typeof m?.content === 'string' ? m.content : JSON.stringify(m?.content ?? '')
-      if (Array.isArray(m?.tool_calls) && m.tool_calls.length) {
-        text += `\n[tool_calls] ${m.tool_calls.map((tc: any) => `${tc?.function?.name || ''}(${String(tc?.function?.arguments || '').slice(0, 300)})`).join('; ')}`
-      }
-      if (text.length > MAX_LINE_CHARS) text = `${text.slice(0, MAX_LINE_CHARS)}\n…（本条已截断，原文过长）`
-      return JSON.stringify({ n: prev + i + 1, role, text, scope: 'turn' })
-    })
-    appendFileSync(path, lines.join('\n') + '\n', 'utf-8')
-    LOOP_COUNTS.set(path, prev + items.length)
-    return { first: prev + 1, appended: items.length, total: prev + items.length }
-  } catch {
-    return { first: 0, appended: 0, total: prev }
-  }
+  return appendItemsDedup(dataDir, loopArchivePath(dataDir, convId), items, 'turn')
 }
 
 export function archiveReadLoop(dataDir: string, convId: string, index: number, count: number): { entries: ArchiveEntry[]; total: number } {

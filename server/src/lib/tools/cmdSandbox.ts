@@ -23,26 +23,58 @@ export function scrubEnv(env: Record<string, any>): Record<string, any> {
 }
 
 // 敏感凭据目录：无论读写都拦
-const CRED_PATH_RE = /(?:~[\\/]\.(?:ssh|aws|kube|gnupg)|\/etc\/|\/root\/|\/system\/)/i
+const CRED_PATH_RE = /(?:~[\\/]\.(?:ssh|aws|kube|gnupg)|[\\/]\.ssh[\\/]|[\\/]\.aws[\\/]|[\\/]\.gnupg[\\/]|\/etc\/|\/root\/|\/system\/)/i
+const CRED_READ_BLOCK_RE = /(?:^|[\s"'<>|;&\\/='(])(?:\.npmrc\b|\.pypirc\b|id_(?:rsa|dsa|ecdsa|ed25519)\b|credentials\.json\b|\.env(?:\.(?!example\b|sample\b|template\b|dist\b)[a-z0-9_-]+)?(?:$|[\s"'<>|;&\\/]))/i
+
+function envLookup(name: string): string {
+  const target = name.toLowerCase()
+  for (const k of Object.keys(process.env)) if (k.toLowerCase() === target) return String(process.env[k] ?? '')
+  return ''
+}
+
+/** 展开 %VAR% 与 $env:VAR（大小写不敏感），避免攻击者用环境变量藏起系统目录或越界路径绕过字符串检查。 */
+export function expandSandboxCommand(command: string): string {
+  let s = String(command || '')
+  s = s.replace(/%([A-Za-z_][A-Za-z0-9_]*)%/g, (m, k) => envLookup(k) || m)
+  s = s.replace(/\$env:([A-Za-z_][A-Za-z0-9_]*)/gi, (m, k) => envLookup(k) || m)
+  return s
+}
+
+function mentionsProtectedDataDir(command: string, dataDir: string): boolean {
+  const dd = String(dataDir || '').trim()
+  if (!dd) return false
+  const forms = new Set([dd, dd.replace(/\//g, '\\'), dd.replace(/\\/g, '/')].map((x) => x.toLowerCase()))
+  const text = command.toLowerCase()
+  for (const f of forms) {
+    if (!f || !text.includes(f)) continue
+    return true
+  }
+  return false
+}
 const SYSTEM_PATH_RE = /(?:[a-z]:[\\/](?:windows|program files|programdata)|%windir%|%systemroot%|\$env:windir)/i
 // 命令开头是系统目录里的可执行文件（可带引号、可带 & 调用符）：只剥掉这一段程序路径，剩余参数照常过检查
 const SYS_TOOL_HEAD_RE = /^\s*(?:&\s*)?["']?(?:[a-z]:[\\/](?:program files(?: \(x86\))?|windows)|%programfiles(?: \(x86\))?%|%windir%|%systemroot%)[^"'<>|;&]*\.(?:exe|cmd|bat|com)["']?(?=\s|$)/i
 const SYSTEM_MUTATION_RE = /\b(?:reg\s+(?:delete|add)|bcdedit|sc\s+(?:delete|stop|config)|net\s+stop|netsh\b|set-executionpolicy|takeown\b|icacls\b|stop-process\b|taskkill\b[^|;&]*\/im\b|shutdown\b|restart-computer|stop-computer)\b/i
-const WRITE_VERB_RE = /(?:>>?|\bOut-File\b|\bSet-Content\b|\bAdd-Content\b|\bNew-Item\b|\bcopy\b|\bxcopy\b|\brobocopy\b|\bmove\b|\bdel\b|\brd\b|\brmdir\b|\brm\b|\bRemove-Item\b|\bmkdir\b|\bmd\b)/i
+const WRITE_VERB_RE = /(?:>>?|\bOut-File\b|\bSet-Content\b|\bAdd-Content\b|\bNew-Item\b|\bcopy\b|\bxcopy\b|\brobocopy\b|\bmove\b|\bdel\b|\brd\b|\brmdir\b|\brm\b|\bRemove-Item\b|\bmkdir\b|\bmd\b|\bmklink\b)/i
 
 function isInsideWorkspace(target: string, wsRoot: string): boolean {
-  const rel = relative(resolve(wsRoot), resolve(target))
+  // 相对路径必须相对「工作区根目录 wsRoot」解析，绝不能相对后端进程 process.cwd()（否则 cd 差异决定越界是否被拦）
+  const base = resolve(wsRoot)
+  const rel = relative(base, resolve(base, target))
   return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
 }
 
 /** 提取命令里疑似写入/删除目标的绝对路径与 .. 路径，检查是否越出工作区。 */
-export function checkCommandSandbox(command: string, _kind: string, wsPath: string, opts?: { allowOutsideWrite?: boolean }): { ok: boolean; reason?: string } {
-  const cmd = String(command || '')
+export function checkCommandSandbox(command: string, _kind: string, wsPath: string, opts?: { allowOutsideWrite?: boolean; dataDir?: string }): { ok: boolean; reason?: string } {
+  const cmd = expandSandboxCommand(String(command || ''))
   if (SYSTEM_MUTATION_RE.test(cmd)) {
     return { ok: false, reason: '沙箱拦截：不允许修改注册表、系统服务、执行策略或终止系统进程（如确需执行，请让用户手动操作）。' }
   }
-  if (CRED_PATH_RE.test(cmd)) {
-    return { ok: false, reason: '沙箱拦截：命令涉及敏感凭据目录（.ssh/.aws/.kube/.gnupg 等）。' }
+  if (CRED_PATH_RE.test(cmd) || CRED_READ_BLOCK_RE.test(cmd)) {
+    return { ok: false, reason: '沙箱拦截：命令涉及敏感凭据文件/目录（.env/.npmrc/.ssh/.aws/私钥等）。' }
+  }
+  if (mentionsProtectedDataDir(cmd, String(opts?.dataDir || ''))) {
+    return { ok: false, reason: '沙箱拦截：命令涉及服务端数据目录（含明文 API Key 的 config.json、会话数据库与证书），禁止命令行直接读写。' }
   }
   // 允许直接执行装在 Program Files / Windows 下的命令行工具（LLVM、Ghidra、VS dumpbin 等）：
   // 剥掉开头的程序路径后，其余参数仍要过系统目录与越界写入检查，
@@ -64,7 +96,7 @@ export function checkCommandSandbox(command: string, _kind: string, wsPath: stri
   if (opts?.allowOutsideWrite) return { ok: true }
 
   // 匹配 Windows 盘符路径、~ 家目录、以 / 开头的类 Unix 路径，以及 .. 段
-  const candidates = normalized.match(/[a-z]:[\\/][^\s"'<>|;&]+|~[\\/][^\s"'<>|;&]+|(?:^|[\s"'=])(?:\.{2}[\\/])[^\s"'<>|;&]+/gi) || []
+  const candidates = normalized.match(/[a-z]:[\\/][^\s"'<>|;&]+|~[\\/][^\s"'<>|;&]+|\.{2}[\\/][^\s"'<>|;&]+/gi) || []
   for (const raw of candidates) {
     const token = raw.replace(/^[\s"'=]+/, '').replace(/[),;]+$/, '')
     const expanded = token.startsWith('~') ? token.replace(/^~/, process.env.USERPROFILE || '') : token

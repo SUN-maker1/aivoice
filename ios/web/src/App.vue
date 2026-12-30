@@ -5,7 +5,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { state, live, ui, loadStore, saveStore, newConv, activeConv, isTouch, syncToServer, toast } from './lib/state'
 import { loadConfig, closeAll, saveToken, openWsSheet, startPairHeartbeat } from './lib/api'
 
-import { resumeStoredTasks, sendMessage, scrollToBottom, pauseFollowBottom, updateJumpLatest, applyScrollPlan } from './lib/chat'
+import { resumeStoredTasks, sendMessage, scrollToBottom, pauseFollowBottom, updateJumpLatest, applyScrollPlan, compactConversationNow } from './lib/chat'
 import { bottomGap, innerScrollConsumesWheel, isScrollUpKey, nextStickAfterScroll, planAnchorKeepScroll } from './lib/scrollFollow'
 import { cancelDisclosureScroll, handleDisclosureClick } from './lib/disclosureScroll'
 
@@ -194,14 +194,14 @@ function onWheel(e: WheelEvent) {
   cancelDisclosureScroll()
   if (e.deltaY === 0) return
   const sc = document.getElementById('scroller')
-  // 内层滚动区（代码块 / 思考详情 / 命令输出）还能朝该方向滚时交给内层；内层到头才交还外层
-  if (innerScrollConsumesWheel(e.target, sc, e.deltaY)) return
+  // 滚轮上滚：即使鼠标停在内层可滚动区域上也先解除外层贴底跟随（passive 不拦截内层原生滚动），防流式期间外层被拉回底部
   if (e.deltaY < 0) {
     markScrollUpIntent()
     stopOuterFollow()
-  } else {
-    wheelDownUntil = Date.now() + 350
+    return
   }
+  if (innerScrollConsumesWheel(e.target, sc, e.deltaY)) return
+  wheelDownUntil = Date.now() + 350
 }
 
 /** 点开/收起操作明细时的视口规则（桌面与手机一致）：
@@ -222,6 +222,12 @@ function onScrollerPointerDown(e: PointerEvent) {
 }
 function onPointerRelease() {
   if (scrollbarDragging) markUserGesture(500)
+  scrollbarDragging = false
+}
+function onScrollbarPointerMove(e: PointerEvent) {
+  if (scrollbarDragging && e.buttons === 0) onPointerRelease()
+}
+function onScrollbarWindowBlur() {
   scrollbarDragging = false
 }
 function onScrollerTouchStart(e: TouchEvent) {
@@ -680,6 +686,10 @@ function syncViewport() {
 
 
 
+window.addEventListener('aivoice-compact', () => {
+  if (state.activeId) void compactConversationNow(state.activeId)
+})
+
 onMounted(async () => {
 
   loadStore()
@@ -803,8 +813,10 @@ onMounted(async () => {
     scrollerEl.addEventListener('touchstart', onScrollerTouchStart, { passive: true })
     scrollerEl.addEventListener('touchmove', onScrollerTouchMove, { passive: true })
   }
-  window.addEventListener('pointerup', onPointerRelease, { passive: true })
-  window.addEventListener('pointercancel', onPointerRelease, { passive: true })
+  window.addEventListener('pointerup', onPointerRelease, { passive: true, capture: true })
+  window.addEventListener('pointercancel', onPointerRelease, { passive: true, capture: true })
+  window.addEventListener('pointermove', onScrollbarPointerMove, { passive: true, capture: true })
+  window.addEventListener('blur', onScrollbarWindowBlur)
   window.addEventListener('keydown', onFollowKeydown)
 
   void isTouch
@@ -838,8 +850,10 @@ onUnmounted(() => {
     scrollerEl0.removeEventListener('touchstart', onScrollerTouchStart)
     scrollerEl0.removeEventListener('touchmove', onScrollerTouchMove)
   }
-  window.removeEventListener('pointerup', onPointerRelease)
-  window.removeEventListener('pointercancel', onPointerRelease)
+  window.removeEventListener('pointerup', onPointerRelease, true)
+  window.removeEventListener('pointercancel', onPointerRelease, true)
+  window.removeEventListener('pointermove', onScrollbarPointerMove, true)
+  window.removeEventListener('blur', onScrollbarWindowBlur)
   window.removeEventListener('keydown', onFollowKeydown)
   composerRO?.disconnect()
 

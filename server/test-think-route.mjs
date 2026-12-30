@@ -153,10 +153,10 @@ async function main() {
 
     console.log('\n== 非 persistent 多工具轮：思考硬闸恢复配额每轮独立重置 ==')
     mode = 'low-cap-twice'; requests.length = 0
-    const evsCap = await runChat(base, H, 'conv_low_cap', { ws_id: 'ws1', thinking: 'low' })
+    const evsCap = await runChat(base, H, 'conv_low_cap', { ws_id: 'ws1', thinking: 'low', reasoning_hard_cap: 12000 })
     const capCalls = requests.filter((r) => r.mode === 'low-cap-twice')
     const capDeltas = evsCap.filter((e) => e.delta).map((e) => e.delta).join('')
-    check('两次触发 12k 思考闸后仍能恢复并给出最终正文（不报 empty_body 终态错误）',
+    check('显式 reasoning_hard_cap=12k 两次触发思考闸后仍能恢复并给出最终正文（不报 empty_body 终态错误）',
       capCalls.length === 4 && capDeltas.includes('两次截断后仍恢复完成') && !evsCap.some((e) => e.error && !e.status),
       JSON.stringify({ calls: capCalls.length, deltas: capDeltas, errs: evsCap.filter((e) => e.error).map((e) => e.error || e.detail) }))
     console.log('\n== 输出长度截断的残缺工具参数不执行、不报参数不全、下轮抬高 max_tokens ==')
@@ -200,6 +200,6 @@ async function main() {
     await new Promise((r) => upstream.close(r))
   }
   console.log(`\n=== 结果：${pass} 通过 / ${fail} 失败 ===`)
-  process.exitCode = fail ? 1 : 0
+  process.exit(fail ? 1 : 0)
 }
 main().catch((e) => { console.error(e); process.exitCode = 1 })

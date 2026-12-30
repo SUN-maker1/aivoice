@@ -68,12 +68,22 @@ async function main() {
   writeFileSync(join(root, 'utf16.txt'), Buffer.from('﻿' + ['alpha', 'beta'].join(String.fromCharCode(10)), 'utf16le'))
   r = await runTool('ws_read_file', { path: 'utf16.txt' }, ctx({ conv_id: 'u16-bom-check' }))
   check('PowerShell > 重定向的 UTF-16LE BOM 文本不被误判为二进制', r.ok !== false && (r.for_model || '').includes('alpha') && !(r.summary || '').includes('二进制'), JSON.stringify(r))
-  await runTool('ws_read_file', { path: 'hello.txt', offset: 1, limit: 1 }, ctx({ conv_id: 'inter-reread-check' }))
-  await runTool('ws_read_file', { path: 'hello.txt', offset: 2, limit: 1 }, ctx({ conv_id: 'inter-reread-check' }))
-  await runTool('ws_read_file', { path: 'hello.txt', offset: 1, limit: 1 }, ctx({ conv_id: 'inter-reread-check' }))
-  await runTool('ws_read_file', { path: 'hello.txt', offset: 2, limit: 1 }, ctx({ conv_id: 'inter-reread-check' }))
-  const ir3 = await runTool('ws_read_file', { path: 'hello.txt', offset: 1, limit: 1 }, ctx({ conv_id: 'inter-reread-check' }))
-  check('交错读取不同行段不会重置同段复读计数（第三次同段仍拦截）', ir3.ok === false && /重复读取/.test(ir3.summary || ''), JSON.stringify(ir3))
+  // 运行时同一轮共享同一个 readState（tools.ts 以 readState 作 WeakMap 键），交错换行段不重置计数；
+  const irSharedState = {}
+  const irCtx = () => ({ store, body: { ws_id: 'wstest', conv_id: 'inter-reread-check' }, readState: irSharedState })
+  await runTool('ws_read_file', { path: 'hello.txt', offset: 1, limit: 1 }, irCtx())
+  await runTool('ws_read_file', { path: 'hello.txt', offset: 2, limit: 1 }, irCtx())
+  await runTool('ws_read_file', { path: 'hello.txt', offset: 1, limit: 1 }, irCtx())
+  await runTool('ws_read_file', { path: 'hello.txt', offset: 2, limit: 1 }, irCtx())
+  const ir3 = await runTool('ws_read_file', { path: 'hello.txt', offset: 1, limit: 1 }, irCtx())
+  check('同轮交错读取不同行段不会重置同段复读计数（第三次同段仍拦截）', ir3.ok === false && /重复读取/.test(ir3.summary || ''), JSON.stringify(ir3))
+  const irTurn2State = {}
+  const irTurn2Ctx = () => ({ store, body: { ws_id: 'wstest', conv_id: 'inter-reread-check' }, readState: irTurn2State })
+  const irT2First = await runTool('ws_read_file', { path: 'hello.txt', offset: 1, limit: 1 }, irTurn2Ctx())
+  const irT2Second = await runTool('ws_read_file', { path: 'hello.txt', offset: 1, limit: 1 }, irTurn2Ctx())
+  const irTurn2Third = await runTool('ws_read_file', { path: 'hello.txt', offset: 1, limit: 1 }, irTurn2Ctx())
+  check('跨轮换新 readState 后前两次重读不被上一轮计数连坐，本轮第 3 次仍防复读拦截',
+    irT2First.ok !== false && irT2Second.ok !== false && irTurn2Third.ok === false, JSON.stringify(irTurn2Third))
 
   console.log('\n== 路径越界防护 ==')
   r = await runTool('ws_read_file', { path: '../../etc/passwd' }, ctx())

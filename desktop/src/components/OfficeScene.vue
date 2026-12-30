@@ -42,6 +42,11 @@ let disposed = false
 let loadToken = 0
 
 const activeStage = (): AnyStage | null => stage3d || stage2d
+function topOverview() {
+  if (stage3d) stage3d.topView()
+  else activeStage()?.resetView()
+}
+
 function zoomStage(zoomIn: boolean) {
   const s = activeStage()
   if (!s) return
@@ -192,6 +197,7 @@ defineExpose({
   focusChar: (id: string) => activeStage()?.focusCharacter(id),
   focusMeeting: () => activeStage()?.focusMeeting(),
   resetView: () => activeStage()?.resetView(),
+  topView: () => topOverview(),
   envelope: (from: string | null, to: string | 'outbox' | 'command', kind?: 'task' | 'report' | 'chat' | 'handoff') => activeStage()?.triggerEnvelope(from, to, kind),
   celebrate: (charId?: string) => activeStage()?.triggerConfetti(charId),
   poke: (id: string) => activeStage()?.pokeCharacter(id),
@@ -207,6 +213,7 @@ defineExpose({
     <div class="osc-zoom-mini">
       <button title="切换 3D 立体 / 2D 平面视角" @click="toggleStageMode">{{ use3D ? '3D' : '2D' }}</button>
       <button title="缩小" @click="zoomStage(false)">−</button>
+      <button class="reset" title="高角度俯视工位总览" @click="topOverview">俯视</button>
       <button class="reset" title="复位视角" @click="activeStage()?.resetView()">复位</button>
       <button title="放大" @click="zoomStage(true)">+</button>
     </div>

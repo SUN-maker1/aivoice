@@ -78,12 +78,13 @@ export function discoverProjectSkills(wsPath: string): Record<string, any>[] {
   } catch { return [] }
   const found: Record<string, any>[] = []
   const seen = new Set<string>()
-  for (const rootRel of ['.aivoice/skills', 'skills', '.claude/skills']) {
+  for (const rootRel of ['.aivoice/skills', 'skills', '.agents/skills', '.kimi-code/skills', '.codex/skills', '.claude/skills']) {
     const root = join(wsPath, rootRel)
     if (!existsSync(root)) continue
     for (const f of walkSkillMd(root)) {
       try {
         const sk = skillFromMd(readFileSync(f, 'utf-8'), 'project', relative(wsPath, f))
+        sk.absDir = dirname(f)
         if (!seen.has(sk.name)) { seen.add(sk.name); found.push(sk) }
       } catch { /* 忽略 */ }
     }
@@ -102,7 +103,27 @@ export function discoverProjectSkills(wsPath: string): Record<string, any>[] {
   return found
 }
 
-export function mergeSkills(cfgSkills: any[], projectSkills: any[]): any[] {
+/** 用户级技能目录（~/.agents/skills 与 ~/.claude/skills，兼容 Codex / Kimi Code / Claude Code 共享技能） */
+export function discoverUserSkills(homeDir = ''): Record<string, any>[] {
+  const home = homeDir || process.env.USERPROFILE || process.env.HOME || ''
+  if (!home) return []
+  const out: Record<string, any>[] = []
+  const seen = new Set<string>()
+  for (const rel of ['.agents/skills', '.claude/skills']) {
+    const root = join(home, rel)
+    if (!existsSync(root)) continue
+    for (const f of walkSkillMd(root)) {
+      try {
+        const sk = skillFromMd(readFileSync(f, 'utf-8'), 'user-dir', relative(home, f))
+        sk.absDir = dirname(f)
+        if (!seen.has(sk.name)) { seen.add(sk.name); out.push({ ...sk, enabled: true, scope: 'user' }) }
+      } catch { /* 忽略坏技能文件 */ }
+    }
+  }
+  return out
+}
+
+export function mergeSkills(cfgSkills: any[], projectSkills: any[], userSkills: any[] = []): any[] {
   const out: any[] = []
   const seen = new Set<string>()
   for (const s of projectSkills) {
@@ -121,6 +142,12 @@ export function mergeSkills(cfgSkills: any[], projectSkills: any[]): any[] {
       allowed_tools: s.allowed_tools || [], version: String(s.version || ''),
       source: 'user', path: '', enabled: true, scope: 'user', id: String(s.id || ''),
     })
+  }
+  for (const s of userSkills || []) {
+    const name = String(s?.name || '')
+    if (!name || seen.has(name) || s?.enabled === false) continue
+    seen.add(name)
+    out.push({ ...s, enabled: true, scope: 'user' })
   }
   return out
 }
@@ -154,8 +181,27 @@ export function findSkill(skills: any[], name: string): any | null {
 export function skillDetail(sk: any): string {
   const parts = [`# 技能：${sk.name}`]
   if (sk.desc) parts.push(`简介：${sk.desc}`)
-  if (sk.allowed_tools?.length) parts.push('限制工具：' + sk.allowed_tools.join(', ') + '（只使用这些工具完成本技能）')
-  if (sk.path) parts.push(`技能目录：${posix.dirname(String(sk.path))}（若技能引用了模板/脚本等资源，用工作区工具在该目录读取）`)
+  if (sk.allowed_tools?.length) parts.push('限制工具（建议优先使用）：' + sk.allowed_tools.join(', ') + '（建议约束，非硬权限拦截）')
+  const dirLabel = sk.absDir
+    ? (sk.path && !String(sk.path).startsWith('..') ? posix.dirname(String(sk.path).replace(/\\/g, '/')) : String(sk.absDir))
+    : (sk.path ? posix.dirname(String(sk.path).replace(/\\/g, '/')) : '')
+  if (dirLabel) {
+    const isAbs = /^[a-zA-Z]:[\\/]|^\//.test(dirLabel)
+    parts.push(isAbs
+      ? `技能目录（绝对路径）：${dirLabel}（技能外的本机脚本可用 ws_run_command 的 node/python 加绝对路径运行；工作区外文件不要用 ws_write_file 修改）`
+      : `技能目录（相对工作区）：${dirLabel}（读取技能资源时用 ws_read_file(path="${dirLabel}/...") 相对路径，不要用 ./scripts 裸相对路径）`)
+    try {
+      if (sk.absDir && existsSync(sk.absDir)) {
+        const listRel = (sub: string): string[] => {
+          const d = join(String(sk.absDir), sub)
+          if (!existsSync(d)) return []
+          return readdirSync(d).filter((n) => !n.startsWith('.')).slice(0, 20).map((n) => `${dirLabel}/${sub}/${n}`)
+        }
+        const files = [...listRel('scripts'), ...listRel('references'), ...listRel('assets')]
+        if (files.length) parts.push('技能附带资源文件路径：\n' + files.map((f) => `- ${f}`).join('\n'))
+      }
+    } catch { /* 忽略目录列举失败 */ }
+  }
   parts.push('', sk.content || '')
   return parts.join('\n')
 }

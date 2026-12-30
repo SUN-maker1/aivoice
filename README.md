@@ -29,7 +29,7 @@
 2. 默认跑质量门禁：`server` TypeScript 类型检查、`desktop` 与 `ios/web` 单元测试。
 3. 构建 **全部三端**：`server/dist/server.cjs` + `cli.cjs`、`desktop/dist`、`ios/web/dist`（旧脚本漏建了手机端 `ios/web`，已补上）。
 4. `electron-builder` 打 NSIS 安装包，生成 `AIVoice-Setup-<版本>.exe`、`.blockmap` 和 `latest.yml`，并核对 `latest.yml` 的 SHA512 与安装包一致。
-5. 将**源码与构建产物**按安全白名单提交，推送到 GitHub 源码仓 `SUN-maker1/aivoice` 的 `main` 分支，并打 tag `vX.Y.Z` 推送。不会使用 `git add -A` 去收 `ios/` 下的本机数据；暂存区若出现密钥/数据库/证书/同步目录会被安全闸拦截。
+5. 用 `git add -A` 全量暂存后按排除规则取消暂存本机数据，再经安全闸二次核验（只检查新增/修改/改名文件，不拦截 `git rm --cached` 的移出删除），提交推送到 GitHub 源码仓 `SUN-maker1/aivoice` 的 `main` 分支，并打 tag `vX.Y.Z` 推送。暂存区若出现密钥/数据库/证书/同步目录会被安全闸拦截。
 6. 发布 Gitee Release（`SUM11123/aimyapp`）：
    - 上传 `latest.yml`、8MB 分卷 `.partXX`、一键下载合并脚本 `Download-Full-EXE-X.Y.Z.bat`；整包小于 100MiB 时也上传整包 `exe`。
    - 附件上传用 .NET `HttpClient`（替代本机偶发报 `Bad hostname` 的 `curl.exe`），失败自动重试 3 次。
@@ -61,7 +61,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File release.ps1 -AlsoGitHub
 
 ## 三、把源码放到另一台电脑运行（开发者）
 
-GitHub 源码仓（私有）：`https://github.com/SUN-maker1/aivoice`（SSH：`ssh://git@ssh.github.com:443/SUN-maker1/aivoice.git`）。
+GitHub 源码仓（公开）：`https://github.com/SUN-maker1/aivoice`（SSH：`ssh://git@ssh.github.com:443/SUN-maker1/aivoice.git`）。
 
 1. 克隆源码：
    ```bash
@@ -91,20 +91,21 @@ GitHub 源码仓（私有）：`https://github.com/SUN-maker1/aivoice`（SSH：`
 | `desktop/src/` | 电脑端 Vue3 前端 | 是 |
 | `ios/web/src/` | 手机端独立 Vue3 前端 | 是 |
 | `electron/` | Electron 主进程、preload、自研 Gitee 更新器、打包配置 | 是 |
-| `server/dist/`、`desktop/dist/`、`ios/web/dist/` | 预构建产物，克隆后装好依赖即可直接跑 | 是（随发版更新） |
+| `server/dist/` | 后端打包产物 | 否（`源码环境安装.bat` 自动构建，`电脑端.bat` 缺失时也会自动构建） |
+| `desktop/dist/`、`ios/web/dist/` | 前端预构建产物 | 是（随发版更新） |
 | `ios/market/` | 插件市场本地技能与索引（断网兜底） | 是 |
 | `ios/tools/node/`、`node_modules/`、`dist-electron*/` | 便携运行时、依赖包、打包输出 | 否（本地生成） |
-| `ios/config.json`、`sessions.db`、`kb.db`、`certs/` | 本机 API Key、数据库与证书 | 否（切勿提交） |
-| `ios/office_outbox/`、`ios/wire/`、`ios/bg_output/`、`ios/ws_trash/`、`ios/ws_backups/*.bak` | 本机运行产物/备份 | 本机保留，不入库或遵循私有同步约定 |
+| `ios/config.json`、`sessions.db`、`kb.db`、`certs/`、`ios/_数据同步/`、`ios/ws_backups/`、`workbuddy_relay_secret.json` | 本机 API Key、数据库、证书、密钥缓存与运行备份 | 否（本地保留，绝不提交） |
+| `ios/office_outbox/`、`ios/wire/`、`ios/bg_output/`、`ios/ws_trash/` | 本机运行产物 | 本机保留，不入库 |
 | `_verify_data/`、`_uicheck/` | 本地测试与 UI 验证残留（可能含临时 key/截图） | 否（绝不入库） |
 
-> **私有仓库红线**：仓库当前为私有，历史与 `_数据同步/`、`ws_backups/` 遵循私有双机同步约定，部分历史提交或同步配置中可能含 API Key。**不要把仓库改成公开仓库**，也不要把含 `ios/config.json`、`ios/certs/` 的数据目录拷进公开仓库。若需公开源码，先阅读 `docs/密钥泄露处理清单.md` 完成密钥轮换和历史清理。
+> **公开仓库红线**：本仓库当前为 **公开（PUBLIC）** 仓库。任何明文 API Key、`config.json`、数据库、证书、`_数据同步/`、`ws_backups/` 一律不入库。多机运营商列表/模型一致性由 `server/src/data/providers-preset.json` 同步（不含 Key；各机首次在设置里填一次 API Key，已有本地 Key 合并时保留），需要 Key 完全一致的换机请用软件内「设置 → 配置迁移 → 导出/导入」离线拷贝。历史提交中曾出现过的旧 Key 请按 `docs/密钥泄露处理清单.md` 轮换。
 
 ## 四、质量门禁
 
 ```bash
 cd server && npm run typecheck
-cd server && npm test          # 最后 1 套 test-computer-use.mjs 会真实移动鼠标、操作记事本，人正在用电脑时可先跳过它
+cd server && npm test          # 纯离线测试套件（不会移动鼠标）
 cd server && npm run build
 cd desktop && npm test && npm run build
 cd ios/web && npm test && npm run build

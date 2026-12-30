@@ -2,6 +2,7 @@
 // mtime 缓存 + 调用方拿到的永远是副本（防止就地改污染缓存）。
 import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
+import { isWorkbuddyProvider, workbuddyRelayBaseUrl } from './lib/llm/workbuddyRelay.js'
 
 export type Cfg = Record<string, any>
 
@@ -178,11 +179,13 @@ export function anthropicApiRoot(baseUrl: string): string {
 }
 
 export function chatCompletionsUrl(prov: Cfg): string {
+  if (isWorkbuddyProvider(prov)) return `${workbuddyRelayBaseUrl()}/chat/completions`
   if (providerProtocol(prov) === 'anthropic') return `${anthropicApiRoot(prov.base_url || '')}/messages`
   return `${apiRoot(prov)}/chat/completions`
 }
 
 export function modelsUrlFor(prov: Cfg): string {
+  if (isWorkbuddyProvider(prov)) return `${workbuddyRelayBaseUrl()}/models`
   if (providerProtocol(prov) === 'anthropic') return `${anthropicApiRoot(prov.base_url || '')}/models`
   return `${apiRoot(prov)}/models`
 }

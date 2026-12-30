@@ -2,7 +2,7 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { workspaceOverview, pathRules, clearWorkspaceContextCache } from './src/lib/agent/workspaceContext.ts'
+import { workspaceOverview, rootGuideForSystem, pathRules, clearWorkspaceContextCache } from './src/lib/agent/workspaceContext.ts'
 
 let pass = 0, fail = 0
 const check = (label, cond, detail = '') => {
@@ -26,7 +26,8 @@ function main() {
   const ov = workspaceOverview('ws1', root)
   check('含目录树', /工作区目录结构/.test(ov) && /src\//.test(ov), ov.slice(0, 300))
   check('跳过 node_modules', !/node_modules/.test(ov), ov.slice(0, 500))
-  check('注入 AGENT.md 指引', /项目约定/.test(ov) && /LF 换行/.test(ov), ov.slice(-400))
+  const guideTxt = rootGuideForSystem(root)
+  check('注入 AGENT.md 指引（完整进入稳定 system 前缀，不再塞概览尾部）', /项目约定/.test(guideTxt) && /LF 换行/.test(guideTxt) && !/项目约定/.test(ov), guideTxt.slice(-200))
   check('识别工程画像', /技术栈/.test(ov) && /Vue3/.test(ov), ov.slice(0, 600))
   check('给出构建命令', /npm run build/.test(ov))
   check('含 repo map', /工程地图/.test(ov) || /engine/.test(ov))
@@ -55,7 +56,8 @@ function main() {
   writeFileSync(join(root, 'CLAUDE.md'), 'Claude 约定')
   clearWorkspaceContextCache()
   const ov2 = workspaceOverview('ws2', root)
-  check('AGENT.md 优先于 CLAUDE.md', /项目约定/.test(ov2) && !/Claude 约定/.test(ov2), ov2.slice(-300))
+  const guide2 = rootGuideForSystem(root)
+  check('AGENT.md 优先于 CLAUDE.md', /项目约定/.test(guide2) && !/Claude 约定/.test(guide2) && !/Claude 约定/.test(ov2), guide2.slice(-200))
 
   console.log(`\n=== 结果：${pass} 通过 / ${fail} 失败 ===`)
   clearWorkspaceContextCache()

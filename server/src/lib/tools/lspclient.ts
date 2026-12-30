@@ -258,8 +258,23 @@ export async function diagnostics(root: string, relPath: string): Promise<any | 
     const cmd = pyrightCmd([target])
     if (!cmd) return null
     try {
-      const p = spawnSync(cmd[0]!, cmd.slice(1), { cwd: root, encoding: 'utf-8', timeout: 60000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 })
-      return { diagnostics: pyrightItems(JSON.parse(p.stdout || '{}')), server: 'pyright' }
+      const stdout = await new Promise<string>((resolveOut, reject) => {
+        const spawnArgs = cmd.slice(1).map((a) => process.platform === 'win32' && /\s/.test(a) ? `"${a.replace(/^"|"$/g, '')}"` : a)
+        const p = spawn(cmd[0]!, spawnArgs, { cwd: root, windowsHide: true, shell: process.platform === 'win32' })
+        let buf = '', err = ''
+        const timer = setTimeout(() => {
+          try {
+            if (p.pid && process.platform === 'win32') spawn('taskkill', ['/T', '/F', '/PID', String(p.pid)], { windowsHide: true }).on('error', () => {})
+            else p.kill()
+          } catch { /* ignore */ }
+          reject(new Error('pyright timeout'))
+        }, 60_000)
+        p.stdout.on('data', (d) => { buf = (buf + String(d)).slice(0, 16 * 1024 * 1024) })
+        p.stderr.on('data', (d) => { err = (err + String(d)).slice(0, 8000) })
+        p.on('error', (e) => { clearTimeout(timer); reject(e) })
+        p.on('close', () => { clearTimeout(timer); resolveOut(buf || err) })
+      })
+      return { diagnostics: pyrightItems(JSON.parse(stdout || '{}')), server: 'pyright' }
     } catch { return null }
   }
   const srv = await manager.get(root, lang)

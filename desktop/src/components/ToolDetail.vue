@@ -13,10 +13,15 @@ import { t } from '../lib/i18n'
 import { toast } from '../lib/state'
 import { copyText } from '../lib/clipboard'
 import { langOf, highlightLines } from '../lib/codehl'
-import { parseNumberedSnippet } from '../lib/codePreview'
+import { parseNumberedSnippet, formatPlainOutputLines } from '../lib/codePreview'
 
 const props = defineProps<{ detail: ToolDetail }>()
 const d = computed(() => props.detail)
+const displayRes = computed(() => (
+  d.value.t === 'reqres' && d.value.res
+    ? formatPlainOutputLines(d.value.res.replace(/\r\n?/g, '\n').split('\n')).join('\n')
+    : ''
+))
 const readSnippet = computed(() => (
   d.value.t === 'read' && d.value.snippet
     ? parseNumberedSnippet(d.value.snippet, d.value.path, d.value.from)
@@ -187,7 +192,7 @@ async function copy(s: string, ev: MouseEvent) {
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg>
           </button>
         </div>
-        <pre v-if="d.res" class="td-pre">{{ d.res }}</pre>
+        <pre v-if="d.res" class="td-pre">{{ displayRes }}</pre>
       </div>
     </template>
   </div>
@@ -242,6 +247,7 @@ async function copy(s: string, ev: MouseEvent) {
   color: var(--code-dim);
 }
 .td-read-code {
+  tab-size: 4;
   max-height: 360px;
   overflow: auto;
   padding: 6px 0 8px;
@@ -445,6 +451,7 @@ async function copy(s: string, ev: MouseEvent) {
 .td-pre {
   margin: 0;
   padding: 7px 9px;
+  tab-size: 4;
   font-family: var(--font-mono);
   font-size: 11px;
   line-height: 1.55;
@@ -475,8 +482,6 @@ async function copy(s: string, ev: MouseEvent) {
 .td-codeblk .td-cl {
   display: block;
   white-space: pre;
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 1.65em;
 }
-.td-match { content-visibility: auto; contain-intrinsic-block-size: auto 22px; }
+.td-match { content-visibility: visible; }
 </style>

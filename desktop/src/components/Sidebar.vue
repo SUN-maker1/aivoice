@@ -5,6 +5,7 @@ import { openSettings, openWsSheet, openInbox, loadWorkspaces, pairDevices, apiH
 import { abortStream } from '../lib/chat'
 import { removeArtifactsByConv } from '../lib/artifacts'
 import { shell, toggleRemotePage, togglePluginsPage, toggleOfficePage, setSbW, SB_W_DEFAULT, persistShell } from '../lib/shell'
+import { startLayoutDrag, isLayoutDragging } from '../lib/layoutDrag'
 import { inboxVisibleCount } from '../lib/inbox'
 import { t } from '../lib/i18n'
 import Icon from './Icon.vue'
@@ -26,15 +27,23 @@ const fadeRO = typeof ResizeObserver !== 'undefined' ? new ResizeObserver((entri
     el.classList.toggle('fade', el.scrollWidth > el.clientWidth + 2)
   }
 }) : null
+const pendingFade = new WeakSet<HTMLElement>()
 function checkFade(el: HTMLElement) {
-  requestAnimationFrame(() => el.classList.toggle('fade', el.scrollWidth > el.clientWidth + 2))
+  if (pendingFade.has(el)) return
+  pendingFade.add(el)
+  requestAnimationFrame(() => {
+    pendingFade.delete(el)
+    if (!isLayoutDragging() && el.isConnected) el.classList.toggle('fade', el.scrollWidth > el.clientWidth + 2)
+  })
 }
 const vFade = {
   mounted(el: HTMLElement) {
     fadeRO?.observe(el)
     checkFade(el)
   },
-  updated: checkFade,
+  updated(el: HTMLElement) {
+    if (!isLayoutDragging()) checkFade(el)
+  },
   unmounted(el: HTMLElement) {
     fadeRO?.unobserve(el)
   },
@@ -60,33 +69,17 @@ onUnmounted(() => {
   if (agentTimer) clearInterval(agentTimer)
 })
 
-/* ---------------- 宽度拖拽（右边缘）：双击复位 ---------------- */
+/* ---------------- 宽度拖拽（右边缘）：双击复位；全屏 shield + 元素级 CSS 变量，拖拽帧不触发全文档样式重算 ---------------- */
+let stopLayoutDrag: (() => void) | null = null
+onUnmounted(() => { stopLayoutDrag?.(); stopLayoutDrag = null })
 function startResize(e: PointerEvent) {
-  const el = e.currentTarget as HTMLElement
-  el.setPointerCapture(e.pointerId)
-  document.documentElement.classList.add('layout-dragging')
-  // rAF 节流 + 非响应式 CSS 变量更新：每帧只改宽度变量，松手才写 Vue 状态与 localStorage
-  let rafId = 0
-  let pendingW = 0
-  const flush = () => {
-    rafId = 0
-    setSbW(pendingW, false)
-  }
-  const move = (ev: PointerEvent) => {
-    pendingW = ev.clientX
-    if (!rafId) rafId = requestAnimationFrame(flush)
-  }
-  const up = () => {
-    el.removeEventListener('pointermove', move)
-    el.removeEventListener('pointerup', up)
-    el.removeEventListener('pointercancel', up)
-    document.documentElement.classList.remove('layout-dragging')
-    if (rafId) cancelAnimationFrame(rafId)
-    setSbW(pendingW)
-  }
-  el.addEventListener('pointermove', move)
-  el.addEventListener('pointerup', up)
-  el.addEventListener('pointercancel', up)
+  const hostEl = (e.currentTarget as HTMLElement).closest('.sb') as HTMLElement | null
+  stopLayoutDrag?.()
+  stopLayoutDrag = startLayoutDrag({
+    e,
+    onMove: (x) => setSbW(x, false, hostEl),
+    onEnd: (x) => { stopLayoutDrag = null; setSbW(x, true, hostEl) },
+  })
 }
 function resetW() {
   setSbW(SB_W_DEFAULT)

@@ -118,8 +118,12 @@ async function main() {
     const r2 = captured[captured.length - 1].body
     check('A2 跨轮 system 字节级一致', JSON.stringify(r2.messages[0]) === sys1, JSON.stringify(r2.messages[0]).slice(0, 120))
     check('A2 跨轮 tools 字节级一致', JSON.stringify(r2.tools || []) === tools1)
-    check('A2 概览不再重复注入', !JSON.stringify(r2.messages).includes('工作区目录结构'))
-    check('A2 上轮流尾巴不残留进历史（前缀稳定关键）', String(r2.messages[1]?.content || '') === '第一条消息：看看这个工作区', String(r2.messages[1]?.content || '').slice(-120))
+    // 新契约：跨轮恢复上一轮持久化上下文，概览与上轮尾部注入保留在原 user[1] 上不洗掉、不重复注；
+    // 这样第 2 轮请求与第 1 轮最后请求的前缀能连续命中到上一轮 assistant 正文末尾（旧逻辑洗掉尾巴反而在 user[1] 分叉、历史全部重算 prefill）。
+    check('A2 跨轮概览随历史保留且不重复注入', JSON.stringify(r2.messages).split('工作区目录结构').length - 1 === 1)
+    check('A2 跨轮 user[1] 与第 1 轮请求字节一致（前缀连续可命中缓存）且保留服务端真实 assistant 回复',
+      JSON.stringify(r2.messages[1]) === JSON.stringify(r1.messages[1]) && r2.messages[2]?.role === 'assistant' && r2.messages[2]?.content === '正常完成',
+      String(r2.messages[2]?.content || '').slice(0, 60))
 
     // 大历史强制压缩：45 条 × 6000 字符 ≈ 9.4 万 token > 预算 6 万 → dropped>0 且摘要走 LLM（stream:false）
     const big = []

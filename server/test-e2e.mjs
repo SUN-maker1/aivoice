@@ -28,7 +28,9 @@ async function main() {
 
   console.log('\n== 鉴权与健康 ==')
   const noAuth = await fetch(base + '/api/health')
-  check('无口令拒绝', noAuth.status === 401)
+  check('本机回环无口令免密放行', noAuth.status === 200)
+  const spoofOrigin = await fetch(base + '/api/health', { headers: { Origin: 'https://evil.example.com' } })
+  check('跨站 Origin 无口令仍拒绝 401', spoofOrigin.status === 401)
   let r = await get('/api/health')
   check('带口令健康', r.s === 200 && r.j.ok === true)
   r = await get('/api/server_info')

@@ -75,6 +75,7 @@ describe('MessageRow 连续命令折叠组（Kimi 式默认收起）', () => {
 
     const items = group.findAll('details.cg-item')
     ;(items[1].element as HTMLDetailsElement).open = true
+    items[1].element.dispatchEvent(new Event('toggle'))
     await w.vm.$nextTick()
 
     expect((items[0].element as HTMLDetailsElement).open).toBe(false)

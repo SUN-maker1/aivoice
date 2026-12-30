@@ -199,16 +199,17 @@ function Ensure-SourceTag([string]$TagName) {
 if (-not $Resume) {
   # 全量暂存（gitignore 自动排除本机数据/密钥/验证产物）：新目录、根目录新脚本、新模块都不会因固定清单漏传
   Invoke-Git @('add', '-A') '全量暂存项目源码与构建产物（自动包含所有新增文件）'
-  $excludeLocalRe = '(^|/)(gitee-token\.txt|config\.json|sessions\.db|kb\.db)$|(^|/)certs/|^ios/ws_backups/|^ios/_数据同步/|(^|/)_tmp_[^/]+$'
-  $preStaged = @((Get-GitOutput @('diff', '--cached', '--name-only')) -split "`n" | Where-Object { $_ })
+  $excludeLocalRe = '(^|/)(gitee-token\.txt|config\.json|sessions\.db|kb\.db|workbuddy_relay_secret\.json)$|(^|/)certs/|^ios/ws_backups/|^ios/_数据同步/|^server/dist/|(^|/)_tmp_[^/]+$'
+  $preStaged = @((Get-GitOutput @('diff', '--cached', '--name-only', '--diff-filter=ACMR')) -split "`n" | Where-Object { $_ })
   $toUnstage = @($preStaged | Where-Object { $_ -match $excludeLocalRe })
   for ($u = 0; $u -lt $toUnstage.Count; $u += 50) {
     $uEnd = [Math]::Min($u + 49, $toUnstage.Count - 1)
     Invoke-Git (@('reset', '-q', 'HEAD', '--') + $toUnstage[$u..$uEnd]) '取消暂存用户数据/本机备份/临时调试文件'
   }
-  $staged = @((Get-GitOutput @('diff', '--cached', '--name-only')) -split "`n" | Where-Object { $_ })
+  $staged = @((Get-GitOutput @('diff', '--cached', '--name-only', '--diff-filter=ACMR')) -split "`n" | Where-Object { $_ })
   $bad = @($staged | Where-Object {
     $_ -eq 'gitee-token.txt' -or
+    $_ -eq 'workbuddy_relay_secret.json' -or
     $_ -match '(^|/)(config\.json|sessions\.db|kb\.db)$' -or
     $_ -match '(^|/)certs/' -or
     $_.StartsWith('ios/ws_backups/') -or

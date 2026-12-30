@@ -11,13 +11,14 @@ import {
 import { isMasterRequest } from '../auth.js'
 import type { SessionStore } from '../store.js'
 import { saveHook, normHooks, saveCommand, normCommands } from '../lib/integrations/extensions.js'
+import type { FileWatchService } from '../lib/integrations/fileWatcher.js'
 import { MemorySystem, KINDS, SCOPES } from '../lib/agent/memory.js'
 import { memoryPipelineStatus, runMemoryPipeline } from '../lib/agent/memoryPipeline.js'
 import { MODES } from '../lib/agent/permissions.js'
 import { discoverProjectSkills, mergeSkills, skillFromMd } from '../lib/agent/skills.js'
 import { summarizeUsage } from '../lib/llm/usageStats.js'
 
-type Opts = { store: ConfigStore; sessions: SessionStore }
+type Opts = { store: ConfigStore; sessions: SessionStore; fileWatch?: FileWatchService }
 const NO_STORE = { 'Cache-Control': 'no-store' }
 const bodyOf = async (c: any): Promise<Record<string, any>> => {
   try { return await c.req.json() } catch { return {} }
@@ -205,6 +206,7 @@ export function registerResourceRoutes(app: Hono, opts: Opts): void {
     return c.json({ ok: true, model: cfg.model, model_locked: true, config: publicConfig(cfg, masterOnly(c)) }, 200, NO_STORE)
   })
   app.post('/api/perm-mode', async (c) => {
+    if (!masterOnly(c)) return c.json({ ok: false, error: '切换权限档位需要主口令（可在电脑端操作）' }, 403, NO_STORE)
     const b = await bodyOf(c)
     const mode = q(b.mode)
     /* 白名单直接用 MODES，不要再手写一份——
@@ -315,25 +317,39 @@ export function registerResourceRoutes(app: Hono, opts: Opts): void {
 
   // ============ Hooks ============
   app.get('/api/hooks', (c) => c.json(normHooks(loadConfig(store)), 200, NO_STORE))
+  app.get('/api/hooks/file-watch/status', (c) => c.json(opts.fileWatch ? opts.fileWatch.status() : { ok: true, watchers: [], disabled: true }, 200, NO_STORE))
+  app.post('/api/hooks/file-watch/sync', (c) => {
+    if (!masterOnly(c)) return c.json({ ok: false, error: '操作文件监听需要主口令' }, 403, NO_STORE)
+    opts.fileWatch?.sync()
+    return c.json(opts.fileWatch ? opts.fileWatch.status() : { ok: true, disabled: true }, 200, NO_STORE)
+  })
   app.post('/api/hooks', async (c) => {
+    if (!masterOnly(c)) return c.json({ ok: false, error: '新增或修改 Hook 需要主口令（可在电脑端设置 → 扩展中操作）' }, 403, NO_STORE)
     const b = await bodyOf(c)
     const cfg = loadConfig(store)
     const r = saveHook(cfg, b, q(b.id))
-    saveConfig(store, cfg)
+    if (r.ok) {
+      saveConfig(store, cfg)
+      opts.fileWatch?.sync()
+    }
     return c.json(r, 200, NO_STORE)
   })
   app.post('/api/hooks/:id/toggle', (c) => {
+    if (!masterOnly(c)) return c.json({ ok: false, error: '启停 Hook 需要主口令' }, 403, NO_STORE)
     const cfg = loadConfig(store)
     const h = normHooks(cfg).find((x) => x.id === c.req.param('id'))
     if (!h) return c.json({ ok: false, error: '钩子不存在' }, 404)
     h.enabled = !h.enabled
     saveConfig(store, cfg)
+    opts.fileWatch?.sync()
     return c.json({ ok: true, enabled: h.enabled }, 200, NO_STORE)
   })
   app.delete('/api/hooks/:id', (c) => {
+    if (!masterOnly(c)) return c.json({ ok: false, error: '删除 Hook 需要主口令' }, 403, NO_STORE)
     const cfg = loadConfig(store)
     cfg.hooks = normHooks(cfg).filter((x) => x.id !== c.req.param('id'))
     saveConfig(store, cfg)
+    opts.fileWatch?.sync()
     return c.json({ ok: true }, 200, NO_STORE)
   })
 

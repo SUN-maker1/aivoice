@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onUnmounted, onBeforeUpdate, onUpdated, nextTick } from 'vue'
 import { Teleport } from 'vue'
-import { mdToHtml, createStreamMarkdownRenderer, dedupeRepeatedParagraphs, escapeHtml, extractCodeBlocks } from '../lib/md'
-import { highlightLines, langOf } from '../lib/codehl'
+import { mdToHtml, createStreamMarkdownRenderer, dedupeRepeatedParagraphs, escapeHtml, extractCodeBlocks, type StreamRenderParts } from '../lib/md'
 import { snapshotScroll, restoreScroll } from '../lib/codeScroll'
 import type { ScrollSnap } from '../lib/codeScroll'
 import { fmtTotal, fmtClock, isTrivialText, snapToSentence } from '../lib/msgFormat'
@@ -21,6 +20,7 @@ import UiMenu from './ui/UiMenu.vue'
 import UiMenuItem from './ui/UiMenuItem.vue'
 import ToolDetail from './ToolDetail.vue'
 import CommandCard from './CommandCard.vue'
+import DiffLines from './DiffLines.vue'
 import {
   groupConsecutiveCommands,
   isCommandFailed,
@@ -56,7 +56,7 @@ const props = withDefaults(
   /** AI 干活时维护的任务清单 */
   todo?: { text: string; done: boolean }[] | null
   /** 工具活动历史（已完成的一次调用一条） */
-  activity?: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetailT | null }[]
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetailT | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
   actions?: boolean
   index?: number
   /** 多版本回答分支：数量/当前指针/各版本预览文本 */
@@ -80,7 +80,7 @@ const props = withDefaults(
   /** 正在执行中的工具（时间线末尾的蓝点慢闪运行行）；at = 开始时间戳；phase = 命令参数生成中 / 正式执行中 */
   runningTool?: { kind: string; label: string; at?: number; phase?: string } | null
   /** 长文件写入的实时预览（模型正在生成 content，边生成边显示） */
-  prep?: { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number } | null
+  prep?: { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number; field?: string; editIndex?: number } | null
   /** 思考分段：两次工具调用之间的思考各一段（操作时间线里的「思考过程 · Ns」行） */
   thinkSegs?: { sec: number; at: number; text?: string; tl?: number; commentary?: boolean }[]
   /** 可视化卡片（show_widget） */
@@ -153,19 +153,33 @@ function formatCitationLinks(text: string): string {
     return `[${t('来源 {n}：{host}', { n: String(n), host })}](${url})`
   })
 }
-const cleanContent = computed(() => {
-  const raw = humanize(stripFakeToolText(props.content || ''))
-  const cleaned = stripNarration(formatCitationLinks(raw))
-  // 极端情况：模型通篇都是旁白，清洗后空了 → 退回原文，绝不让用户看到空白回答
-  return cleaned.trim() ? cleaned : formatCitationLinks(raw)
-})
+/** 正文展示清洗：流式中只做协议残留剥离与工具名中文化（纯增量、只增不减，绝不因后到的 token 触发豁免词又把整段插回来）；
+ *  stripNarration / dedupeRepeatedParagraphs 只在非流式定稿后跑一次。 */
+function cleanBodyForView(text: string): string {
+  const base = formatCitationLinks(humanize(stripFakeToolText(text)))
+  if (props.streaming) return base
+  const cleaned = dedupeRepeatedParagraphs(stripNarration(base))
+  return cleaned.trim() ? cleaned : dedupeRepeatedParagraphs(base)
+}
+const cleanContent = computed(() => cleanBodyForView(props.content || ''))
 const renderStream = createStreamMarkdownRenderer()
+const finalStreamRenderer = createStreamMarkdownRenderer()
+let lastFinalText = ''
+let lastFinalParts: StreamRenderParts | null = null
+function finalTextParts(text: string): StreamRenderParts {
+  if (lastFinalParts && lastFinalText === text) return lastFinalParts
+  const sp = finalStreamRenderer.parts(text)
+  lastFinalText = text
+  lastFinalParts = sp
+  return sp
+}
 const hasText = computed(() => !!cleanContent.value.trim())
 /* 思考过程只保留与任务相关的内容；工具清单、工具名和调用过程不进入展示。 */
 const thinkSegCache = new Map<string, { lines: string[]; text: string }>()
 function getThinkSeg(row: { segText?: string; kind?: string }): { lines: string[]; text: string } {
   const fullRaw = row.segText != null ? row.segText : props.reasoning || ''
-  const raw = row.segText == null && props.streaming ? fullRaw.slice(-16_000) : fullRaw
+  // 不再对实时思考做 16k 字符滑动截尾：窗口起点前移会把第一行裁半、让已读文字不断上推
+  const raw = fullRaw
   const key = `${row.kind || ''}${raw}`
   const hit = thinkSegCache.get(key)
   if (hit) return hit
@@ -303,11 +317,53 @@ watch(
   [() => props.reasoning, () => (props.thinkSegs || []).map((s) => s.text || '').join('')],
   () => { nextTick(pinThinkDetails) },
 )
-function onOpToggle(e: Event) {
+/* 重组件明细（CommandCard / ToolDetail / DiffLines）懒挂载（Kimi Code ToolDisclosure 同款）：
+   首次展开才挂载，之后保留实例（收起由原生 <details> 隐藏，不再重算高亮或销毁 diff），未展开行零成本。 */
+const activatedOpKeys = ref(new Set<string>())
+const activeCgKeys = ref(new Set<string>())
+function isHeavyDetailRow(row: OpsRow): boolean {
+  if (row.commandGroup?.length || (row.children && row.children.length)) return false
+  if (row.running && row.kind === '命令') return true
+  if (row.detail) return true
+  if (row.kind === '命令') return !!(row.cmd || row.out)
+  if (row.kind === '修改') return !!(row.diff && row.diff.length)
+  return false
+}
+function isDetailActive(row: OpsRow, key: string): boolean {
+  return !isHeavyDetailRow(row) || rowOpenAttr(row).open === true || activatedOpKeys.value.has(key)
+}
+function cgItemKey(row: OpsRow, c: OpsRow, ci: number): string {
+  return `${row.at || 0}:${ci}:${c.at || 0}`
+}
+function isCgActive(ck: string): boolean {
+  return activeCgKeys.value.has(ck)
+}
+function onCgToggle(e: Event, ck: string) {
+  const det = e.target as HTMLDetailsElement
+  if (det?.open && !activeCgKeys.value.has(ck)) {
+    const next = new Set(activeCgKeys.value)
+    next.add(ck)
+    activeCgKeys.value = next
+  }
+}
+const rowKeyWeakCache = new WeakMap<OpsRow[], WeakMap<OpsRow, string>>()
+function cachedRowKey(rows: OpsRow[], row: OpsRow): string {
+  let m = rowKeyWeakCache.get(rows)
+  if (!m) { m = new WeakMap(); rowKeyWeakCache.set(rows, m) }
+  let k = m.get(row)
+  if (!k) { k = opRowStableKey(rows, row, Math.max(0, rows.indexOf(row))); m.set(row, k) }
+  return k
+}
+function onOpToggle(e: Event, key?: string) {
   const det = e.target as HTMLDetailsElement
   if (det?.open && det.classList.contains('think')) {
     const box = det.querySelector<HTMLElement>('.op-detail')
     nextTick(() => pinThinkBox(box, true))
+  }
+  if (key && det?.open && !activatedOpKeys.value.has(key)) {
+    const next = new Set(activatedOpKeys.value)
+    next.add(key)
+    activatedOpKeys.value = next
   }
 }
 function rowOpenAttr(row: OpsRow): Record<string, boolean> {
@@ -352,6 +408,8 @@ type OpsRow = {
   cmd?: string
   out?: string
   exit?: number
+  /** 命令所属 shell（cmd / powershell 等，来自「已执行 cmd：…」标签），供命令卡顶栏识别 */
+  shell?: string
   diff?: { t: string; s: string; a?: number; b?: number }[]
   diffFull?: { t: string; s: string; a?: number; b?: number }[]
   diffTruncated?: boolean
@@ -430,10 +488,11 @@ const opsRows = computed<OpsRow[]>(() => {
       cmd: a.cmd,
       out: a.out,
       exit: a.exit,
-      diff: hardFail ? undefined : wf?.diff,
-      diffFull: hardFail ? undefined : wf?.diffFull,
-      diffTruncated: hardFail ? undefined : wf?.diffTruncated,
-      diffFullTruncated: hardFail ? undefined : wf?.diffFullTruncated,
+      shell: /^已执行\s*([A-Za-z]+)\s*[：:]/.exec(rawLabel)?.[1]?.toLowerCase(),
+      diff: hardFail ? undefined : (a.diff?.length ? a.diff : wf?.diff),
+      diffFull: hardFail ? undefined : (a.diff?.length ? (a.diffFull || a.diff) : wf?.diffFull),
+      diffTruncated: hardFail ? undefined : (a.diff?.length ? !!a.diffTruncated : wf?.diffTruncated),
+      diffFullTruncated: hardFail ? undefined : (a.diff?.length ? !!a.diffFullTruncated : wf?.diffFullTruncated),
       added: hardFail ? undefined : (a.added ?? wf?.added),
       removed: hardFail ? undefined : (a.removed ?? wf?.removed),
       detail: a.detail ?? null,
@@ -498,8 +557,7 @@ function foldRecoveredWarnings(rows: OpsRow[]): OpsRow[] {
 
 /**
  * 时间线去重（WorkBuddy 式）：相邻同类事件压成一行，别把「思考 → 思考 → 思考」
- * 「读文件 → 读文件」一排重复行摊在正文里。合并后保留各自详情（点开还能看），
- * 只在汇总行显示 ×N + 累计时长。
+ * 「读文件 → 读文件」一排重复行摊在正文里。修改与命令不在这里合并，各自独立可查。
  */
 function mergeAdjacent(rows: OpsRow[]): OpsRow[] {
   const out: OpsRow[] = []
@@ -508,7 +566,7 @@ function mergeAdjacent(rows: OpsRow[]): OpsRow[] {
     if (prev && !prev.running && !r.running && sameKind(prev, r)) {
       prev.count = (prev.count || 1) + 1
       prev.dur += r.dur
-      // 详情合并：思考/过程说明文本拼起来，命令/修改保留最近一次可展开内容
+      // 详情合并：思考/过程说明文本拼起来
       if (r.kind === '思考' || r.kind === '过程') {
         prev.segText = [prev.segText, r.segText].filter(Boolean).join('\n')
       } else if (r.diff?.length && !prev.diff?.length) prev.diff = r.diff
@@ -555,7 +613,7 @@ function mergeAdjacent(rows: OpsRow[]): OpsRow[] {
 /** 相邻的「思考」永远合并；工具则要求同类+同目标才合并，免得把不同文件揉成一行 */
 function sameKind(a: OpsRow, b: OpsRow): boolean {
   // 命令不在 mergeAdjacent 里压行：那样会丢掉前几次的 cmd/out；连续命令统一由 groupConsecutiveCommands 成组
-  if (a.kind === '命令' || b.kind === '命令') return false
+  if (a.kind === '命令' || b.kind === '命令' || a.kind === '修改' || b.kind === '修改') return false
   // 失败/警告行单独成行：不和成功行合并（否则成功会掩盖失败状态，恢复折叠也无从判断）
   if (a.ok === false || b.ok === false) return false
   if (a.kind === '思考' && b.kind === '思考') return true
@@ -591,7 +649,7 @@ function summarize(rows: OpsRow[]): string {
    文本块 → 操作组（一行汇总，可展开）→ 文本块 → …… 流式时逐条出现，不再一次性全堆在顶部 */
 type WidgetItem = { title: string; code: string; loading?: string[]; at?: number; tl?: number }
 type MsgBlock =
-  | { kind: 'text'; html: string; raw: string }
+  | { kind: 'text'; html: string; raw: string; bid: string; stream?: StreamRenderParts }
   | { kind: 'ops'; rows: OpsRow[]; summary: string; active?: boolean; key: string }
   | { kind: 'widget'; wg: WidgetItem; key: string }
 /* show_widget 卡片插入位置（WorkBuddy 式）：
@@ -611,15 +669,13 @@ function withWidgetBlocks(base: MsgBlock[]): MsgBlock[] {
 }
 const chunkCache = new Map<string, string>()
 function renderChunk(text: string, key: string): string {
-  // 抽样哈希进键：多版本回答切换时同位置不同内容不会串缓存
+  // 抽样哈希进键：多版本回答切换时同位置不同内容不会串缓存；流式/定稿清洗口径分开缓存
   let h = 0
   for (let i = 0; i < text.length; i += 97) h = (h * 31 + text.charCodeAt(i)) | 0
-  const k = `${key}:${text.length}:${h}`
+  const k = `${props.streaming ? 's' : 'f'}:${key}:${text.length}:${h}`
   let html = chunkCache.get(k)
   if (html === undefined) {
-    const base = formatCitationLinks(humanize(stripFakeToolText(text)))
-    const cleaned = dedupeRepeatedParagraphs(stripNarration(base))
-    html = mdToHtml(cleaned.trim() ? cleaned : dedupeRepeatedParagraphs(base))
+    html = mdToHtml(cleanBodyForView(text))
     chunkCache.set(k, html)
   }
   return html
@@ -638,33 +694,6 @@ function cmdSubText(c: OpsRow): string {
 function cmdSubExit(c: OpsRow): string {
   if (c.exit != null) return t('act.exitCode', { code: String(c.exit) })
   return c.meta || (c.ok === false ? t('act.fail') : '')
-}
-/* 大 diff 默认只渲染前 1000 行，点「展开全部」就地展开 UI 明细里的完整行（不进模型上下文） */
-const diffExpanded = ref(new Set<string>())
-function activeDiffLines(row: OpsRow): NonNullable<OpsRow['diff']> {
-  return diffExpanded.value.has(row.target) && row.diffFull?.length ? row.diffFull : (row.diff || [])
-}
-type DiffLinePair = { t: string; sign: string; html: string }
-const diffPairsCache = new WeakMap<object, DiffLinePair[]>()
-/** 高亮整段一次并缓存「行对象数组」引用（WeakMap 按数组引用缓存）：模板不再每行调用函数，配合 v-memo 跳过无关重渲染 */
-function activeDiffPairs(row: OpsRow): DiffLinePair[] {
-  const lines = activeDiffLines(row)
-  const hit = diffPairsCache.get(lines)
-  if (hit) return hit
-  const html = highlightLines(lines.map((d) => d.s || ' ').join('\n'), langOf(row.target || ''))
-  const pairs: DiffLinePair[] = lines.map((ln, i) => ({
-    t: ln.t || ' ',
-    sign: ln.t === '-' ? '-' : ln.t === '+' ? '+' : '',
-    html: html[i] || '',
-  }))
-  diffPairsCache.set(lines, pairs)
-  return pairs
-}
-function toggleDiffExpand(row: OpsRow) {
-  const next = new Set(diffExpanded.value)
-  if (next.has(row.target)) next.delete(row.target)
-  else next.add(row.target)
-  diffExpanded.value = next
 }
 
 const blocks = computed<MsgBlock[]>(() => {
@@ -689,7 +718,8 @@ const blocks = computed<MsgBlock[]>(() => {
     const tl = snapToSentence(raw, prev, rawTl)
     const head = stripFakeToolText(raw.slice(prev, tl))
     if (head.trim() && !isTrivialText(head)) {
-      out.push({ kind: 'text', html: renderChunk(raw.slice(prev, tl), `${prev}:${tl}`), raw: raw.slice(prev, tl) })
+      const segRaw = raw.slice(prev, tl)
+      out.push({ kind: 'text', html: renderChunk(segRaw, `${prev}:${tl}`), raw: segRaw, bid: prev === 0 ? 't-main' : `t-seg-${prev}` })
     }
     const grp: OpsRow[] = [rows[i]]
     i++
@@ -702,11 +732,11 @@ const blocks = computed<MsgBlock[]>(() => {
     prev = tl
   }
   const tail = raw.slice(prev)
-  const tailBase = humanize(stripFakeToolText(tail))
-  const tailClean = stripNarration(tailBase)
-  const tailShow = tailClean.trim() ? tailClean : tailBase
+  const tailShow = cleanBodyForView(tail)
   if (tailShow.trim() && !isTrivialText(tailShow)) {
-    out.push({ kind: 'text', html: props.streaming ? renderStream(tailShow) : renderChunk(tail, `${prev}:end`), raw: tail })
+    // 稳定前缀与尾巴分开挂载；非流式也走同一渲染器，纯文本回答收流时 stableHtml/tailHtml 字符串不变 → 0 DOM 重建
+    const sp = renderStream.parts(tailShow)
+    out.push({ kind: 'text', html: sp.stableHtml + sp.tailHtml, raw: tail, bid: prev === 0 ? 't-main' : `t-seg-${prev}`, stream: sp })
   }
   // 正在执行的工具：追加到末尾操作组（WorkBuddy 式「修改中 main.py +8 -0」「bash 构建中…」）
   // 之前写死 false 把实时过程全藏了；现在始终显示，让逐步干活的过程可见。
@@ -752,7 +782,9 @@ const blocks = computed<MsgBlock[]>(() => {
     const rawClean = stripNarration(rawBase)
     const rawShow = rawClean.trim() ? rawClean : rawBase
     if (rawShow.trim() && !isTrivialText(rawShow)) {
-      outFinal.push({ kind: 'text', html: renderChunk(raw, '0:end'), raw })
+      const finalText = dedupeRepeatedParagraphs(rawShow)
+      const sp = finalTextParts(finalText)
+      outFinal.push({ kind: 'text', html: sp.stableHtml + sp.tailHtml, raw, bid: 't-main', stream: sp })
     }
     return withWidgetBlocks(outFinal)
   }
@@ -797,20 +829,20 @@ const textBlocks = computed<TextBlock[]>(() => blocks.value.filter((b): b is Tex
    collapsed（旧版）= 动作全部并进一个「过程」折叠、正文另列。
    两种风格共用同一套 op-row 模板，靠 CSS/折叠状态切换。 */
 type TimelineItem =
-  | { t: 'text'; html: string; key: string }
+  | { t: 'text'; html: string; stream?: StreamRenderParts; key: string }
   | { t: 'ops'; rows: OpsRow[]; key: string }
   | { t: 'widget'; wg: WidgetItem; key: string }
 const timeline = computed<TimelineItem[]>(() => {
   const wItems = blocks.value.filter((b): b is Extract<MsgBlock, { kind: 'widget' }> => b.kind === 'widget')
   // hidden：只显示正文，工具/思考/过程记录一律不暴露给用户（界面保持干净，像普通对话）
   if (processStyle.value === 'hidden') {
-    const tx = textBlocks.value.map((b, i): TimelineItem => ({ t: 'text', html: b.html, key: `tx${i}` }))
+    const tx = textBlocks.value.map((b): TimelineItem => ({ t: 'text', html: b.html, key: b.bid }))
     return [...tx, ...wItems.map((b): TimelineItem => ({ t: 'widget', wg: b.wg, key: b.key }))]
   }
   if (processStyle.value === 'flat') {
-    return blocks.value.map((b, i): TimelineItem => {
-      if (b.kind === 'text') return { t: 'text', html: b.html, key: `t${i}` }
-      if (b.kind === 'ops') return { t: 'ops', rows: groupConsecutiveCommands(dedupRows(b.rows)), key: `o${i}` }
+    return blocks.value.map((b): TimelineItem => {
+      if (b.kind === 'text') return { t: 'text', html: b.html, stream: b.stream, key: b.bid }
+      if (b.kind === 'ops') return { t: 'ops', rows: groupConsecutiveCommands(dedupRows(b.rows)), key: `o-${b.key}` }
       return { t: 'widget', wg: b.wg, key: b.key }
     })
   }
@@ -827,7 +859,7 @@ const timeline = computed<TimelineItem[]>(() => {
       if (b.kind === 'ops') pending.push(...b.rows)
       else if (b.kind === 'text') {
         flush(`g${i}`)
-        out.push({ t: 'text', html: b.html, key: `t${i}` })
+        out.push({ t: 'text', html: b.html, stream: b.stream, key: b.bid })
       } else {
         flush(`g${i}`)
         out.push({ t: 'widget', wg: b.wg, key: b.key })
@@ -841,7 +873,7 @@ const timeline = computed<TimelineItem[]>(() => {
   const rows = groupConsecutiveCommands(dedupRows(opsBlocks.value.flatMap((b) => b.rows)))
   if (rows.length) out.push({ t: 'ops', rows, key: 'ops-all' })
   wItems.forEach((b) => out.push({ t: 'widget', wg: b.wg, key: b.key }))
-  textBlocks.value.forEach((b, i) => out.push({ t: 'text', html: b.html, key: `tx${i}` }))
+  textBlocks.value.forEach((b) => out.push({ t: 'text', html: b.html, stream: b.stream, key: b.bid }))
   return out
 })
 /** grouped 卡片的一句话摘要：查了 N 项 → 改了 M 处 → 构建通过/命令 N 次 */
@@ -863,26 +895,32 @@ function groupSummary(rows: OpsRow[]): string {
   if (fail) parts.push(t('act.failN', { n: String(fail) }))
   return parts.join(' → ')
 }
-/** 轮询类去重：≥3 次同动作合并 ×N，相邻同动作同目标也合并 */
+/** 轮询类去重：查阅/搜索等重复 ≥3 次折叠计数；编辑行不合并（Kimi Code 式每次修改独立成行、各自可看 diff）。 */
 function dedupRows(all: OpsRow[]): OpsRow[] {
+  const rows = all
   const keyOf = (r: OpsRow) => `${r.kind}|${r.verb}|${r.target}`
   const freq = new Map<string, number>()
-  for (const r of all) freq.set(keyOf(r), (freq.get(keyOf(r)) || 0) + 1)
+  for (const r of rows) freq.set(keyOf(r), (freq.get(keyOf(r)) || 0) + 1)
   const out: OpsRow[] = []
-  for (const r of all) {
+  for (const r of rows) {
     // 命令不做同标签合并（否则不同时间跑的相同命令会被揉在一起、丢掉后面的输出）；
     // 连续命令的折叠统一交给 groupConsecutiveCommands
-    if (r.kind === '命令' || r.ok === false) { out.push({ ...r }); continue }
+    if (r.kind === '命令' || r.kind === '修改' || r.ok === false) { out.push({ ...r }); continue }
     const k = keyOf(r)
     if ((freq.get(k) || 0) >= 3) {
       const hit = out.find((x) => keyOf(x) === k)
-      if (hit) { hit.count = (hit.count || 1) + 1; hit.dur += r.dur || 0; continue }
+      if (hit) {
+        hit.count = (hit.count || 1) + 1
+        hit.dur += r.dur || 0
+        continue
+      }
       out.push({ ...r, count: 1 })
       continue
     }
     const last = out[out.length - 1]
     if (last && !last.running && !r.running && keyOf(last) === k) {
-      last.count = (last.count || 1) + 1; last.dur += r.dur || 0
+      last.count = (last.count || 1) + 1
+      last.dur += r.dur || 0
       continue
     }
     out.push({ ...r })
@@ -923,8 +961,12 @@ const thinkLive = computed(
 const lastTextAt = ref(Date.now())
 const nowTick = ref(Date.now())
 watch(() => props.content, () => { lastTextAt.value = Date.now() })
-const bodyClock = window.setInterval(() => { nowTick.value = Date.now() }, 500)
-onUnmounted(() => window.clearInterval(bodyClock))
+let bodyClock: number | undefined
+watch(() => props.streaming, (on) => {
+  if (on && bodyClock === undefined) bodyClock = window.setInterval(() => { nowTick.value = Date.now() }, 500)
+  else if (!on && bodyClock !== undefined) { window.clearInterval(bodyClock); bodyClock = undefined }
+}, { immediate: true })
+onUnmounted(() => { if (bodyClock !== undefined) window.clearInterval(bodyClock) })
 const textPaused = computed(
   () => props.streaming && (!!props.runningTool || !!props.editRunning || nowTick.value - lastTextAt.value > 4500),
 )
@@ -1078,9 +1120,12 @@ function kindLabel(kind: string): string {
   return key ? t(key) : kind
 }
 /** 思考行的固定目标名「深度思考」跟随界面语言；文件名/路径等动态内容原样显示 */
-function displayTarget(row: { kind: string; target: string }): string {
+function displayTarget(row: { kind: string; target: string; cmd?: string }): string {
   if (row.kind === '思考' && row.target === '深度思考') return t('act.deepThink')
   if (row.kind === '过程' && row.target === '过程说明') return t('act.processNote')
+  // 命令行摘要直接用完整 a.cmd 去掉 shell 前缀：不再显示「运行命令 cmd：…」的冗余全角前缀，
+  // 也不受后端 label 里 slice(0, 36) 的半截截断影响（超长交给 CSS 省略号 + title 看全文）
+  if (row.kind === '命令') return cleanCommandText(row.cmd || row.target) || row.target
   return row.target
 }
 
@@ -1119,7 +1164,7 @@ let startX = 0
 let startY = 0
 
 function openMenu() {
-  // .msg 带 content-visibility:auto（绘制裁切），菜单 Teleport 到 body 才不会被气泡下缘切断
+  // 菜单 Teleport 到 body，避免被消息/滚动容器的 overflow 边界裁切
   const r = (props.role === 'user' ? userEl.value : assistantEl.value)?.getBoundingClientRect()
   if (r) {
     const up = r.bottom + 56 > window.innerHeight - 8 && r.top > 64
@@ -1687,7 +1732,10 @@ const usageTitle = computed(() => {
       <!-- 总耗时只在顶部显示一次（WorkBuddy 式「已处理 1m46s」），各操作行不再重复带耗时 -->
       <div v-if="opsBlocks.length && fmtTotal(elapsed ? elapsed / 1000 : stepAgg.dur)" class="ops-total-dur">{{ t('act.processed', { t: fmtTotal(elapsed ? elapsed / 1000 : stepAgg.dur) }) }}</div>
       <template v-for="item in timeline" :key="item.key">
-        <div v-if="item.t === 'text'" class="md" :class="{ 'ui-stream-tail': showCaret && item === lastTextItem }" v-html="item.html" @click="onMdClick" @contextmenu="onMdMenu" @mouseup="onSelectText"></div>
+        <div v-if="item.t === 'text'" class="md" :class="{ 'ui-stream-tail': showCaret && item === lastTextItem }" @click="onMdClick" @contextmenu="onMdMenu" @mouseup="onSelectText">
+          <div class="md-stable" v-memo="[item.stream ? item.stream.stableHtml : item.html]" v-html="item.stream ? item.stream.stableHtml : item.html"></div>
+          <div class="md-tail" v-html="item.stream ? item.stream.tailHtml : ''"></div>
+        </div>
         <div v-else-if="item.t === 'widget'" class="wd-card">
           <div class="wd-head"><span class="wd-dot"></span><span class="wd-title">{{ item.wg.title }}</span></div>
           <iframe
@@ -1729,11 +1777,11 @@ const usageTitle = computed(() => {
           >{{ hiddenOpCount(item.rows) > 0 ? `显示更早 ${hiddenOpCount(item.rows)} 条操作（已折叠）` : '收起较早的操作' }}</button>
           <details
             v-for="row in visibleOpRows(item.rows)"
-            :key="opRowStableKey(item.rows, row, item.rows.indexOf(row))"
+            :key="cachedRowKey(item.rows, row)"
             v-bind="rowOpenAttr(row)"
             :data-op-at="row.at"
             class="op-row"
-            @toggle="onOpToggle"
+            @toggle="onOpToggle($event, cachedRowKey(item.rows, row))"
             :class="[
               `k-${row.kind}`,
               {
@@ -1742,6 +1790,7 @@ const usageTitle = computed(() => {
                 warn: row.warn === true,
                 'cmd-group-row': !!row.commandGroup?.length,
                 'no-detail': !hasDetail(row),
+                'fast-open': isHeavyDetailRow(row),
                 live: streaming && row === item.rows[item.rows.length - 1],
                 doing: rowDoing(row),
               },
@@ -1753,8 +1802,8 @@ const usageTitle = computed(() => {
                 </span>
                 <span v-if="row.commandGroup?.length" class="op-verb">{{ t('act.ranCommands', { n: String(row.commandGroup.length) }) }}</span>
                 <span v-else-if="displayVerb(row.kind, row.verb, rowDoing(row), row.children?.length || 0, isSearchRow(row))" class="op-verb">{{ displayVerb(row.kind, row.verb, rowDoing(row), row.children?.length || 0, isSearchRow(row)) }}</span>
-                <span v-if="!row.commandGroup?.length" class="op-target" :class="{ 'st-shimmer': rowDoing(row) }" :title="displayTarget(row)">{{ displayTarget(row) }}</span>
-                <span v-if="row.added != null || row.removed != null" class="op-diff"><i class="d-add">+{{ row.added || 0 }}</i><i class="d-rem">-{{ row.removed || 0 }}</i></span>
+                <span v-if="!row.commandGroup?.length" class="op-target" :class="{ 'st-shimmer': rowDoing(row), 'op-as-verb': row.kind === '过程' || row.kind === '思考' }" :title="displayTarget(row)">{{ displayTarget(row) }}</span>
+                <span v-if="row.running ? (row.added != null || row.removed != null) : (!!row.added || !!row.removed)" class="op-diff"><i v-if="row.running || row.added" class="d-add">+{{ row.added || 0 }}</i><i v-if="row.running || row.removed" class="d-rem">-{{ row.removed || 0 }}</i></span>
                 <span v-if="row.meta && !row.warn && !(row.ok === false && row.kind === '修改')" class="op-meta">· {{ row.meta }}</span>
                 <span v-if="row.commandGroup?.length && cmdGroupFails(row)" class="op-meta cg-fail-meta">· {{ t('act.cmdFailN', { n: String(cmdGroupFails(row)) }) }}</span>
                 <span v-if="rowDoing(row)" class="op-doing" aria-hidden="true"><i></i></span>
@@ -1770,6 +1819,7 @@ const usageTitle = computed(() => {
                   :key="(c.at || 0) + ':' + ci"
                   class="cg-item"
                   :class="{ fail: cmdItemFailed(c) }"
+                  @toggle="onCgToggle($event, cgItemKey(row, c, ci))"
                 >
                   <summary class="cg-item-sum">
                     <span class="cg-item-prompt" aria-hidden="true">›</span>
@@ -1779,7 +1829,7 @@ const usageTitle = computed(() => {
                     <svg class="cg-item-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
                   </summary>
                   <div class="cg-item-body">
-                    <CommandCard :cmd="c.cmd || c.target" :out="c.out" :ok="!cmdItemFailed(c)" />
+                    <CommandCard v-if="isCgActive(cgItemKey(row, c, ci))" :cmd="c.cmd || c.target" :out="c.out" :ok="!cmdItemFailed(c)" :shell="c.shell || row.shell" />
                   </div>
                 </details>
               </div>
@@ -1791,7 +1841,7 @@ const usageTitle = computed(() => {
                   </div>
                 </template>
                 <template v-else-if="row.detail">
-                  <ToolDetail :detail="row.detail" />
+                  <ToolDetail v-if="isDetailActive(row, cachedRowKey(item.rows, row))" :detail="row.detail" />
                 </template>
                 <template v-else-if="row.kind === '进展'">
                   <div class="progress-card">
@@ -1800,15 +1850,17 @@ const usageTitle = computed(() => {
                 </template>
                 <template v-else-if="row.running && row.kind === '命令'">
                   <CommandCard
+                    v-if="isDetailActive(row, cachedRowKey(item.rows, row))"
                     :cmd="row.cmd || ''"
                     :out="row.out || ''"
                     :ok="true"
+                    :shell="row.shell"
                     :running="true"
                     :composing="runningTool?.phase === 'composing'"
                   />
                 </template>
                 <template v-else-if="row.kind === '命令'">
-                  <CommandCard :cmd="row.cmd" :out="row.out" :ok="!cmdItemFailed(row)" />
+                  <CommandCard v-if="isDetailActive(row, cachedRowKey(item.rows, row))" :cmd="row.cmd" :out="row.out" :ok="!cmdItemFailed(row)" :shell="row.shell" />
                 </template>
                 <template v-else-if="row.ok === false && row.meta">
                   <div class="od-err">{{ row.meta }}</div>
@@ -1821,7 +1873,9 @@ const usageTitle = computed(() => {
                       </template>
                       <template v-else>
                         <span class="ac-path" :title="prep.path || t('act.newFile')">{{ prep.path || t('act.newFile') }}</span>
-                        <span class="op-diff"><i class="d-add">+{{ prep.lines || 0 }}</i><i class="d-rem">-0</i></span>
+                        <span v-if="prep.editIndex && prep.editIndex > 1" class="op-meta">· {{ t('act.editNth', { n: String(prep.editIndex) }) }}</span>
+                        <span v-if="prep.field === 'old'" class="op-meta">· {{ t('act.oldSnippet') }}</span>
+                        <span v-else class="op-diff"><i class="d-add">+{{ prep.lines || 0 }}</i><i class="d-rem">-0</i></span>
                       </template>
                     </div>
                     <pre ref="prepBody" class="wp-body" @scroll.passive="onThinkBoxScroll" @wheel.passive="onThinkBoxWheel"><code>{{ prepTail }}</code></pre>
@@ -1836,18 +1890,14 @@ const usageTitle = computed(() => {
                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg>
                       </button>
                     </div>
-                    <div class="ac-lines code-surface" v-memo="[row.target, row.diff, row.diffFull, diffExpanded]">
-                      <div v-for="(d, j) in activeDiffPairs(row)" :key="j" v-memo="[d]" class="dl" :class="{ add: d.t === '+', del: d.t === '-', ctx: d.t === ' ' }">
-                        <span class="dl-sign">{{ d.sign }}</span>
-                        <span class="dl-code" v-html="d.html"></span>
-                      </div>
-                      <div v-if="row.diffTruncated || row.diffFullTruncated || diffExpanded.has(row.target)" class="dl more">
-                        <button v-if="row.diffTruncated" type="button" class="dl-expand" @click.stop.prevent="toggleDiffExpand(row)">
-                          {{ diffExpanded.has(row.target) ? t('act.diffCollapse') : t('act.diffExpand', { n: String(row.diffFull?.length || 0) }) }}
-                        </button>
-                        <span v-else-if="row.diffFullTruncated">… {{ t('act.truncated', { n: '5000' }) }}</span>
-                      </div>
-                    </div>
+                    <DiffLines
+                      v-if="isDetailActive(row, cachedRowKey(item.rows, row))"
+                      :lines="row.diff"
+                      :full-lines="row.diffFull"
+                      :truncated="row.diffTruncated"
+                      :full-truncated="row.diffFullTruncated"
+                      :target="row.target"
+                    />
                   </div>
                 </template>
                 <template v-else-if="row.kind === '思考' || row.kind === '过程'">
@@ -2332,36 +2382,8 @@ const usageTitle = computed(() => {
   margin-top: 2px;
 }
 .op-row {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 32px;
   border-radius: 6px;
-  /* 无常态背景/边框：扁平贴在正文里 */
-  /* 流式追加时的入场：新的一行从上方 3px 淡入，旧行不受影响（v-for 按索引复用，只有末尾新增）。
-     用 @starting-style 而不是 animation，因为它是「首次渲染才触发」，已有节点不会重播。 */
-  transition:
-    opacity var(--dur-2) var(--ease-out),
-    transform var(--dur-2) var(--ease-out);
-}
-@starting-style {
-  .op-row {
-    opacity: 0;
-    transform: translateY(-3px);
-  }
-}
-/* 新文本段入场：流式时模型在两次工具调用之间会新开一段正文，
-   这一段整体从下方 4px 淡入，读起来像「话是一段一段说出来的」。
-   只挂在 .md 容器上、不挂内部子元素——v-html 每次重设会把子节点全部重建，
-   给子元素加首帧动画会导致每个 chunk 都闪一次。 */
-.md {
-  transition:
-    opacity var(--dur-2) var(--ease-out),
-    transform var(--dur-2) var(--ease-out);
-}
-@starting-style {
-  .md {
-    opacity: 0;
-    transform: translateY(4px);
-  }
+  /* 无常态背景/边框：扁平贴在正文里；入场不做上下位移（避免文字块 key 变化重挂载时整段「往下飘一下」） */
 }
 .op-row[open] {
   /* 展开后也不给整行加框，只有详情区自带底色 */
@@ -2479,18 +2501,11 @@ const usageTitle = computed(() => {
 .op-row .op-target.st-shimmer {
   color: var(--txt);
 }
-/* 合并计数：同类操作压成一行的「×N」，灰底小徽章 */
-.op-row .op-count {
-  flex: none;
-  min-width: 17px;
-  padding: 0 4px;
-  border-radius: 5px;
-  font-size: 10px;
-  font-weight: 700;
-  line-height: 15px;
-  text-align: center;
-  color: var(--txt-faint);
-  background: rgba(var(--w-rgb), 0.07);
+/* 过程说明 / 深度思考没有独立动作词，文字放在 target 槽里：
+   颜色与字重对齐左侧动作词（op-verb），不与下一行「已列出 / 运行命令」一暗一亮 */
+.op-row .op-target.op-as-verb {
+  color: var(--txt-dim);
+  font-weight: 500;
 }
 .op-row .op-meta {
   flex: none;
@@ -2833,9 +2848,7 @@ const usageTitle = computed(() => {
   min-height: 22px;
   line-height: 22px;
   white-space: pre;
-  /* 离屏行跳过布局与绘制（滚动容器内仅渲染视口附近行） */
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 22px;
+  /* 行数窗口已由 DiffLines 虚拟滚动 + 占位条控制，不再叠 content-visibility（避免已挂载行空白不绘制） */
 }
 .ac-lines .dl-sign {
   flex: none;
@@ -2981,7 +2994,7 @@ const usageTitle = computed(() => {
   background: rgba(var(--w-rgb), 0.04);
 }
 .ws-file + .ws-file {
-  border-top: 1px solid rgba(var(--w-rgb), 0.05);
+  border-top: 1px solid rgba(var(--w-rgb), 0.1);
 }
 .wf-name {
   flex: none;
@@ -3271,20 +3284,22 @@ const usageTitle = computed(() => {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-/* 运行中的写入行：详情里直接滚出正在生成的内容（不再单独占一张卡，避免上下跳） */
+/* 运行中的写入行：详情里直接滚出正在生成的内容（不再单独占一张卡，避免上下跳）。
+   高度随内容自适应（最多 220px 再内部滚动）：短编辑只有一两行时不再显示一个 172px 的大空框，
+   顶部也不再做渐隐遮罩（否则只有一行时整行会被遮掉）。 */
 .wp-body {
   margin: 0;
   padding: 8px 10px;
-  height: 172px;
-  overflow: hidden;
+  max-height: 220px;
+  overflow: auto;
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.62;
   color: #cdd6e4;
   white-space: pre;
   tab-size: 2;
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 30px);
-  mask-image: linear-gradient(to bottom, transparent 0, #000 30px);
+  scrollbar-width: thin;
+  scrollbar-color: rgba(128, 128, 128, 0.32) transparent;
 }
 .wp-body code {
   font-family: inherit;
@@ -3434,6 +3449,8 @@ const usageTitle = computed(() => {
 /* 工具图标：与置顶「思考过程」同款——无底色小线图标，单色不抢戏 */
 .act-ico {
   flex: none;
+  width: 13px;
+  height: 13px;
   align-self: center; /* 文字走基线，图标单独居中 */
   display: inline-flex;
   align-items: center;
@@ -3870,6 +3887,14 @@ const usageTitle = computed(() => {
   .work-live[open]::details-content {
     block-size: auto;
     opacity: 1;
+  }
+}
+/* 代码 / diff / 命令输出卡：去掉 block-size 逐帧插值（长代码每次动画帧都整段重排 + ResizeObserver 风暴），直接瞬时开合。
+   跟滚由 disclosureScroll 的 dur=0 分支一次性算最终几何完成。 */
+@supports selector(::details-content) {
+  .op-row.fast-open::details-content,
+  .cg-item::details-content {
+    transition: none;
   }
 }
 /* 箭头旋转与展开体同步（原 0.15s 太快，看起来像瞬间跳变） */

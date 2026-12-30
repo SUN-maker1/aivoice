@@ -3,6 +3,10 @@
 // function_call_output 全配对、超时 desync 防串包、常驻会话跨用户轮复用、多写动作安全推迟。
 import assert from 'node:assert/strict'
 import { WebSocketServer } from 'ws'
+const ALL_WSS = []
+class TrackedWSS extends WebSocketServer {
+  constructor(opts) { super(opts); ALL_WSS.push(this) }
+}
 import { pickLocateModel } from './src/lib/tools/cuVisionLocate.ts'
 import { pickCuDecideModel } from './src/lib/llm/cuDecide.ts'
 import {
@@ -28,7 +32,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 function startMockServer(onConn) {
   return new Promise((resolve) => {
-    const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+    const wss = new TrackedWSS({ host: '127.0.0.1', port: 0 })
     wss.on('listening', () => resolve({ wss, port: wss.address().port, close: () => new Promise((r) => { for (const c of wss.clients) c.terminate(); wss.close(r) }) }))
     wss.on('connection', (sock) => onConn(sock))
   })
@@ -777,7 +781,7 @@ async function testTaskBoundaryRotation() {
   let secondTurnMode = false
   const commitsPerConn = []
   const userTextsPerConn = []
-  const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  const wss = new TrackedWSS({ host: '127.0.0.1', port: 0 })
   await new Promise((r) => wss.on('listening', r))
   wss.on('connection', (sock) => {
     const myIdx = connCount++
@@ -905,7 +909,7 @@ async function testFinishEvidenceGateAndEarlyExec() {
   // A) 流式提前执行：function_call_arguments.done 先到，response.done 延迟 350ms，工具应在 response.done 前已开始且只跑一次
   _resetCuRealtimePoolForTest()
   let tToolStart = 0, tDoneSent = 0, runCount = 0, seqA = 0
-  const wssA = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  const wssA = new TrackedWSS({ host: '127.0.0.1', port: 0 })
   await new Promise((r) => wssA.on('listening', r))
   wssA.on('connection', (sock) => {
     sock.send(JSON.stringify({ type: 'session.created' }))
@@ -948,7 +952,7 @@ async function testFinishEvidenceGateAndEarlyExec() {
   // B) finish 核验：第一次明确判未达成 → 拦回一次继续干活；第二次判达成 → 放行交付
   _resetCuRealtimePoolForTest()
   let seqB = 0, verifyB = 0
-  const wssB = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  const wssB = new TrackedWSS({ host: '127.0.0.1', port: 0 })
   await new Promise((r) => wssB.on('listening', r))
   wssB.on('connection', (sock) => {
     sock.send(JSON.stringify({ type: 'session.created' }))
@@ -984,7 +988,7 @@ async function testFinishEvidenceGateAndEarlyExec() {
   // C) finish 核验器报错/限流 → fail-open 不添堵，直接一次放行
   _resetCuRealtimePoolForTest()
   let seqC = 0, verifyC = 0
-  const wssC = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+  const wssC = new TrackedWSS({ host: '127.0.0.1', port: 0 })
   await new Promise((r) => wssC.on('listening', r))
   wssC.on('connection', (sock) => {
     sock.send(JSON.stringify({ type: 'session.created' }))
@@ -1125,4 +1129,16 @@ await testRetryKeepsThinkingOff()
 await sleep(50)
 
 console.log(`\n=== Realtime 离线契约测试：${pass} 通过 / ${fail} 失败 ===`)
-process.exit(fail ? 1 : 0)
+// Windows libuv 退出竞态规避：先显式 terminate 客户端并 close 所有 mock WSS 与常驻池，等 close 回调完成，
+// 用 exitCode 让进程自然退出（不再 process.exit 硬撞正在关闭的句柄），兜底 4s 强退定时器 unref 不影响正常退出。
+_resetCuRealtimePoolForTest()
+for (const w of ALL_WSS) {
+  for (const c of w.clients) { try { c.terminate() } catch { /* ignore */ } }
+}
+await Promise.all(ALL_WSS.map((w) => new Promise((resolve) => {
+  try { w.close(() => resolve(null)) } catch { resolve(null) }
+})))
+await sleep(150)
+const exitCode = fail ? 1 : 0
+process.exitCode = exitCode
+setTimeout(() => process.exit(exitCode), 4000).unref()

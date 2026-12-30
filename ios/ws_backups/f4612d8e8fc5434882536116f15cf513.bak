@@ -1,6 +1,0 @@
-{
-o=gsub(/{/,"{"); c=gsub(/}/,"}"); bal+=o-c;
-if(NR>1 && bal<prev && prev>=0 && bal<prev) printf "drop at line %d: bal %d -> %d\n", NR, prev, bal;
-prev=bal;
-}
-BEGIN{prev=0; bal=0}

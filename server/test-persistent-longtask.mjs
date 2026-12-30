@@ -67,7 +67,7 @@ const upstream = http.createServer((req, res) => {
     mainCallsByModel.set(model, n)
     if (!msgsHistoryByModel.has(model)) msgsHistoryByModel.set(model, [])
     msgsHistoryByModel.get(model).push(msgs)
-    const hasTools = Array.isArray(body.tools) && body.tools.length > 0
+    const hasTools = Array.isArray(body.tools) && body.tools.length > 0 && body.tool_choice !== 'none'
     const allText = JSON.stringify(msgs)
     if (allText.includes('Task Board ·')) sawTaskBoardInMain.add(model)
 

@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { applyScrollPlan, pauseFollowBottom, scrollToBottom } from './chat'
-import { activeConv, newConv, ui } from './state'
+import { activeConv, newConv, state, ui } from './state'
 
 describe('chat.ts runtime scroll follow integration', () => {
   let frames: Map<number, FrameRequestCallback>
@@ -140,5 +142,71 @@ describe('chat.ts runtime scroll follow integration', () => {
     flush() // 旧排队帧已被 stop() 取消，不会再把视角拽到 3000
     expect(sc.scrollTop).toBe(1500)
     expect(ui.stick).toBe(false)
+  })
+
+  it('跨会话互斥：后台对话的 scrollToBottom（含 force）绝不滚动正在浏览的对话', () => {
+    const visId = state.activeId
+    const bgId = 'bg_conv_scroll_test'
+    state.convs.push({ id: bgId, title: '后台对话', ts: Date.now(), messages: [] } as any)
+    try {
+      const spy = vi.spyOn(sc, 'scrollTo')
+      ui.stick = true
+      sc.scrollTop = 1200
+      scrollToBottom(false, false, bgId)
+      scrollToBottom(true, false, bgId)
+      flush()
+      expect(spy).not.toHaveBeenCalled()
+      expect(sc.scrollTop).toBe(1200)
+      expect(state.activeId).toBe(visId)
+      expect(ui.stick).toBe(true)
+    } finally {
+      state.convs = state.convs.filter((c) => c.id !== bgId)
+    }
+  })
+
+  it('跨会话互斥：切换会话后旧对话已排队的 rAF 不再落地滚动新对话', () => {
+    const oldId = state.activeId
+    const nextId = 'next_conv_scroll_test'
+    state.convs.push({ id: nextId, title: '切换目标对话', ts: Date.now(), messages: [] } as any)
+    try {
+      const spy = vi.spyOn(sc, 'scrollTo')
+      ui.stick = true
+      scrollToBottom(false, false, oldId)
+      expect(frames.size).toBeGreaterThan(0)
+      state.activeId = nextId
+      ui.stick = true
+      sc.scrollTop = 900
+      flush()
+      expect(spy).not.toHaveBeenCalled()
+      expect(sc.scrollTop).toBe(900)
+    } finally {
+      state.convs = state.convs.filter((c) => c.id !== nextId)
+    }
+  })
+
+  it('force 覆盖旧排队帧时用新闭包重排并落底，不被旧帧吞掉', () => {
+    ui.stick = true
+    scrollToBottom(false)
+    expect(frames.size).toBeGreaterThan(0)
+    pauseFollowBottom()
+    scrollToBottom(true)
+    flush()
+    expect(sc.scrollTop).toBe(3000)
+    expect(ui.stick).toBe(true)
+  })
+
+  it('静态契约：sendMessage 内的流式滚底全部携带当前会话 conv.id，不裸写 ui.stick=true', () => {
+    const src = readFileSync(resolve(__dirname, 'chat.ts'), 'utf8')
+    const start = src.indexOf('export async function sendMessage(')
+    const endA = src.indexOf('export async function resumeStoredTasks', start)
+    const endB = src.indexOf('export function renderMarkdown', start)
+    const end = endA > 0 ? endA : endB
+    expect(start).toBeGreaterThan(0)
+    expect(end).toBeGreaterThan(start)
+    const lines = src.slice(start, end).split(/\r?\n/).filter((l) => !l.trim().startsWith('//'))
+    for (const l of lines) {
+      if (l.includes('scrollToBottom(')) expect(l, l).toContain('conv.id')
+      if (l.includes('ui.stick = true')) expect(l, l).toContain('conv.id === state.activeId')
+    }
   })
 })

@@ -18,6 +18,13 @@ export function serializeForSummary(dropped: any[]): string {
       ? c.map((p: any) => (p?.type === 'text' ? String(p.text || '') : p?.type === 'image_url' ? '[图片]' : '')).filter(Boolean).join('\n')
       : String(c || '')
     if (text.trim()) lines.push(`${m.role}: ${text}`)
+    if (Array.isArray(m?.tool_calls) && m.tool_calls.length) {
+      for (const tc of m.tool_calls.slice(0, 8)) {
+        const fn = tc?.function?.name || '?'
+        const args = String(tc?.function?.arguments || '').replace(/\s+/g, ' ').slice(0, 260)
+        lines.push(`  调用工具 ${fn} 参数=${args}`)
+      }
+    }
     if (Array.isArray(m?.activity) && m.activity.length) {
       for (const a of m.activity) {
         const bits = [`工具(${a.kind || '操作'})`, String(a.label || '').slice(0, 160)]
@@ -155,6 +162,11 @@ export function budgetToolResult(content: string, maxChars = TOOL_RESULT_MAX_CHA
 /** 改完文件后是否还欠一次验证（用于收尾前的代码级检查，不依赖模型自觉）。 */
 export function needsVerificationNudge(modifiedFiles: string[], lastWriteRound: number, lastVerifyRound: number): boolean {
   return modifiedFiles.length > 0 && lastWriteRound >= 0 && lastVerifyRound < lastWriteRound
+}
+
+/** 用户当轮明确禁止跑测试/构建时，后端不再强塞「还没运行验证」nudge（与 AGENT_SYSTEM「不要跑测试严格照办」对齐；不屏蔽真实 redVerify 与虚报拦截）。 */
+export function userExplicitlyForbidsTestRun(text: string): boolean {
+  return /不要跑测试|别跑测试|不要运行测试|别运行测试|不用跑测试|不需要跑测试|无需跑测试|无需测试|不要执行测试|不要跑构建|不用跑构建|不要运行构建/i.test(String(text || ''))
 }
 
 export function totalHistoryChars(messages: any[]): number {
@@ -328,6 +340,45 @@ export function completionGateCheck(inp: GateInput): GateResult {
   return empty
 }
 
+/** 同一文件旧版本全文写入参数折叠：只保留该文件最后一次 ws_write_file 全文，更早写后再被 edit 覆盖的旧全文折叠为合法 JSON，防过期代码误导模型。 */
+export function foldSupersededWriteArgs(messages: any[], minChars = 1500): { folded: number; savedChars: number } {
+  const lastWriteByPath = new Map<string, number>()
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]
+    if (m?.role !== 'assistant' || !Array.isArray(m.tool_calls)) continue
+    for (const tc of m.tool_calls) {
+      if (tc?.function?.name !== 'ws_write_file') continue
+      try {
+        const o = JSON.parse(tc.function.arguments || '{}')
+        if (o.path) lastWriteByPath.set(String(o.path), i)
+      } catch { /* ignore */ }
+    }
+  }
+  let folded = 0, savedChars = 0
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]
+    if (m?.role !== 'assistant' || !Array.isArray(m.tool_calls)) continue
+    let changed = false
+    const nextCalls = m.tool_calls.map((tc: any) => {
+      if (tc?.function?.name !== 'ws_write_file') return tc
+      const raw = tc.function.arguments
+      if (typeof raw !== 'string' || raw.length <= minChars || raw.includes('旧版本全文已折叠')) return tc
+      let obj: any
+      try { obj = JSON.parse(raw) } catch { return tc }
+      const p = obj && obj.path ? String(obj.path) : ''
+      if (!p || lastWriteByPath.get(p) === i) return tc // 只留每文件最新一次全文写入
+      const nextObj = { ...obj, content: `[旧版本全文已折叠：${p} 后续已有新写入/编辑版本，勿拿旧全文作编辑 old 依据；看现况请 ws_read_file]` }
+      const nextRaw = JSON.stringify(nextObj)
+      folded++
+      savedChars += raw.length - nextRaw.length
+      changed = true
+      return { ...tc, function: { ...tc.function, arguments: nextRaw } }
+    })
+    if (changed) messages[i] = { ...m, tool_calls: nextCalls }
+  }
+  return { folded, savedChars }
+}
+
 /** 折叠较早 assistant.tool_calls 里的大参数（写文件正文等），保留路径/键名/参数结构为合法 JSON。 */
 export function foldStaleToolCallArgs(messages: any[], keepRecentBatches = 2, maxArgChars = 1200, opts?: { protectWriteCode?: boolean }): { folded: number; savedChars: number } {
   const batchIdx: number[] = []
@@ -418,17 +469,19 @@ export function shrinkMessagesToTokenBudget(
   messages: any[],
   targetTokens: number,
   measure: (m: any) => number,
-): { messages: any[]; dropped: number } {
+  opts?: { extraNote?: string },
+): { messages: any[]; dropped: number; droppedMessages: any[] } {
   let sysN = 0
   while (sysN < messages.length && messages[sysN]?.role === 'system') sysN++
   const sysPart = messages.slice(0, sysN)
   const work = messages.slice(sysN).map((m) => ({ ...m }))
   foldStaleToolOutputs(work, 1, 500)
   foldStaleToolCallArgs(work, 1, 900)
+  foldSupersededWriteArgs(work)
 
   const totalTok = (arr: any[]) => arr.reduce((n, m) => n + measure(m), 0)
   if (sysN === work.length + sysN || totalTok(work) <= targetTokens) {
-    return { messages: [...sysPart, ...work], dropped: 0 }
+    return { messages: [...sysPart, ...work], dropped: 0, droppedMessages: [] }
   }
 
   const groups: any[][] = []
@@ -458,15 +511,29 @@ export function shrinkMessagesToTokenBudget(
   if (lastUserGroup >= 0 && !keep.has(lastUserGroup) && groups.length <= 12) keep.add(lastUserGroup)
 
   const keptGroups: any[] = []
-  let dropped = 0
+  const droppedMessages: any[] = []
   for (let i = 0; i < groups.length; i++) {
     if (keep.has(i)) keptGroups.push(...groups[i]!)
-    else dropped += groups[i]!.length
+    else droppedMessages.push(...groups[i]!)
   }
+  const dropped = droppedMessages.length
+  let goalAnchor = ''
+  for (const m of droppedMessages) {
+    if (m?.role === 'user') {
+      const txt = typeof m.content === 'string' ? m.content : JSON.stringify(m.content || '')
+      if (!txt.startsWith('【工具图片结果】')) { goalAnchor = txt.slice(0, 1200); break }
+    }
+  }
+  const notice = [
+    `【单轮上下文自动收缩交接】较早的 ${dropped} 条工具/过程消息已整组移出当前上下文（旧参数已先折叠），当前保留最近完整工具步骤与结果；不要重复读取或重做已完成的写入，基于最新结果推进。`,
+    goalAnchor ? `【原始目标锚点】${goalAnchor}` : '',
+    opts?.extraNote || '',
+  ].filter(Boolean).join('\n\n')
+  // 用 user 角色而非插在历史中段 system：Anthropic 转换会把非首位 system 并入 system 前缀导致整段缓存失效
   const out = [
     ...sysPart,
-    { role: 'system', content: `【单轮上下文自动收缩】本轮较早的 ${dropped} 条工具/过程消息已整组移出（旧参数已先折叠），当前保留最近完整工具步骤与结果；不要重复读取或重做已完成的写入，基于最新结果推进。` },
+    ...(notice ? [{ role: 'user', content: notice }] : []),
     ...keptGroups,
   ]
-  return { messages: out, dropped }
+  return { messages: out, dropped, droppedMessages }
 }

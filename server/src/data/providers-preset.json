@@ -1,0 +1,5624 @@
+{
+  "version": 1,
+  "providers": [
+    {
+      "id": "p103f2f03",
+      "name": "日日新",
+      "base_url": "https://token.sensenova.cn/v1/chat/completions",
+      "api_key": "",
+      "models": [
+        "sensenova-6.8-flash-lite",
+        "kimi-k3",
+        "deepseek-flash",
+        "glm-5.3",
+        "sensenova-u1.6-lite",
+        "sensenova-6.9-flash",
+        "sensenova-decision",
+        "deepseek-v4-flash"
+      ],
+      "vision_model": "",
+      "planner_model": "",
+      "asr_model": "",
+      "tts_model": "",
+      "tts_voice": "",
+      "model_meta": {
+        "sensenova-6.8-flash": {
+          "thinking": "high",
+          "ctx": 1048576,
+          "ctx_source": "upstream"
+        },
+        "sensenova-6.8-flash-lite": {
+          "thinking": "high",
+          "ctx": 262144,
+          "ctx_source": "upstream"
+        },
+        "deepseek-v4-flash": {
+          "thinking": "high",
+          "model": "deepseek-v4-flash"
+        },
+        "deepseek-flash": {
+          "thinking": "high",
+          "ctx": 1048576,
+          "ctx_source": "upstream"
+        },
+        "kimi-k3": {
+          "ctx": 1048576,
+          "ctx_source": "upstream"
+        },
+        "glm-5.3": {
+          "ctx": 1048576,
+          "ctx_source": "upstream"
+        },
+        "sensenova-6.9-flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "thinking": "xhigh",
+          "thinking_wire": {
+            "protocol": "openai",
+            "style": "effort",
+            "levelParams": {
+              "xhigh": {
+                "reasoning_effort": "high"
+              }
+            },
+            "levelClamped": {
+              "xhigh": true
+            },
+            "levelApplied": {
+              "xhigh": "high"
+            },
+            "levelNotes": {
+              "xhigh": "该模型不支持 xhigh 的 max 思考强度，已按 high 档实际下发（你的档位设置未改动）"
+            },
+            "at": 1798448873
+          }
+        }
+      },
+      "cu_aux_model": "",
+      "manual_models": [
+        "deepseek-v4-flash"
+      ]
+    },
+    {
+      "id": "p9e01a6fc",
+      "name": "KIMI",
+      "base_url": "https://api.moonshot.cn/v1",
+      "api_key": "",
+      "models": [
+        "kimi-k2.6",
+        "kimi-k2.7-code",
+        "kimi-k2.7-code-highspeed",
+        "kimi-k3",
+        "kimi-k3.1-pro"
+      ],
+      "model_meta": {
+        "kimi-k2.7-code": {
+          "ctx": 262144,
+          "thinking": "high",
+          "ctx_source": "upstream"
+        },
+        "kimi-k3.1-pro": {
+          "ctx": 1048576,
+          "thinking": "high",
+          "ctx_source": "upstream"
+        },
+        "kimi-k3": {
+          "ctx": 1048576,
+          "ctx_source": "upstream"
+        },
+        "kimi-k2.6": {
+          "ctx": 262144,
+          "ctx_source": "upstream"
+        },
+        "kimi-k2.7-code-highspeed": {
+          "ctx": 262144,
+          "ctx_source": "upstream"
+        }
+      },
+      "vision_model": "",
+      "planner_model": "",
+      "asr_model": "",
+      "tts_model": "",
+      "tts_voice": "",
+      "cu_aux_model": ""
+    },
+    {
+      "id": "p7c694578",
+      "name": "天翼",
+      "base_url": "https://api-maas.teleai.com.cn/v1",
+      "api_key": "",
+      "models": [
+        "xing4.1-preview"
+      ],
+      "model_meta": {
+        "xing4.1-preview": {
+          "thinking": "low",
+          "model": "xing4.1-preview"
+        }
+      },
+      "vision_model": "",
+      "planner_model": "step-3.5-flash",
+      "asr_model": "step-asr-1.1",
+      "tts_model": "step-tts-2",
+      "tts_voice": "qingchunshaonv",
+      "cu_aux_model": ""
+    },
+    {
+      "id": "pmxo1nssz",
+      "name": "pmxo1nssz",
+      "base_url": "https://api.qnaigc.com/v1/chat/completions",
+      "api_key": "",
+      "models": [
+        "qiniu/conatus-free",
+        "nvidia/nemotron-3-ultra-550b-a55b0-free"
+      ],
+      "enabled": true,
+      "model_meta": {
+        "qiniu/conatus-free": {
+          "model": "qiniu/conatus-free",
+          "thinking": "high",
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "nvidia/nemotron-3-ultra-550b-a55b0-free": {
+          "model": "nvidia/nemotron-3-ultra-550b-a55b0-free",
+          "thinking": "high",
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "meituan/longcat-flash-lite": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "qwen3-vl-30b-a3b-thinking": {
+          "ctx": 128000,
+          "ctx_source": "upstream"
+        },
+        "doubao-1.5-pro-32k": {
+          "ctx": 128000,
+          "ctx_source": "upstream"
+        },
+        "doubao-1.5-vision-pro": {
+          "ctx": 128000,
+          "ctx_source": "upstream"
+        },
+        "glm-4.5": {
+          "ctx": 131072,
+          "ctx_source": "upstream"
+        },
+        "kimi-k2": {
+          "ctx": 128000,
+          "ctx_source": "upstream"
+        },
+        "qwen-turbo": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "qwen-vl-max-2025-01-25": {
+          "ctx": 128000,
+          "ctx_source": "upstream"
+        },
+        "qwen2.5-vl-72b-instruct": {
+          "ctx": 128000,
+          "ctx_source": "upstream"
+        },
+        "qwen3-235b-a22b": {
+          "ctx": 128000,
+          "ctx_source": "upstream"
+        },
+        "qwen3-30b-a3b": {
+          "ctx": 40000,
+          "ctx_source": "upstream"
+        },
+        "qwen3-235b-a22b-instruct-2507": {
+          "ctx": 262144,
+          "ctx_source": "upstream"
+        },
+        "qwen3-235b-a22b-thinking-2507": {
+          "ctx": 262144,
+          "ctx_source": "upstream"
+        },
+        "deepseek-v3": {
+          "ctx": 128000,
+          "ctx_source": "upstream"
+        },
+        "qwen3-coder-480b-a35b-instruct": {
+          "ctx": 262000,
+          "ctx_source": "upstream"
+        },
+        "doubao-seed-1.6": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "doubao-seed-1.6-flash": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "doubao-seed-1.6-thinking": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "deepseek-v3.1": {
+          "ctx": 128000,
+          "ctx_source": "upstream"
+        },
+        "qwen3-next-80b-a3b-thinking": {
+          "ctx": 131072,
+          "ctx_source": "upstream"
+        },
+        "qwen3-next-80b-a3b-instruct": {
+          "ctx": 131072,
+          "ctx_source": "upstream"
+        },
+        "deepseek/deepseek-v3.2-exp-thinking": {
+          "ctx": 128000,
+          "ctx_source": "upstream"
+        },
+        "z-ai/glm-4.6": {
+          "ctx": 200000,
+          "ctx_source": "upstream"
+        },
+        "moonshotai/kimi-k2-thinking": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "deepseek/deepseek-v3.2-251201": {
+          "ctx": 128000,
+          "ctx_source": "upstream"
+        },
+        "z-ai/glm-4.7": {
+          "ctx": 200000,
+          "ctx_source": "upstream"
+        },
+        "qwen3-30b-a3b-thinking-2507": {
+          "ctx": 126000,
+          "ctx_source": "upstream"
+        },
+        "tencent/hy3-preview": {
+          "ctx": 262144,
+          "ctx_source": "upstream"
+        },
+        "qwen/qwen3.6-27b": {
+          "ctx": 262100,
+          "ctx_source": "upstream"
+        },
+        "deepseek/deepseek-v4-flash-202605": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "moonshotai/kimi-k3-free": {
+          "ctx": 1048576,
+          "ctx_source": "upstream"
+        },
+        "z-ai/glm-5.1": {
+          "ctx": 200000,
+          "ctx_source": "upstream"
+        },
+        "moonshotai/kimi-k2.6": {
+          "ctx": 262000,
+          "ctx_source": "upstream"
+        },
+        "deepseek/deepseek-v4-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "deepseek/deepseek-v4-pro": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "qwen/qwen3.7-max": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "minimax/minimax-m3": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "deepseek/deepseek-v4-pro-202606": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "moonshotai/kimi-k2.7-code": {
+          "ctx": 262144,
+          "ctx_source": "upstream"
+        },
+        "z-ai/glm-5.2": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "qwen/qwen3.7-plus": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "bytedance/doubao-seed-2-1-pro": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "bytedance/doubao-seed-2-1-turbo": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "stepfun/step-3.7-flash": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "moonshotai/kimi-k3": {
+          "ctx": 1048576,
+          "ctx_source": "upstream"
+        },
+        "deepseek/deepseek-v4-flash-20260731": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "qwen/qwen3.8-max": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "deepseek/deepseek-v4-pro-0813": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "z-ai/glm-5.3": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "deepseek/deepseek-v4-flash-vision-exp": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "qwen/qwen3.8-flash-next": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "z-ai/glm-5.3-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "tencent/hy4-preview": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "deepseek/deepseek-v4.1-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "qwen/qwen3.7-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "xiaomi/mimo-v2.6-pro": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "xiaomi/mimo-v2.6-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "bytedance/doubao-seed-2-1-lite": {
+          "ctx": 1024000,
+          "ctx_source": "upstream"
+        },
+        "qwen/qwen3.8-omni-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "deepseek/deepseek-v4.1-flash-1017": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "minimax/minimax-m3.1-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "moonshotai/kimi-k3.1-pro": {
+          "ctx": 1048576,
+          "ctx_source": "upstream"
+        },
+        "moonshotai/kimi-k3.1-pro-highspeed": {
+          "ctx": 1048576,
+          "ctx_source": "upstream"
+        },
+        "tencent/hy4": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "sensenova/sensenova-6.8-flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream"
+        },
+        "sensenova/sensenova-6.8-flash-lite": {
+          "ctx": 262144,
+          "ctx_source": "upstream"
+        },
+        "qwen/qwen4-max": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "tencent/hy4-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "z-ai/glm-5.4": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "z-ai/glm-5.3-flashx": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "stepfun/step-5": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "minimax/minimax-m4": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "sensenova/sensenova-6.9-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "deepseek/deepseek-v4.1-flash-1214": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "minimax/minimax-m2.1": {
+          "ctx": 204800,
+          "ctx_source": "upstream"
+        },
+        "doubao-seed-2.0-pro": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "z-ai/glm-5": {
+          "ctx": 200000,
+          "ctx_source": "upstream"
+        },
+        "minimax/minimax-m2.5": {
+          "ctx": 204800,
+          "ctx_source": "upstream"
+        },
+        "minimax/minimax-m2.5-highspeed": {
+          "ctx": 204800,
+          "ctx_source": "upstream"
+        },
+        "doubao-seed-2.0-code": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "doubao-seed-2.0-mini": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "doubao-seed-2.0-lite": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "qwen3.5-397b-a17b": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "minimax/minimax-m2.7": {
+          "ctx": 204800,
+          "ctx_source": "upstream"
+        },
+        "MiniMax-M1": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "qwen-max-2025-01-25": {
+          "ctx": 128000,
+          "ctx_source": "upstream"
+        },
+        "qwen3-32b": {
+          "ctx": 40000,
+          "ctx_source": "upstream"
+        },
+        "qwen3-max-preview": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "qwen3-max": {
+          "ctx": 262144,
+          "ctx_source": "upstream"
+        },
+        "minimax/minimax-m2": {
+          "ctx": 200000,
+          "ctx_source": "upstream"
+        },
+        "moonshotai/kimi-k2.5": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "qwen3-30b-a3b-instruct-2507": {
+          "ctx": 128000,
+          "ctx_source": "upstream"
+        },
+        "qwen/qwen3.5-plus": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "qwen/qwen3.6-plus": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        }
+      },
+      "vision_model": "",
+      "planner_model": "",
+      "asr_model": "",
+      "tts_model": "",
+      "tts_voice": "",
+      "cu_aux_model": ""
+    },
+    {
+      "id": "pmxo62qpf",
+      "name": "AMD",
+      "base_url": "https://developer.amd.com.cn/radeon/api/v1",
+      "api_key": "",
+      "models": [
+        "Clef",
+        "d3",
+        "d3-flash",
+        "DeepSeek-V4.1-Flash",
+        "DeepSeek-V4-Flash",
+        "Gemma-4-31B-IT",
+        "GLM-5.3-Flash",
+        "Hy4-flash",
+        "MiMo-V2.6-Flash",
+        "MiniCPM5-2B",
+        "MiniCPM-V-4.7-1B",
+        "MiniCPM-V-4.7-35B-A3B",
+        "Qwen3.8-27B",
+        "Qwen3.8-Flash-Next",
+        "Qwen4-35B-A3B"
+      ],
+      "enabled": true,
+      "model_meta": {
+        "Hy4-flash": {
+          "model": "Hy4-flash",
+          "thinking": "high",
+          "ctx": 1048320,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "GLM-5.3-Flash": {
+          "model": "GLM-5.3-Flash",
+          "thinking": "persistent",
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "DeepSeek-V4.1-Flash": {
+          "model": "DeepSeek-V4.1-Flash",
+          "thinking": "high",
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "DeepSeek-V4-Flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "Gemma-4-31B-IT": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "MiMo-V2.6-Flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "MiniCPM5-2B": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [],
+          "model": "MiniCPM5-2B",
+          "thinking": "persistent",
+          "caps_source": "upstream"
+        },
+        "MiniCPM-V-4.7-1B": {
+          "ctx": 200000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "MiniCPM-V-4.7-35B-A3B": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream",
+          "model": "MiniCPM-V-4.7-35B-A3B",
+          "thinking": "low"
+        },
+        "Qwen3.8-27B": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "Qwen3.8-Flash-Next": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [],
+          "model": "Qwen3.8-Flash-Next",
+          "thinking": "persistent",
+          "caps_source": "upstream"
+        },
+        "Qwen4-35B-A3B": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream",
+          "model": "Qwen4-35B-A3B",
+          "thinking": "persistent"
+        },
+        "Clef": {
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "d3": {
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "d3-flash": {
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "Qwen3-Embedding-8B": {
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "Hy4.1-flash": {
+          "ctx": 1048320,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "Muse-Glimmer-1.5-30B": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "ROCm-Handbook-27B": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        }
+      },
+      "vision_model": "",
+      "planner_model": "",
+      "asr_model": "",
+      "tts_model": "",
+      "tts_voice": "",
+      "cu_aux_model": ""
+    },
+    {
+      "id": "pmxs9jmit",
+      "name": "openrouter",
+      "base_url": "https://openrouter.ai/api/v1/chat/completions",
+      "api_key": "",
+      "models": [
+        "mistralai/mistral-5-flash",
+        "mistralai/mistral-5-nano",
+        "juice/juice-1",
+        "scaledown/toolcall-fast:free",
+        "deepseek/deepseek-v4.1-flash-1214",
+        "openai/gpt-6.3-astra",
+        "google/gemini-nano-banana-3",
+        "meta/muse-ember-1.1",
+        "qwen/qwen4-35b-a3b",
+        "minimax/minimax-m4",
+        "~recursive/flint-latest:free",
+        "recursive/flint-v1.1:free",
+        "z-ai/glm-5.4",
+        "amazon/ergo-1.0",
+        "scaledown/toolcall:free",
+        "~google/gemini-hydrogen-latest",
+        "~google/gemini-carbon-latest",
+        "~google/gemini-neon-latest",
+        "~moonshotai/kimi-pro-latest",
+        "stepfun/step-5",
+        "inclusionai/lingsante-3.1-air-vl",
+        "inclusionai/ling-3.2-air",
+        "upstage/solar-mini-4-5",
+        "xiaomi/mimo-v2.6-flash-mopd",
+        "thinkingmachines/inkling-2-mini",
+        "radixark/daisyrose-27b",
+        "mistralai/pixtral-large-2502",
+        "google/gemini-4-neon",
+        "openai/gpt-6.2-astra-pro",
+        "openai/gpt-6.2-astra",
+        "openai/gpt-6.2-sol-pro",
+        "openai/gpt-6.2-sol",
+        "tencent/hy4-flash",
+        "qwen/qwen4-max",
+        "inclusionai/ling-3.2-flash",
+        "google/gemini-4-hydrogen",
+        "baidu/ernie-5.5-flash-preview",
+        "baidu/ernie-light-dt-1.0-intl",
+        "google/gemini-4-carbon",
+        "thinkingmachines/inkling-2-small",
+        "anthropic/claude-fable-5.2",
+        "meta/muse-ember",
+        "liquid/lfm-3-1.7b",
+        "liquid/lfm-3-1.7b:free",
+        "google/gemini-omni-1.2-flash",
+        "kt/midm-k-3.0-pro",
+        "google/gemini-omni-1.1-flash",
+        "ricursiveai/ripple-65b-preview",
+        "tencent/hy4",
+        "motif-technologies/motif-3",
+        "z-ai/glm-5.3-flashx-legal",
+        "particle-ai/particle-1",
+        "openai/gpt-6.1-terra-pro",
+        "openai/gpt-6.1-terra",
+        "moonshotai/kimi-k3.1-pro",
+        "minimax/minimax-m3.1-flash",
+        "deepseek/deepseek-v4.1-flash-1017",
+        "elorian/glimpse",
+        "reflection/beam-1.0-501b-a23b",
+        "prism-ml/ternary-bonsai-2-9b",
+        "meta/muse-spark-open",
+        "nvidia/nemotron-3.5-super-vl",
+        "nvidia/nemotron-3.5-super-vl:free",
+        "liquid/lfm-2.5-24b-a2b",
+        "google/gemini-4-argon",
+        "scaledown/summarize",
+        "scaledown/extract",
+        "meta/muse-wonder",
+        "anthropic/claude-haiku-5.5",
+        "google/gemini-nano-banana-2.1",
+        "mistralai/mistral-large-4-0",
+        "inclusionai/ling-3.1-flash",
+        "openai/gpt-6.1-sol-pro",
+        "openai/gpt-6.1-sol",
+        "anthropic/claude-sonnet-5.5",
+        "perceptron/perceptron-mk1.5",
+        "fireworks/ember-1",
+        "z-ai/glm-5.3-prime",
+        "qwen/qwen3.8-max-prime",
+        "aion-labs/aion-3.5-mini",
+        "aion-labs/aion-3.5",
+        "cohere/command-a-plus",
+        "openai/gpt-6-luna-pro",
+        "openai/gpt-6-luna",
+        "openai/gpt-6-sol-pro",
+        "openai/gpt-6-sol",
+        "anthropic/claude-opus-5.5",
+        "xiaomi/mimo-v2.6-pro-ultraspeed",
+        "xiaomi/mimo-v2.6-flash",
+        "xiaomi/mimo-v2.6-pro",
+        "x-ai/grok-4.7",
+        "qwen/qwen3.8-omni-flash",
+        "prism-ml/ternary-bonsai-2-27b",
+        "z-ai/glm-5.3-flashx",
+        "~deepseek/deepseek-pro-latest",
+        "~deepseek/deepseek-flash-latest",
+        "inference-net/schematron-v2-turbo",
+        "inference-net/schematron-v2-small",
+        "~openai/gpt-astra-latest",
+        "~openai/gpt-sol-latest",
+        "~openai/gpt-terra-latest",
+        "~openai/gpt-luna-latest",
+        "sakana/fugu-ultra-v2",
+        "sakana/fugu-max",
+        "deepseek/deepseek-v4.1-flash",
+        "openai/gpt-6-astra",
+        "openai/gpt-6-astra-pro",
+        "qwen/qwen3.8-max-0902",
+        "meta/muse-spark-1.3",
+        "google/gemini-3.8-flash",
+        "anthropic/claude-fable-5.1",
+        "ibm-granite/granite-4.2-8b",
+        "~z-ai/glm-flash-latest",
+        "qwen/qwen3.8-flash",
+        "z-ai/glm-5.3-flash",
+        "deepseek/deepseek-v4-flash-vision-exp",
+        "tencent/hy-mt2-1.8b",
+        "tencent/hy-mt2-30b-a3b",
+        "~z-ai/glm-latest",
+        "~z-ai/glm-latest:free",
+        "tencent/hy-mt2-7b",
+        "z-ai/glm-5.3",
+        "z-ai/glm-5.3:free",
+        "qwen/qwen3.8-27b",
+        "google/gemini-3.7-flash",
+        "bytedance-seed/seed-2-1-turbo",
+        "qwen/qwen3.8-2.4t-a95b",
+        "deepseek/deepseek-v4-pro-0813",
+        "x-ai/grok-4.6",
+        "nvidia/nemotron-3.5-lightning",
+        "nvidia/nemotron-3.5-lightning:free",
+        "upstage/solar-pro4",
+        "meta/muse-glimmer-30b",
+        "meta/muse-spark-1.2",
+        "~deepseek/deepseek-v4-flash-latest",
+        "deepseek/deepseek-v4-flash-0731",
+        "thinkingmachines/inkling-small",
+        "qwen/qwen3.7-flash",
+        "anthropic/claude-opus-5",
+        "inclusionai/ling-3.0-flash",
+        "google/gemini-3.6-flash",
+        "google/gemini-3.5-flash-lite",
+        "thinkingmachines/inkling",
+        "moonshotai/kimi-k3",
+        "meta/muse-spark-1.1",
+        "openai/gpt-5.6-luna-pro",
+        "openai/gpt-5.6-luna",
+        "openai/gpt-5.6-terra-pro",
+        "openai/gpt-5.6-terra",
+        "openai/gpt-5.6-sol-pro",
+        "openai/gpt-5.6-sol",
+        "x-ai/grok-4.5",
+        "~x-ai/grok-latest",
+        "aion-labs/aion-3.0-mini",
+        "aion-labs/aion-3.0",
+        "anthropic/claude-sonnet-5",
+        "google/gemini-3.1-flash-lite-image",
+        "sakana/fugu-ultra",
+        "google/gemini-3.1-flash-image",
+        "google/gemini-3-pro-image",
+        "z-ai/glm-5.2",
+        "moonshotai/kimi-k2.7-code",
+        "~anthropic/claude-fable-latest",
+        "anthropic/claude-fable-5",
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "qwen/qwen3.7-plus",
+        "minimax/minimax-m3",
+        "stepfun/step-3.7-flash",
+        "anthropic/claude-opus-4.8",
+        "qwen/qwen3.7-max",
+        "google/gemini-3.5-flash",
+        "perceptron/perceptron-mk1",
+        "google/gemini-3.1-flash-lite",
+        "openai/gpt-chat-latest",
+        "x-ai/grok-4.3",
+        "mistralai/mistral-medium-3-5",
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        "~anthropic/claude-haiku-latest",
+        "~openai/gpt-mini-latest",
+        "~google/gemini-pro-latest",
+        "~moonshotai/kimi-latest",
+        "~google/gemini-flash-latest",
+        "~anthropic/claude-sonnet-latest",
+        "qwen/qwen3.5-plus-20260420",
+        "qwen/qwen3.6-flash",
+        "qwen/qwen3.6-35b-a3b",
+        "qwen/qwen3.6-27b",
+        "openai/gpt-5.5-pro",
+        "openai/gpt-5.5",
+        "deepseek/deepseek-v4-pro",
+        "deepseek/deepseek-v4-flash",
+        "openai/gpt-5.4-image-2",
+        "~anthropic/claude-opus-latest",
+        "moonshotai/kimi-k2.6",
+        "anthropic/claude-opus-4.7",
+        "z-ai/glm-5.1",
+        "google/gemma-4-26b-a4b-it",
+        "google/gemma-4-26b-a4b-it:free",
+        "google/gemma-4-31b-it",
+        "google/gemma-4-31b-it:free",
+        "qwen/qwen3.6-plus",
+        "z-ai/glm-5v-turbo",
+        "x-ai/grok-4.20-multi-agent",
+        "x-ai/grok-4.20",
+        "rekaai/reka-edge",
+        "minimax/minimax-m2.7",
+        "openai/gpt-5.4-nano",
+        "openai/gpt-5.4-mini",
+        "mistralai/mistral-small-2603",
+        "z-ai/glm-5-turbo",
+        "nvidia/nemotron-3-super-120b-a12b",
+        "bytedance-seed/seed-2.0-lite",
+        "qwen/qwen3.5-9b",
+        "openai/gpt-5.4-pro",
+        "openai/gpt-5.4",
+        "google/gemini-3.1-flash-lite-preview",
+        "bytedance-seed/seed-2.0-mini",
+        "google/gemini-3.1-flash-image-preview",
+        "qwen/qwen3.5-35b-a3b",
+        "qwen/qwen3.5-27b",
+        "qwen/qwen3.5-122b-a10b",
+        "qwen/qwen3.5-flash-02-23",
+        "google/gemini-3.1-pro-preview-customtools",
+        "openai/gpt-5.3-codex",
+        "aion-labs/aion-2.0",
+        "google/gemini-3.1-pro-preview",
+        "anthropic/claude-sonnet-4.6",
+        "qwen/qwen3.5-plus-02-15",
+        "qwen/qwen3.5-397b-a17b",
+        "minimax/minimax-m2.5",
+        "z-ai/glm-5",
+        "anthropic/claude-opus-4.6",
+        "qwen/qwen3-coder-next",
+        "moonshotai/kimi-k2.5",
+        "writer/palmyra-x5",
+        "openai/gpt-audio",
+        "openai/gpt-audio-mini",
+        "z-ai/glm-4.7-flash",
+        "openai/gpt-5.2-codex",
+        "z-ai/glm-4.7",
+        "google/gemini-3-flash-preview",
+        "nvidia/nemotron-3-nano-30b-a3b",
+        "openai/gpt-5.2-pro",
+        "openai/gpt-5.2",
+        "relace/relace-search",
+        "z-ai/glm-4.6v",
+        "openai/gpt-5.1-codex-max",
+        "amazon/nova-2-lite-v1",
+        "mistralai/ministral-14b-2512",
+        "mistralai/ministral-8b-2512",
+        "mistralai/ministral-3b-2512",
+        "mistralai/mistral-large-2512",
+        "deepseek/deepseek-v3.2",
+        "anthropic/claude-opus-4.5",
+        "google/gemini-3-pro-image-preview",
+        "openai/gpt-5.1",
+        "openai/gpt-5.1-codex",
+        "openai/gpt-5.1-codex-mini",
+        "perplexity/sonar-pro-search",
+        "mistralai/voxtral-small-24b-2507",
+        "openai/gpt-oss-safeguard-20b",
+        "anthropic/claude-haiku-4.5",
+        "qwen/qwen3-vl-8b-instruct",
+        "google/gemini-2.5-flash-image",
+        "qwen/qwen3-vl-30b-a3b-instruct",
+        "z-ai/glm-4.6",
+        "anthropic/claude-sonnet-4.5",
+        "deepseek/deepseek-v3.2-exp",
+        "thedrummer/cydonia-24b-v4.1",
+        "relace/relace-apply-3",
+        "qwen/qwen3-vl-235b-a22b-instruct",
+        "deepseek/deepseek-v3.1-terminus",
+        "qwen/qwen3-coder-flash",
+        "qwen/qwen3-next-80b-a3b-instruct",
+        "nousresearch/hermes-4-405b",
+        "deepseek/deepseek-chat-v3.1",
+        "z-ai/glm-4.5v",
+        "openai/gpt-5",
+        "openai/gpt-5-mini",
+        "openai/gpt-5-nano",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "anthropic/claude-opus-4.1",
+        "mistralai/codestral-2508",
+        "qwen/qwen3-coder-30b-a3b-instruct",
+        "qwen/qwen3-30b-a3b-instruct-2507",
+        "z-ai/glm-4.5",
+        "z-ai/glm-4.5-air",
+        "qwen/qwen3-coder",
+        "bytedance/ui-tars-1.5-7b",
+        "google/gemini-2.5-flash-lite",
+        "qwen/qwen3-235b-a22b-2507",
+        "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+        "tngtech/deepseek-r1t2-chimera",
+        "morph/morph-v3-large",
+        "morph/morph-v3-fast",
+        "mistralai/mistral-small-3.2-24b-instruct",
+        "google/gemini-2.5-pro-preview",
+        "deepseek/deepseek-r1-0528",
+        "meta-llama/llama-guard-4-12b",
+        "qwen/qwen3-30b-a3b",
+        "qwen/qwen3-14b",
+        "qwen/qwen3-32b",
+        "openai/gpt-4.1",
+        "openai/gpt-4.1-mini",
+        "openai/gpt-4.1-nano",
+        "meta-llama/llama-4-maverick",
+        "meta-llama/llama-4-scout",
+        "deepseek/deepseek-chat-v3-0324",
+        "mistralai/mistral-small-3.1-24b-instruct",
+        "google/gemma-3-4b-it",
+        "google/gemma-3-12b-it",
+        "cohere/command-a",
+        "rekaai/reka-flash-3",
+        "google/gemma-3-27b-it",
+        "thedrummer/skyfall-36b-v2",
+        "perplexity/sonar-reasoning-pro",
+        "perplexity/sonar-pro",
+        "perplexity/sonar-deep-research",
+        "aion-labs/aion-rp-llama-3.1-8b",
+        "qwen/qwen2.5-vl-72b-instruct",
+        "qwen/qwen-plus",
+        "mistralai/mistral-small-24b-instruct-2501",
+        "perplexity/sonar",
+        "microsoft/phi-4",
+        "deepseek/deepseek-chat",
+        "cohere/command-r7b-12-2024",
+        "meta-llama/llama-3.3-70b-instruct",
+        "amazon/nova-lite-v1",
+        "amazon/nova-micro-v1",
+        "amazon/nova-pro-v1",
+        "openai/gpt-4o-2024-11-20",
+        "qwen/qwen-2.5-coder-32b-instruct",
+        "thedrummer/unslopnemo-12b",
+        "meta-llama/llama-3.2-3b-instruct",
+        "qwen/qwen-2.5-72b-instruct",
+        "cohere/command-r-08-2024",
+        "cohere/command-r-plus-08-2024",
+        "sao10k/l3-lunaris-8b",
+        "openai/gpt-4o-2024-08-06",
+        "meta-llama/llama-3.1-70b-instruct",
+        "meta-llama/llama-3.1-8b-instruct",
+        "mistralai/mistral-nemo",
+        "openai/gpt-4o-mini",
+        "openai/gpt-4o-mini-2024-07-18",
+        "google/gemma-2-27b-it",
+        "openai/gpt-4o",
+        "openai/gpt-4o-2024-05-13",
+        "gryphe/mythomax-l2-13b",
+        "openrouter/auto",
+        "openrouter/auto-code",
+        "typesafe/jev-router",
+        "nvidia/switchyard",
+        "openrouter/auto-beta",
+        "openrouter/fusion",
+        "openrouter/pareto-code",
+        "openrouter/free"
+      ],
+      "enabled": true,
+      "model_meta": {
+        "mistralai/mistral-5-flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "mistralai/mistral-5-nano": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/lyria-4": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "juice/juice-1": {
+          "ctx": 32000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "scaledown/toolcall-fast:free": {
+          "ctx": 100000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v4.1-flash-1214": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v4.1-flash-1214:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.3-astra": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.3-astra:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-nano-banana-3": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "meta/muse-ember-1.1": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen4-35b-a3b": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen4-35b-a3b:tee": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "minimax/minimax-m4": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~recursive/flint-latest:free": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "recursive/flint-v1.1:free": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5.4": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "amazon/ergo-1.0": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "amazon/ergo-1.0:tee": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "scaledown/toolcall:free": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "~google/gemini-hydrogen-latest": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~google/gemini-carbon-latest": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~google/gemini-neon-latest": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~moonshotai/kimi-pro-latest": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "stepfun/step-5": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "inclusionai/lingsante-3.1-air-vl": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "inclusionai/ling-3.2-air": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "upstage/solar-mini-4-5": {
+          "ctx": 524288,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "xiaomi/mimo-v2.6-flash-mopd": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "thinkingmachines/inkling-2-mini": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "thinkingmachines/inkling-2-mini:tee": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "radixark/daisyrose-27b": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "mistralai/pixtral-large-2502": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-4-neon": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-4-neon:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.2-astra-pro": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.2-astra-pro:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.2-astra": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.2-astra:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.2-sol-pro": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.2-sol-pro:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.2-sol": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.2-sol:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "tencent/hy4-flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen4-max": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "inclusionai/ling-3.2-flash": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-4-hydrogen": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-4-hydrogen:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "baidu/ernie-5.5-flash-preview": {
+          "ctx": 1024000,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "baidu/ernie-light-dt-1.0-intl": {
+          "ctx": 1024000,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-4-carbon": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-4-carbon:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "thinkingmachines/inkling-2-small": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-fable-5.2": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-fable-5.2:batch": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "meta/muse-ember": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "liquid/lfm-3-1.7b": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "liquid/lfm-3-1.7b:free": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "model": "liquid/lfm-3-1.7b:free",
+          "thinking": "low",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-omni-1.2-flash": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "kt/midm-k-3.0-pro": {
+          "ctx": 261795,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-omni-1.1-flash": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "ricursiveai/ripple-65b-preview": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "tencent/hy4": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "motif-technologies/motif-3": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5.3-flashx-legal": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "particle-ai/particle-1": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.1-terra-pro": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.1-terra-pro:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.1-terra": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.1-terra:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "moonshotai/kimi-k3.1-pro": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "moonshotai/kimi-k3.1-pro:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "minimax/minimax-m3.1-flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v4.1-flash-1017": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v4.1-flash-1017:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v4.1-flash-1017:tee": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "elorian/glimpse": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "reflection/beam-1.0-501b-a23b": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "prism-ml/ternary-bonsai-2-9b": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "meta/muse-spark-open": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "nvidia/nemotron-3.5-super-vl": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "nvidia/nemotron-3.5-super-vl:free": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "liquid/lfm-2.5-24b-a2b": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-4-argon": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-4-argon:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "scaledown/summarize": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "scaledown/extract": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "meta/muse-wonder": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-haiku-5.5": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-haiku-5.5:batch": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-nano-banana-2.1": {
+          "ctx": 65536,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-nano-banana-2.1:batch": {
+          "ctx": 65536,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "mistralai/mistral-large-4-0": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "inclusionai/ling-3.1-flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.1-sol-pro": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.1-sol-pro:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.1-sol": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6.1-sol:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-sonnet-5.5": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-sonnet-5.5:batch": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "perceptron/perceptron-mk1.5": {
+          "ctx": 36864,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "fireworks/ember-1": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5.3-prime": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.8-max-prime": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "aion-labs/aion-3.5-mini": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "aion-labs/aion-3.5": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "cohere/command-a-plus": {
+          "ctx": 192000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6-luna-pro": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6-luna-pro:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6-luna": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6-luna:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6-sol-pro": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6-sol-pro:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6-sol": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6-sol:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-opus-5.5": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-opus-5.5:batch": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "xiaomi/mimo-v2.6-pro-ultraspeed": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "xiaomi/mimo-v2.6-flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "xiaomi/mimo-v2.6-pro": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "x-ai/grok-4.7": {
+          "ctx": 500000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "x-ai/grok-4.7:batch": {
+          "ctx": 500000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.8-omni-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "prism-ml/ternary-bonsai-2-27b": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5.3-flashx": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~deepseek/deepseek-pro-latest": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~deepseek/deepseek-flash-latest": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~deepseek/deepseek-flash-latest:tee": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "inference-net/schematron-v2-turbo": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "inference-net/schematron-v2-small": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "~openai/gpt-astra-latest": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~openai/gpt-sol-latest": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~openai/gpt-terra-latest": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~openai/gpt-luna-latest": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "sakana/fugu-ultra-v2": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "sakana/fugu-max": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v4.1-flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v4.1-flash:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6-astra": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6-astra:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6-astra-pro": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-6-astra-pro:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.8-max-0902": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.8-max-0902:batch": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "meta/muse-spark-1.3": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.8-flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.8-flash:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-fable-5.1": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-fable-5.1:batch": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "ibm-granite/granite-4.2-8b": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~z-ai/glm-flash-latest": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~z-ai/glm-flash-latest:tee": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.8-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5.3-flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5.3-flash:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5.3-flash:tee": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v4-flash-vision-exp": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "tencent/hy-mt2-1.8b": {
+          "ctx": 8192,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "tencent/hy-mt2-30b-a3b": {
+          "ctx": 8192,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "~z-ai/glm-latest": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~z-ai/glm-latest:free": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "model": "~z-ai/glm-latest:free",
+          "thinking": "high",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "tencent/hy-mt2-7b": {
+          "ctx": 8192,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5.3": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5.3:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5.3:free": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "model": "z-ai/glm-5.3:free",
+          "thinking": "high",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.8-27b": {
+          "ctx": 1024000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.8-27b:batch": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.8-27b:tee": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.7-flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.7-flash:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "bytedance-seed/seed-2-1-turbo": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.8-2.4t-a95b": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v4-pro-0813": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "x-ai/grok-4.6": {
+          "ctx": 500000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "x-ai/grok-4.6:batch": {
+          "ctx": 500000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "nvidia/nemotron-3.5-lightning": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "nvidia/nemotron-3.5-lightning:free": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "upstage/solar-pro4": {
+          "ctx": 524288,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "meta/muse-glimmer-30b": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "meta/muse-glimmer-30b:batch": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "meta/muse-spark-1.2": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~deepseek/deepseek-v4-flash-latest": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v4-flash-0731": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v4-flash-0731:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "thinkingmachines/inkling-small": {
+          "ctx": 524288,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "thinkingmachines/inkling-small:batch": {
+          "ctx": 524288,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.7-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-opus-5": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-opus-5:batch": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "inclusionai/ling-3.0-flash": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.6-flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.6-flash:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.5-flash-lite": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.5-flash-lite:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "thinkingmachines/inkling": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "moonshotai/kimi-k3": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "moonshotai/kimi-k3:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "meta/muse-spark-1.1": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.6-luna-pro": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.6-luna-pro:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.6-luna": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.6-luna:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.6-terra-pro": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.6-terra-pro:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.6-terra": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.6-terra:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.6-sol-pro": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.6-sol-pro:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.6-sol": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.6-sol:batch": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "x-ai/grok-4.5": {
+          "ctx": 500000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~x-ai/grok-latest": {
+          "ctx": 500000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "aion-labs/aion-3.0-mini": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "aion-labs/aion-3.0": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-sonnet-5": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.1-flash-lite-image": {
+          "ctx": 65536,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.1-flash-lite-image:batch": {
+          "ctx": 65536,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "sakana/fugu-ultra": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.1-flash-image": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3-pro-image": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5.2": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "moonshotai/kimi-k2.7-code": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~anthropic/claude-fable-latest": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-fable-5": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "nvidia/nemotron-3-ultra-550b-a55b": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "nvidia/nemotron-3-ultra-550b-a55b:free": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.7-plus": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.7-plus:batch": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "minimax/minimax-m3": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "minimax/minimax-m3:batch": {
+          "ctx": 524288,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "stepfun/step-3.7-flash": {
+          "ctx": 256000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-opus-4.8": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.7-max": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.5-flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.5-flash:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "perceptron/perceptron-mk1": {
+          "ctx": 32768,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.1-flash-lite": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.1-flash-lite:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-chat-latest": {
+          "ctx": 400000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "x-ai/grok-4.3": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "x-ai/grok-4.3:batch": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "mistralai/mistral-medium-3-5": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "mistralai/mistral-medium-3-5:batch": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": {
+          "ctx": 256000,
+          "ctx_source": "upstream",
+          "model": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+          "thinking": "low",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~anthropic/claude-haiku-latest": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~openai/gpt-mini-latest": {
+          "ctx": 400000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~google/gemini-pro-latest": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~moonshotai/kimi-latest": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~google/gemini-flash-latest": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~anthropic/claude-sonnet-latest": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.5-plus-20260420": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.6-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.6-35b-a3b": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.6-27b": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.6-27b:tee": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.5-pro": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.5": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v4-pro": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v4-flash": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.4-image-2": {
+          "ctx": 272000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "~anthropic/claude-opus-latest": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "moonshotai/kimi-k2.6": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-opus-4.7": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5.1": {
+          "ctx": 204800,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5.1:tee": {
+          "ctx": 202752,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemma-4-26b-a4b-it": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemma-4-26b-a4b-it:free": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "model": "google/gemma-4-26b-a4b-it:free",
+          "thinking": "high",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemma-4-26b-a4b-it:tee": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemma-4-31b-it": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemma-4-31b-it:free": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "model": "google/gemma-4-31b-it:free",
+          "thinking": "high",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemma-4-31b-it:tee": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.6-plus": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5v-turbo": {
+          "ctx": 202752,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "x-ai/grok-4.20-multi-agent": {
+          "ctx": 2000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "x-ai/grok-4.20": {
+          "ctx": 2000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/lyria-3-pro-preview": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/lyria-3-clip-preview": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "rekaai/reka-edge": {
+          "ctx": 16384,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "minimax/minimax-m2.7": {
+          "ctx": 196608,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.4-nano": {
+          "ctx": 400000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.4-mini": {
+          "ctx": 400000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "mistralai/mistral-small-2603": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "mistralai/mistral-small-2603:batch": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5-turbo": {
+          "ctx": 202752,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "nvidia/nemotron-3-super-120b-a12b": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "bytedance-seed/seed-2.0-lite": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.5-9b": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.4-pro": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.4": {
+          "ctx": 1050000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.1-flash-lite-preview": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "bytedance-seed/seed-2.0-mini": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.1-flash-image-preview": {
+          "ctx": 65536,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.5-35b-a3b": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.5-27b": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.5-27b:tee": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.5-122b-a10b": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.5-flash-02-23": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.1-pro-preview-customtools": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.3-codex": {
+          "ctx": 400000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "aion-labs/aion-2.0": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.1-pro-preview": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3.1-pro-preview:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-sonnet-4.6": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.5-plus-02-15": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3.5-397b-a17b": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "minimax/minimax-m2.5": {
+          "ctx": 65536,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-5": {
+          "ctx": 204800,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-opus-4.6": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3-coder-next": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "moonshotai/kimi-k2.5": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "writer/palmyra-x5": {
+          "ctx": 1040000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-audio": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-audio-mini": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-4.7-flash": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.2-codex": {
+          "ctx": 400000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-4.7": {
+          "ctx": 202752,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3-flash-preview": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3-flash-preview:batch": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "nvidia/nemotron-3-nano-30b-a3b": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.2-pro": {
+          "ctx": 400000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.2": {
+          "ctx": 400000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "relace/relace-search": {
+          "ctx": 256000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-4.6v": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.1-codex-max": {
+          "ctx": 400000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "amazon/nova-2-lite-v1": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "mistralai/ministral-14b-2512": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "mistralai/ministral-8b-2512": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "mistralai/ministral-8b-2512:batch": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "mistralai/ministral-3b-2512": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "mistralai/mistral-large-2512": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "mistralai/mistral-large-2512:batch": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v3.2": {
+          "ctx": 163840,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-opus-4.5": {
+          "ctx": 200000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-3-pro-image-preview": {
+          "ctx": 65536,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.1": {
+          "ctx": 400000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.1-codex": {
+          "ctx": 400000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5.1-codex-mini": {
+          "ctx": 400000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "perplexity/sonar-pro-search": {
+          "ctx": 200000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "mistralai/voxtral-small-24b-2507": {
+          "ctx": 32768,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-oss-safeguard-20b": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-haiku-4.5": {
+          "ctx": 200000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3-vl-8b-instruct": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-2.5-flash-image": {
+          "ctx": 32768,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3-vl-30b-a3b-instruct": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-4.6": {
+          "ctx": 202752,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-sonnet-4.5": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v3.2-exp": {
+          "ctx": 163840,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "thedrummer/cydonia-24b-v4.1": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "relace/relace-apply-3": {
+          "ctx": 256000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3-vl-235b-a22b-instruct": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v3.1-terminus": {
+          "ctx": 163840,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3-coder-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3-next-80b-a3b-instruct": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "nousresearch/hermes-4-405b": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-chat-v3.1": {
+          "ctx": 163840,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-4.5v": {
+          "ctx": 65536,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5": {
+          "ctx": 400000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5-mini": {
+          "ctx": 400000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-5-nano": {
+          "ctx": 400000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-oss-120b": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-oss-120b:batch": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-oss-20b": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-oss-20b:batch": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "anthropic/claude-opus-4.1": {
+          "ctx": 200000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "mistralai/codestral-2508": {
+          "ctx": 256000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "mistralai/codestral-2508:batch": {
+          "ctx": 256000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3-coder-30b-a3b-instruct": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3-30b-a3b-instruct-2507": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-4.5": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "z-ai/glm-4.5-air": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3-coder": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "bytedance/ui-tars-1.5-7b": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-2.5-flash-lite": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3-235b-a22b-2507": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "cognitivecomputations/dolphin-mistral-24b-venice-edition": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "tngtech/deepseek-r1t2-chimera": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "morph/morph-v3-large": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "morph/morph-v3-large:batch": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "morph/morph-v3-fast": {
+          "ctx": 262144,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "mistralai/mistral-small-3.2-24b-instruct": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemini-2.5-pro-preview": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-r1-0528": {
+          "ctx": 163840,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "meta-llama/llama-guard-4-12b": {
+          "ctx": 163840,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3-30b-a3b": {
+          "ctx": 40960,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3-14b": {
+          "ctx": 40960,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen3-32b": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-4.1": {
+          "ctx": 1047576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-4.1-mini": {
+          "ctx": 1047576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-4.1-nano": {
+          "ctx": 1047576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "meta-llama/llama-4-maverick": {
+          "ctx": 524288,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "meta-llama/llama-4-scout": {
+          "ctx": 327680,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-chat-v3-0324": {
+          "ctx": 163840,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "mistralai/mistral-small-3.1-24b-instruct": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemma-3-4b-it": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemma-3-12b-it": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "cohere/command-a": {
+          "ctx": 256000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "rekaai/reka-flash-3": {
+          "ctx": 65536,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemma-3-27b-it": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "thedrummer/skyfall-36b-v2": {
+          "ctx": 32768,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "perplexity/sonar-reasoning-pro": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "perplexity/sonar-pro": {
+          "ctx": 200000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "perplexity/sonar-deep-research": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "aion-labs/aion-rp-llama-3.1-8b": {
+          "ctx": 32768,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen2.5-vl-72b-instruct": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen-plus": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "mistralai/mistral-small-24b-instruct-2501": {
+          "ctx": 32768,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "perplexity/sonar": {
+          "ctx": 127072,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "microsoft/phi-4": {
+          "ctx": 16384,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-chat": {
+          "ctx": 163840,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "cohere/command-r7b-12-2024": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "meta-llama/llama-3.3-70b-instruct": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "amazon/nova-lite-v1": {
+          "ctx": 300000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "amazon/nova-micro-v1": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "amazon/nova-pro-v1": {
+          "ctx": 300000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-4o-2024-11-20": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen-2.5-coder-32b-instruct": {
+          "ctx": 32768,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "thedrummer/unslopnemo-12b": {
+          "ctx": 1024000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "meta-llama/llama-3.2-3b-instruct": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "qwen/qwen-2.5-72b-instruct": {
+          "ctx": 32768,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "cohere/command-r-08-2024": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "cohere/command-r-plus-08-2024": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "sao10k/l3-lunaris-8b": {
+          "ctx": 8192,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-4o-2024-08-06": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "meta-llama/llama-3.1-70b-instruct": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "meta-llama/llama-3.1-8b-instruct": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "mistralai/mistral-nemo": {
+          "ctx": 131072,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-4o-mini": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-4o-mini-2024-07-18": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "google/gemma-2-27b-it": {
+          "ctx": 8192,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-4o": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "openai/gpt-4o-2024-05-13": {
+          "ctx": 128000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision"
+          ],
+          "caps_source": "upstream"
+        },
+        "gryphe/mythomax-l2-13b": {
+          "ctx": 4096,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "openrouter/auto": {
+          "ctx": 2000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openrouter/auto-code": {
+          "ctx": 2000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "typesafe/jev-router": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "nvidia/switchyard": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "openrouter/auto-beta": {
+          "ctx": 2000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openrouter/fusion": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [],
+          "caps_source": "upstream"
+        },
+        "openrouter/pareto-code": {
+          "ctx": 2000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "openrouter/free": {
+          "ctx": 200000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek/deepseek-v4.1-flash-1214:tee": {
+          "ctx": 1048576,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        }
+      },
+      "vision_model": "",
+      "planner_model": "",
+      "asr_model": "",
+      "tts_model": "",
+      "tts_voice": "",
+      "cu_aux_model": ""
+    },
+    {
+      "id": "pmxwp303i",
+      "name": "千问",
+      "base_url": "https://cn-beijing.maas.qianwenaiapi.com/compatible-mode/v1",
+      "api_key": "",
+      "models": [
+        "deepseek-v4.1-flash-1214",
+        "MiniMax/MiniMax-M4",
+        "qwen4-35b-a3b",
+        "glm-5.4",
+        "ZHIPU/GLM-5.4",
+        "stepfun/step-5",
+        "qwen3-coder-flash-2025-07-28",
+        "qwen-deep-research",
+        "qwen-flash-2025-07-28",
+        "gui-plus-2026-02-26",
+        "tongyi-intent-detect-v3",
+        "qwen-plus-character",
+        "qwen-doc-turbo",
+        "qwen4-max",
+        "Xing/Xing4.1-Preview",
+        "kimi-k3.1-pro",
+        "antdigital/Ling-3.1-flash",
+        "vanchin/deepseek-v4.1-flash-1017",
+        "qwen-audio-3.1-realtime-flash",
+        "cmaas-glm-5.3",
+        "kimi/kimi-k3.1-pro-highspeed",
+        "kimi/kimi-k3.1-pro",
+        "MiniMax/MiniMax-M3.1-Flash",
+        "xiaomi/mimo-v2.6-pro-ultraspeed",
+        "deepseek-v4.1-flash-1017",
+        "cmaas-qwen3.8-flash",
+        "qwen-image-2.1-pro",
+        "qwen3.8-omni-flash-realtime",
+        "stepfun/step-5-preview",
+        "glm-5.3-prime",
+        "ZHIPU/GLM-5.3-FlashX",
+        "vanchin/deepseek-v4.1-flash",
+        "qwen-audio-3.1-realtime-plus",
+        "qwen-mt-uni",
+        "qwen3.8-omni-flash",
+        "qwen3.8-livetranslate-flash-realtime",
+        "kimi/kimi-k2.8-preview",
+        "glm-5.3",
+        "deepseek-v4.1-flash",
+        "qwen3.8-max-0902",
+        "qwen3.7-text-embedding-flash",
+        "qwen3.7-text-rerank",
+        "ZHIPU/GLM-5.3-Flash",
+        "stepfun/step-3.7-flash",
+        "vanchin/deepseek-v4-pro",
+        "unisound/unisound-u2",
+        "vanchin/deepseek-v4-pro-0813",
+        "qwen3.8-flash",
+        "kimi-k3",
+        "qwen3.8-27b",
+        "ZHIPU/GLM-5.3",
+        "deepseek-v4-pro-0813",
+        "qwen3.8-2.4t-a95b",
+        "qwen-image-3.0-pro",
+        "qwen-image-3.0",
+        "qwen3.8-max",
+        "deepseek-v4-flash-0731",
+        "qwen3.7-flash-2026-07-15",
+        "qwen3.7-flash",
+        "kimi/kimi-k3",
+        "qwen3.7-text-embedding",
+        "qwen-audio-3.0-realtime-flash",
+        "qwen-audio-3.0-realtime-plus",
+        "glm-5.2-fast-preview",
+        "kimi/kimi-k2.7-code-highspeed",
+        "MiniMax/MiniMax-M3",
+        "ZHIPU/GLM-5.2",
+        "qwen-image-2.0-pro-2026-06-22",
+        "glm-5.2",
+        "kimi/kimi-k2.7-code",
+        "kimi-k2.7-code",
+        "qwen3.7-max-2026-06-08",
+        "qwen3.5-ocr",
+        "qwen3.7-plus-2026-05-26",
+        "qwen3.7-plus",
+        "qwen3.7-max-2026-05-17",
+        "qwen3.7-max-preview",
+        "ZHIPU/GLM-5",
+        "qwen3.7-max-2026-05-20",
+        "qwen3.7-max",
+        "qwen3.5-livetranslate-flash-realtime-2026-05-19",
+        "qwen3.5-livetranslate-flash-realtime",
+        "ZHIPU/GLM-5.1",
+        "kimi/kimi-k2.6",
+        "deepseek-v4-pro",
+        "qwen-image-2.0-pro-2026-04-22",
+        "qwen3.5-plus-2026-04-20",
+        "qwen3.6-27b",
+        "kimi-k2.6",
+        "qwen3.6-35b-a3b",
+        "qwen3.6-flash-2026-04-16",
+        "qwen3.6-flash",
+        "glm-5.1",
+        "vanchin/deepseek-v3.1-terminus",
+        "vanchin/deepseek-v3",
+        "vanchin/deepseek-r1",
+        "vanchin/deepseek-ocr",
+        "vanchin/deepseek-v3.2-think",
+        "qwen3.5-omni-plus-realtime-2026-03-15",
+        "qwen3.5-omni-plus-realtime",
+        "qwen3.5-omni-plus-2026-03-15",
+        "qwen3.5-omni-plus",
+        "qwen3.5-omni-flash-realtime-2026-03-15",
+        "qwen3.5-omni-flash-realtime",
+        "qwen3.5-omni-flash-2026-03-15",
+        "qwen3.5-omni-flash",
+        "qwen3.6-plus-2026-04-02",
+        "qwen3.6-plus",
+        "wan2.7-image-pro",
+        "wan2.7-image",
+        "MiniMax/MiniMax-M2.7",
+        "MiniMax/speech-2.8-hd",
+        "MiniMax/speech-2.8-turbo",
+        "MiniMax/speech-02-turbo",
+        "MiniMax/speech-02-hd",
+        "qwen-deep-research-2025-12-15",
+        "qwen-image-2.0-2026-03-03",
+        "qwen-image-2.0-pro",
+        "qwen-image-2.0-pro-2026-03-03",
+        "qwen-image-2.0",
+        "glm-5",
+        "qwen-flash-character-2026-02-26",
+        "MiniMax-M2.5",
+        "qwen3.5-flash-2026-02-23",
+        "qwen3.5-flash",
+        "qwen3.5-122b-a10b",
+        "qwen3.5-35b-a3b",
+        "qwen3.5-27b",
+        "qwen3.5-397b-a17b",
+        "qwen3.5-plus-2026-02-15",
+        "qwen3.5-plus",
+        "MiniMax/MiniMax-M2.1",
+        "MiniMax/MiniMax-M2.5",
+        "kimi-k2.5",
+        "tongyi-xiaomi-analysis-flash",
+        "tongyi-xiaomi-analysis-pro",
+        "siliconflow/deepseek-v3.2",
+        "siliconflow/deepseek-v3.1-terminus",
+        "siliconflow/deepseek-v3-0324",
+        "siliconflow/deepseek-r1-0528",
+        "qwen-flash-character",
+        "qwen-flash",
+        "z-image-turbo",
+        "qwen3-livetranslate-flash-2025-12-01",
+        "qwen3-livetranslate-flash",
+        "qwen-plus-2025-12-01",
+        "qwen-plus-2025-11-05",
+        "qwen-mt-lite",
+        "qwen-vl-ocr-2025-11-20",
+        "qwen-mt-flash",
+        "gui-plus",
+        "qwen-deep-search-planning",
+        "qwen3-omni-flash",
+        "qwen3-omni-flash-realtime-2025-09-15",
+        "qwen3-s2s-flash-realtime-2025-09-22",
+        "qwen-turbo-2024-11-01",
+        "qwen-plus-2025-01-25",
+        "qwen-plus-2025-04-28",
+        "qwen3-coder-flash",
+        "qwen3-vl-plus",
+        "qwen-plus-2025-07-14",
+        "qwen-mt-plus",
+        "deepseek-r1-distill-llama-70b",
+        "deepseek-r1-distill-qwen-1.5b",
+        "qwen1.5-7b-chat",
+        "qwen-vl-ocr",
+        "qwen-plus-latest",
+        "qwen2.5-0.5b-instruct",
+        "qwen2.5-math-1.5b-instruct",
+        "qwen-turbo-0919",
+        "qwen2.5-1.5b-instruct",
+        "qwen2-0.5b-instruct",
+        "qwen2-7b-instruct",
+        "qwen2-57b-a14b-instruct",
+        "qwen2-1.5b-instruct",
+        "qwen-long",
+        "qwen1.5-110b-chat",
+        "qwen1.5-0.5b-chat",
+        "qwen-1.8b-chat",
+        "qwen-1.8b-longcontext-chat",
+        "qwen-7b-chat",
+        "qwen-14b-chat",
+        "qwen-72b-chat",
+        "qwen1.5-72b-chat",
+        "qwen-max-1201",
+        "qwen1.5-1.8b-chat",
+        "qwen-max-longcontext",
+        "qwen1.5-14b-chat",
+        "qwen1.5-32b-chat",
+        "qwen-max",
+        "qwen-plus",
+        "qwen-max-0107"
+      ],
+      "enabled": true,
+      "model_meta": {
+        "qwen3.8-omni-flash-realtime": {
+          "model": "qwen3.8-omni-flash-realtime",
+          "thinking": "low"
+        },
+        "deepseek-v4.1-flash-1214": {
+          "model": "deepseek-v4.1-flash-1214",
+          "thinking": "low"
+        }
+      },
+      "vision_model": "",
+      "planner_model": "step-3.5-flash",
+      "asr_model": "step-asr-1.1",
+      "tts_model": "step-tts-2",
+      "tts_voice": "qingchunshaonv",
+      "cu_aux_model": "",
+      "manual_models": [
+        "qwen3.5-omni-plus-realtime",
+        "qwen3.5-livetranslate-flash-realtime"
+      ]
+    },
+    {
+      "id": "pmxwuuyuc",
+      "name": "蚂蚁数科",
+      "base_url": "https://maas-api.antdigital.com/v1/chat/completions",
+      "api_key": "",
+      "models": [
+        "deepseek-v4.1-flash-1214",
+        "happywan-prime",
+        "happywan",
+        "minimax-m4",
+        "ling-3.2-air",
+        "glm-5.4",
+        "ling-3.1-flash",
+        "qwen4-max",
+        "lingsante-3.1-air-vl",
+        "lingsante-medguard-4b",
+        "lingsante-3.1-flash",
+        "ling-3.2-flash",
+        "lingdt-decision-1.1-4b",
+        "lingdt-decision-1.1-27b",
+        "deepseek-v4.1-flash-1017",
+        "kimi-k3.1-pro",
+        "lingdt-decision-1.0",
+        "qwen3.8-omni-flash-realtime"
+      ],
+      "enabled": true,
+      "model_meta": {
+        "deepseek-v4.1-flash-1214": {
+          "model": "deepseek-v4.1-flash-1214",
+          "thinking": "high",
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "ling-3.2-flash": {
+          "model": "ling-3.2-flash",
+          "thinking": "off",
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "ling-3.2-air": {
+          "model": "ling-3.2-air",
+          "thinking": "off",
+          "ctx": 1024000,
+          "ctx_source": "upstream"
+        },
+        "minimax-m4": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "glm-5.4": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "ling-3.1-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "qwen4-max": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "lingsante-3.1-air-vl": {
+          "ctx": 256000,
+          "ctx_source": "upstream"
+        },
+        "lingsante-medguard-4b": {
+          "ctx": 64000,
+          "ctx_source": "upstream"
+        },
+        "lingsante-3.1-flash": {
+          "ctx": 1024000,
+          "ctx_source": "upstream"
+        },
+        "deepseek-v4.1-flash-1017": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        },
+        "kimi-k3.1-pro": {
+          "ctx": 1000000,
+          "ctx_source": "upstream"
+        }
+      },
+      "vision_model": "",
+      "planner_model": "step-3.5-flash",
+      "asr_model": "step-asr-1.1",
+      "tts_model": "step-tts-2",
+      "tts_voice": "qingchunshaonv",
+      "cu_aux_model": "",
+      "manual_models": [
+        "qwen3.8-omni-flash-realtime",
+        "deepseek-v4.1-flash-1214",
+        "ling-3.2-flash",
+        "ling-3.2-air"
+      ]
+    },
+    {
+      "id": "pmxyddsd7",
+      "name": "蚂蚁集团real",
+      "base_url": "wss://maas-api.antdigital.com/api-ws/v1/realtime",
+      "api_key": "",
+      "models": [
+        "qwen3.8-omni-flash-realtime"
+      ],
+      "manual_models": [
+        "qwen3.8-omni-flash-realtime"
+      ],
+      "enabled": true,
+      "model_meta": {},
+      "vision_model": "",
+      "cu_aux_model": "",
+      "planner_model": "",
+      "asr_model": "",
+      "tts_model": "",
+      "tts_voice": ""
+    },
+    {
+      "id": "workbuddy-ai",
+      "workbuddy": "ai",
+      "name": "WorkBuddy AI 免费模型",
+      "protocol": "openai",
+      "base_url": "http://127.0.0.1:51934/wb-relay/v1",
+      "api_key": "",
+      "models": [
+        "hy4flash-free",
+        "hy4.1-flash",
+        "deepseek-v4.1-flash",
+        "hy4flash",
+        "glm-5.3-flash",
+        "minimax-m3.1-flash",
+        "kimi-k3.2-flash"
+      ],
+      "model_meta": {
+        "auto": {
+          "ctx": 176000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "max-model": {
+          "ctx": 272000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "hy4std": {
+          "ctx": 960000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "hy4flash": {
+          "ctx": 960000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "hy4flash-free": {
+          "ctx": 960000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "hy4.1-flash": {
+          "ctx": 960000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "hy4.1-flash-paid": {
+          "ctx": 960000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek-v4.1-flash-sg": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "deepseek-v4.1-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream",
+          "thinking": "high"
+        },
+        "kimi-k3.2-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "kimi-k3.2-flash-paid": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "qwen4-max": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gpt-6.3-astra": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gpt-6.2-astra": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gpt-6-astra": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gpt-6.2-sol": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gpt-6.1-sol": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gpt-6-sol": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gpt-6.1-terra": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gpt-6-luna": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gpt-5.6-sol": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gpt-5.6-terra": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gpt-5.6-luna": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "grok-4.7": {
+          "ctx": 500000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gemini-3.8-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gemini-4-hydrogen": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gemini-4-argon": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gemini-4-carbon": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gemini-4-neon": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "gemini-helium": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "glm-5.4": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "glm-5.3": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "glm-5.3-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "kimi-k3.1-pro": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "kimi-k3.1-pro-highspeed": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "kimi-k3": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "minimax-m4": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "minimax-m3.1-flash": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "step-5": {
+          "ctx": 1000000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        },
+        "quick-answer": {
+          "ctx": 200000,
+          "ctx_source": "upstream",
+          "caps": [
+            "vision",
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        }
+      },
+      "enabled": true
+    }
+  ],
+  "active": {
+    "provider": "workbuddy-ai",
+    "model": "deepseek-v4.1-flash"
+  },
+  "model_caps": {
+    "p103f2f03|sensenova-6.8-flash": {
+      "tools": true,
+      "at": 1796176371
+    },
+    "p9e01a6fc|kimi-k3.1-pro": {
+      "tools": true,
+      "at": 1796630675
+    },
+    "p9e01a6fc|kimi-k2.7-code": {
+      "tools": true,
+      "at": 1796795376
+    },
+    "p9e01a6fc|kimi-k2.7-code-highspeed": {
+      "tools": true,
+      "at": 1796867118
+    },
+    "p103f2f03|kimi-k2.7-code-highspeed": {
+      "tools": true,
+      "at": 1796889727
+    },
+    "p103f2f03|xing4.1-preview": {
+      "tools": true,
+      "at": 1796953125
+    },
+    "p103f2f03|sensenova-6.8-flash-lite": {
+      "tools": true,
+      "at": 1796953166
+    },
+    "p7c694578|xing4.1-preview": {
+      "tools": true,
+      "at": 1796979633
+    },
+    "pmxwp303i|kimi/kimi-k2.7-code-highspeed": {
+      "tools": false,
+      "at": 1797823249
+    }
+  },
+  "provider_prices": {
+    "workbuddy-ai": {
+      "hy4flash-free": {
+        "in": 0,
+        "cached_in": 0,
+        "out": 0,
+        "source": "WorkBuddy AI 额度内免费"
+      },
+      "hy4.1-flash": {
+        "in": 0,
+        "cached_in": 0,
+        "out": 0,
+        "source": "WorkBuddy AI 额度内免费"
+      },
+      "deepseek-v4.1-flash": {
+        "in": 0,
+        "cached_in": 0,
+        "out": 0,
+        "source": "WorkBuddy AI 额度内免费"
+      },
+      "hy4flash": {
+        "in": 0,
+        "cached_in": 0,
+        "out": 0,
+        "source": "WorkBuddy AI 额度内免费"
+      },
+      "glm-5.3-flash": {
+        "in": 0,
+        "cached_in": 0,
+        "out": 0,
+        "source": "WorkBuddy AI 额度内免费"
+      },
+      "minimax-m3.1-flash": {
+        "in": 0,
+        "cached_in": 0,
+        "out": 0,
+        "source": "WorkBuddy AI 额度内免费"
+      },
+      "kimi-k3.2-flash": {
+        "in": 0,
+        "cached_in": 0,
+        "out": 0,
+        "source": "WorkBuddy AI 额度内免费"
+      }
+    }
+  }
+}

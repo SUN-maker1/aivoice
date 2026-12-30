@@ -7,7 +7,7 @@ import {
   connectOfficeEvents, officeImportCharacters, officeGenerateBriefing,
   fetchOfficeMeta, fetchOfficeState, officeDispatch, officeStopAll,
   previewOfficeDispatch, updateOfficeCharacter, updateOfficeSettings,
-  answerOfficeConfirm, answerOfficeChoice, officeAckCard, officeCancelTask, officeDeleteTask, officeClearTasks,
+  answerOfficeConfirm, answerOfficeChoice, officeAckCard, officeClearTasks, officeDeleteTask,
 } from '../lib/officeApi'
 import { shell, persistShell } from '../lib/shell'
 import { toast, ui } from '../lib/state'
@@ -15,11 +15,13 @@ import { mentionQueryAt, applyMentionToPrompt, toggleTarget } from '../lib/offic
 import { mdToHtml } from '../lib/md'
 import { officeApplyTeamPreset } from '../lib/officeApi'
 import { buildTeamRecipe, safeRecipeFilename } from '../lib/officePhase3'
-import { overlayPanelWidths, shouldUseOverlayPanels } from '../lib/officePanelLayout'
 import Icon from './Icon.vue'
 import OfficeAvatarBadge from './OfficeAvatarBadge.vue'
 import OfficeScene from './OfficeScene.vue'
-import OfficeInspector from './OfficeInspector.vue'
+import OfficeMemberStrip from './OfficeMemberStrip.vue'
+import OfficeTaskDrawer from './OfficeTaskDrawer.vue'
+import OfficeTasksView from './OfficeTasksView.vue'
+import OfficeDeliverablesView from './OfficeDeliverablesView.vue'
 import OfficeCharacterModal from './OfficeCharacterModal.vue'
 import OfficeBoardDrawer from './OfficeBoardDrawer.vue'
 import OfficeArtifactModal from './OfficeArtifactModal.vue'
@@ -46,11 +48,15 @@ const meta = ref<OfficeMeta>({
 const targetIds = ref<string[]>([])
 const inspectId = ref('')
 const inspectorOpen = ref(false)
-const inspectorTab = ref<'chat' | 'tasks' | 'brain' | 'memory'>('chat')
-const inspectorSeq = ref(0)
+const drawerTaskId = ref('')
+const chatDrawerOpen = ref(false)
+const bossOptOpen = ref(false)
+const bossFlash = ref(false)
+const queuedCount = computed(() => tasks.value.filter((t) => t.status === 'queued').length)
 
 
 const drawerOpen = ref(false)
+const topView = ref<'office' | 'tasks' | 'outbox'>('office')
 type BoardTab = 'tasks' | 'groups' | 'brain' | 'outbox' | 'routines'
 const drawerTab = ref<BoardTab>('tasks')
 const activeGroupId = ref('')
@@ -377,9 +383,7 @@ function handleSseEvent(ev: any) {
       if (i >= 0) groups.value.splice(i, 1, { ...groups.value[i], ...g })
       else groups.value.unshift(g)
       if (effectsReady && g.status === 'awaiting_plan' && prev !== 'awaiting_plan') {
-        drawerOpen.value = true
-        drawerTab.value = 'groups'
-        activeGroupId.value = g.id
+        openAdminModal('groups', g.id)
         toast('主管拟好协同单了，确认或修改后点开工', { kind: 'info' })
       }
       if (effectsReady && (g.status === 'done' || g.status === 'failed') && prev !== g.status) scheduleQuietRefresh(1500)
@@ -452,16 +456,6 @@ async function loadInitial() {
 
 onMounted(async () => {
   ui.scrim = false
-  if (pageEl.value) {
-    pageWidth.value = pageEl.value.clientWidth || window.innerWidth
-    if (typeof ResizeObserver !== 'undefined') {
-      pageRo = new ResizeObserver((entries) => {
-        const w = entries[0]?.contentRect.width
-        if (w && Math.abs(w - pageWidth.value) > 1) pageWidth.value = w
-      })
-      pageRo.observe(pageEl.value)
-    }
-  }
   await loadInitial()
   disconnectSse = connectOfficeEvents({
     onEvent: handleSseEvent,
@@ -472,15 +466,11 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
-  pageRo?.disconnect()
-  pageRo = null
   disconnectSse?.()
   clearTimeout(previewTimer)
   clearTimeout(refreshTimer)
   clearTimeout(streamFlushTimer)
-  clearTimeout(delConfirmTimer)
   clearTimeout(clearConfirmTimer)
-  stopColResize()
   window.removeEventListener('keydown', onKeydown)
   document.removeEventListener('mousedown', onGlobalMouseDown)
 })
@@ -491,9 +481,10 @@ function onKeydown(e: KeyboardEvent) {
     else if (charModal.open) charModal.open = false
     else if (meetingModalOpen.value) meetingModalOpen.value = false
     else if (teamModalOpen.value) teamModalOpen.value = false
-    else if (morePopOpen.value || optionsPopOpen.value || briefingPopOpen.value || pickPopOpen.value || ctxPopOpen.value || attentionPopOpen.value || facePickerOpen.value) {
-      morePopOpen.value = false; optionsPopOpen.value = false; briefingPopOpen.value = false; pickPopOpen.value = false; ctxPopOpen.value = false; attentionPopOpen.value = false; facePickerOpen.value = false
-    } else if (drawerOpen.value) drawerOpen.value = false
+    else if (morePopOpen.value || optionsPopOpen.value || bossOptOpen.value || briefingPopOpen.value || pickPopOpen.value || ctxPopOpen.value || attentionPopOpen.value || facePickerOpen.value) {
+      morePopOpen.value = false; optionsPopOpen.value = false; bossOptOpen.value = false; briefingPopOpen.value = false; pickPopOpen.value = false; ctxPopOpen.value = false; attentionPopOpen.value = false; facePickerOpen.value = false
+    } else if (chatDrawerOpen.value) chatDrawerOpen.value = false
+    else if (drawerOpen.value) drawerOpen.value = false
     else if (inspectorOpen.value) inspectorOpen.value = false
     return
   }
@@ -546,35 +537,42 @@ function onSelectChar(id: string, opts?: { additive?: boolean; detail?: boolean 
   // 单击只选人派活，不自动弹出大面板遮挡办公室；有待批卡或明确要求详情时才打开右侧停靠栏
   if (opts?.detail || c?.runtime?.pendingCard) {
     inspectorOpen.value = true
-    if (changed || c?.runtime?.pendingCard) inspectorSeq.value++
+    if (changed) drawerTaskId.value = primaryTaskIdOf(id)
   }
+}
+
+function primaryTaskIdOf(charId: string): string {
+  const list = tasks.value.filter((t) => t.characterId === charId)
+  const active = list.find((t) => t.status === 'running' || t.status === 'queued')
+  return (active || list[0])?.id || ''
 }
 
 function openChat(id: string) {
   meetingPanelOpen.value = false
+  mode.value = 'direct'
   targetIds.value = [id]
   inspectId.value = id
+  drawerTaskId.value = primaryTaskIdOf(id)
   inspectorOpen.value = true
-  inspectorTab.value = 'chat'
-  inspectorSeq.value++
+  nextTick(() => { taEl.value?.focus() })
 }
 
 function openBrain(id: string) {
-  // 简单模式 Inspector 只显示聊天，大脑/模型设置改为直接打开角色工坊「大脑模型」步骤
+  // 大脑/模型参数编辑统一打开角色工坊「大脑模型」步骤（Inspector 内大脑 tab 负责共享黑板与提示词预览）
   const c = charMap.value.get(id)
   if (c) openEditModal(c, { step: 2 })
   else {
     meetingPanelOpen.value = false
     inspectId.value = id
+    drawerTaskId.value = primaryTaskIdOf(id)
     inspectorOpen.value = true
-    inspectorTab.value = 'brain'
-    inspectorSeq.value++
   }
 }
 
 function openCharInspector(id: string) {
   meetingPanelOpen.value = false
   inspectId.value = id
+  drawerTaskId.value = primaryTaskIdOf(id)
   inspectorOpen.value = true
 }
 
@@ -601,10 +599,7 @@ function onMeetingStarted(m: OfficeMeeting) {
 }
 
 function openGroupFromMeeting(groupId: string) {
-  activeGroupId.value = groupId
-  drawerOpen.value = true
-  drawerTab.value = 'groups'
-  meetingPanelOpen.value = false
+  openAdminModal('groups', groupId)
 }
 
 function closeMeetingPanel() {
@@ -680,8 +675,7 @@ async function onDropTaskOnChar(charId: string, payload: { title?: string; promp
     inspectId.value = charId
     targetIds.value = [charId]
     inspectorOpen.value = true
-    inspectorTab.value = 'tasks'
-    inspectorSeq.value++
+    drawerTaskId.value = ''
     toast(`已派给 ${charMap.value.get(charId)?.name || '成员'}`, { kind: 'success' })
   } catch (e: any) { toast(e.message, { kind: 'error' }) }
 }
@@ -708,17 +702,13 @@ async function sendDispatch() {
       const cid = task?.characterId || targetIds.value[0] || routePreview.value?.targetIds?.[0] || ''
       if (cid) {
         inspectId.value = cid
-        if (inspectorOpen.value) {
-          inspectorTab.value = 'tasks'
-          inspectorSeq.value++
-        }
+        drawerTaskId.value = r.taskId || ''
+        inspectorOpen.value = true
       }
     } else if (r.groupId) {
       if (mode.value !== 'manager' && !confirmPlan.value) toast('任务已下发，大家已离开休息位开始办公', { kind: 'success' })
       if (mode.value === 'manager' && !confirmPlan.value) {
-        activeGroupId.value = r.groupId
-        drawerOpen.value = true
-        drawerTab.value = 'groups'
+        openAdminModal('groups', r.groupId)
       }
     }
   } catch (e: any) {
@@ -747,10 +737,35 @@ function selectAllTargets() {
   targetIds.value = characters.value.map((c) => c.id)
 }
 
-function toggleDrawer(t: BoardTab) {
-  if (drawerOpen.value && drawerTab.value === t) drawerOpen.value = false
-  else { drawerOpen.value = true; drawerTab.value = t }
+function setTopView(v: 'office' | 'tasks' | 'outbox') {
+  topView.value = v
+  chatDrawerOpen.value = false
+  inspectorOpen.value = false
+  meetingPanelOpen.value = false
+  facePickerOpen.value = false
 }
+
+function openAdminModal(tab: 'groups' | 'brain' | 'routines', groupId?: string) {
+  activeGroupId.value = ''
+  if (groupId) nextTick(() => { activeGroupId.value = groupId })
+  drawerTab.value = tab
+  drawerOpen.value = true
+  morePopOpen.value = false
+  inspectorOpen.value = false
+  meetingPanelOpen.value = false
+  chatDrawerOpen.value = false
+}
+
+const bossTargetLabel = computed(() => {
+  if (!targetChips.value.length) return mode.value === 'manager' ? '主管统筹' : '自动选人'
+  const names = targetChips.value.map((c) => c.name)
+  return names.slice(0, 2).join('、') + (names.length > 2 ? ` 等${names.length}人` : '')
+})
+const bossPreviewText = computed(() => {
+  const r = routePreview.value
+  if (!r || !prompt.value.trim() || !r.candidates?.length) return ''
+  return `→ ${r.label}：${r.candidates.map((c) => c.name).slice(0, 3).join('、')}`
+})
 
 
 async function answerAttCard(c: OfficeCharacter, ok: boolean, session = false, optId?: string) {
@@ -777,9 +792,7 @@ async function answerAttCard(c: OfficeCharacter, ok: boolean, session = false, o
 const selectedSceneChar = computed(() => (inspectId.value ? charMap.value.get(inspectId.value) || null : null))
 
 function openBoardFromMenu(t: BoardTab) {
-  morePopOpen.value = false
-  drawerOpen.value = true
-  drawerTab.value = t
+  openAdminModal(t === 'brain' || t === 'routines' ? t : 'groups')
 }
 
 function onInspectorTaskUpdated(t: OfficeTask) {
@@ -850,15 +863,13 @@ async function applySopPreset(key: string) {
     const r = await officeApplyTeamPreset(key)
     teamModalOpen.value = false
     toast(`已应用「${r.preset.name}」：新增 ${r.created.length} 人、复用 ${r.reused.length} 人${r.skipped.length ? `、满员跳过 ${r.skipped.length} 人` : ''}；SOP 公约已置顶到共享大脑`, { kind: 'success' })
-    drawerOpen.value = true
-    drawerTab.value = 'brain'
+    openAdminModal('brain')
     scheduleQuietRefresh(120)
   } catch (e: any) { toast(e?.message || '应用团队模板失败', { kind: 'error' }) } finally { presetApplying.value = '' }
 }
 
 function openBrainDrawer() {
-  drawerOpen.value = true
-  drawerTab.value = 'brain'
+  openAdminModal('brain')
 }
 
 function openTeamModal() {
@@ -897,50 +908,11 @@ const rosterModalOpen = ref(false)
 const expandedTasks = reactive(new Set<string>())
 
 
-interface TimelineRow {
-  t: OfficeTask
-  char?: OfficeCharacter
-  summary: string
-  plainReport: string
-  durText: string
-  modelText?: string
-}
-
-function plainSummary(text: string, maxLen = 44): string {
-  const lines = String(text || '')
-    .replace(/```[\s\S]*?```/g, ' ')
-    .split(/\n+/)
-    .map((l) => l.replace(/^[\s#>*`\-]+/, '').replace(/[*`#]/g, '').trim())
-    .filter((l) => l && !/^[-—_=]{3,}$/.test(l) && !/^(结论|汇总|交付汇报|总结|一、)/.test(l))
-  const src = (lines[0] || String(text || '').replace(/[*`#\n]/g, ' ')).replace(/\s+/g, ' ').trim()
-  return src.length > maxLen ? src.slice(0, maxLen - 1) + '…' : src
-}
-
-function fmtDurText(t: OfficeTask): string {
-  const st = t.startedAt || t.createdAt
-  if (!st) return ''
-  const end = (t.status === 'running' || t.status === 'queued') ? Date.now() : (t.finishedAt || t.updatedAt)
-  const sec = Math.max(1, Math.round((end - st) / 1000))
-  if (sec < 60) return `${sec}s`
-  if (sec < 3600) return `${Math.floor(sec / 60)}m`
-  return `${Math.floor(sec / 3600)}h`
-}
 
 
-function plainSummaryFull(text: string): string {
-  const clean = String(text || '')
-    .replace(/```[\s\S]*?```/g, ' ')
-    .replace(/^#{1,6}\s*/gm, '')
-    .replace(/[*`]/g, '')
-    .replace(/\s+\n/g, '\n')
-    .trim()
-  return clean.length > 260 ? clean.slice(0, 260) + '…' : clean
-}
 
-function toggleTaskExpand(id: string) {
-  if (expandedTasks.has(id)) expandedTasks.delete(id)
-  else expandedTasks.add(id)
-}
+
+
 
 function bestDeliverableIndex(t: OfficeTask): number {
   const arr = t.deliverables || []
@@ -948,71 +920,8 @@ function bestDeliverableIndex(t: OfficeTask): number {
   return html ? html.index : -1
 }
 
-async function stopOneTask(t: OfficeTask) {
-  try { await officeCancelTask(t.id); toast('已发送停止指令', { kind: 'info' }) }
-  catch (e: any) { toast(e?.message || '停止失败', { kind: 'error' }) }
-}
-
-
 const defaultCharAvatar: OfficeCharacter['avatar'] = { robot: false, hair: 0, outfit: 0, skin: '#f3cdb0', hairColor: '#2b262b', shirt: '#5b8def', accent: '#ffd166', accessory: 0 }
 const hasFinishedTasks = computed(() => tasks.value.some((t) => ['done', 'failed', 'stopped', 'skipped'].includes(t.status)))
-const leftTab = ref<'chat' | 'tasks'>('chat')
-function readSavedW(key: string, def: number, min: number, max: number): number {
-  try { const v = Number(localStorage.getItem(key)); return Number.isFinite(v) && v >= min && v <= max ? v : def } catch { return def }
-}
-const leftOpen = ref(true)
-const leftW = ref(Math.min(420, Math.max(270, readSavedW('aivoice.office.leftW', 324, 270, 440))))
-const rightW = ref(Math.min(440, Math.max(290, readSavedW('aivoice.office.rightW', 344, 290, 460))))
-let resizingCol: 'left' | 'right' | null = null
-let resizeStartX = 0
-let resizeStartW = 0
-let pendingW = 0
-let resizeRaf = 0
-function applyResizeFrame() {
-  resizeRaf = 0
-  if (!resizingCol) return
-  if (resizingCol === 'left') leftW.value = pendingW
-  else rightW.value = pendingW
-}
-function startColResize(which: 'left' | 'right', e: MouseEvent) {
-  resizingCol = which
-  resizeStartX = e.clientX
-  resizeStartW = which === 'left' ? leftW.value : rightW.value
-  document.body.style.cursor = 'col-resize'
-  document.body.style.userSelect = 'none'
-  window.addEventListener('mousemove', onColResizeMove)
-  window.addEventListener('mouseup', stopColResize)
-}
-function onColResizeMove(e: MouseEvent) {
-  if (!resizingCol) return
-  const dx = e.clientX - resizeStartX
-  pendingW = resizingCol === 'left'
-    ? Math.min(440, Math.max(270, resizeStartW + dx))
-    : Math.min(460, Math.max(290, resizeStartW - dx))
-  if (!resizeRaf) resizeRaf = requestAnimationFrame(applyResizeFrame)
-}
-function stopColResize() {
-  if (!resizingCol) return
-  if (resizeRaf) { cancelAnimationFrame(resizeRaf); resizeRaf = 0 }
-  resizingCol = null
-  document.body.style.cursor = ''
-  document.body.style.userSelect = ''
-  window.removeEventListener('mousemove', onColResizeMove)
-  window.removeEventListener('mouseup', stopColResize)
-  if (resizeRaf) { cancelAnimationFrame(resizeRaf); resizeRaf = 0 }
-  try {
-    localStorage.setItem('aivoice.office.leftW', String(leftW.value))
-    localStorage.setItem('aivoice.office.rightW', String(rightW.value))
-  } catch { /* ignore */ }
-}
-function resetColWidth(which: 'left' | 'right') {
-  if (which === 'left') leftW.value = 324
-  else rightW.value = 344
-  try {
-    localStorage.setItem('aivoice.office.leftW', String(leftW.value))
-    localStorage.setItem('aivoice.office.rightW', String(rightW.value))
-  } catch { /* ignore */ }
-}
 
 
 const SCENE_THEMES = [
@@ -1028,68 +937,19 @@ async function pickSceneTheme(k: string) {
 async function toggleAmbientSetting() {
   try { await updateOfficeSettings({ ambient: settings.ambient === false }) } catch { /* ignore */ }
 }
-const simpleTaskRows = computed<TimelineRow[]>(() => {
-  const list = [...tasks.value].sort((a, b) => {
-    const ar = a.status === 'running' ? 0 : 1, br = b.status === 'running' ? 0 : 1
-    return ar - br || (b.updatedAt || 0) - (a.updatedAt || 0)
-  }).slice(0, 30)
-  return list.map((t) => {
-    const c = charMap.value.get(t.characterId)
-    const running = t.status === 'running' || t.status === 'queued'
-    const summary = running ? (c?.runtime?.activityText || '执行中') : plainSummary(t.report || t.error || '已结束', 40)
-    return { t, char: c, summary, plainReport: t.status === 'done' ? plainSummaryFull(t.report || '') : '', durText: fmtDurText(t) }
-  })
-})
-
 const rightPanelOpen = computed(() => (meetingPanelOpen.value && !!currentMeeting.value) || (inspectorOpen.value && !!inspectChar.value))
-const pageEl = ref<HTMLElement | null>(null)
-const pageWidth = ref(typeof window !== 'undefined' ? window.innerWidth : 1600)
-let pageRo: ResizeObserver | null = null
-const overlayPanels = computed(() => shouldUseOverlayPanels(pageWidth.value))
-const overlayWidths = computed(() => overlayPanelWidths(pageWidth.value, leftW.value, rightW.value))
-const displayLeftW = computed(() => (overlayPanels.value ? overlayWidths.value.left : leftW.value))
-const displayRightW = computed(() => (overlayPanels.value ? overlayWidths.value.right : rightW.value))
-const sceneSafeInsets = computed(() => overlayPanels.value
-  ? {
-      left: leftOpen.value ? displayLeftW.value + 8 : 0,
-      right: rightPanelOpen.value ? displayRightW.value + 8 : 0,
-      top: 38,
-      bottom: 8,
-    }
-  : { left: 0, right: 0, top: 0, bottom: 0 })
 function toggleRightChatPanel() {
   if (rightPanelOpen.value) {
     inspectorOpen.value = false
     meetingPanelOpen.value = false
     return
   }
-  const id = inspectId.value || targetIds.value[0] || characters.value.find((c) => c.isManager)?.id || characters.value[0]?.id || ''
-  if (id) openChat(id)
+  const id = inspectId.value || targetIds.value[0] || characters.value.find((c) => c.isManager)?.id || characters.value[0]?.id || ""
+  if (id) openCharInspector(id)
 }
 
-// —— 删除与批量清理（双次点击确认，不弹原生模态） ——
-const confirmDelTaskId = ref('')
 const confirmClearTasks = ref(false)
-let delConfirmTimer = 0
 let clearConfirmTimer = 0
-async function clickDeleteTask(id: string) {
-  const t = tasks.value.find((x) => x.id === id)
-  if (t && (t.status === 'running' || t.status === 'queued')) {
-    toast('任务还在运行或排队，请先停止再删除', { kind: 'info' })
-    return
-  }
-  if (confirmDelTaskId.value !== id) {
-    confirmDelTaskId.value = id
-    clearTimeout(delConfirmTimer)
-    delConfirmTimer = window.setTimeout(() => { confirmDelTaskId.value = '' }, 2600)
-    return
-  }
-  clearTimeout(delConfirmTimer)
-  confirmDelTaskId.value = ''
-  dropTaskLocally(id)
-  try { await officeDeleteTask(id) }
-  catch (e: any) { toast(e?.message || '删除失败', { kind: 'error' }); scheduleQuietRefresh(300) }
-}
 async function clickClearEndedTasks() {
   if (!confirmClearTasks.value) {
     confirmClearTasks.value = true
@@ -1183,13 +1043,35 @@ function fillPrompt(text: string) {
   nextTick(() => { taEl.value?.focus() })
 }
 
-function openTaskFromFeed(t: OfficeTask) {
+
+
+function onStripSelect(charId: string, taskId?: string) {
   meetingPanelOpen.value = false
-  targetIds.value = [t.characterId]
-  inspectId.value = t.characterId
+  inspectId.value = charId
+  drawerTaskId.value = taskId || primaryTaskIdOf(charId)
   inspectorOpen.value = true
-  inspectorTab.value = 'tasks'
-  inspectorSeq.value++
+}
+
+async function deleteTaskById(id: string) {
+  const t = tasks.value.find((x) => x.id === id)
+  if (t && (t.status === 'running' || t.status === 'queued')) {
+    toast('任务还在运行或排队，请先停止再删除', { kind: 'info' })
+    return
+  }
+  recentDeletedIds.set(id, Date.now())
+  tasks.value = tasks.value.filter((x) => x.id !== id)
+  try { await officeDeleteTask(id) }
+  catch (e: any) { toast(e?.message || '删除失败', { kind: 'error' }); scheduleQuietRefresh(300) }
+}
+
+function targetComposerFor(charId: string) {
+  mode.value = 'direct'
+  targetIds.value = [charId]
+  nextTick(() => {
+    taEl.value?.focus()
+    bossFlash.value = true
+    window.setTimeout(() => { bossFlash.value = false }, 1100)
+  })
 }
 
 function pendingTitle(c: OfficeCharacter): string {
@@ -1215,7 +1097,7 @@ void ctxRatio
 </script>
 
 <template>
-  <div ref="pageEl" class="of-page">
+  <div class="of-page">
     <!-- 顶栏：极简（返回、面板开关、更多菜单、加成员） -->
     <header class="of-topbar">
       <div class="of-mv-left">
@@ -1223,24 +1105,28 @@ void ctxRatio
           <Icon name="back" :size="15" /><span>返回对话</span>
         </button>
         <span class="of-conn-text" :class="{ off: !sseOnline }" :title="sseOnline ? '实时已连接' : '正在重连'"><i class="of-conn" :class="{ off: !sseOnline }"></i></span>
+        <span class="of-top-team">{{ settings.teamName || 'AI 办公室' }}</span>
       </div>
 
+      <nav class="of-view-tabs" aria-label="工作台主视图">
+        <button type="button" :class="{ on: topView === 'office' }" @click="setTopView('office')">办公室</button>
+        <button type="button" :class="{ on: topView === 'tasks' }" @click="setTopView('tasks')">任务进度 <em v-if="activeRunCount" class="of-nav-em">{{ activeRunCount }}</em></button>
+        <button type="button" :class="{ on: topView === 'outbox' }" @click="setTopView('outbox')">交付成果</button>
+      </nav>
+
       <div class="of-top-actions">
-        <button class="of-icon-top" :class="{ on: leftOpen }" :title="overlayPanels ? '打开 / 收起悬浮对话栏' : '显示 / 收起左侧对话栏'" @click="leftOpen = !leftOpen">
-          <Icon name="sidebar" :size="15" />
-        </button>
-        <button class="of-icon-top" :class="{ on: rightPanelOpen }" :title="overlayPanels ? '打开 / 收起悬浮私聊栏（不挤压办公室）' : '打开 / 收起私聊栏（点角色私聊也可打开）'" @click="toggleRightChatPanel">
+        <span v-if="queuedCount" class="of-top-text-btn" style="cursor:default;opacity:0.85" title="排队中的任务数">排队 {{ queuedCount }}</span>
+        <button v-if="attentionList.length" class="of-top-att-pill" title="有成员等你批准操作，点击查看处理" @click="chatDrawerOpen = true">待你批 {{ attentionList.length }}</button>
+        <button class="of-top-text-btn" :class="{ on: chatDrawerOpen }" title="打开团队对话记录浮层（发送统一走底部指挥台）" @click="chatDrawerOpen = !chatDrawerOpen">对话记录</button>
+        <button class="of-icon-top" :class="{ on: rightPanelOpen }" title="打开成员 / 任务详情抽屉" @click="toggleRightChatPanel">
           <Icon name="panel-right" :size="15" />
         </button>
 
         <div class="of-more-anchor of-brief-anchor">
-          <button class="of-icon-top" title="更多：任务看板、协同单、大脑、排班、会议室、站报与配色" :class="{ on: morePopOpen || briefingPopOpen }" @click="morePopOpen = !morePopOpen; briefingPopOpen = false">
+          <button class="of-icon-top" title="更多：共享大脑、定时排班、会议室、站报、配色与团队设置" :class="{ on: morePopOpen || briefingPopOpen }" @click="morePopOpen = !morePopOpen; briefingPopOpen = false">
             <Icon name="more" :size="16" />
           </button>
           <div v-if="morePopOpen" class="of-more-pop" @mousedown.stop>
-            <button class="of-menu-item" @click="openBoardFromMenu('tasks')"><Icon name="layers" :size="14" /><span>任务看板</span><em class="badge">{{ tasks.length || '' }}</em></button>
-            <button class="of-menu-item" @click="openBoardFromMenu('groups')"><Icon name="share" :size="14" /><span>协同单</span><em v-if="pendingGroupsCount" class="badge warn">{{ pendingGroupsCount }} 待审</em></button>
-            <button class="of-menu-item" @click="openBoardFromMenu('outbox')"><Icon name="folder" :size="14" /><span>成果收发台</span><em class="badge">{{ deliverables.length || '' }}</em></button>
             <button class="of-menu-item" @click="openBoardFromMenu('brain')"><Icon name="brain" :size="14" /><span>共享大脑</span></button>
             <button class="of-menu-item" @click="openBoardFromMenu('routines')"><Icon name="clock" :size="14" /><span>定时排班</span><em class="badge">{{ enabledRoutineCount || '' }}</em></button>
             <button class="of-menu-item" @click="morePopOpen = false; onMeetingEntryClick()"><Icon name="users" :size="14" /><span>会议室</span><em v-if="runningMeeting" class="badge live">讨论中</em></button>
@@ -1250,6 +1136,7 @@ void ctxRatio
               <button v-for="th in SCENE_THEMES" :key="th.key" type="button" :title="th.label" :class="{ on: (settings.floorTheme || 'cream') === th.key }" @click="pickSceneTheme(th.key)"></button>
             </div></div>
             <button class="of-menu-item" @click="toggleAmbientSetting"><Icon name="heart" :size="14" /><span>生活动画（0 token）</span><em class="badge">{{ settings.ambient !== false ? '开' : '关' }}</em></button>
+            <button v-if="hasFinishedTasks" class="of-menu-item" :class="{ warn: confirmClearTasks }" @click="clickClearEndedTasks"><Icon name="trash" :size="14" /><span>{{ confirmClearTasks ? '再次点击确认清理已结束任务' : '清理已结束任务记录' }}</span></button>
             <button class="of-menu-item" @click="morePopOpen = false; openTeamModal()"><Icon name="settings" :size="14" /><span>团队设置</span></button>
           </div>
           <div v-if="briefingPopOpen" class="of-brief-pop" @mousedown.stop>
@@ -1266,147 +1153,12 @@ void ctxRatio
       </div>
     </header>
 
-    <!-- 主体：原生通栏三栏（左右可拖拽调宽） -->
-    <div class="of-body" :class="{ 'is-resizing': !!resizingCol, 'overlay-panels': overlayPanels }">
-      <aside v-if="leftOpen" class="of-col of-col-left" :style="{ width: displayLeftW + 'px' }">
-        <div class="of-simple-head">
-          <button type="button" :class="{ on: leftTab === 'chat' }" @click="leftTab = 'chat'">对话</button>
-          <button type="button" :class="{ on: leftTab === 'tasks' }" @click="leftTab = 'tasks'">任务<em v-if="activeRunCount" class="dot-run"></em></button>
-          <div class="of-simple-head-r">
-            <button v-if="leftTab === 'tasks' && hasFinishedTasks" type="button" class="of-mini-clean-btn" :class="{ warn: confirmClearTasks }" @click="clickClearEndedTasks">{{ confirmClearTasks ? '确认清理' : '清理' }}</button>
-            <button v-if="overlayPanels" type="button" class="of-overlay-x" title="收起悬浮对话栏" @click="leftOpen = false">×</button>
-          </div>
-        </div>
-
-        <!-- 极简对话流（默认） -->
-        <div v-if="leftTab === 'chat'" class="of-chat-flat">
-          <div v-if="!chatFeed.length" class="of-min-empty">
-            <b>和团队说句话</b>
-            <p>下方输入目标回车发送，点「+」可指定成员。</p>
-            <div class="of-empty-tips"><button @click="fillPrompt('帮我整理一份本周工作计划')">整理本周计划</button><button @click="fillPrompt('帮我做一个单文件待办网页')">做个待办网页</button></div>
-          </div>
-          <div v-for="m in chatFeed" :key="m.key" class="of-msg-row" :class="{ user: m.role === 'user' }">
-            <div v-if="m.role === 'user'" class="of-u-wrap">
-              <div class="of-u-bubble md" :class="{ clamp: m.long && !expandedChatMsgs.has(m.key) }" v-html="m.html" />
-              <button v-if="m.long" class="of-link-btn" @click="toggleChatMsg(m.key)">{{ expandedChatMsgs.has(m.key) ? '收起' : '展开' }}</button>
-            </div>
-            <template v-else>
-              <OfficeAvatarBadge :avatar="m.char?.avatar || defaultCharAvatar" :size="24" :phase="m.char?.runtime?.phase" />
-              <div class="of-m-body">
-                <div class="of-m-head"><b>{{ m.char?.name || '成员' }}</b><span v-if="m.task?.status === 'running'" class="run">执行中</span></div>
-                <div class="of-m-text md" :class="{ clamp: m.long && !expandedChatMsgs.has(m.key) }" v-html="m.html" />
-                <div v-if="m.long || m.task?.deliverables?.length" class="of-m-foot">
-                  <button v-if="m.long" class="of-link-btn" @click="toggleChatMsg(m.key)">{{ expandedChatMsgs.has(m.key) ? '收起' : '展开' }}</button>
-                  <button v-if="m.task?.deliverables?.length" class="of-link-btn accent" @click="m.task && openDeliverable({ taskId: m.task.id, index: bestDeliverableIndex(m.task), name: '' })">看成果</button>
-                </div>
-              </div>
-            </template>
-          </div>
-
-          <div v-for="c in attentionList" :key="'att_' + c.id" class="of-chat-att-line">
-            <div class="of-m-head"><b>{{ c.name }}</b><span style="color:var(--warn)">等你批准</span></div>
-            <p>{{ pendingTitle(c).slice(0, 48) }}</p>
-            <div class="of-gc-att-btns" v-if="c.runtime?.pendingCard?.kind === 'confirm'">
-              <button class="ok" :disabled="!!attBusyId" @click="answerAttCard(c, true, false)">批准</button>
-              <button class="no" :disabled="!!attBusyId" @click="answerAttCard(c, false, false)">拒绝</button>
-            </div>
-          </div>
-        </div>
-
-        <!-- 极简任务列表（无筛选器、无分组头，单行可删） -->
-        <div v-else class="of-min-tasks">
-          <div v-if="!simpleTaskRows.length" class="of-min-empty"><p>暂无任务</p></div>
-          <div v-for="row in simpleTaskRows" :key="row.t.id" class="of-ag-row-wrap" :class="{ open: expandedTasks.has(row.t.id) }">
-            <div class="of-ag-row" @click="toggleTaskExpand(row.t.id)">
-              <span class="of-ag-ico" :class="'st-' + row.t.status">
-                <i v-if="row.t.status === 'running'" class="of-ring-spin"></i>
-                <svg v-else-if="row.t.status === 'done'" viewBox="0 0 16 16" width="14" height="14"><path d="M3.5 8.2l3 3 6-6" stroke="currentColor" stroke-width="1.8" fill="none" stroke-linecap="round"/></svg>
-                <svg v-else viewBox="0 0 16 16" width="12" height="12"><circle cx="8" cy="8" r="3" fill="currentColor" opacity="0.6"/></svg>
-              </span>
-              <div class="of-ag-body">
-                <div class="of-ag-line1"><b class="title">{{ row.t.title }}</b></div>
-                <div class="of-ag-line2">{{ row.char?.name }} · {{ row.summary }}</div>
-              </div>
-              <div class="of-ag-right">
-                <span class="of-ag-meta">{{ row.durText }}</span>
-                <button class="of-ag-del" :class="{ sure: confirmDelTaskId === row.t.id }" title="删除记录" @click.stop="clickDeleteTask(row.t.id)">
-                  {{ confirmDelTaskId === row.t.id ? '确认' : '×' }}
-                </button>
-              </div>
-            </div>
-            <div v-if="expandedTasks.has(row.t.id)" class="of-ag-trace">
-              <p class="of-ag-report">{{ row.plainReport || row.summary }}</p>
-              <div class="of-ag-actions">
-                <button @click="openTaskFromFeed(row.t)">详情</button>
-                <button v-if="row.t.deliverables?.length" class="accent" @click="openDeliverable({ taskId: row.t.id, index: bestDeliverableIndex(row.t), name: '' })">成果</button>
-                <button v-if="row.t.status === 'running' || row.t.status === 'queued'" @click="stopOneTask(row.t)">停止</button>
-                <button v-else class="danger" @click="clickDeleteTask(row.t.id)">{{ confirmDelTaskId === row.t.id ? '确认删除' : '删除' }}</button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="of-left-composer">
-          <div class="of-left-comp-card">
-            <div v-if="targetChips.length" class="of-mv-target-row">
-              <span v-for="c in targetChips" :key="c.id" class="of-mv-tchip">
-                {{ c.name }}<button @click.stop="targetIds = targetIds.filter((x) => x !== c.id)">×</button>
-              </span>
-              <button class="of-mv-clear-t" @click="targetIds = []">清空</button>
-            </div>
-            <div class="of-mv-ta-wrap">
-              <textarea
-                ref="taEl" v-model="prompt" rows="2" :placeholder="modePlaceholder"
-                @focus="composerActive = true"
-                @keydown.enter.exact="!$event.shiftKey && !$event.isComposing ? ( $event.preventDefault(), sendDispatch() ) : null"
-              />
-              <div v-if="mentionInfo" class="of-mention-pop">
-                <button v-for="c in mentionInfo.list" :key="c.id" @mousedown.prevent="selectMention(c)">
-                  <OfficeAvatarBadge :avatar="c.avatar" :size="26" />
-                  <b>{{ c.name }}</b><small>{{ c.role }}</small>
-                </button>
-              </div>
-            </div>
-            <div class="of-mv-composer-bar">
-              <div class="of-mv-cb-left">
-                <div class="of-pop-anchor">
-                  <button class="of-plus-btn" title="选人、切换模式与高级选项" @click="pickPopOpen = !pickPopOpen"><Icon name="plus" :size="16" /></button>
-                  <div v-if="pickPopOpen" class="of-pop pick-pop of-plus-pop" @mousedown.stop>
-                    <div class="of-pop-head"><span>发给谁</span><div><button class="of-mini-link" @click="selectAllTargets">全员</button><button class="of-mini-link" @click="targetIds = []">清空</button></div></div>
-                    <div class="of-pick-list">
-                      <button v-for="c in characters" :key="c.id" class="of-pick-item" :class="{ on: targetIds.includes(c.id) }" @click="chooseRecipient(c.id)">
-                        <OfficeAvatarBadge :avatar="c.avatar" :size="26" />
-                        <div><b>{{ c.name }}</b><small>{{ c.role }}</small></div>
-                        <span class="of-check">{{ targetIds.includes(c.id) ? '✓' : '' }}</span>
-                      </button>
-                    </div>
-                    <div class="of-plus-opts">
-                      <div class="of-plus-opt-line"><span>方式</span><select v-model="mode" class="of-ws-select"><option value="auto">自动分流</option><option value="direct">定向指派</option><option value="manager">主管协同</option><option value="broadcast">同文广播</option></select></div>
-                      <label class="of-opt-row" v-if="mode === 'manager' || mode === 'auto'" :class="{ on: confirmPlan }"><input v-model="confirmPlan" type="checkbox" /> 先审协同单</label>
-                      <label class="of-opt-row" :class="{ on: useWorktree }"><input v-model="useWorktree" type="checkbox" /> 独立工作树</label>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              <div class="of-mv-cb-right">
-                <button v-if="activeRunCount" class="of-mv-stop-btn" title="停止全部任务" @click="officeStopAll().then(() => toast('已发出全部停止指令'))">
-                  <Icon name="stop" :size="12" />
-                </button>
-                <button class="of-mv-send" :disabled="dispatching || !prompt.trim()" title="下发（Enter）" @click="sendDispatch">
-                  <Icon name="arrow-up" :size="16" />
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </aside>
-
-      <div v-if="leftOpen" class="of-split of-split-left" :style="overlayPanels ? { left: (displayLeftW + 8) + 'px' } : undefined" title="拖动调宽（双击复原）" @mousedown.prevent="startColResize('left', $event)" @dblclick="resetColWidth('left')"></div>
-
-      <main class="of-stage-col of-mv-stage">
+    <!-- 单屏驾驶舱：全宽 3D 主区 + 悬浮抽屉（不占布局） + 底部成员进度带 + 底部唯一老板指挥台 -->
+    <div class="of-body of-cockpit-body">
+      <div class="of-main-view">
+      <main v-show="topView === 'office'" class="of-stage-col of-mv-stage">
         <div class="of-mv-stage-head">
-          <button v-if="pendingGroupsCount" class="of-mv-plan-tip" @click="toggleDrawer('groups')">
+          <button v-if="pendingGroupsCount" class="of-mv-plan-tip" @click="openAdminModal('groups')">
             有 {{ pendingGroupsCount }} 份协同单等你确认开工 →
           </button>
           <div class="of-mv-title-wrap">
@@ -1441,7 +1193,6 @@ void ctxRatio
               :settings="settings"
               :selected-ids="targetIds"
               :meetings="meetings"
-              :safe-insets="sceneSafeInsets"
               @whiteboard-click="openBrainDrawer"
               @select="onSelectChar"
               @open-chat="openChat"
@@ -1449,7 +1200,7 @@ void ctxRatio
               @open-face="openFaceMaker"
               @open-studio="openStudioFor"
               @desk-click="onSceneDeskClick"
-              @outbox-click="toggleDrawer('outbox'); drawerOpen = true"
+              @outbox-click="setTopView('outbox')"
               @meeting-click="onMeetingEntryClick"
               @move-character="onMoveCharacter"
               @drop-task="onDropTaskOnChar"
@@ -1469,63 +1220,210 @@ void ctxRatio
             </div>
           </div>
 
-          <div v-if="drawerOpen" class="of-board-overlay">
-            <OfficeBoardDrawer
-              :open="drawerOpen"
-              :tab="drawerTab"
-              :tasks="tasks"
-              :groups="groups"
-              :characters="characters"
-              :deliverables="deliverables"
-              :active-group-id="activeGroupId"
-              :routines="routines"
-              :workspaces="meta.workspaces"
-              :routines-enabled="settings.routinesEnabled !== false"
-              :blackboard="blackboard"
-              :auto-review="settings.autoReview === true"
-              :peer-assist="settings.peerAssist !== false"
-              @close="drawerOpen = false"
-              @settings-updated="onRoutinesSettingsUpdated"
-              @update:tab="drawerTab = $event"
-              @open-deliverable="openDeliverable"
-              @open-character="openCharInspector"
-            />
-          </div>
         </div>
       </main>
 
-      <template v-if="rightPanelOpen">
-        <div class="of-split of-split-right" :style="overlayPanels ? { right: (displayRightW + 8) + 'px' } : undefined" title="拖动调整右栏宽度（双击恢复默认）" @mousedown.prevent="startColResize('right', $event)" @dblclick="resetColWidth('right')"></div>
-        <aside class="of-col of-col-right" :style="{ width: displayRightW + 'px' }">
+        <OfficeTasksView
+          v-if="topView === 'tasks'"
+          :tasks="tasks"
+          :groups="groups"
+          :characters="characters"
+          :clear-confirm="confirmClearTasks"
+          @open-task="(t) => onStripSelect(t.characterId, t.id)"
+          @open-group="(g) => openAdminModal('groups', g?.id)"
+          @open-deliverable="openDeliverable"
+          @delete-task="deleteTaskById"
+          @clear-ended="clickClearEndedTasks"
+        />
+
+        <OfficeDeliverablesView
+          v-if="topView === 'outbox'"
+          :deliverables="deliverables"
+          :characters="characters"
+          @open-deliverable="openDeliverable"
+          @open-task="(taskId) => { const t = tasks.find((x) => x.id === taskId); if (t) onStripSelect(t.characterId, t.id) }"
+        />
+
+      <aside v-if="chatDrawerOpen" class="of-float-left">
+        <div class="of-simple-head">
+          <b style="font-size:12.5px;padding:0 4px">团队对话记录</b>
+          <div class="of-simple-head-r">
+            <button v-if="hasFinishedTasks" type="button" class="of-mini-clean-btn" :class="{ warn: confirmClearTasks }" title="清理已结束的任务记录" @click="clickClearEndedTasks">{{ confirmClearTasks ? '确认清理' : '清理已结束' }}</button>
+            <button type="button" class="of-overlay-x" title="收起对话记录" @click="chatDrawerOpen = false">×</button>
+          </div>
+        </div>
+        <div class="of-chat-flat of-float-chat-scroll">
+          <div v-if="!chatFeed.length" class="of-min-empty">
+            <b>还没有对话记录</b>
+            <p>在页面底部的老板指挥台输入目标发送任务；点「+」或选人按钮可指定成员。</p>
+            <div class="of-empty-tips"><button @click="chatDrawerOpen = false; fillPrompt('帮我整理一份本周工作计划')">整理本周计划</button><button @click="chatDrawerOpen = false; fillPrompt('帮我做一个单文件待办网页')">做个待办网页</button></div>
+          </div>
+          <div v-for="m in chatFeed" :key="m.key" class="of-msg-row" :class="{ user: m.role === 'user' }">
+            <div v-if="m.role === 'user'" class="of-u-wrap">
+              <div class="of-u-bubble md" :class="{ clamp: m.long && !expandedChatMsgs.has(m.key) }" v-html="m.html" />
+              <button v-if="m.long" class="of-link-btn" @click="toggleChatMsg(m.key)">{{ expandedChatMsgs.has(m.key) ? '收起' : '展开' }}</button>
+            </div>
+            <template v-else>
+              <OfficeAvatarBadge :avatar="m.char?.avatar || defaultCharAvatar" :size="24" :phase="m.char?.runtime?.phase" />
+              <div class="of-m-body">
+                <div class="of-m-head"><b>{{ m.char?.name || '成员' }}</b><span v-if="m.task?.status === 'running'" class="run">执行中</span></div>
+                <div class="of-m-text md" :class="{ clamp: m.long && !expandedChatMsgs.has(m.key) }" v-html="m.html" />
+                <div v-if="m.long || m.task?.deliverables?.length" class="of-m-foot">
+                  <button v-if="m.long" class="of-link-btn" @click="toggleChatMsg(m.key)">{{ expandedChatMsgs.has(m.key) ? '收起' : '展开' }}</button>
+                  <button v-if="m.task?.deliverables?.length" class="of-link-btn accent" @click="m.task && openDeliverable({ taskId: m.task.id, index: bestDeliverableIndex(m.task), name: '' })">看成果</button>
+                </div>
+              </div>
+            </template>
+          </div>
+
+          <div v-for="c in attentionList" :key="'att_' + c.id" class="of-chat-att-line">
+            <div class="of-m-head"><b>{{ c.name }}</b><span style="color:var(--warn)">等你批准</span></div>
+            <p>{{ pendingTitle(c).slice(0, 48) }}</p>
+            <div class="of-gc-att-btns" v-if="c.runtime?.pendingCard?.kind === 'confirm'">
+              <button class="ok" :disabled="!!attBusyId" @click="answerAttCard(c, true, false)">批准</button>
+              <button class="no" :disabled="!!attBusyId" @click="answerAttCard(c, false, false)">拒绝</button>
+            </div>
+          </div>
+        </div>
+        <div class="of-float-left-foot">发送新指令统一用页面底部的老板指挥台</div>
+      </aside>
+
+        <div v-if="meetingPanelOpen && currentMeeting" class="of-float-right">
           <OfficeMeetingPanel
-            v-if="meetingPanelOpen && currentMeeting"
             :meeting="currentMeeting"
             :characters="characters"
             @close="closeMeetingPanel"
             @open-group="openGroupFromMeeting"
           />
-          <OfficeInspector
-            v-else-if="inspectChar"
-            simple
-            :character="inspectChar"
-            :tasks="tasks"
-            :meta="meta"
-            :all-characters="characters"
-            :blackboard="blackboard"
-            @open-blackboard="openBrainDrawer"
-            :focus-tab="inspectorTab"
-            :focus-seq="inspectorSeq"
-            @close="inspectorOpen = false"
-            @focus="sceneRef?.focusChar(inspectChar.id)"
-            @edit="openEditModal(inspectChar)"
-            @character-updated="upsertCharacterLocal"
-            @open-deliverable="openDeliverable"
-            @jump-to-char="openCharInspector"
-            @task-updated="onInspectorTaskUpdated"
+        </div>
+      <OfficeTaskDrawer
+        v-else-if="inspectorOpen && inspectChar"
+        :key="inspectChar.id"
+        class="of-float-right"
+        :character="inspectChar"
+        :tasks="tasks"
+        :task-id="drawerTaskId"
+        :clear-confirm="confirmClearTasks"
+        @close="inspectorOpen = false"
+        @focus-char="(id) => sceneRef?.focusChar(id)"
+        @open-edit="openEditModal"
+        @open-deliverable="openDeliverable"
+        @quick-answer="(ok) => answerAttCard(inspectChar!, ok, false)"
+        @task-updated="onInspectorTaskUpdated"
+        @delete-task="deleteTaskById"
+        @clear-ended="clickClearEndedTasks"
+        @target-composer="targetComposerFor"
+      />
+
+        </div>
+
+      <OfficeMemberStrip
+        :characters="characters"
+        :tasks="tasks"
+        :selected-char-id="inspectorOpen ? inspectId : ''"
+        @select="onStripSelect"
+        @quick-answer="(c, ok) => answerAttCard(c, ok, false)"
+      />
+
+      <div class="of-boss-bar" :class="{ flash: bossFlash }" @mousedown.stop>
+        <div class="of-boss-left">
+          <div class="of-pop-anchor">
+            <button type="button" class="of-boss-target-btn" :class="{ on: targetIds.length > 0 }" @click="pickPopOpen = !pickPopOpen" title="选择接收成员（可多选）">
+              发给：{{ bossTargetLabel }} <span class="of-boss-caret">▾</span>
+            </button>
+            <div v-if="pickPopOpen" class="of-pop of-boss-pop" @mousedown.stop>
+              <div class="of-pop-head"><span>发给谁</span><div><button class="of-mini-link" @click="selectAllTargets">全员</button><button class="of-mini-link" @click="targetIds = []">自动/清空</button></div></div>
+              <div class="of-pick-list">
+                <button v-for="c in characters" :key="c.id" class="of-pick-item" :class="{ on: targetIds.includes(c.id) }" @click="chooseRecipient(c.id)">
+                  <OfficeAvatarBadge :avatar="c.avatar" :size="26" />
+                  <div><b>{{ c.name }}</b><small>{{ c.role }}</small></div>
+                  <span class="of-check">{{ targetIds.includes(c.id) ? '✓' : '' }}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+          <div class="of-pop-anchor of-options-anchor">
+            <button type="button" class="of-plus-btn" title="高级选项：先审协同单 / 独立工作树 / 广播 / 工作目录" @click="bossOptOpen = !bossOptOpen; morePopOpen = false"><Icon name="plus" :size="15" /></button>
+            <div v-if="bossOptOpen" class="of-pop of-boss-opt-pop" @mousedown.stop>
+              <div class="of-plus-opts">
+                <div class="of-plus-opt-line"><span>方式</span><select v-model="mode" class="of-ws-select"><option value="auto">自动分流（推荐）</option><option value="direct">定向指派</option><option value="manager">主管协同（拆单分工）</option><option value="broadcast">同文广播（多人各答）</option></select></div>
+                <label class="of-opt-row" :class="{ on: confirmPlan }"><input v-model="confirmPlan" type="checkbox" /> 先审协同单（协同模式下先确认计划再开工）</label>
+                <label class="of-opt-row" :class="{ on: useWorktree }"><input v-model="useWorktree" type="checkbox" /> 独立工作树（Git worktree 隔离执行）</label>
+                <div class="of-plus-opt-line"><span>工作区</span>
+                  <select v-model="wsId" class="of-ws-select">
+                    <option value="">成员默认工作区</option>
+                    <option v-for="w in meta.workspaces" :key="w.id" :value="w.id">{{ w.name || w.path }}</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="of-boss-mid">
+          <textarea
+            ref="taEl" v-model="prompt" rows="1" :placeholder="modePlaceholder"
+            @focus="composerActive = true"
+            @keydown.enter.exact="!$event.shiftKey && !$event.isComposing ? ( $event.preventDefault(), sendDispatch() ) : null"
           />
-        </aside>
-      </template>
+          <div v-if="mentionInfo" class="of-mention-pop of-boss-mention-pop">
+            <button v-for="c in mentionInfo.list" :key="c.id" @mousedown.prevent="selectMention(c)">
+              <OfficeAvatarBadge :avatar="c.avatar" :size="26" />
+              <b>{{ c.name }}</b><small>{{ c.role }}</small>
+            </button>
+          </div>
+        </div>
+
+        <div class="of-boss-right">
+          <span v-if="bossPreviewText" class="of-boss-preview" :title="bossPreviewText">{{ bossPreviewText }}</span>
+          <button v-if="activeRunCount" class="of-boss-stop-all" title="停止全部正在运行的任务" @click="officeStopAll().then(() => toast('已发出全部停止指令'))"><Icon name="stop" :size="12" /></button>
+          <button class="of-boss-send" :disabled="dispatching || !prompt.trim()" title="下达任务（Enter）" @click="sendDispatch">{{ dispatching ? '下发中…' : '下达' }} <Icon name="arrow-up" :size="13" /></button>
+        </div>
+      </div>
     </div>
+
+
+    <!-- 低频复杂编辑（协同单改计划/共享大脑/定时排班）：独立全屏不透明管理弹窗，不叠在 3D 或列表上 -->
+    <Teleport to="body">
+      <Transition name="of-modal">
+        <div v-if="drawerOpen" class="of-admin-modal-mask" @mousedown.self="drawerOpen = false">
+          <div class="of-admin-modal" role="dialog" aria-label="工作台管理窗口">
+            <div class="of-admin-modal-head">
+              <div class="of-admin-modal-tabs">
+                <button type="button" :class="{ on: drawerTab === 'groups' }" @click="drawerTab = 'groups'">协同单管理 <em v-if="pendingGroupsCount">{{ pendingGroupsCount }}</em></button>
+                <button type="button" :class="{ on: drawerTab === 'brain' }" @click="drawerTab = 'brain'">共享大脑</button>
+                <button type="button" :class="{ on: drawerTab === 'routines' }" @click="drawerTab = 'routines'">定时排班</button>
+              </div>
+              <button type="button" class="of-admin-close" title="关闭管理窗口（Esc）" @click="drawerOpen = false">×</button>
+            </div>
+            <div class="of-admin-modal-body">
+              <OfficeBoardDrawer
+                :open="drawerOpen"
+                :embedded="true"
+                :tab="drawerTab"
+                :tasks="tasks"
+                :groups="groups"
+                :characters="characters"
+                :deliverables="deliverables"
+                :active-group-id="activeGroupId"
+                :routines="routines"
+                :workspaces="meta.workspaces"
+                :routines-enabled="settings.routinesEnabled !== false"
+                :blackboard="blackboard"
+                :auto-review="settings.autoReview === true"
+                :peer-assist="settings.peerAssist !== false"
+                @close="drawerOpen = false"
+                @settings-updated="onRoutinesSettingsUpdated"
+                @update:tab="(t) => { if (t === 'groups' || t === 'brain' || t === 'routines') drawerTab = t }"
+                @open-deliverable="openDeliverable"
+                @open-character="(id) => { drawerOpen = false; openCharInspector(id) }"
+                @open-task="(t) => { drawerOpen = false; onStripSelect(t.characterId, t.id) }"
+              />
+            </div>
+          </div>
+        </div>
+      </Transition>
+    </Teleport>
 
     <!-- 成员总览弹窗 -->
     <Teleport to="body">
@@ -1899,7 +1797,7 @@ void ctxRatio
 .of-face-item small { font-size: 10.5px; color: var(--txt-dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .of-face-new { width: 100%; display: flex; align-items: center; justify-content: center; gap: 5px; margin-top: 4px; padding: 7px; border-radius: 8px; border: 1px dashed var(--line-strong); background: transparent; color: var(--accent); font-size: 11.5px; cursor: pointer; }
 
-.of-board-overlay { position: absolute; left: 6px; right: 6px; bottom: 6px; z-index: 25; height: min(350px, calc(100% - 16px)); display: flex; }
+.of-board-overlay { position: absolute; inset: 6px; z-index: 25; height: auto; display: flex; }
 .of-board-overlay :deep(.obd-root) { flex: 1 1 auto; width: 100%; height: 100% !important; max-height: 100%; margin: 0 !important; background: var(--panel); box-shadow: 0 18px 44px rgba(0,0,0,0.4); border-radius: 14px; border: 1px solid var(--line-strong); }
 .of-board-overlay :deep(.obd-col) { background: var(--bg) !important; }
 
@@ -2142,6 +2040,7 @@ void ctxRatio
 .of-ag-del.sure { display: inline-flex !important; background: var(--danger); color: #fff; }
 
 /* 展开轨迹：纯左轨道细线 + 图标行，不套盒 */
+.of-queue-tip { margin: 6px 12px 8px; font-size: 11.5px; line-height: 1.5; color: var(--txt-dim); opacity: 0.85; }
 .of-ag-trace { margin: 0 12px 10px 29px; padding: 2px 0 2px 12px; border-left: 1px solid var(--line-strong); background: transparent !important; border-top: none; }
 .of-ag-steps { display: flex; flex-direction: column; gap: 6px; margin-bottom: 7px; }
 .of-ag-step { display: flex; align-items: flex-start; gap: 7px; font-size: 12px; color: var(--txt-dim); line-height: 1.45; }
@@ -2263,4 +2162,90 @@ void ctxRatio
 .of-empty-tips { display: flex; justify-content: center; gap: 8px; margin-top: 12px; }
 .of-empty-tips button { padding: 5px 10px; border-radius: 999px; border: 1px solid var(--line); background: transparent; color: var(--txt-dim); font-size: 11.5px; cursor: pointer; }
 .of-empty-tips button:hover { background: var(--surface); color: var(--txt); }
+
+/* 单屏驾驶舱骨架 */
+.of-body.of-cockpit-body { flex-direction: column !important; gap: 0 !important; padding: 0 !important; background: var(--bg-soft) !important; }
+.of-cockpit-stage { position: relative; flex: 1 1 auto; min-height: 0; display: flex; overflow: hidden; }
+.of-cockpit-stage > .of-mv-stage { flex: 1 1 auto; width: 100%; min-width: 0; }
+.of-float-left, .of-float-right { position: absolute; top: 10px; bottom: 10px; z-index: 38; border: 1px solid var(--line-strong); border-radius: 14px; background: var(--bg-soft); box-shadow: 0 18px 48px rgba(0, 0, 0, 0.36); overflow: hidden; display: flex; flex-direction: column; }
+.of-float-left { left: 10px; width: 360px; max-width: calc(100% - 20px); }
+.of-float-right { right: 10px; width: 500px; max-width: calc(100% - 20px); }
+.of-float-left > .of-simple-head { justify-content: space-between; padding: 0 12px; flex: none; }
+.of-float-chat-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 10px 12px; }
+.of-float-left-foot { flex: none; padding: 7px 12px; border-top: 1px solid var(--line); font-size: 11px; color: var(--txt-dim); background: var(--panel); }
+.of-float-right > :deep(.obd-root), .of-float-right > :deep(.oi-panel) { flex: 1 1 auto; min-height: 0; height: 100%; }
+
+.of-view-tabs { display: flex; align-items: center; gap: 2px; padding: 3px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); }
+.of-view-tabs button { border: none; background: transparent; color: var(--txt-dim); font-size: 12px; padding: 4px 11px; border-radius: 7px; cursor: pointer; white-space: nowrap; }
+.of-view-tabs button:hover { color: var(--txt); }
+.of-view-tabs button.on { background: var(--bg-soft); color: var(--txt); font-weight: 600; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12); }
+.of-top-team { margin-left: 6px; font-size: 12px; color: var(--txt-dim); max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.of-top-att-pill { border: 1px solid rgba(217, 119, 6, 0.45); background: rgba(245, 158, 11, 0.14); color: #d97706; border-radius: 999px; padding: 4px 10px; font-size: 11.5px; font-weight: 600; cursor: pointer; }
+.of-top-text-btn { border: 1px solid var(--line); background: transparent; color: var(--txt); border-radius: 8px; padding: 4px 10px; font-size: 12px; cursor: pointer; white-space: nowrap; }
+.of-top-text-btn.on, .of-top-text-btn:hover { background: var(--surface); }
+
+.of-boss-bar { flex: none; display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-top: 1px solid var(--line); background: var(--panel); position: relative; z-index: 30; }
+.of-boss-left { flex: none; display: flex; align-items: center; gap: 6px; }
+.of-boss-seg { display: flex; gap: 1px; padding: 2px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); }
+.of-boss-seg button { border: none; background: transparent; color: var(--txt-dim); font-size: 11.5px; padding: 5px 9px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+.of-boss-seg button.on { background: var(--bg-soft); color: var(--accent); font-weight: 600; }
+.of-boss-target-btn { padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--txt); font-size: 12px; cursor: pointer; white-space: nowrap; max-width: 190px; overflow: hidden; text-overflow: ellipsis; }
+.of-boss-target-btn.on { border-color: rgba(var(--accent-rgb), 0.45); color: var(--accent); }
+.of-boss-caret { font-size: 10px; opacity: 0.7; }
+.of-boss-pop { bottom: calc(100% + 10px); left: 0; width: 260px; max-height: 360px; overflow-y: auto; }
+.of-boss-opt-pop { bottom: calc(100% + 10px); left: 0; width: 300px; padding: 10px; }
+.of-boss-mid { flex: 1 1 auto; min-width: 120px; position: relative; }
+.of-boss-mid textarea { width: 100%; box-sizing: border-box; min-height: 38px; max-height: 110px; resize: none; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--line-strong); background: var(--bg-soft); color: var(--txt); font-size: 13px; line-height: 1.45; outline: none; font-family: inherit; }
+.of-boss-mid textarea:focus { border-color: var(--accent); }
+.of-boss-mention-pop { bottom: calc(100% + 8px); top: auto; }
+.of-boss-right { flex: none; display: flex; align-items: center; gap: 8px; }
+.of-boss-preview { max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--txt-dim); }
+.of-boss-stop-all { width: 30px; height: 32px; border-radius: 8px; border: 1px solid rgba(239, 68, 68, 0.3); background: rgba(239, 68, 68, 0.08); color: #dc2626; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+.of-boss-send { display: inline-flex; align-items: center; gap: 5px; padding: 8px 15px; border: none; border-radius: 9px; background: var(--accent); color: #fff; font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+.of-boss-send:disabled { opacity: 0.45; cursor: default; }
+
+.of-cockpit-stage > .of-board-mainview { inset: 0 !important; }
+.of-board-enter-active, .of-board-leave-active { transition: opacity .18s ease, transform .18s ease; }
+.of-board-enter-from, .of-board-leave-to { opacity: 0; transform: translateY(10px); }
+.of-view-tabs button { transition: background .18s ease, color .18s ease, box-shadow .18s ease, transform .12s ease; }
+.of-view-tabs button:active { transform: scale(.96); }
+.of-boss-bar button { transition: background .16s ease, color .16s ease, transform .14s ease, box-shadow .16s ease, filter .16s ease; }
+.of-boss-bar button:not(:disabled):active { transform: scale(.96); }
+.of-boss-send:not(:disabled):hover { filter: brightness(1.08); transform: translateY(-1px); box-shadow: 0 4px 14px rgba(var(--accent-rgb), 0.28); }
+.of-boss-bar.flash { animation: ofBossFlash 1.05s ease-out; }
+@keyframes ofBossFlash { 0% { box-shadow: inset 0 0 0 2px var(--accent); background: rgba(var(--accent-rgb), 0.12); } 100% { box-shadow: inset 0 0 0 0 transparent; background: var(--panel); } }
+.of-float-left { animation: ofFloatL .22s cubic-bezier(.2,.8,.2,1); }
+.of-float-right { animation: ofFloatR .22s cubic-bezier(.2,.8,.2,1); }
+@keyframes ofFloatL { from { opacity: 0; transform: translateX(-14px) scale(.99); } to { opacity: 1; transform: none; } }
+@keyframes ofFloatR { from { opacity: 0; transform: translateX(14px) scale(.99); } to { opacity: 1; transform: none; } }
+
+.of-main-view { position: relative; flex: 1 1 auto; min-height: 0; min-width: 0; display: flex; overflow: hidden; }
+.of-main-view > .of-stage-col, .of-main-view > :deep(.otv-root), .of-main-view > :deep(.odv-root) { flex: 1 1 auto; width: 100%; min-width: 0; }
+.of-main-view .of-float-left, .of-main-view .of-float-right { z-index: 50; background: var(--bg-soft) !important; }
+.of-nav-em { font-style: normal; font-size: 10.5px; padding: 0 5px; border-radius: 999px; background: rgba(59, 130, 246, 0.18); color: #3b82f6; margin-left: 3px; }
+.of-admin-modal-mask { position: fixed; inset: 0; z-index: 2200; background: rgba(0, 0, 0, 0.62); display: flex; align-items: center; justify-content: center; }
+.of-admin-modal { width: min(1240px, calc(100vw - 64px)); height: min(82vh, 860px); background: var(--bg); border: 1px solid var(--line-strong); border-radius: 16px; box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55); display: flex; flex-direction: column; overflow: hidden; animation: ofAdminPop .2s cubic-bezier(.2,.8,.2,1); }
+.of-admin-modal-head { flex: none; display: flex; align-items: center; justify-content: space-between; padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--bg-soft); }
+.of-admin-modal-tabs { display: flex; gap: 4px; padding: 3px; border-radius: 10px; background: var(--surface); border: 1px solid var(--line); }
+.of-admin-modal-tabs button { border: none; background: transparent; color: var(--txt-dim); font-size: 12.5px; padding: 5px 14px; border-radius: 7px; cursor: pointer; transition: background .16s, color .16s, transform .12s; }
+.of-admin-modal-tabs button.on { background: var(--bg-soft); color: var(--txt); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,0.15); }
+.of-admin-modal-tabs button:active { transform: scale(.97); }
+.of-admin-modal-tabs em { font-style: normal; font-size: 11px; color: #d97706; margin-left: 3px; }
+.of-admin-close { width: 28px; height: 28px; border-radius: 8px; border: none; background: transparent; color: var(--txt-dim); font-size: 18px; cursor: pointer; }
+.of-admin-close:hover { background: var(--surface); color: var(--txt); }
+.of-admin-modal-body { flex: 1 1 auto; min-height: 0; display: flex; overflow: hidden; }
+.of-admin-modal-body :deep(.obd-root) { flex: 1 1 auto !important; width: 100% !important; height: 100% !important; max-height: none !important; margin: 0 !important; border: none !important; border-radius: 0 !important; box-shadow: none !important; background: var(--bg) !important; }
+.of-modal-enter-active, .of-modal-leave-active { transition: opacity .18s ease; }
+.of-modal-enter-from, .of-modal-leave-to { opacity: 0; }
+
+@container ofpage (max-width: 1100px) {
+  .of-boss-preview { display: none; }
+  .of-top-team { display: none; }
+  .of-boss-seg button { padding: 5px 6px; }
+}
+@container ofpage (max-width: 860px) {
+  .of-boss-bar { flex-wrap: wrap; }
+  .of-boss-mid { order: -1; flex: 1 1 100%; }
+  .of-float-left, .of-float-right { width: calc(100% - 20px); }
+}
 </style>

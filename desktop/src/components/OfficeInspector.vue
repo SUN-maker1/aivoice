@@ -41,7 +41,7 @@ const emit = defineEmits<{
 }>()
 const boardPreview = computed(() => (props.blackboard || []).slice(0, 6))
 
-const tab = ref<'chat' | 'tasks' | 'brain' | 'memory'>('chat')
+const tab = ref<'chat' | 'tasks' | 'brain' | 'memory'>(props.focusTab === 'chat' || props.focusTab === 'brain' || props.focusTab === 'memory' ? props.focusTab : 'tasks')
 const msgs = ref<Array<{ id: string; role: string; content: string; ts: number }>>([])
 const msgLoading = ref(false)
 const chatInput = ref('')
@@ -62,7 +62,6 @@ const confirmClear = ref(false)
 watch(
   () => [props.focusTab, props.focusSeq, props.simple],
   () => {
-    if (props.simple) { tab.value = 'chat'; return }
     if (props.focusTab === 'chat' || props.focusTab === 'tasks' || props.focusTab === 'brain' || props.focusTab === 'memory') {
       tab.value = props.focusTab
     }
@@ -439,7 +438,7 @@ function fmtTs(ts: number): string {
       </template>
     </div>
 
-    <nav v-if="!simple" class="oi-tabs">
+    <nav class="oi-tabs">
       <button :class="{ on: tab === 'chat' }" @click="tab = 'chat'">私聊</button>
       <button :class="{ on: tab === 'tasks' }" @click="tab = 'tasks'">任务 <em v-if="activeTask">{{ charTasks.filter((t) => t.status === 'running').length }}</em></button>
       <button :class="{ on: tab === 'brain' }" @click="tab = 'brain'">大脑</button>

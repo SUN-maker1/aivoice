@@ -148,8 +148,9 @@ export function handleDisclosureClick(e: MouseEvent): boolean {
     const estFinal = estimateFinalDetailsHeight(det, cEl.getBoundingClientRect().height)
     const firstPlan = measurePlan(estFinal)
     if (!firstPlan) return
-    // 非动画环境（reduced motion / 不支持 ::details-content / jsdom）直接落终值
-    const dur = reduced || !hasDetailsAnim ? 0 : TRACK_MS
+    // 非动画环境（reduced motion / 不支持 ::details-content / jsdom）或本身无高度动画的重卡（fast-open / 命令子项）直接落终值，不跑 360ms rAF 测量
+    const noHeightAnim = det.classList.contains('fast-open') || det.classList.contains('cg-item')
+    const dur = reduced || !hasDetailsAnim || noHeightAnim ? 0 : TRACK_MS
     if (dur === 0) {
       applyScrollPlan(firstPlan.top, firstPlan.stick)
       return

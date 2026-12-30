@@ -5,12 +5,12 @@ import { t } from './lib/i18n'
 import { computed, nextTick, onBeforeUpdate, onMounted, onUnmounted, onUpdated, ref, watch } from 'vue'
 
 
-import { state, ui, codeView, loadStore, saveStore, newConv, activeConv, syncToServer, toast, liveFor } from './lib/state'
+import { state, ui, codeView, loadStore, saveStore, newConv, activeConv, syncToServer, toast, liveFor, type Msg } from './lib/state'
 
 import { loadConfig, closeAll, saveToken, openWsSheet, startPairHeartbeat } from './lib/api'
 
 
-import { sendMessage, scrollToBottom, pauseFollowBottom, updateJumpLatest, applyScrollPlan, resumeStoredTasks } from './lib/chat'
+import { sendMessage, scrollToBottom, pauseFollowBottom, updateJumpLatest, applyScrollPlan, resumeStoredTasks, compactConversationNow } from './lib/chat'
 import { bottomGap, innerScrollConsumesWheel, isScrollUpKey, nextStickAfterScroll, planAnchorKeepScroll } from './lib/scrollFollow'
 import { cancelDisclosureScroll, handleDisclosureClick } from './lib/disclosureScroll'
 import { loadArtifacts, addArtifact } from './lib/artifacts'
@@ -55,7 +55,7 @@ import Welcome from './components/Welcome.vue'
 
 
 import MessageRow from './components/MessageRow.vue'
-import { MESSAGE_WINDOW_CAP, windowMessages, createMessageKeys } from './lib/messageWindow'
+import { MESSAGE_WINDOW_CAP, windowMessages, createMessageKeys, setFixedMessageKey, fixedMessageKeyOf } from './lib/messageWindow'
 import QueueStack from './components/QueueStack.vue'
 
 
@@ -180,7 +180,8 @@ function loadEarlier() {
     requestAnimationFrame(restore)
   })
 }
-const msgKey = createMessageKeys<object>()
+const rawMsgKey = createMessageKeys<object>()
+const msgKey = (m: object): string | number => fixedMessageKeyOf(m) ?? rawMsgKey(m)
 
 /** 消息落位：只有行的集合变了（加载更早 / 切换分支 / 删消息）才量位置，
  *  流式输出每来一段文字都会重渲染，量了也是白量。 */
@@ -249,6 +250,26 @@ const isEmpty = computed(() => !hasMessages.value && !live.value.active)
 
 
 const liveHere = computed(() => live.value.active && state.streamingConvIds.includes(state.activeId))
+
+let liveVmCache: { key: string; m: Msg } | null = null
+const liveVm = computed<Msg | null>(() => {
+  if (!liveHere.value) return null
+  const l = live.value
+  const k = l.turnKey || `lv:${state.activeId}`
+  if (!liveVmCache || liveVmCache.key !== k) {
+    const m: Msg = { role: 'assistant', content: '', ts: Date.now() }
+    setFixedMessageKey(m, k)
+    liveVmCache = { key: k, m }
+  }
+  return liveVmCache.m
+})
+type ChatRenderItem = { key: string | number; m: Msg; realIndex: number; isLive: boolean }
+const renderItems = computed<ChatRenderItem[]>(() => {
+  const out: ChatRenderItem[] = visibleMessages.value.map((v) => ({ key: msgKey(v.m), m: v.m, realIndex: v.realIndex, isLive: false }))
+  const lm = liveVm.value
+  if (lm) out.push({ key: msgKey(lm), m: lm, realIndex: messages.value.length - 1, isLive: true })
+  return out
+})
 
 /** 阻塞型浮层（带全窗遮罩的 Sheet / 收件箱 / 代码阅读器 / 面板）开着时，
  *  把顶栏 + 主内容区设成 inert：鼠标本就点不到（scrim 盖着），补上的是辅助技术口径——
@@ -377,15 +398,17 @@ function onWheel(e: WheelEvent) {
   cancelDisclosureScroll()
   if (e.deltaY === 0) return
   const sc = document.getElementById('scroller')
-  // 内层滚动区（代码块 / 思考详情 / 命令输出）还能朝该方向滚时交给内层；内层到头才交还外层
-  if (innerScrollConsumesWheel(e.target, sc, e.deltaY)) return
+  // 滚轮上滚：即使鼠标停在代码块/思考框/命令输出等内层可滚动区域上，也先解除外层贴底跟随
+  //（本监听器是 passive 不 preventDefault，内层原生上滚照常）。否则内层滚到头前 ui.stick 一直为 true，
+  // 外层会被流式输出持续拉回底部，表现为「上滚不了/被锁住」。内层到头继续下滚交还外层逻辑不变。
   if (e.deltaY < 0) {
     markScrollUpIntent()
     stopOuterFollow()
-  } else {
-    // 只有明确向下滚轮才记录「回到底部意图」
-    wheelDownUntil = Date.now() + 350
+    return
   }
+  if (innerScrollConsumesWheel(e.target, sc, e.deltaY)) return
+  // 只有明确向下滚轮才记录「回到底部意图」
+  wheelDownUntil = Date.now() + 350
 }
 
 /** 点开/收起操作明细时的视口规则（桌面与手机一致）：
@@ -410,6 +433,13 @@ function onScrollerPointerDown(e: PointerEvent) {
 
 function onPointerRelease() {
   if (scrollbarDragging) markUserGesture(500)
+  scrollbarDragging = false
+}
+function onScrollbarPointerMove(e: PointerEvent) {
+  // 原生滚动条拖拽在部分环境不向 window 发 pointerup：任何无按键移动/blur 都立即复位，防 downIntent 永久卡在 true
+  if (scrollbarDragging && e.buttons === 0) onPointerRelease()
+}
+function onScrollbarWindowBlur() {
   scrollbarDragging = false
 }
 
@@ -904,7 +934,7 @@ onMounted(async () => {
   window.addEventListener('keydown', onKeydown)
   window.addEventListener('aivoice-compact', () => {
     if (!state.activeId || state.streaming) return
-    sendMessage(t('压缩当前会话上下文：保留最近 6 轮原文，其余摘要成前情提要，重点保留关键决策、已改文件、验证结果。'))
+    void compactConversationNow(state.activeId)
   })
   window.addEventListener('aivoice-inbox', () => { ui.inbox = true })
   window.addEventListener('aivoice-plan-approved', (e: Event) => {
@@ -992,8 +1022,10 @@ onMounted(async () => {
     scrollerEl.addEventListener('touchstart', onScrollerTouchStart, { passive: true })
     scrollerEl.addEventListener('touchmove', onScrollerTouchMove, { passive: true })
   }
-  window.addEventListener('pointerup', onPointerRelease, { passive: true })
-  window.addEventListener('pointercancel', onPointerRelease, { passive: true })
+  window.addEventListener('pointerup', onPointerRelease, { passive: true, capture: true })
+  window.addEventListener('pointercancel', onPointerRelease, { passive: true, capture: true })
+  window.addEventListener('pointermove', onScrollbarPointerMove, { passive: true, capture: true })
+  window.addEventListener('blur', onScrollbarWindowBlur)
   window.addEventListener('keydown', onFollowKeydown)
 
 
@@ -1064,8 +1096,10 @@ onUnmounted(() => {
     scrollerEl0.removeEventListener('touchstart', onScrollerTouchStart)
     scrollerEl0.removeEventListener('touchmove', onScrollerTouchMove)
   }
-  window.removeEventListener('pointerup', onPointerRelease)
-  window.removeEventListener('pointercancel', onPointerRelease)
+  window.removeEventListener('pointerup', onPointerRelease, true)
+  window.removeEventListener('pointercancel', onPointerRelease, true)
+  window.removeEventListener('pointermove', onScrollbarPointerMove, true)
+  window.removeEventListener('blur', onScrollbarWindowBlur)
   window.removeEventListener('keydown', onFollowKeydown)
 
 
@@ -1178,168 +1212,49 @@ onUnmounted(() => {
         <!-- 长会话窗口化：更早的消息按需加载，避免一次挂载几百条把界面拖卡 -->
         <button v-if="hasEarlier" class="load-earlier" @click="loadEarlier">{{ t('加载更早的消息') }}</button>
 
+        <!-- 流式占位与最终落库消息合并进同一个 v-for、共用固定 key：结束时原地复用同一个 MessageRow 实例与全部 DOM，不再卸载重建 -->
         <MessageRow
-
-
-          v-for="vm in visibleMessages"
-
-
-          :key="msgKey(vm.m)"
-
-          :data-flip="msgKey(vm.m)"
-
-
-          :role="vm.m.role"
-
-
-          :ts="vm.m.ts"
-
-
-          :content="vm.m.content"
-
-
-          :images="vm.m.images"
-
-
-          :files="vm.m.files"
-          :skill="vm.m.skill"
-
-
-          :sources="vm.m.sources"
-
-
-          :ws-files="vm.m.wsFiles"
-
-
-          :error="vm.m.error"
-
-
-          :reasoning="vm.m.reasoning"
-
-
-          :think-segs="vm.m.thinkSegs"
-
-
-          :reasoning-dur="vm.m.reasoningDur"
-
-
-          :todo="vm.m.todo"
-
-
-          :activity="vm.m.activity"
-
-
-          :widgets="vm.m.widgets"
-
-
-          :usage="vm.m.usage"
-
-
-          :elapsed="vm.m.elapsed"
-
-
-          :ttft="vm.m.ttft"
-
-
-          :tps="vm.m.tps"
-
-
-          :actions="vm.m.role === 'assistant' && !!vm.m.content"
-
-
-          :index="vm.realIndex"
-
-
-          :branch-count="branchInfo(vm.realIndex)?.count || 0"
-
-
-          :branch-active="branchInfo(vm.realIndex)?.active ?? -1"
-
-
-          :branch-previews="branchInfo(vm.realIndex)?.previews || []"
-
-
-          :can-regen="vm.m.role === 'assistant' && vm.realIndex === messages.length - 1 && !state.streaming"
-
-
+          v-for="it in renderItems"
+          :key="it.key"
+          :data-flip="it.isLive ? undefined : it.key"
+          :role="it.m.role"
+          :ts="it.isLive ? undefined : it.m.ts"
+          :content="it.isLive ? live.text : it.m.content"
+          :images="it.isLive ? undefined : it.m.images"
+          :files="it.isLive ? undefined : it.m.files"
+          :skill="it.isLive ? undefined : it.m.skill"
+          :sources="it.isLive ? live.sources : it.m.sources"
+          :ws-files="it.isLive ? (live.wsFiles || undefined) : it.m.wsFiles"
+          :error="it.isLive ? live.error : it.m.error"
+          :reasoning="it.isLive ? live.reasoning : it.m.reasoning"
+          :think-segs="it.isLive ? live.thinkSegs : it.m.thinkSegs"
+          :reasoning-dur="it.isLive ? live.reasoningDur : it.m.reasoningDur"
+          :reasoning-sec="it.isLive ? live.reasoningSec : undefined"
+          :todo="it.isLive ? live.todo : it.m.todo"
+          :activity="it.isLive ? live.activity : it.m.activity"
+          :widgets="it.isLive ? (live.widgets || undefined) : it.m.widgets"
+          :usage="it.isLive ? (live.streaming ? null : live.usage) : it.m.usage"
+          :elapsed="it.isLive ? undefined : it.m.elapsed"
+          :ttft="it.isLive ? undefined : it.m.ttft"
+          :tps="it.isLive ? undefined : it.m.tps"
+          :actions="!it.isLive && it.m.role === 'assistant' && !!it.m.content"
+          :index="it.isLive ? undefined : it.realIndex"
+          :branch-count="it.isLive ? 0 : branchInfo(it.realIndex)?.count || 0"
+          :branch-active="it.isLive ? -1 : (branchInfo(it.realIndex)?.active ?? -1)"
+          :branch-previews="it.isLive ? [] : (branchInfo(it.realIndex)?.previews || [])"
+          :can-regen="!it.isLive && it.m.role === 'assistant' && it.realIndex === messages.length - 1 && !state.streaming"
+          :note="it.isLive ? live.note : undefined"
+          :thinking="it.isLive ? live.thinking : undefined"
+          :running-tool="it.isLive ? live.runningTool : undefined"
+          :prep="it.isLive ? live.prep : undefined"
+          :live-sec="it.isLive ? live.elapsedSec : undefined"
+          :streaming="it.isLive ? live.streaming : false"
           @regenerate="regenerate"
           @continue="continueGeneration"
           @rewind="rewind"
           @fork="forkConv"
-
-
-          @switch-branch="switchBranch(vm.realIndex - 1, $event)"
-
-
+          @switchBranch="switchBranch(it.realIndex - 1, $event)"
           @edit="onEdit"
-
-
-        />
-
-
-        <MessageRow
-
-
-          v-if="liveHere"
-
-
-          role="assistant"
-
-
-          :content="live.text"
-
-
-          :sources="live.sources"
-
-
-          :error="live.error"
-
-
-          :reasoning="live.reasoning"
-
-
-          :reasoning-dur="live.reasoningDur"
-
-
-          :reasoning-sec="live.reasoningSec"
-
-
-          :think-segs="live.thinkSegs"
-
-
-          :ws-files="live.wsFiles || undefined"
-
-
-          :todo="live.todo"
-
-
-          :activity="live.activity"
-
-
-          :widgets="live.widgets || undefined"
-
-
-          :note="live.note"
-
-
-          :thinking="live.thinking"
-
-
-          :running-tool="live.runningTool"
-
-
-          :prep="live.prep"
-
-
-          :usage="live.streaming ? null : live.usage"
-
-
-          :live-sec="live.elapsedSec"
-
-
-          :streaming="live.streaming"
-
-
         />
 
         <!-- 排队队列：渲染在对话流里、与用户消息同一右侧对齐（Kimi Code 式气泡堆叠） -->

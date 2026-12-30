@@ -151,6 +151,18 @@ export function recordWorkMemory(
     return
   }
 
+  // Shell 命令实际写入/改动的源码文件也记入改动列表（此前只记 write_file/edit_file，脚本改代码在工作记忆里隐身）
+  if (toolName === 'ws_run_command' && Array.isArray(result.changedFiles)) {
+    for (const rawP of result.changedFiles.slice(0, 20)) {
+      const p = String(rawP || '').replace(/\\/g, '/').trim()
+      if (!p) continue
+      const item: WorkMemoryFile = { path: p, round }
+      const i = mem.modified.findIndex((x) => x.path === item.path)
+      if (i >= 0) mem.modified.splice(i, 1)
+      pushCapped(mem.modified, item, CAP_MODIFIED)
+    }
+  }
+
   // 命令：记命令、退出码与首条报错（失败时最有价值）
   if (toolName === 'ws_run_command' && typeof result.exit === 'number') {
     const cmd = String(result.cmd || a.command || '').replace(/\s+/g, ' ').trim().slice(0, 200)

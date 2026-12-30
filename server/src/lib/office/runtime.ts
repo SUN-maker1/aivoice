@@ -10,6 +10,7 @@ import { isQuotaExhausted } from '../../failover.js'
 import { confirmRouteHandler, answerChoiceRouteHandler, isPendingCardOpen, onPendingCardResolved } from '../../tools.js'
 import { startServerChatRun } from '../../chat.js'
 import { OfficeRepository } from './store.js'
+import { extractPromptWantsFileWrite, listRecentWorkspaceFiles, verifyWorkTaskWrites } from './deliverables.js'
 import {
   OFFICE_CAPABILITIES,
   extractJsonObject,
@@ -52,7 +53,7 @@ import {
 type Cfg = Record<string, any>
 type Stores = { cfg: ConfigStore; sessions: SessionStore }
 
-export type ChatRunResult = { cancelled: boolean; text: string; error: string; usage: Cfg | null }
+export type ChatRunResult = { cancelled: boolean; text: string; error: string; usage: Cfg | null; turnStatus?: string; forcedFinal?: boolean }
 export type OfficeChatRunner = (body: Cfg, onEvent: (ev: Cfg) => void) => {
   taskId: string
   promise: Promise<ChatRunResult>
@@ -889,10 +890,12 @@ export class OfficeRuntime {
         }
       }
     }
-    // 写文件/生成网页代码意图若自动落到无 files_write 权限的角色（如只读主管），自动改派给可写成员防权限拒绝与返工空转
-    const wantsFileWrite = /(写|生成|做|实现|开发|画|制作|导出|保存).*(网页|页面|html|脚本|代码|文件|程序|游戏|工具|应用|3d|3D|渲染图|图表|表格)/.test(prompt) || /\.(html|htm|py|js|ts|vue|css)/i.test(prompt)
+    // 写文件/生成网页代码意图若自动落到无 files_write 权限的角色（如只读主管兜底），自动改派给可写成员防权限拒绝与返工空转。
+    // 只有用户显式勾选成员或 @名字 才视为指定对象；自动路由未选到人时 targetIds 为空，同样允许改派。
+    const wantsFileWrite = extractPromptWantsFileWrite(prompt)
+    const isExplicitTarget = (Array.isArray(input.targetIds) && input.targetIds.length > 0) || targetIds.length > 0
     const canWriteFile = (c: Cfg) => Array.isArray(c.capabilities) && c.capabilities.includes('files_write') && c.permission !== 'readonly'
-    if (wantsFileWrite && !targetIds.length && (resolvedMode === 'direct' || resolvedMode === 'parallel')) {
+    if (wantsFileWrite && !isExplicitTarget && (resolvedMode === 'direct' || resolvedMode === 'parallel')) {
       const cur = resolvedTargets.map((id) => this.chars.get(id)).filter((c): c is Cfg => !!c)
       if (cur.length && !cur.some(canWriteFile)) {
         const writer = chars.find((c) => canWriteFile(c) && /前端|后端|开发|工程|全栈|自动化|运维/.test(c.role || '')) || chars.find(canWriteFile)
@@ -1302,10 +1305,21 @@ export class OfficeRuntime {
     if (t.groupId && this.groups.get(t.groupId) && !isMetaTask) promptParts.push(`【协同总目标】\n${this.groups.get(t.groupId)!.prompt}`)
     let userContent = promptParts.join('\n\n')
 
+    const baseCapTools = resolveCapabilityTools(c.capabilities, c.customTools)
+    // 用户显式点名某角色（非只读权限）直接做工作但角色缺 files_write（如主管默认只读能力包）时，仅在本次任务 payload 临时补写文件工具，不回写角色存档
+    const grantWriteForTask = !isMetaTask && t.kind === 'work' && t.mode === 'direct' && c.permission !== 'readonly' && !(Array.isArray(c.capabilities) && c.capabilities.includes('files_write'))
+    const mergedTools = grantWriteForTask ? [...new Set([...baseCapTools, 'ws_write_file', 'ws_edit_file', 'ws_replace_in_files'])] : baseCapTools
+    const allTools = mergedTools
+    const toolsAllow = isMetaTask ? allTools.filter((t) => t !== 'ask_choice') : allTools
+    const hasBrowserTool = toolsAllow.includes('ws_browser') || toolsAllow.includes('ws_preview')
+    const capLine = `【本工位工具权限底线】本次允许：文件写入=${toolsAllow.includes('ws_write_file') ? '是' : '否'}${grantWriteForTask ? '（本任务临时授予）' : ''}、运行命令/脚本测试=${toolsAllow.includes('ws_run_command') ? '是' : '否'}、浏览器预览截图=${hasBrowserTool ? '是' : '否'}。只能通过实际工具调用完成任务：未调用写文件工具（或命令脚本已真实落盘）并成功写入磁盘，严禁声称文件已写入/已生成；没有命令或浏览器权限时，严禁声称跑过 Node 测试、自动对局或浏览器截图验证。${!hasBrowserTool ? '本工位未授予浏览器预览截图权限，不要调用 ws_tool_search 找预览工具，也不要在命令行启动浏览器截图绕过权限限制。' : ''}若缺必要工具，如实说明缺什么并给出可执行代码或建议，绝不可编造已完成事实。`
+    promptParts.push(capLine)
+    userContent = promptParts.join('\n\n')
+
     let messages: any[] = selected.map((m: Cfg) => ({ role: 'user' === m.role ? 'user' : 'assistant', content: m.content }))
     if (continuation) {
       messages = [{ role: 'user', content: t.prompt }, { role: 'assistant', content: continuation.prevReport.slice(0, 5000) }]
-      userContent = `【老板迟到送达的现场补充 · 请合并进最终交付】你刚才已交付一版（见上方 assistant 内容），但以下补充在那次输出前没来得及进入模型上下文。请结合你的上一版与这些补充直接输出修订后的最终完整交付：\n${continuation.supplements.join('\n').slice(0, 4000)}`
+      userContent = `【老板迟到送达的现场补充 · 请合并进最终交付】你刚才已交付一版（见上方 assistant 内容），但以下补充在那次输出前没来得及进入模型上下文。请结合你的上一版与这些补充直接输出修订后的最终完整交付：\n${continuation.supplements.join('\n').slice(0, 4000)}\n\n${capLine}`
     }
     messages.push({ role: 'user', content: userContent })
 
@@ -1329,8 +1343,6 @@ export class OfficeRuntime {
       }
     }
 
-    const allTools = resolveCapabilityTools(c.capabilities, c.customTools)
-    const toolsAllow = isMetaTask ? allTools.filter((t) => t !== 'ask_choice') : allTools
     const body: Cfg = {
       conv_id: `office_${c.id}`,
       messages,
@@ -1350,9 +1362,10 @@ export class OfficeRuntime {
       office_persona: isMetaTask || c.contextSources?.persona === false ? '' : this.personaTextFor(c),
       context_brief: briefParts.join('\n\n'),
       max_rounds: isReview ? 3 : (isSummary || isAssist) ? 4 : (c.maxRounds || 16),
-      max_tokens: isReview ? 2048 : isSummary ? 4096 : 8192,
+      max_tokens: isReview ? 2048 : isSummary ? 4096 : 16384,
       token_soft: isReview || isSummary ? 100_000 : 400_000,
       token_hard: isReview || isSummary ? 150_000 : 600_000,
+      token_budget_cached_weight: 0.1, // token_soft/hard 按加权预算计（缓存命中不按 100% 新输入算），避免高缓存命中正常任务被 40 万账面量掐停
     }
 
     const userLogContent = (!isMetaTask && (t.reworkCount || 0) > 0) ? `【第 ${t.reworkCount} 次返工意见】${t.lastFeedback}`.slice(0, 4000) : String(t.prompt || '').slice(0, 8000)
@@ -1399,6 +1412,29 @@ export class OfficeRuntime {
         latest.error = cleanError(res.error || latest.error) || '执行失败'
       } else {
         latest.status = 'done'
+        if (latest.kind === 'work' && !latest.isAssist) {
+          try {
+            const wsId0 = latest.execWsId || latest.wsId || c.wsId || ''
+            const baseRaw = latest.worktree && !latest.worktree.cleaned && latest.worktree.path ? latest.worktree.path : this.workspacePathOf(String(wsId0))
+            const chk = verifyWorkTaskWrites({
+              baseDir: baseRaw ? resolve(String(baseRaw)) : '',
+              files: latest.files || [],
+              startedAt: Number(latest.startedAt || latest.createdAt || 0),
+              report: latest.report || '',
+            })
+            if (!chk.ok) { latest.status = 'failed'; latest.error = chk.reason }
+          } catch { /* 落盘核验异常不阻塞 */ }
+        }
+      }
+      // 轮数/token 保险丝触发的收尾（limit）不再静默洗成普通 done：打上 budgetStopped 标记并在汇报末尾写明
+      const stoppedByBudget = res.turnStatus === 'limit' || res.forcedFinal === true || (res.usage && res.usage.forced_final === true)
+      if (latest.status === 'done' && stoppedByBudget) {
+        latest.budgetStopped = true
+        const limitNote = '（系统状态说明：本轮因触发工具轮数或加权预算保险丝提前进入收尾，以上为截至收尾时的交付说明，可能仍有未完成项，请对照实际文件与验证结果核对。）'
+        if (!String(latest.report || '').includes('（系统状态说明：本轮因触发工具轮数')) {
+          latest.report = `${latest.report || ''}\n\n---\n${limitNote}`
+          latest.liveText = latest.report
+        }
       }
       let boardPosted = 0
       let pendingPeerRequests: Array<{ targetCharId: string; targetName: string; request: string }> = []
@@ -1581,6 +1617,12 @@ export class OfficeRuntime {
         // 即便工具因写后检查提示 ok:false，文件只要已落盘（summary 以「已写入/已编辑」开头）也属于真实产出
         const writtenOnDisk = tool.ok !== false || /^(已写入|已编辑)/.test(String(tool.summary || ''))
         if (p && writtenOnDisk && !t.files.includes(p)) t.files.push(p)
+      }
+      if (tName === 'ws_run_command' && Array.isArray(tool.changedFiles) && !tool.scope_rolled_back) {
+        for (const cf of tool.changedFiles) {
+          const p = String(cf || '').trim()
+          if (p && !t.files.includes(p)) t.files.push(p)
+        }
       }
       if (tName === 'ws_run_command' && !tool.quiet && (tool.output !== undefined || tool.cmd !== undefined)) {
         t.runLogs = [...(Array.isArray(t.runLogs) ? t.runLogs : []), {
@@ -1774,10 +1816,14 @@ export class OfficeRuntime {
     if (!t) return null
     const items: Cfg[] = []
     const seenNames = new Set<string>()
+    const seenRel = new Set<string>()
     const push = (it: Cfg) => {
+      const relKey = String(it.relPath || '').replace(/\\/g, '/').toLowerCase()
+      if (relKey && seenRel.has(relKey)) return
       const key = `${it.source}:${it.source === 'deliverable' ? it.index : encodeURIComponent(it.relPath || it.name)}`
       items.push({ ...it, key })
       seenNames.add(String(it.name).toLowerCase())
+      if (relKey) seenRel.add(relKey)
     }
     for (const d of (t.deliverables || [])) {
       push({ key: '', name: d.name, kind: d.kind === 'html' ? 'html' : d.kind === 'report' ? 'report' : this.resultKindOf(d.name), source: 'deliverable', index: d.index, relPath: d.path || '', size: d.size })
@@ -1786,14 +1832,19 @@ export class OfficeRuntime {
     const wsId = t.execWsId || t.wsId || this.chars.get(t.characterId)?.wsId || ''
     if (base && existsSync(base)) {
       try {
-        const exts = new Set(['.html', '.htm', '.md', '.markdown', '.csv', '.tsv', '.json', '.js', '.mjs', '.cjs', '.ts', '.py', '.css', '.txt'])
-        const extras = readdirSync(base)
-          .filter((name) => !name.startsWith('.') && name !== 'package-lock.json' && exts.has(extname(name).toLowerCase()) && !seenNames.has(name.toLowerCase()))
-          .map((name) => ({ name, st: statSync(join(base, name)) }))
-          .filter((x) => x.st.isFile() && x.st.size <= 4 * 1024 * 1024)
-          .sort((a, b) => b.st.mtimeMs - a.st.mtimeMs)
-          .slice(0, 16)
-        for (const f of extras) push({ name: f.name, kind: this.resultKindOf(f.name), source: 'workspace', relPath: f.name, size: f.st.size })
+        // 只补「本任务时间窗内新增/修改」或 t.files 真实记录过的文件；递归到 3 层子目录，绝不把根目录旧项目 index.html 混进当前任务
+        const startMs = Number(t.startedAt || t.createdAt || 0) - 5000
+        const extras = listRecentWorkspaceFiles({ baseDir: base, startMs, maxDepth: 3, maxFiles: 24, includePaths: t.files || [] })
+        for (const f of extras) {
+          if (!f.relPath.includes('/') && seenNames.has(f.name.toLowerCase())) continue
+          push({
+            name: f.relPath.includes('/') ? f.relPath : f.name,
+            kind: this.resultKindOf(f.name),
+            source: 'workspace',
+            relPath: f.relPath,
+            size: f.size,
+          })
+        }
       } catch { /* ignore */ }
     }
     const order: Record<string, number> = { html: 0, md: 1, csv: 2, code: 3, report: 4 }
@@ -1849,23 +1900,18 @@ export class OfficeRuntime {
         seenRel.add(normP)
         items.push({ name: basename(normP), kind: /\.html?$/i.test(normP) ? 'html' : 'file', index: items.length, path: normP })
       }
-      // 补收脚本运行过程中生成的工作区文件（例如 node analyze.js 写出的 summary.md）
+      // 补收任务执行时间窗内落盘的文件（含 games/tetris/index.html 这类子目录产物）
       try {
         const wsId = t.execWsId || t.wsId || this.chars.get(t.characterId)?.wsId || ''
         const baseRaw = t.worktree && !t.worktree.cleaned && t.worktree.path ? t.worktree.path : this.workspacePathOf(String(wsId))
         const base = baseRaw ? resolve(baseRaw) : ''
         const startMs = Number(t.startedAt || t.createdAt || 0) - 5000
         if (base && existsSync(base)) {
-          const exts = new Set(['.html', '.htm', '.md', '.csv', '.tsv', '.json', '.js', '.mjs', '.cjs', '.ts', '.py', '.txt'])
-          const found = readdirSync(base)
-            .filter((name) => !name.startsWith('.') && name !== 'package-lock.json' && exts.has(extname(name).toLowerCase()))
-            .map((name) => ({ name, st: statSync(join(base, name)) }))
-            .filter((x) => x.st.isFile() && x.st.mtimeMs >= startMs && x.st.size <= 4 * 1024 * 1024)
-            .sort((a, b) => b.st.mtimeMs - a.st.mtimeMs)
+          const found = listRecentWorkspaceFiles({ baseDir: base, startMs, maxDepth: 3, maxFiles: 14 })
           for (const f of found) {
-            if (items.length >= 14 || seenRel.has(f.name)) continue
-            seenRel.add(f.name)
-            items.push({ name: f.name, kind: /\.html?$/i.test(f.name) ? 'html' : 'file', index: items.length, path: f.name })
+            if (items.length >= 14 || seenRel.has(f.relPath)) continue
+            seenRel.add(f.relPath)
+            items.push({ name: f.relPath.includes('/') ? f.relPath : f.name, kind: /\.html?$/i.test(f.name) ? 'html' : 'file', index: items.length, path: f.relPath })
           }
         }
       } catch { /* 目录扫描失败不影响已有交付 */ }

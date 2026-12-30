@@ -1,8 +1,11 @@
 <script setup lang="ts">
 /** 命令详情卡（Kimi Code 式：顶栏 shell 名/复制、独立命令块、输出分区 + 底部展开栏）。
- *  单条命令行与命令折叠组内的子项共用，预览展开/复制状态各自独立。 */
-import { computed, onUnmounted, ref } from 'vue'
-import { buildCommandOutputPreview } from '../lib/codePreview'
+ *  单条命令行与命令折叠组内的子项共用，预览展开/复制状态各自独立。
+ *  大输出：小批首屏即时渲染，其余按 rAF 分批补齐；代码高亮只对已挂载窗口增量计算，
+ *  行节点按批次进入 DOM，避免单次挂载几千行卡死主线程。 */
+import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { buildCommandOutputPreview, termLineSegs } from '../lib/codePreview'
+import { highlightLinesStream, createStreamHLCache } from '../lib/codehl'
 import { cleanCommandText, shellKindLabel } from '../lib/toolGrouping'
 import { t } from '../lib/i18n'
 import { toast } from '../lib/state'
@@ -13,21 +16,105 @@ const props = withDefaults(defineProps<{
   cmd?: string
   out?: string
   ok?: boolean
+  /** 后端执行 shell 类型（cmd / powershell 等），a.cmd 本身不带 cmd: 前缀时用它识别卡片标题 */
+  shell?: string
   /** 运行中骨架模式（X 式预处理）：命令参数生成 / 执行等待输出阶段先出完整卡片框架与骨架占位 */
   running?: boolean
   /** 命令参数仍在流式生成中（命令还没写完：已有部分跟打字光标，无文字时出骨架条） */
   composing?: boolean
 }>(), { running: false, composing: false })
 
+const INITIAL_BATCH = 160
+const NEXT_BATCH = 400
+
 const info = computed(() => buildCommandOutputPreview(props.cmd || '', props.out || ''))
 const lineCount = computed(() => cmdLines(props.out).length)
 const cleanCmd = computed(() => cleanCommandText(props.cmd))
-const kindLabel = computed(() => shellKindLabel(props.cmd, t('act.command')))
-// 普通终端日志默认自动折行（长路径/长句完整显示，不被横向裁掉）；需要原始列对齐时手动切「原始对齐」
+const kindLabel = computed(() => {
+  const k = String(props.shell || '').trim().toLowerCase()
+  if (k === 'cmd') return 'CMD'
+  if (k === 'powershell' || k === 'pwsh') return 'PowerShell'
+  if (k === 'bash' || k === 'sh' || k === 'zsh') return 'Shell'
+  return shellKindLabel(props.cmd, t('act.command'))
+})
+// 默认自动折行（长路径/长句完整显示）；点「原始对齐」切到 pre 列对齐横向滚动
 const wrapLines = ref(true)
-const effectivePre = computed(() => info.value.isCode || !wrapLines.value)
+const effectivePre = computed(() => !wrapLines.value)
 const showOutSkeleton = computed(() => props.running && lineCount.value === 0)
 const statusText = computed(() => (props.composing ? t('act.cmdGenerating') : t('act.cmdExecuting')))
+
+const mountedCount = ref(INITIAL_BATCH)
+const htmlCacheMap = shallowRef<Record<number, string>>({})
+let rafId: number | null = null
+
+function cancelPendingBatch() {
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId)
+    rafId = null
+  }
+}
+
+function scheduleFill() {
+  cancelPendingBatch()
+  const total = info.value.rawLines.length
+  const code = info.value.isCode
+  if (!code) {
+    mountedCount.value = Math.min(total, INITIAL_BATCH)
+    htmlCacheMap.value = {}
+    if (mountedCount.value < total) {
+      const stepBatch = () => {
+        rafId = null
+        const next = Math.min(total, mountedCount.value + NEXT_BATCH)
+        mountedCount.value = next
+        if (next < total) rafId = requestAnimationFrame(stepBatch)
+      }
+      rafId = requestAnimationFrame(stepBatch)
+    }
+    return
+  }
+  // 代码输出：先用纯文本行首屏即出，再增量补高亮与后续行
+  const cache = createStreamHLCache()
+  const texts = info.value.rawLines
+  const lang = info.value.lang
+  const firstN = Math.min(total, INITIAL_BATCH)
+  mountedCount.value = firstN
+  const html = highlightLinesStream(texts.slice(0, firstN).join('\n'), lang, cache)
+  const map: Record<number, string> = {}
+  for (let i = 0; i < html.length; i++) map[i] = html[i] || ''
+  htmlCacheMap.value = map
+  if (firstN < total) {
+    const stepCode = () => {
+      rafId = null
+      const next = Math.min(total, mountedCount.value + NEXT_BATCH)
+      const batchHtml = highlightLinesStream(texts.slice(0, next).join('\n'), lang, cache)
+      const nextMap: Record<number, string> = { ...htmlCacheMap.value }
+      for (let i = mountedCount.value; i < batchHtml.length; i++) nextMap[i] = batchHtml[i] || ''
+      htmlCacheMap.value = nextMap
+      mountedCount.value = next
+      if (next < total) rafId = requestAnimationFrame(stepCode)
+    }
+    rafId = requestAnimationFrame(stepCode)
+  }
+}
+
+watch(() => [props.cmd, props.out, info.value.lang, info.value.isCode] as const, scheduleFill, { immediate: true })
+onUnmounted(cancelPendingBatch)
+
+const viewRows = computed(() => {
+  const n = Math.min(info.value.rawLines.length, Math.max(INITIAL_BATCH, mountedCount.value))
+  const out: { idx: number; no: number | string; text: string; html: string | null; segs: { t: string; wide: boolean }[] | null }[] = []
+  for (let i = 0; i < n; i++) {
+    const text = info.value.isCode ? (info.value.rawLines[i] || ' ') : (info.value.displayLines[i] || ' ')
+    out.push({
+      idx: i,
+      no: info.value.nos[i] ?? i + 1,
+      text,
+      html: info.value.isCode ? (htmlCacheMap.value[i] ?? null) : null,
+      segs: info.value.isCode ? null : termLineSegs(text),
+    })
+  }
+  return out
+})
 
 function cmdLines(out?: string): string[] {
   return String(out || '').replace(/\r\n/g, '\n').split('\n').filter((l, i, a) => !(i === a.length - 1 && l === ''))
@@ -83,7 +170,7 @@ async function copyCmdText(text: string, key: string, ev?: Event) {
         <span v-if="lineCount" class="cmd-line-count">{{ t('{n} 行', { n: String(lineCount) }) }}</span>
         <span v-else-if="showOutSkeleton" class="cmd-line-count">{{ composing ? t('act.cmdAwaitRun') : t('act.cmdAwaitOut') }}</span>
         <button
-          v-if="lineCount && !info.isCode"
+          v-if="lineCount"
           type="button"
           class="cmd-wrap-btn"
           :class="{ raw: !wrapLines }"
@@ -96,10 +183,13 @@ async function copyCmdText(text: string, key: string, ev?: Event) {
       <div class="cmd-out-scroll code-surface" :class="{ 'is-code': info.isCode, nowrap: effectivePre }" :style="{ maxHeight: lineCount ? '440px' : 'none' }">
         <template v-if="lineCount">
           <template v-if="info.isCode">
-            <div v-for="(h, li) in info.htmlLines" :key="li" class="cmd-out-ln has-no"><span class="cmd-out-no">{{ li + 1 }}</span><span class="cmd-out-code" v-html="h || ' '"></span></div>
+            <div v-for="r in viewRows" :key="r.idx" class="cmd-out-ln has-no"><span class="cmd-out-no">{{ r.no }}</span><span class="cmd-out-code" v-html="r.html ?? ''" v-if="r.html !== null"></span><span class="cmd-out-code" v-else>{{ r.text }}</span></div>
           </template>
           <template v-else>
-            <div v-for="(ln, li) in info.rawLines" :key="li" class="cmd-out-ln">{{ ln || ' ' }}</div>
+            <div v-for="r in viewRows" :key="r.idx" class="cmd-out-ln" :class="{ 'has-no': info.gutter }">
+              <template v-if="info.gutter"><span class="cmd-out-no">{{ r.no }}</span><span class="cmd-out-code"><span v-for="(s, si) in r.segs || []" :key="si" :class="{ wch: s.wide }">{{ s.t }}</span></span></template>
+              <template v-else><span v-for="(s, si) in r.segs || []" :key="si" :class="{ wch: s.wide }">{{ s.t }}</span></template>
+            </div>
           </template>
         </template>
         <div v-else-if="showOutSkeleton" class="cmd-out-skel">
@@ -318,6 +408,7 @@ async function copyCmdText(text: string, key: string, ev?: Event) {
   overflow-y: auto;
   overflow-x: hidden;
   padding: 6px 0 8px;
+  tab-size: 4;
   scrollbar-width: thin;
   scrollbar-color: rgba(128, 128, 128, 0.34) transparent;
   /* 终端输出关掉连字与字距微调：避免 -> / => 连字变宽破坏列对齐 */
@@ -353,7 +444,7 @@ async function copyCmdText(text: string, key: string, ev?: Event) {
   word-break: break-word;
   user-select: text;
 }
-/* 原始对齐模式（或代码高亮）：保持不换行 + 横向滚动 */
+/* 原始对齐模式：保持不换行 + 横向滚动 */
 .cmd-out-scroll.nowrap .cmd-out-ln {
   width: max-content;
   min-width: 100%;
@@ -368,10 +459,13 @@ async function copyCmdText(text: string, key: string, ev?: Event) {
 .cmd-out-ln.has-no {
   display: flex;
   padding: 0;
-  align-items: stretch;
-  width: max-content;
+  align-items: flex-start;
+  width: 100%;
   min-width: 100%;
   min-height: 20px;
+}
+.cmd-out-scroll.nowrap .cmd-out-ln.has-no {
+  width: max-content;
   white-space: pre;
 }
 .cmd-out-no {
@@ -379,8 +473,10 @@ async function copyCmdText(text: string, key: string, ev?: Event) {
   left: 0;
   z-index: 1;
   flex: none;
-  width: 48px;
-  padding-right: 12px;
+  min-width: 46px;
+  width: max-content;
+  max-width: 84px;
+  padding: 0 12px 0 10px;
   text-align: right;
   font-size: 11px;
   line-height: 20px;
@@ -390,12 +486,28 @@ async function copyCmdText(text: string, key: string, ev?: Event) {
   font-variant-numeric: tabular-nums;
 }
 .cmd-out-code {
-  flex: none;
-  padding-right: 20px;
+  flex: 1;
+  min-width: 0;
+  padding-right: 16px;
   font: inherit;
   line-height: inherit;
   color: var(--code-text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.cmd-out-scroll.nowrap .cmd-out-code {
+  flex: none;
   white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+/* 全角字符定宽 2ch 居中：2ch 取容器首个字体（JetBrains Mono）的字符步进，
+   使汉字后面的列严格对齐 cmd 按 2 列宽计算的列位置 */
+.cmd-out-ln .wch {
+  display: inline-block;
+  width: 2ch;
+  text-align: center;
 }
 .cmd-out-empty {
   font-size: 11.5px;

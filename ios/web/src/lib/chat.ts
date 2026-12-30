@@ -23,8 +23,45 @@ import { enqueueServerAudio, enqueueSpeechChunk, stopSpeaking, waitTtsIdle } fro
 import { openSettings, apiHeaders, withToken } from './api'
 import { playDoneSound } from './sound'
 import { shrinkDataUrl } from './images'
-import { activeModelMeta, modelMeta } from './models'
+import { activeModel, activeModelMeta, modelMeta } from './models'
 import { retractTrailingCommentary } from './toolText'
+
+
+/** 手动 /compact：直接调后端真实压缩接口（原文先落盘存档、可撤销） */
+export async function compactConversationNow(convId: string): Promise<void> {
+  const conv = state.convs.find((c: Conv) => c.id === convId)
+  if (!conv) return
+  if ((state as any).streaming || (state as any).streamingConvIds?.includes?.(convId)) {
+    toast('正在生成回答，请等本轮结束后再压缩上下文')
+    return
+  }
+  const model = activeModel()?.model || undefined
+  try {
+    const cleanMsgs = conv.messages
+      .filter((m: Msg) => !m.error && (m.role === 'user' || m.role === 'assistant'))
+      .map((m: Msg) => ({ role: m.role, content: m.content || '' }))
+    const res = await fetch(withToken('/api/chat/compact'), {
+      method: 'POST',
+      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ conv_id: conv.id, messages: cleanMsgs, keep: 6, model }),
+    })
+    const body = await res.json().catch(() => null)
+    if (!body?.ok || !(Number(body.cutCount) > 0) || !String(body.digest || '').trim()) {
+      toast(body?.message || body?.error || '当前上下文无需压缩或压缩失败，历史未改动')
+      return
+    }
+    const cleanMsgs2 = conv.messages.filter((m: Msg) => !m.error && (m.role === 'user' || m.role === 'assistant'))
+    const tail = cleanMsgs2.slice(Number(body.cutCount))
+    if (!tail.length) { toast('当前上下文无需压缩，历史未改动'); return }
+    pushUndoSnapshot(conv.id)
+    const digestMsg: Msg = { role: 'assistant', content: '【前情提要（自动压缩）】\n' + body.digest, ts: Date.now() }
+    conv.messages = [digestMsg, ...tail]
+    saveStore()
+    toast('上下文已压缩（可用撤销恢复）')
+  } catch (e: any) {
+    toast('压缩上下文失败，历史未改动：' + String(e?.message || e).slice(0, 60))
+  }
+}
 
 export function splitSentences(buf: string, force: boolean) {
   const parts: string[] = []
@@ -59,14 +96,16 @@ export function isProgrammaticScroll() {
   return scrollFollow.isProgrammatic()
 }
 
-/** 非 force 只在 ui.stick 为 true 时滚底；rAF 执行前还会再查一次最新 stick。 */
-export function scrollToBottom(force = false, smooth = false) {
+/** 非 force 只在 ui.stick 为 true 时滚底；传 convId 时仅允许当前可见对话滚底（跨会话互斥），rAF 执行前也会复核归属。 */
+export function scrollToBottom(force = false, smooth = false, convId?: string) {
+  if (convId !== undefined && convId !== state.activeId) return
   const sc = document.querySelector<HTMLElement>('#scroller')
+  const owned = () => convId === undefined || convId === state.activeId
   const ok = scrollFollow.scrollToBottom(sc, {
     force,
     smooth,
-    getStick: () => ui.stick,
-    setStick: (v) => { ui.stick = v; if (v) ui.lastUserScrollAt = 0 },
+    getStick: () => ui.stick && owned(),
+    setStick: (v) => { if (!owned()) return; ui.stick = v; if (v) ui.lastUserScrollAt = 0 },
   })
   if (!ok) { updateJumpLatest(); return }
   ui.jumpLatest = false
@@ -206,7 +245,7 @@ async function sendImageGen(conv: Conv, prompt: string, model: string) {
   }
   conv.ts = Date.now()
   saveStore()
-  nextTick(() => scrollToBottom(true))
+  nextTick(() => scrollToBottom(true, false, conv.id))
 
   live.active = true
   live.text = ''
@@ -259,7 +298,7 @@ async function sendImageGen(conv: Conv, prompt: string, model: string) {
   state.streaming = false
   conv.ts = Date.now()
   saveStore(true)
-  nextTick(() => scrollToBottom(false))
+  nextTick(() => scrollToBottom(false, false, conv.id))
 }
 
 export async function sendMessage(text: string, opts: SendOpts = {}) {
@@ -323,10 +362,10 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     resuming && lastMsg?.role === 'assistant' && (opts.continue || !!opts.taskId) ? lastMsg : null
   if (continuationTarget?.error) continuationTarget.error = undefined
   saveStore()
-  ui.stick = true
+  if (conv.id === state.activeId) ui.stick = true
   // 用户消息刚插进列表就先贴一次底：等首字往往要 1s+，这段时间里
   // 输入框（尤其键盘弹起时）会把刚发的消息挡住半截。
-  nextTick(() => scrollToBottom(true))
+  nextTick(() => scrollToBottom(true, false, conv.id))
 
   live.active = true
   live.text = continuationTarget?.content || ''
@@ -442,7 +481,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       const batch = parts.join('').replace(/\n+/g, ' ').trim()
       if (batch && state.speakOn && ui.voiceOpen && !wantServerTts) enqueueSpeechChunk(batch)
     }
-    scrollToBottom(false)
+    scrollToBottom(false, false, conv.id)
   }
 
   /* 网络 chunk 直接渲染：每帧最多刷一次，把「攒够字数才吐」的逐字机打节奏去掉了
@@ -450,6 +489,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
      文字随网络到达即时出现；md.ts 的稳定增量渲染保证长文不重排、不掉帧。
      切后台时 rAF 停摆，直接同步吐出，TTS 队列不饿着。 */
   const paint = () => {
+    if (resetPending && full.length > 0) shown = ''
     if (shown.length >= full.length) {
       if (drainResolve) {
         const done = drainResolve
@@ -478,6 +518,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
 
   /** 网络收完后等渲染追平再结束（rAF 停走时有 3s 兜底直接吐完） */
   const drainText = () => {
+    if (resetPending && full.length > 0) shown = ''
     if (shown.length >= full.length) return Promise.resolve()
     return new Promise<void>((resolve) => {
       drainResolve = resolve
@@ -644,17 +685,25 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             // 否则长任务里「改完一段→下一段思考」的间隙界面零反馈（看起来像卡死）；
             // 正文一恢复，reveal() 会把它清掉
             live.note = '正在思考…'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.compact) {
             const c = obj.compact
-            const keep = Math.max(2, Number(c.keep) || 6)
-            const tail = conv.messages.slice(-keep)
-            const digest: Msg = { role: "assistant", content: "【前情提要】" + (c.digest || ""), ts: Date.now() }
+            const digestText = String(c.digest || '').trim()
+            let cutCount = Math.trunc(Number(c.cutCount || 0))
+            const cleanTailList = conv.messages.filter((m) => !m.error && (m.role === 'user' || m.role === 'assistant'))
+            while (cutCount < cleanTailList.length - 1 && cleanTailList[cutCount]?.role !== 'user') cutCount++
+            if (cutCount <= 0 || cutCount >= cleanTailList.length || !digestText || digestText.includes('无早期历史可摘要')) {
+              toast('上下文压缩未生效，已保留全部原始历史')
+              continue
+            }
+            pushUndoSnapshot(conv.id)
+            const tail = cleanTailList.slice(cutCount)
+            const digest: Msg = { role: 'user', content: '【前情提要】' + digestText, ts: Date.now() }
             conv.messages = [digest, ...tail]
             saveStore()
-            toast("上下文已压缩：" + c.digest.slice(0, 20))
+            toast('上下文已压缩（可用撤销恢复）')
             continue
           }
           if (obj.plan) {
@@ -685,7 +734,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           if (obj.status === 'searching') {
             live.thinking = false
             live.note = `正在联网搜索：${(obj.query || '').slice(0, 40)}`
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'failover') {
@@ -699,14 +748,14 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               ? `工作区编码模型「${frm}」${cause}，已自动降级到「${to}」（你选的「${req}」本身没问题）`
               : `${req ? `「${req}」` : '首选模型'}${cause}，已自动降级到「${to}」`
             toast(live.note, 4200)
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'retry_native_tools') {
             // 文本协议失败，服务端自动换回原生 tools 重试一轮
             live.thinking = true
             live.note = `文本工具通道报错，正在换回原生工具调用重试…`
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'tools_unsupported') {
@@ -719,7 +768,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                 '编译这类多步任务建议换支持 function calling 的模型（设置 → 模型与运营商）。',
               6500,
             )
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'nudge' || obj.status === 'plan_nudge') {
@@ -733,7 +782,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             }
             live.thinking = false
             live.note = '直接开始执行…'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'loop') {
@@ -759,7 +808,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             live.thinking = false
             live.note = '检测到重复输出，已截断重试…'
             paint()
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'tool_loop') {
@@ -784,21 +833,21 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             // 模型只吐了思考没给正文，服务端自动重发一次
             live.thinking = false
             live.note = '刚才回复是空的，正在重试…'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'continue') {
             // 输出/工具参数撞上限，服务端已回投让模型接着写
             live.thinking = false
             live.note = '输出较长，正在分段续写…'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'tool_limit') {
             // 工具轮次到上限，服务端会输出交接清单
             live.thinking = false
             live.note = '步骤较多，正在整理进度与下一步…'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'turn_reset') {
@@ -814,7 +863,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             const note = String(obj.note || '思考参数已按上游支持格式调整')
             live.note = note
             toast(note, 4200)
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'verify_nudge') {
@@ -827,7 +876,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             }
             live.thinking = false
             live.note = '改完了，正在跑验证…'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'tool_prep') {
@@ -845,13 +894,15 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                   tail,
                   cps: Number(obj.cps || 0),
                   at: Date.now(),
+                  ...(obj.field ? { field: String(obj.field) } : {}),
+                  ...(Number(obj.editIndex) > 0 ? { editIndex: Number(obj.editIndex) } : {}),
                 }
               : null
             const verb = RUN_LABEL[nm] || `正在调用 ${nm}`
             const prevAt: number | undefined = (live.runningTool as { at?: number } | null)?.at
             live.runningTool = { kind: actKind(nm, nm), label: path ? `${verb} ${path}` : verb, at: prevAt || Date.now() }
             live.note = ''
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'reasoning') {
@@ -860,12 +911,12 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             live.note = ''
             lastReasoningAt = Date.now()
             if (!live.reasoningStart) live.reasoningStart = Date.now()
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'injected') {
             live.note = '已收到补充指令，模型稍后就会看到'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.progress) {
@@ -877,7 +928,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               out: msg, ok: true, ts: Number(pg.ts) || Date.now(),
             })
             live.note = title || '进展已更新'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'commentary') {
@@ -902,79 +953,77 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
           if (obj.status === 'bg_waiting') {
             if (!obj.async) live.bashRunning = true
             live.note = obj.async ? '后台命令继续运行中，完成后自动续跑结果（当前成果可先查看）' : '后台任务运行中 · 结果出来后自动继续'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'bg_resumed') {
             live.bashRunning = false
             live.note = obj.timeout ? '后台任务仍在运行，已继续回答' : '后台任务已结束，正在继续回答'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'retry_5xx') {
             live.thinking = true
             live.note = `上游服务暂时异常（HTTP ${obj.http_status || 500}），正在自动重试…`
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'resumed_after_restart') {
             live.thinking = true
             live.note = '应用已重启，正在从上次断点继续任务…'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'stream_stalled') {
             live.thinking = true
             live.note = `上游响应中断（${obj.idle_sec || 60}s 无新数据），正在自动重试或切换备用模型…`
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           // 与桌面端保持同一套状态口径：服务端自动重试/降级时，界面不能静默。
           if (obj.status === 'first_token_timeout') {
             live.thinking = true
             live.note = '上游首字超时，正在重试或切换备用模型…'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'stream_disconnected') {
             live.thinking = true
             live.note = '连接中断，正在自动重试…'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'cache_param_stripped') {
             live.thinking = true
             live.note = '中转站不认缓存参数，已去掉后重试…'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'completion_gate') {
             live.thinking = false
             live.note = '正在核对验证结果…'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'round_usage') {
-            const tr = Number(obj.tool_rounds) || 0
-            if (tr > 0) live.note = `已进行 ${tr} 轮工具调用…`
             continue
           }
           if (obj.status === 'empty_reply_retry') {
             live.thinking = true
             live.note = '思考占满输出额度未产出正文，已自动降低思考档续答…'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'retry_temp') {
             live.thinking = false
             live.note = '接口不接受当前采样参数，已自动调整并重试…'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'retry_ctx') {
             live.thinking = false
             live.note = '上下文太长，已自动精简早期对话并重试…'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'search_empty' || obj.status === 'search_failed') continue
@@ -984,7 +1033,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             state.pendingConfirm = { ...obj.confirm, convId: obj.confirm.conv_id || conv.id }
             live.thinking = false
             live.note = 'AI 想写入文件，等你批准…'
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
 
@@ -995,7 +1044,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               state.pendingChoice = { ...obj.choice, convId: obj.choice.conv_id || conv.id }
               live.thinking = false
               live.note = '等你选一个方案，再继续做…'
-              scrollToBottom(false)
+              scrollToBottom(false, false, conv.id)
             }
             continue
           }
@@ -1015,7 +1064,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               live.thinking = false
               live.note = '正在阅读资料，马上回答…'
             }
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
 
@@ -1024,7 +1073,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             live.todo = obj.todo
               .map((x: any) => ({ text: String(x?.text || ''), done: !!x?.done }))
               .filter((x: any) => x.text)
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
 
@@ -1104,6 +1153,10 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                 exit: t.name === 'ws_run_command' ? t.exit : undefined,
                 added: t.diff && typeof t.diff.added === 'number' ? t.diff.added : undefined,
                 removed: t.diff && typeof t.diff.removed === 'number' ? t.diff.removed : undefined,
+                diff: Array.isArray(t.diff?.lines) && t.diff.lines.length ? t.diff.lines : undefined,
+                diffFull: Array.isArray(t.diff?.full) && t.diff.full.length ? t.diff.full : undefined,
+                diffTruncated: typeof t.diff?.truncated === 'boolean' ? t.diff.truncated : undefined,
+                diffFullTruncated: typeof t.diff?.fullTruncated === 'boolean' ? t.diff.fullTruncated : undefined,
                 detail: t.detail ?? null,
                 ok: t.ok !== false,
                 tl: full.length,
@@ -1153,7 +1206,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               // 否则同一件事会在「时间线」和「生成中」状态行里各出现一次（WorkBuddy 式去重）
               live.note = ''
             }
-            scrollToBottom(false)
+            scrollToBottom(false, false, conv.id)
             continue
           }
 
@@ -1311,8 +1364,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     saveStore(true)
     // 终态贴底与桌面一致：流式占位行换正式消息/布局重算会推迟到渲染后才改高度，
     // 只 nextTick 补一次常落不到底。用户仍贴底（ui.stick）时持续钉到视图稳定；上滚过绝不强拽。
-    const pinFinal = () => { if (ui.stick) scrollToBottom(true) }
+    const pinFinal = () => { if (!ui.stick || conv.id !== state.activeId) return; scrollToBottom(true, false, conv.id) }
     nextTick(() => {
+      if (conv.id !== state.activeId) return
       pinFinal()
       requestAnimationFrame(pinFinal)
       const msgs = document.getElementById('messages')
@@ -1340,6 +1394,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
         pinFinal()
       }
       timer = window.setInterval(() => {
+        if (conv.id !== state.activeId) { stop(); return }
         pinFinal()
         if (Date.now() - lastMut > 2500 || ++tries >= 60) stop()
       }, 150)

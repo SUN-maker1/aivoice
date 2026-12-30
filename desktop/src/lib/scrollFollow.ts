@@ -110,6 +110,10 @@ export function createScrollFollow(host: {
   function scrollToBottom(sc: ScrollTarget | null, opts: FollowOptions): boolean {
     if (!sc || !shouldAutoScroll(opts.getStick(), opts.force)) return false
     if (opts.force) {
+      // force（切会话/回最新/主动发送）必须重排为本次闭包，不能复用旧对话留下的 rAF 闭包；
+      // 同时清掉上一帧遗留的 pinRaf，避免新旧帧交叉执行。
+      if (raf !== null) { cancelFrame(raf); raf = null }
+      if (pinRaf !== null) { cancelFrame(pinRaf); pinRaf = null }
       opts.setStick(true)
       forcePending = true
       smoothPending = false

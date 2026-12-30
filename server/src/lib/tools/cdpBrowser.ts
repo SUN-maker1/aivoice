@@ -365,16 +365,22 @@ class CdpPageSession {
       let error = ''
       let evalResult: string | undefined
       let shot = ''
+      const preShotJs = (action === 'screenshot' || action === 'view') ? String(args.js || '').trim() : ''
+      const runEvalJs = async (js: string) => {
+        const r = await this.send('Runtime.evaluate', { expression: js, returnByValue: true, awaitPromise: true, timeout: 10_000 })
+        if (r?.exceptionDetails) throw new Error(shortErr(r.exceptionDetails))
+        const ro = r?.result || {}
+        evalResult = ro.value !== undefined ? (typeof ro.value === 'string' ? ro.value : JSON.stringify(ro.value)) : String(ro.description || '')
+        if (/location\.reload\s*\(|location\.href\s*=/.test(js)) await sleep(1000)
+        else await sleep(120)
+      }
       try {
         if (action === 'eval') {
           const js = String(args.js || '')
           if (!js.trim()) throw new Error('eval 缺少 js 参数')
-          const r = await this.send('Runtime.evaluate', { expression: js, returnByValue: true, awaitPromise: true, timeout: 10_000 })
-          if (r?.exceptionDetails) throw new Error(shortErr(r.exceptionDetails))
-          const ro = r?.result || {}
-          evalResult = ro.value !== undefined ? (typeof ro.value === 'string' ? ro.value : JSON.stringify(ro.value)) : String(ro.description || '')
-          if (/location\.reload\s*\(|location\.href\s*=/.test(js)) await sleep(1000)
-          else await sleep(120)
+          await runEvalJs(js)
+        } else if (preShotJs) {
+          await runEvalJs(preShotJs)
         } else if (action === 'key') {
           await this.dispatchKey(args)
           await sleep(80)
@@ -400,11 +406,12 @@ class CdpPageSession {
       } catch (e: any) {
         error = String(e?.message || e).slice(0, 500)
       }
-      if (!error && (action === 'eval' || action === 'key' || action === 'click' || action === 'play') && this.pageErrors.length > 0) {
+      if (!error && (action === 'eval' || action === 'key' || action === 'click' || action === 'play' || !!preShotJs) && this.pageErrors.length > 0) {
         this.mutatedAfterError = true
       }
 
-      if (action === 'screenshot' || action === 'view') {
+      const wantShot = (action === 'screenshot' || action === 'view' || (action === 'eval' && args.screenshot === true)) && !error
+      if (wantShot) {
         try {
           await this.send('Page.bringToFront').catch(() => undefined)
           await this.waitLoadingOverlayClear(4500)

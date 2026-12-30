@@ -13,6 +13,7 @@ import { state, ui, toast } from './lib/state'
 import { initUpdaterBridge } from './lib/updater'
 import { startEvents } from './lib/events'
 import { initCuMarkBridge } from './lib/cuMarkBus'
+import { bootstrapLocalToken } from './lib/api'
 import { t } from './lib/i18n'
 
 // Electron 壳里挂 html.electron 标记：CSS 据此做无边框标题栏的顶部让位与拖拽条
@@ -43,25 +44,29 @@ document.getElementById('sk')?.remove()
 const isSkydiveWindow = new URLSearchParams(location.search).get('skydive') === '1'
 const isCuMarkWindow = new URLSearchParams(location.search).get('cumark') === '1'
 
-if (isCuMarkWindow) {
-  document.documentElement.classList.add('cumark-window')
-  document.title = 'Skydive Mark'
-  createApp(CuMarkWindow).mount('#app')
-} else if (isSkydiveWindow) {
-  document.documentElement.classList.add('skydive-window')
-  document.title = 'Skydive'
-  createApp(SkydiveWindow).mount('#app')
-} else {
-  createApp(App).mount('#app')
+async function mountDesktopWindows() {
+  await bootstrapLocalToken()
+  if (isCuMarkWindow) {
+    document.documentElement.classList.add('cumark-window')
+    document.title = 'Skydive Mark'
+    createApp(CuMarkWindow).mount('#app')
+  } else if (isSkydiveWindow) {
+    document.documentElement.classList.add('skydive-window')
+    document.title = 'Skydive'
+    createApp(SkydiveWindow).mount('#app')
+  } else {
+    createApp(App).mount('#app')
 
-  // 自动更新桥：Electron 壳里生效（源码模式/浏览器静默跳过）
-  initUpdaterBridge()
+    // 自动更新桥：Electron 壳里生效（源码模式/浏览器静默跳过）
+    initUpdaterBridge()
 
-  // 跨设备实时事件：手机/电脑任一端变更，秒级拉取同步（断线自动重连）
-  startEvents()
-  // 把 CU 落点坐标转发给全屏透明标注层（Skydive 式屏幕圈选）
-  initCuMarkBridge()
+    // 跨设备实时事件：手机/电脑任一端变更，秒级拉取同步（断线自动重连）
+    startEvents()
+    // 把 CU 落点坐标转发给全屏透明标注层（Skydive 式屏幕圈选）
+    initCuMarkBridge()
+  }
 }
+void mountDesktopWindows()
 
 // 界面轻量更新完成后的重载标记：进来先告诉用户
 const uiUpdated = sessionStorage.getItem('aivoice.ui-updated')

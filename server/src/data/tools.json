@@ -1503,7 +1503,7 @@
    "type": "function",
    "function": {
     "name": "ws_write_file",
-    "description": "把完整新内容写入文件（不存在则创建，存在则整文件覆盖）。适合新建/整写；只改局部优先 ws_edit_file（省输出、不截断）。写大文件（>200 行）要分段：第一次正常写骨架，后续 append=true 逐段追加，每段落盘用户立刻看到进度，单段被截断也只重写那一段。写操作：默认弹确认卡，用户批准后落盘。",
+    "description": "把完整新内容写入文件（不存在则创建，存在则整文件覆盖）。只改局部优先 ws_edit_file。单文件在单次输出预算内能闭合 JSON 就一次写完（几百行不必硬拆）；特别大可能撞 max_tokens 时才用 append=true 追加（append=true 是 ws_write_file 参数，ws_edit_file 无 append），或拆模块并行写。写权限按当前权限档执行。",
     "parameters": {
      "type": "object",
      "properties": {
@@ -1612,7 +1612,7 @@
    "type": "function",
    "function": {
     "name": "ws_run_command",
-    "description": "在工作区目录执行命令（cmd/powershell），返回输出。用于构建/测试/装依赖/查信息；写文件优先 ws_write_file。破坏性命令与工作区外写入会被沙箱拦截。同步默认等 60 秒，构建/测试可传 timeout_ms 延长到 180 秒一次跑完；超时不杀进程，自动转后台，结果自动送回、不必轮询。长任务传 background=true 转后台；需要交互输入传 interactive=true 拿 session_id，再用 ws_write_stdin 喂输入。输出很大（反汇编/日志等）时用 > 工作区文件 重定向，再用 ws_grep / ws_read_file 分段读，不要直接看 stdout。 禁止安装完整版 puppeteer 或执行 playwright install 下载浏览器（会被本地拦截防数百 MB 下载卡死），离线截图用系统 Chrome 加 --remote-debugging-port 走 CDP 无需装包；转后台后当前回合不原地卡等，后台完成后系统自动续跑送回结果，勿反复轮询。",
+    "description": "在工作区目录执行命令（cmd/powershell），返回输出与真实退出码。用于构建/测试/装依赖/查信息；写文件优先 ws_write_file（脚本改文件也会纳入验证追踪）。破坏性命令与工作区外写入会被沙箱拦截。同步默认等 60 秒，构建/测试可传 timeout_ms 延长到 180 秒一次跑完；超时不杀进程，自动转后台，结果自动送回、不必轮询。长任务传 background=true 转后台；需要交互输入传 interactive=true 拿 session_id，再用 ws_write_stdin 喂输入。输出很大（反汇编/日志等）时用 > 工作区文件 重定向，再用 ws_grep / ws_read_file 分段读，不要直接看 stdout。 禁止安装完整版 puppeteer 或执行 playwright install 下载浏览器（会被本地拦截防数百 MB 下载卡死），离线截图用系统 Chrome 加 --remote-debugging-port 走 CDP 无需装包；转后台后当前回合不原地卡等，后台完成后系统自动续跑送回结果，勿反复轮询。",
     "parameters": {
      "type": "object",
      "properties": {
@@ -1626,7 +1626,7 @@
       },
       "command": {
        "type": "string",
-       "description": "要执行的命令，如 python --version 或 Get-ChildItem src"
+       "description": "命令本体（直接写命令即可，勿再外套一层 powershell -Command）"
       },
       "background": {
        "type": "boolean",
@@ -2231,7 +2231,7 @@
    "type": "function",
    "function": {
     "name": "ws_browser",
-    "description": "在独立自检页面会话中查看并驱动网页做视觉自检（与右侧预览同一工作区页面，不受用户桌面窗口最小化/遮挡影响；先用 ws_preview 打开给用户看，再直接用本工具截图）。写网页/动画/Canvas/3D/HTML 后：action=screenshot（或 view）亲眼看图，返回里的 page_errors 是真实页面报错；action=eval 在同一页面会话改时间/相机/场景后紧接着 screenshot 截到的就是该状态；代码改完后再 screenshot 会自动重载最新文件，可直接复检，不要因曾失败而自我禁言，也不要 npm install puppeteer/playwright 或探测系统目录。action=click/key 测交互、status 读状态。RGB 均值只用于排查黑屏，不能替代看图。",
+    "description": "在独立自检页面会话查看并驱动网页自检（先用 ws_preview 打开给用户看）。写网页/动画/3D/HTML 后用 screenshot（或 view）看图，page_errors 是真实报错；截图前要先改时刻/相机/场景，用 screenshot 带 js（先执行再截）或 eval 带 screenshot:true（一次拿结果+图）一次完成，不必拆两轮。改代码后 screenshot 自动重载最新文件，不要因曾失败而自我禁言，不要 npm install puppeteer/playwright 或探测系统目录。click/key 测交互，status 读状态，RGB 均值只排查黑屏。",
     "parameters": {
      "type": "object",
      "properties": {
@@ -2276,7 +2276,11 @@
       },
       "js": {
        "type": "string",
-       "description": "action=eval/play：要在预览页面里执行的 JavaScript；play 会注入自动驾驶循环"
+       "description": "action=eval/play 必填，action=screenshot/view 可选（先执行 JS 再截图，一次完成）；play 注入自动驾驶循环"
+      },
+      "screenshot": {
+       "type": "boolean",
+       "description": "eval 时传 true：执行 js 后直接附带截图"
       },
       "url": {
        "type": "string",

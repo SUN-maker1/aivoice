@@ -10,6 +10,8 @@ import { isQuotaExhausted } from '../../failover.js'
 export const SUMMARY_SHRINK_RATIOS = [1, 0.7, 0.5, 0.35] as const
 export const DEFAULT_COMPACT_TRIGGER_RATIO = 0.82
 export const DEFAULT_RESERVED_CONTEXT = 50_000
+/** 上游自报 1M 等大窗口时，轮内压缩/折叠工作窗口默认封顶 24 万（小窗口模型不受影响，显式传 maxTriggerTokens 可覆盖）。 */
+export const DEFAULT_MAX_COMPACT_TRIGGER = 240_000
 
 /** Kimi compaction-instruction 五类内容（已按本仓库工程约定中文化；保持五类结构不变） */
 export const KIMI_COMPACT_SYSTEM_PROMPT = [
@@ -27,7 +29,7 @@ export const KIMI_COMPACT_SYSTEM_PROMPT = [
 
 export function computeCompactThresholds(
   ctxTokens: number,
-  opts: { triggerRatio?: unknown; reservedTokens?: unknown } = {},
+  opts: { triggerRatio?: unknown; reservedTokens?: unknown; maxTriggerTokens?: unknown } = {},
 ): { triggerAt: number; reservedTokens: number; ratio: number } {
   const ctx = Math.max(8000, Math.trunc(Number(ctxTokens) || 128_000))
   const rRaw = Number(opts.triggerRatio)
@@ -36,8 +38,10 @@ export function computeCompactThresholds(
   const reservedTokens = Number.isFinite(rsvRaw) && rsvRaw >= 4096
     ? Math.min(Math.max(4096, rsvRaw), Math.floor(ctx * 0.6))
     : Math.min(DEFAULT_RESERVED_CONTEXT, Math.max(12_000, Math.floor(ctx * 0.2)))
-  // Kimi 语义：used + reserved >= max 提前触发，同时不超过 ratio 软线
-  const triggerAt = Math.max(6000, Math.floor(Math.min(ctx * ratio, ctx - reservedTokens)))
+  const capRaw = Math.trunc(Number(opts.maxTriggerTokens))
+  const maxTrigger = Number.isFinite(capRaw) && capRaw >= 16_000 ? capRaw : DEFAULT_MAX_COMPACT_TRIGGER
+  // Kimi 语义：used + reserved >= max 提前触发，同时不超过 ratio 软线与大窗口工作上限
+  const triggerAt = Math.max(6000, Math.floor(Math.min(ctx * ratio, ctx - reservedTokens, maxTrigger)))
   return { triggerAt, reservedTokens, ratio }
 }
 
@@ -126,7 +130,7 @@ export function partitionForMidTurnCompact(
   const maxKeep = Math.max(1000, opts.keepRecentTokens)
   for (let i = groups.length - 1; i >= 0; i--) {
     const gt = groups[i]!.reduce((n, m) => n + measure(m), 0)
-    if (keepGroupIdx.size >= 1 && keepAcc + gt > maxKeep) continue
+    if (keepGroupIdx.size >= 1 && keepAcc + gt > maxKeep) break // 严格连续尾部，绝不跳过中间大组去捞更早的小组
     keepGroupIdx.add(i)
     keepAcc += gt
   }

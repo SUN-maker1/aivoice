@@ -133,6 +133,8 @@ describe('命令文本与稳定 key 辅助函数', () => {
     expect(cleanCommandText('  pwsh : npm test  ')).toBe('npm test')
     expect(cleanCommandText('bash: ls -la')).toBe('ls -la')
     expect(cleanCommandText('cmd: dir')).toBe('dir')
+    expect(cleanCommandText('cmd：dir v1.0.7\\vendor')).toBe('dir v1.0.7\\vendor')
+    expect(cleanCommandText('powershell：Get-ChildItem')).toBe('Get-ChildItem')
     expect(cleanCommandText('git status')).toBe('git status')
     expect(cleanCommandText(undefined)).toBe('')
   })

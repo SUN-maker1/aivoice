@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onUnmounted, onBeforeUpdate, onUpdated, nextTick } from 'vue'
-import { mdToHtml, createStreamMarkdownRenderer, dedupeRepeatedParagraphs, escapeHtml, extractCodeBlocks } from '../lib/md'
-import { highlightLines, langOf } from '../lib/codehl'
+import { mdToHtml, createStreamMarkdownRenderer, dedupeRepeatedParagraphs, escapeHtml, extractCodeBlocks, type StreamRenderParts } from '../lib/md'
 import { snapshotScroll, restoreScroll } from '../lib/codeScroll'
 import type { ScrollSnap } from '../lib/codeScroll'
 import { speak } from '../lib/tts'
@@ -11,6 +10,7 @@ import { humanizeToolNames, stripNarration } from '../lib/toolText'
 import { fileBadge } from '../lib/files'
 import ToolDetail from './ToolDetail.vue'
 import CommandCard from './CommandCard.vue'
+import DiffLines from './DiffLines.vue'
 import {
   groupConsecutiveCommands,
   isCommandFailed,
@@ -45,7 +45,7 @@ const props = withDefaults(
   /** AI 干活时维护的任务清单 */
   todo?: { text: string; done: boolean }[] | null
   /** 工具活动历史（已完成的一次调用一条） */
-  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetailT | null }[]
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetailT | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
   actions?: boolean
   index?: number
   /** 多版本回答分支：数量/当前指针/各版本预览文本 */
@@ -67,7 +67,7 @@ const props = withDefaults(
   /** 正在执行中的工具（时间线末尾的蓝点慢闪运行行） */
   runningTool?: { kind: string; label: string; at?: number } | null
   /** 长文件写入的实时预览（模型正在生成 content，边生成边显示） */
-  prep?: { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number } | null
+  prep?: { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number; field?: string; editIndex?: number } | null
   /** 思考分段：两次工具调用之间的思考各一段（操作时间线里的「思考过程 · Ns」行） */
   thinkSegs?: { sec: number; at: number; text?: string; tl?: number; commentary?: boolean }[]
   /** 可视化卡片（show_widget） */
@@ -129,18 +129,16 @@ function humanize(s: string): string {
 /* 思考过程清洗：工具调用的原始标记、英文的「I'll call the tool」、裸的 <tool_call>
    都不该给用户看——工具调用已经在时间线里展示了，思考区再显示一遍很吵。 */
 function cleanReasoning(s: string) {
+  // 不按「截断」「先读取…文件」「…tool」等句中关键词整行删除（流式拼到关键词时整行会突然消失导致文字上跳）
   return humanize(stripFakeToolText(s || ''))
     .split('\n')
     .filter((line) => !/^\s*(?:工具调用|tool call|using tool|calling tool)\s*$/i.test(line.trim()))
-    .filter((line) => !/^\s*(?:I'll|I will|Let me) (?:call|use) (?:the )?\w+ tool/i.test(line.trim()))
-    .filter((line) => !/(?:工具|读取|输出|文件).{0,12}截断/.test(line))
-    .filter((line) => !/^\s*(?:先|现在|继续)?(?:并行|分段)?(?:读取|读一下|抓|定位|确认).{0,40}(?:文件|代码|函数|行)/.test(line.trim()))
     .join('\n')
     .replace(/<\|?\/?\s*DSML[^>]*>/gi, '')
-    .replace(/\b(?:ws_\w+|show_widget|todo_write)\s*[<(]/g, '')
 }
 const cleanContent = computed(() => {
   const raw = humanize(stripFakeToolText(props.content || ''))
+  if (props.streaming) return raw
   const cleaned = stripNarration(raw)
   return cleaned.trim() ? cleaned : raw
 })
@@ -297,7 +295,7 @@ type OpsRow = {
   retries?: number
   /** 正在执行中（蓝点慢闪，代替时长） */
   running?: boolean
-  /** 合并了 N 条同类事件（时间线去重：连续思考/同类工具只留一行） */
+  /** 合并了 N 条同类事件（时间线去重：连续思考/同类工具只留一行；修改行=同一文件修改次数） */
   count?: number
   /** 连续 ≥3 条已完成命令的折叠组：每条完整保留 cmd/out/exit，点开组再逐条展开 */
   commandGroup?: OpsRow[]
@@ -348,7 +346,7 @@ const opsRows = computed<OpsRow[]>(() => {
       out: a.out,
       segText: a.kind === '进展' ? String(a.out || '') : undefined,
       exit: a.exit,
-      diff: hardFail ? undefined : wf?.diff,
+      diff: hardFail ? undefined : (a.diff?.length ? a.diff : wf?.diff),
       diffFull: hardFail ? undefined : wf?.diffFull,
       diffTruncated: hardFail ? undefined : wf?.diffTruncated,
       diffFullTruncated: hardFail ? undefined : wf?.diffFullTruncated,
@@ -417,8 +415,21 @@ function mergeAdjacent(rows: OpsRow[]): OpsRow[] {
   for (const r of rows) {
     const prev = out[out.length - 1]
     if (prev && !prev.running && !r.running && sameKind(prev, r)) {
-      prev.count = (prev.count || 1) + 1
+      prev.count = (prev.count || 1) + (r.kind === '修改' ? (r.count || 1) : 1)
       prev.dur += r.dur
+      if (r.kind === '修改') {
+        if (r.added != null || r.removed != null) {
+          prev.added = (prev.added || 0) + (r.added || 0)
+          prev.removed = (prev.removed || 0) + (r.removed || 0)
+        }
+        if (r.retries) prev.retries = (prev.retries || 0) + r.retries
+        if (r.diff?.length) {
+          prev.diff = r.diff
+          prev.diffFull = r.diffFull
+          prev.diffTruncated = r.diffTruncated
+          prev.diffFullTruncated = r.diffFullTruncated
+        }
+      }
       // 详情合并：思考/过程说明文本拼起来，命令/修改保留最近一次可展开内容
       if (r.kind === '思考' || r.kind === '过程') {
         prev.segText = [prev.segText, r.segText].filter(Boolean).join('\n')
@@ -438,7 +449,7 @@ function mergeAdjacent(rows: OpsRow[]): OpsRow[] {
 /** 相邻的「思考」永远合并；工具则要求同类+同目标才合并，免得把不同文件揉成一行 */
 function sameKind(a: OpsRow, b: OpsRow): boolean {
   // 命令不在 mergeAdjacent 压行（会丢前几次 cmd/out），统一由 groupConsecutiveCommands 成组
-  if (a.kind === '命令' || b.kind === '命令') return false
+  if (a.kind === '命令' || b.kind === '命令' || a.kind === '修改' || b.kind === '修改') return false
   // 失败/警告行单独成行：不和成功行合并（否则成功会掩盖失败状态，恢复折叠也无从判断）
   if (a.ok === false || b.ok === false) return false
   if (a.kind === '思考' && b.kind === '思考') return true
@@ -464,7 +475,7 @@ function summarize(rows: OpsRow[]): string {
   const c: Record<string, number> = {}
   let fail = 0
   for (const r of rows) {
-    c[r.kind] = (c[r.kind] || 0) + 1
+    c[r.kind] = (c[r.kind] || 0) + (r.kind === '修改' ? (r.count || 1) : 1)
     if ((r.ok === false && !r.warn) || (r.kind === '命令' && r.exit != null && r.exit !== 0)) fail++
   }
   const parts: string[] = []
@@ -486,48 +497,22 @@ function summarize(rows: OpsRow[]): string {
    事件用 tl（发生时的正文长度）插回当时的文本位置：
    文本块 → 操作组（一行汇总，可展开）→ 文本块 → …… 流式时逐条出现，不再一次性全堆在顶部 */
 type MsgBlock =
-  | { kind: 'text'; html: string; raw: string }
+  | { kind: 'text'; html: string; raw: string; stream?: StreamRenderParts }
   | { kind: 'ops'; rows: OpsRow[]; summary: string; active?: boolean }
 const chunkCache = new Map<string, string>()
 function renderChunk(text: string, key: string): string {
   // 抽样哈希进键：多版本回答切换时同位置不同内容不会串缓存
   let h = 0
   for (let i = 0; i < text.length; i += 97) h = (h * 31 + text.charCodeAt(i)) | 0
-  const k = `${key}:${text.length}:${h}`
+  const k = `${props.streaming ? 's' : 'f'}:${key}:${text.length}:${h}`
   let html = chunkCache.get(k)
   if (html === undefined) {
     const base = humanize(stripFakeToolText(text))
-    const cleaned = dedupeRepeatedParagraphs(stripNarration(base))
-    html = mdToHtml(cleaned.trim() ? cleaned : dedupeRepeatedParagraphs(base))
+    const cleaned = props.streaming ? base : dedupeRepeatedParagraphs(stripNarration(base))
+    html = mdToHtml(cleaned.trim() ? cleaned : (props.streaming ? base : dedupeRepeatedParagraphs(base)))
     chunkCache.set(k, html)
   }
   return html
-}
-/* 大 diff 默认只渲染前 1000 行，点「展开全部」就地展开 UI 明细里的完整行（不进模型上下文） */
-const diffExpanded = ref(new Set<string>())
-function activeDiffLines(row: OpsRow): NonNullable<OpsRow['diff']> {
-  return diffExpanded.value.has(row.target) && row.diffFull?.length ? row.diffFull : (row.diff || [])
-}
-type DiffLinePair = { t: string; sign: string; html: string }
-const diffPairsCache = new WeakMap<object, DiffLinePair[]>()
-function activeDiffPairs(row: OpsRow): DiffLinePair[] {
-  const lines = activeDiffLines(row)
-  const hit = diffPairsCache.get(lines)
-  if (hit) return hit
-  const html = highlightLines(lines.map((d) => d.s || ' ').join('\n'), langOf(row.target || ''))
-  const pairs: DiffLinePair[] = lines.map((ln, i) => ({
-    t: ln.t || ' ',
-    sign: ln.t === '-' ? '-' : ln.t === '+' ? '+' : '',
-    html: html[i] || '',
-  }))
-  diffPairsCache.set(lines, pairs)
-  return pairs
-}
-function toggleDiffExpand(row: OpsRow) {
-  const next = new Set(diffExpanded.value)
-  if (next.has(row.target)) next.delete(row.target)
-  else next.add(row.target)
-  diffExpanded.value = next
 }
 function diffPathParts(p: string): { dir: string; file: string } {
   const s = p || ''
@@ -588,10 +573,16 @@ const blocks = computed<MsgBlock[]>(() => {
   }
   const tail = raw.slice(prev)
   const tailBase = humanize(stripFakeToolText(tail))
-  const tailCleaned = stripNarration(tailBase)
+  const tailCleaned = props.streaming ? tailBase : stripNarration(tailBase)
   const tailShow = tailCleaned.trim() ? tailCleaned : tailBase
   if (tailShow.trim()) {
-    out.push({ kind: 'text', html: props.streaming ? renderStream(tailShow) : renderChunk(tail, `${prev}:end`), raw: tail })
+    if (props.streaming) {
+      // 稳定前缀（已定稿段落/代码块）与尾巴分开挂载：前缀 v-memo 不动 DOM，每帧只重绘当前尾巴
+      const sp = renderStream.parts(tailShow)
+      out.push({ kind: 'text', html: sp.stableHtml + sp.tailHtml, raw: tail, stream: sp })
+    } else {
+      out.push({ kind: 'text', html: renderChunk(tail, `${prev}:end`), raw: tail })
+    }
   }
   // 正在执行的工具：追加到末尾操作组（Kimi 式蓝点慢闪运行行）
   const SHOW_TOOL_STATUS = false  // 工具执行过程不展示给用户（内部记录即可）
@@ -1358,8 +1349,8 @@ const usageTitle = computed(() => {
                 <span v-if="row.commandGroup?.length" class="op-verb">运行了 {{ row.commandGroup.length }} 条命令</span>
                 <span v-else-if="displayVerb(row.kind, row.verb, rowDoing(row))" class="op-verb">{{ displayVerb(row.kind, row.verb, rowDoing(row)) }}</span>
                 <span v-if="!row.commandGroup?.length" class="op-target" :class="{ 'st-shimmer': rowDoing(row) }" :title="row.target">{{ row.target }}</span>
-                <span v-if="!row.commandGroup?.length && row.count && row.count > 1" class="op-count">×{{ row.count }}</span>
-                <span v-if="row.added != null || row.removed != null" class="op-diff"><i class="d-add">+{{ row.added || 0 }}</i><i class="d-rem">-{{ row.removed || 0 }}</i></span>
+                <span v-if="!row.commandGroup?.length && row.kind !== '修改' && row.count && row.count > 1" class="op-count">×{{ row.count }}</span>
+                <span v-if="row.running ? (row.added != null || row.removed != null) : (!!row.added || !!row.removed)" class="op-diff"><i v-if="row.running || row.added" class="d-add">+{{ row.added || 0 }}</i><i v-if="row.running || row.removed" class="d-rem">-{{ row.removed || 0 }}</i></span>
                 <span v-if="row.meta && !row.warn && !(row.ok === false && row.kind === '修改')" class="op-meta">· {{ row.meta }}</span>
                 <span v-if="row.commandGroup?.length && commandGroupFailCount(row)" class="op-meta cg-fail-meta">· {{ commandGroupFailCount(row) }} 条失败</span>
                 <span v-if="rowDoing(row)" class="op-doing" aria-hidden="true"><i></i></span>
@@ -1415,7 +1406,9 @@ const usageTitle = computed(() => {
                   <div class="ac-diff">
                     <div class="ac-diff-head">
                       <span class="ac-path" :title="prep.path || '新文件'">{{ prep.path || '新文件' }}</span>
-                      <span class="op-diff"><i class="d-add">+{{ prep.lines || 0 }}</i><i class="d-rem">-0</i></span>
+                      <span v-if="prep.editIndex && prep.editIndex > 1" class="op-meta">· 第 {{ prep.editIndex }} 处</span>
+                      <span v-if="prep.field === 'old'" class="op-meta">· 正在读取原文</span>
+                      <span v-else class="op-diff"><i class="d-add">+{{ prep.lines || 0 }}</i><i class="d-rem">-0</i></span>
                     </div>
                     <pre ref="prepBody" class="wp-body"><code>{{ prepTail }}</code></pre>
                   </div>
@@ -1429,18 +1422,13 @@ const usageTitle = computed(() => {
                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="12" height="12" rx="2" /><path d="M5 15V5a2 2 0 0 1 2-2h10" /></svg>
                       </button>
                     </div>
-                    <div class="ac-lines code-surface" v-memo="[row.target, row.diff, row.diffFull, diffExpanded]">
-                      <div v-for="(d, j) in activeDiffPairs(row)" :key="j" v-memo="[d]" class="dl" :class="{ add: d.t === '+', del: d.t === '-', ctx: d.t === ' ' }">
-                        <span class="dl-sign">{{ d.sign }}</span>
-                        <span class="dl-code" v-html="d.html"></span>
-                      </div>
-                      <div v-if="row.diffTruncated || row.diffFullTruncated || diffExpanded.has(row.target)" class="dl more">
-                        <button v-if="row.diffTruncated" type="button" class="dl-expand" @click.stop.prevent="toggleDiffExpand(row)">
-                          {{ diffExpanded.has(row.target) ? '收起' : `展开全部（共 ${row.diffFull?.length || 0} 行）` }}
-                        </button>
-                        <span v-else-if="row.diffFullTruncated">… 改动超过 5000 行已截断，点文件条目看完整文件</span>
-                      </div>
-                    </div>
+                    <DiffLines
+                      :lines="row.diff"
+                      :full-lines="row.diffFull"
+                      :truncated="row.diffTruncated"
+                      :full-truncated="row.diffFullTruncated"
+                      :target="row.target"
+                    />
                   </div>
                 </template>
                 <template v-else-if="row.kind === '思考' || row.kind === '过程'">
@@ -1468,7 +1456,13 @@ const usageTitle = computed(() => {
       </div>
 
       <!-- 正文：始终可见（不因步骤数量、工具执行或流式暂停而折叠/消失） -->
-      <div v-for="(blk, i) in textBlocks" :key="'tx' + i" class="md" v-html="blk.html"></div>
+      <template v-for="(blk, i) in textBlocks" :key="'tx' + i">
+        <div v-if="blk.stream" class="md">
+          <div class="md-stable" v-memo="[blk.stream.stableHtml]" v-html="blk.stream.stableHtml"></div>
+          <div class="md-tail" v-html="blk.stream.tailHtml"></div>
+        </div>
+        <div v-else class="md" v-html="blk.html"></div>
+      </template>
 
       <!-- AutoClaw 式实时状态行：收起 = 亮字标签 + 预览滚动扫光；点开下拉看完整实时输出 -->
       <details v-if="showWorkLive" class="work-live" @toggle="onWlToggle">
@@ -2214,8 +2208,6 @@ const usageTitle = computed(() => {
   min-height: 21px;
   line-height: 21px;
   white-space: pre;
-  content-visibility: auto;
-  contain-intrinsic-block-size: auto 21px;
 }
 .ac-lines .dl-sign {
   flex: none;
@@ -2354,7 +2346,7 @@ const usageTitle = computed(() => {
   background: rgba(var(--w-rgb), 0.04);
 }
 .ws-file + .ws-file {
-  border-top: 1px solid rgba(var(--w-rgb), 0.05);
+  border-top: 1px solid rgba(var(--w-rgb), 0.1);
 }
 .wf-name {
   flex: none;
@@ -2632,20 +2624,21 @@ const usageTitle = computed(() => {
   overflow-y: auto;
   overscroll-behavior: contain;
 }
-/* 运行中的写入行：详情里直接滚出正在生成的内容（不再单独占一张卡，避免上下跳） */
+/* 运行中的写入行：详情里直接滚出正在生成的内容（不再单独占一张卡，避免上下跳）。
+   高度随内容自适应（最多 220px 再内部滚动）：短编辑不再显示一个大空框，也不做顶部渐隐遮罩。 */
 .wp-body {
   margin: 0;
   padding: 8px 10px;
-  height: 168px;
-  overflow: hidden;
+  max-height: 220px;
+  overflow: auto;
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.62;
   color: var(--txt-dim);
   white-space: pre;
   tab-size: 2;
-  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 30px);
-  mask-image: linear-gradient(to bottom, transparent 0, #000 30px);
+  scrollbar-width: thin;
+  scrollbar-color: rgba(128, 128, 128, 0.32) transparent;
 }
 .wp-body code {
   font-family: inherit;

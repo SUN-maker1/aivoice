@@ -91,6 +91,11 @@ function preHtml(rawCode: string, lang: string, hlCache?: StreamHLCache): string
   )
 }
 
+/* 代码块 HTML 由本文件自己生成（代码内容全部 escapeHtml），不经过 DOMPurify：
+   流式正文里一个开放代码块每帧都重新 sanitize 整段 HTML 是卡顿主源。
+   解析前把代码块换成占位 token，sanitize 后再回填（与数学公式占位同一套机制）。 */
+let activeCodeStore: string[] | null = null
+
 function makeMdParser(hlCache?: StreamHLCache) {
   const p = new Marked<string>({ gfm: true, breaks: false })
   p.use({
@@ -99,7 +104,12 @@ function makeMdParser(hlCache?: StreamHLCache) {
         return `<div class="h${depth}">${this.parser.parseInline(tokens)}</div>\n`
       },
       code({ text, lang }) {
-        return preHtml(text, lang || '', hlCache)
+        const html = preHtml(text, lang || '', hlCache)
+        if (activeCodeStore) {
+          const idx = activeCodeStore.push(html) - 1
+          return `\u0001C${idx}\u0001`
+        }
+        return html
       },
       codespan({ text }) {
         return `<code class="inline">${escapeHtml(text)}</code>`
@@ -133,12 +143,25 @@ export function mdToHtml(src: string, hlCache?: StreamHLCache): string {
     if (!p) { p = makeMdParser(hlCache); hlCacheParsers.set(hlCache, p) }
     parser = p
   }
-  const parsed = parser.parse(mathSrc) as string
+  const codeStore: string[] = []
+  const prevStore = activeCodeStore
+  activeCodeStore = codeStore
+  let parsed: string
+  try {
+    parsed = parser.parse(mathSrc) as string
+  } finally {
+    activeCodeStore = prevStore
+  }
   const clean = DOMPurify.sanitize(parsed, {
     ADD_TAGS: ['details', 'summary'],
     ADD_ATTR: ['open', 'target'],
   })
-  return subMath(clean, store)
+  let out = subMath(clean, store)
+  if (codeStore.length) {
+    out = out.replace(/<p>\s*\u0001C(\d+)\u0001\s*<\/p>/g, (_m, i: string) => codeStore[Number(i)] ?? '')
+    out = out.replace(/\u0001C(\d+)\u0001/g, (_m, i: string) => codeStore[Number(i)] ?? '')
+  }
+  return out
 }
 
 function riskyBoundary(line: string) {
@@ -152,7 +175,20 @@ function stableMarkdownSplit(src: string) {
   let stableEnd = 0
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]
-    if (/^```/.test(line.trim())) fenced = !fenced
+    if (/^```/.test(line.trim())) {
+      fenced = !fenced
+      offset += line.length + 1
+      // 闭合围栏本身就是完整块：紧跟正文也无需等空行，立刻固化进稳定前缀
+      if (!fenced) {
+        const next = lines[i + 1] || ''
+        if (i + 1 >= lines.length || !riskyBoundary(next)) stableEnd = Math.min(src.length, offset)
+      }
+      continue
+    }
+    if (!fenced && /^#{1,6}\s/.test(line) && i + 1 < lines.length) {
+      const next = lines[i + 1] || ''
+      if (!riskyBoundary(next)) stableEnd = Math.min(src.length, offset + line.length + 1)
+    }
     if (!fenced && !line.trim()) {
       const prev = lines[i - 1] || ''
       const next = lines[i + 1] || ''
@@ -205,16 +241,50 @@ export function extractCodeBlocks(src: string): { lang: string; code: string }[]
   return blocks
 }
 
-export function createStreamMarkdownRenderer() {
+export type StreamRenderParts = { stableHtml: string; tailHtml: string }
+export type StreamMarkdownRenderer = ((src: string) => string) & { parts: (src: string) => StreamRenderParts }
+
+export function createStreamMarkdownRenderer(): StreamMarkdownRenderer {
   let cachedSource = ''
   let cachedHtml = ''
-  // 尾巴（正在生长的开放代码块）走增量高亮：每帧只重扫变化的行，不再整段重扫
+  // 尾巴（正在生长的正文/开放代码块）走增量高亮：每帧只重扫变化的行，不再整段重扫
   const tailHL = createStreamHLCache()
-  return (src: string) => {
+  const fenceHL = createStreamHLCache()
+
+  /** 尾巴渲染：若尾巴里存在未闭合代码围栏，围栏前走 markdown、开放代码块直接走 preHtml，
+   *  避免每帧对越来越长的代码块跑 marked + DOMPurify。 */
+  const renderTail = (tail: string): string => {
+    if (!tail) return ''
+    const lines = tail.split('\n')
+    let openFence = -1
+    let lang = ''
+    let inFence = false
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i]!.trim().match(/^```\s*(\S*)/)
+      if (!m) continue
+      if (!inFence) {
+        openFence = i
+        lang = m[1] || ''
+        inFence = true
+      } else {
+        openFence = -1
+        inFence = false
+      }
+    }
+    if (inFence && openFence >= 0) {
+      const before = lines.slice(0, openFence).join('\n')
+      const code = lines.slice(openFence + 1).join('\n')
+      const head = before.trim() ? mdToHtml(before, tailHL) : ''
+      return head + preHtml(code, lang, fenceHL)
+    }
+    return mdToHtml(tail, tailHL)
+  }
+
+  const parts = (src: string): StreamRenderParts => {
     if (!src) {
       cachedSource = ''
       cachedHtml = ''
-      return ''
+      return { stableHtml: '', tailHtml: '' }
     }
     if (cachedSource && !src.startsWith(cachedSource)) {
       cachedSource = ''
@@ -230,6 +300,13 @@ export function createStreamMarkdownRenderer() {
       cachedSource = stable
       cachedHtml = html
     }
-    return html + (tail ? mdToHtml(tail, tailHL) : '')
+    return { stableHtml: html, tailHtml: renderTail(tail) }
   }
+
+  const render = ((src: string) => {
+    const p = parts(src)
+    return p.stableHtml + p.tailHtml
+  }) as StreamMarkdownRenderer
+  render.parts = parts
+  return render
 }

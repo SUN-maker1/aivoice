@@ -4,6 +4,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { activeConv } from '../lib/state'
 import { shell, closePanel, closePanelTab, resetPanelW, setPanelW, setPanelTab, toggleSidebar, type PanelTab } from '../lib/shell'
 import { withViewTransition } from '../lib/motion'
+import { startLayoutDrag } from '../lib/layoutDrag'
 import { uiSound } from '../lib/sound'
 import Icon from './Icon.vue'
 import UiIconButton from './ui/UiIconButton.vue'
@@ -159,36 +160,17 @@ onUnmounted(() => {
   window.removeEventListener('keydown', onGlobalKey)
 })
 
-/* 左边缘拖拽调宽：双击复位 372 */
+/* 左边缘拖拽调宽（默认上限窗口宽 78%）：双击复位默认宽度。全屏 shield 防 iframe/代码区抢鼠标与 hover 重绘，元素级 --panel-w 只改面板子树 */
+let stopLayoutDrag: (() => void) | null = null
+onUnmounted(() => { stopLayoutDrag?.(); stopLayoutDrag = null })
 function startResize(e: PointerEvent) {
-  const el = e.currentTarget as HTMLElement
-  el.setPointerCapture(e.pointerId)
-  document.documentElement.classList.add('layout-dragging')
-  // rAF 节流 + 非响应式 CSS 变量更新：pointermove 每帧只改宽度变量，松手才写回 Vue 状态与 localStorage
-  let rafId = 0
-  let pendingW = 0
-  let moved = false
-  const flush = () => {
-    rafId = 0
-    setPanelW(pendingW, false)
-  }
-  const move = (ev: PointerEvent) => {
-    moved = true
-    pendingW = window.innerWidth - ev.clientX
-    if (!rafId) rafId = requestAnimationFrame(flush)
-  }
-  const up = () => {
-    el.removeEventListener('pointermove', move)
-    el.removeEventListener('pointerup', up)
-    el.removeEventListener('pointercancel', up)
-    document.documentElement.classList.remove('layout-dragging')
-    if (!moved) return // 双击复位会连带两次空 pointerdown/up：不能把 pendingW=0 当成拖拽结果写回去
-    if (rafId) cancelAnimationFrame(rafId)
-    setPanelW(pendingW) // persist=true：松手提交状态并落盘
-  }
-  el.addEventListener('pointermove', move)
-  el.addEventListener('pointerup', up)
-  el.addEventListener('pointercancel', up)
+  const hostEl = (e.currentTarget as HTMLElement).closest('.rp') as HTMLElement | null
+  stopLayoutDrag?.()
+  stopLayoutDrag = startLayoutDrag({
+    e,
+    onMove: (x) => setPanelW(window.innerWidth - x, false, hostEl),
+    onEnd: (x) => { stopLayoutDrag = null; setPanelW(window.innerWidth - x, true, hostEl) },
+  })
 }
 function resetW() {
   resetPanelW()

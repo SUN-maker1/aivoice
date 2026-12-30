@@ -1,0 +1,18 @@
+---
+paths:
+  - "desktop/src/**"
+  - "ios/web/src/**"
+---
+
+# 双端流式渲染、编辑卡与命令输出排版细则
+
+> 改桌面或手机聊天消息渲染、流式正文、编辑 diff 行、命令输出或分栏拖拽前必须遵守。桌面/手机同类 UI 改动各改一份。
+> 本文件为 .claude/rules 按需规则：只在工具读/写/搜索命中 frontmatter paths 的路径时自动注入（附在工具结果尾部，不进 system 前缀）。规则与根 AGENTS.md 全局红线同等遵守，冲突时以根红线与代码最新实现为准。
+
+- **SSE 与正文契约**：双端只把**无 `status`** 的 `obj.error` 当终态。`commentary` 叫「过程说明/Process notes」，CU 工具前 `flushCommentary(false)`，撤回用 `retractTrailingCommentary`（处理 `full`/`heldText` 回压 `tl`）。`MessageRow` 非流式态渲染「一个过程 ops 块 + 末尾唯一正文 text 块」。中断空助手消息用英文 `[system placeholder...]` 占位（禁复述）。首 token 即发 `llm_first_token`；`tps` 用 `decodeMsTotal` 优先取无工具轮。`taskEventStream` 的 `wake` 先 `clearTimeout` 且仅 `waiter === wake` 才置空（防卡 15s）。`modelCanSee` 对无权威 `capsCustom` 模型乐观 `true`，不按模型名禁视觉。
+
+- **流式正文与过程渲染（双端各一份）**：正文稳定前缀与尾巴分开挂载（`md.ts` `createStreamMarkdownRenderer().parts`，统一 `.md` 分支 `.md-stable` `v-memo` + `.md-tail`）；代码块占位绕开 DOMPurify，开放围栏直接 `preHtml` 增量高亮。桌面 `App.vue` 把 live 占位与正式消息放进同一 `<MessageRow v-for>`，用 `live.turnKey` + `setFixedMessageKey`/`fixedMessageKeyOf`（内部 `toRaw` 作 WeakMap 键）共用 key，收流原地复用 MessageRow 实例与 `.md` DOM（纯文本内容不变时 `v-memo`/`v-html` 零重写）；`syncToServer` 合并仅严格 `sc.ts > lc.ts` 采纳（服务端同 `ts` 回显不换本地对象引用）。滚动跟随严格按会话隔离：`scrollToBottom(force,smooth,convId)` 在非当前 `state.activeId` 时直接拒绝（`sendMessage`/`sendImageGen` 内部滚底与 `ui.stick=true` 一律绑定 `conv.id`，`getStick` 在 rAF/pinRaf 帧前复核归属防旧帧砸新会话；测试 `chatScrollRuntime.spec.ts`）；滚轮上滚即使在内层滚动区也先 `stopOuterFollow`（passive 不拦内层原生滚动），`scrollbarDragging` 须有 pointermove(buttons===0)/capture pointerup/blur 清理防卡 true。收流 drain 按真实帧间隔 `dt` 限速（约 3600 字/秒封顶，`chat.ts` 15s 兜底），收尾 `saveStore()` 防抖合并一次（不与首帧抢主线程）且只在接下来 8 帧内按需贴底（不挂 9 秒子树 MutationObserver/ResizeObserver/150ms 轮询）。diff 走 `DiffLines.vue` 固定行高虚拟滚动（>120 行虚拟化、800px 过扫描 + 360px 滞回、选区钉住、关闭 `<details>` 不挂载行）；大 diff Worker `workers/diffHighlight.worker.ts` 分块高亮经 rAF 合并刷新且纯屏外分块不触发重绘（小 diff 同步算，Worker 失败回退主线程）；`ws_edit_file` 的 `tool_prep` 跟随当前流 `old/new` 字段，写入预览自适应高度。
+
+- **编辑行与明细展开性能（双端各一份，桌面更全）**：同一文件多次修改**禁止合并成 `×N`**（对齐 Kimi Code `EditTool`）：每次修改独立成行按时间顺序排列，显示本次非零 `+A -R` 与当次 diff（`opsRows` 优先用 `activity[i].diff`，旧数据回退 `wsFiles` 最新 diff）；`activity` 的 `diff/diffFull` 只在内存传递，`saveStore`（桌面）/`storedConvs`（手机）序列化时必须剔除（同 `out`），防撑爆 localStorage 与 stringify。未展开的重组件明细（`CommandCard`/`ToolDetail`/`DiffLines` 及 `.cg-item` 内 `CommandCard`）**懒挂载**：首次 `<details>` `toggle` 打开才挂载，之后保留实例由原生 `<details>` 隐藏（`.tt-pre` 思考正文保持原挂载契约）。带代码/diff 的 `.op-row.fast-open` 与 `.cg-item` **关闭 `::details-content` 的 `block-size` 高度插值**（`transition: none` 瞬时开合，`disclosureScroll.ts` 识别这两类走 `dur=0` 一次定位、不跑 360ms rAF 测量循环），思考/过程类轻行保留原展开动画。
+
+- **命令输出排版与分栏拖拽（桌面）**：`codePreview.ts` 识别 findstr/grep/rg 的 `行号:代码`（或 `文件:行号:代码`，排除时间戳 `HH:MM:SS`）剥离前缀，gutter 显示真实文件行号（`nos`），代码区不含 `28645:` 前缀；Tab 经 `expandTabs` 按代码自身列 4 宽展开，各代码面 `tab-size: 4`。非代码输出 `displayLines`/`ToolDetail` `displayRes` 对非表格孤立行折叠连续空格/制表符（相邻共享列起点的表格行保留对齐；复制按钮仍复制原始 `out`/`res`）。命令代码输出默认自动折行（可切「原始对齐」），大输出首屏 ≤160 行即出、其余 rAF 分批补齐与增量高亮。**聊天正文与明细容器（`.msg`、`<details class="op-row">`、`.ac-lines .dl`、`.code-row`、`.cmd-out-ln`、`.td-cl`）禁止加 `content-visibility: auto`**：`.msg`/`.op-row` 的 `contain-intrinsic-size` 占位高（120/32px）与真实高（上千 px）差十倍以上，动态展开 `<details>`/懒挂载时 Chromium 跳过态尺寸缓存不刷新会把 `scrollHeight` 压小到 `maxScrollTop≈0`（此时滚轮向下不改 `scrollTop` 永不重算跳过态，永久滑不到底）；内层滚动容器与已虚拟化的 `.dl` 叠它会已挂载行空白不绘制。控制 DOM 量只靠 `messageWindow` 窗口化、明细懒挂载、`DiffLines` 虚拟滚动与命令输出 rAF 分批。左右侧栏拖拽统一走 `lib/layoutDrag.ts`：全屏 `.resize-drag-shield` + window 捕获监听 + rAF 合并移动，处理 `pointerup`/`pointercancel`/`blur`/`buttons===0` 全路径清理提交（不残留 `layout-dragging`）；拖拽帧只写侧栏/面板元素自身 `--sb-w`/`--panel-w`（不写 `:root` 防全文档 CSS 变量重算，值不变零 DOM 写入），松手移除内联覆盖并写回 `shell` 持久化。

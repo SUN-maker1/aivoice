@@ -41,7 +41,7 @@ const upstream = createServer(async (req, res) => {
     if (m.role === 'tool' && m.tool_call_id) seenToolTexts.push(String(m.content || ''))
   }
   planStep++
-  const hasToolsFlag = Array.isArray(body.tools) && body.tools.length > 0
+  const hasToolsFlag = Array.isArray(body.tools) && body.tools.length > 0 && body.tool_choice !== 'none'
   res.writeHead(200, { 'Content-Type': 'text/event-stream' })
 
   if (mode === 'cmd_after_write') {

@@ -1,7 +1,0 @@
-$c = Get-Content 'evolver\训练面板.html' -Raw -Encoding UTF8
-$open = ([regex]::Matches($c, '<div[ >]')).Count
-$close = ([regex]::Matches($c, '</div>')).Count
-$tOpen = ([regex]::Matches($c, '<table[ >]')).Count
-$tClose = ([regex]::Matches($c, '</table>')).Count
-Write-Output "div: $open / $close  table: $tOpen / $tClose  size: $($c.Length) chars"
-if ($open -eq $close -and $tOpen -eq $tClose) { Write-Output 'OK: tags balanced'; exit 0 } else { Write-Output 'FAIL: unbalanced tags'; exit 1 }

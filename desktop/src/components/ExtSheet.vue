@@ -2,6 +2,7 @@
 import { t } from '../lib/i18n'
 import { nextTick, onMounted, ref } from 'vue'
 import { toast } from '../lib/state'
+import { parseWatchPathsText, formatWatchPaths, hookEventShortLabel } from '../lib/hookWatch'
 import {
   loadHooks, saveHookApi, toggleHookApi, deleteHookApi,
   loadCommands, saveCommandApi, toggleCommandApi, deleteCommandApi,
@@ -24,6 +25,7 @@ const hookNameInput = ref<InstanceType<typeof UiInput> | null>(null)
 const cmdNameInput = ref<InstanceType<typeof UiInput> | null>(null)
 
 const hookForm = ref({ id: '', name: '', event: 'pre_tool' as Hook['event'], matcher: '*', command: '', timeout: 10, enabled: true })
+const hookPathsText = ref('')
 const cmdForm = ref({ id: '', name: '', desc: '', content: '', enabled: true })
 
 async function refresh() {
@@ -43,6 +45,7 @@ function editHook(h?: Hook) {
   hookForm.value = h
     ? { id: h.id, name: h.name, event: h.event, matcher: h.matcher, command: h.command, timeout: h.timeout, enabled: h.enabled }
     : { id: '', name: '', event: 'pre_tool', matcher: '*', command: '', timeout: 10, enabled: true }
+  hookPathsText.value = formatWatchPaths(h?.paths)
   nextTick(() => hookNameInput.value?.focus())
 }
 function editCmd(c?: SlashCommand) {
@@ -58,7 +61,7 @@ function closeCmdForm() { cmdFormOpen.value = false }
 async function saveHook() {
   const f = hookForm.value
   if (!f.name.trim() || !f.command.trim()) { toast(t('名称和命令都要填')); return }
-  const r = await saveHookApi({ ...f, id: f.id || undefined })
+  const r = await saveHookApi({ ...f, id: f.id || undefined, ...(f.event === 'file_changed' ? { paths: parseWatchPathsText(hookPathsText.value) } : {}) })
   if (!r.ok) { toast(r.error || t('保存失败')); return }
   toast(t('钩子已保存'))
   closeHookForm()
@@ -124,17 +127,23 @@ async function delCmd(c: SlashCommand) {
             <UiSelect v-model="hookForm.event" style="padding-right: 28px">
               <option value="pre_tool">{{ t('调用前（可拦截）') }}</option>
               <option value="post_tool">{{ t('调用后（记录 / 副作用）') }}</option>
+              <option value="file_changed">{{ t('文件被修改时（FileChanged 外部监听）') }}</option>
             </UiSelect>
           </div>
           <div class="es-row">
-            <label>{{ t('匹配工具') }}</label>
-            <UiInput v-model="hookForm.matcher" :placeholder="t('* 或 ws_write_file,ws_edit_file')" />
-            <span class="es-hint">{{ t('逗号分隔；* 表示全部；支持 mcp__ 前缀') }}</span>
+            <label>{{ hookForm.event === 'file_changed' ? t('匹配文件') : t('匹配工具') }}</label>
+            <UiInput v-model="hookForm.matcher" :placeholder="hookForm.event === 'file_changed' ? '*.ts,*.vue 或 src/config.json' : t('* 或 ws_write_file,ws_edit_file')" />
+            <span class="es-hint">{{ hookForm.event === 'file_changed' ? t('文件名或相对路径 glob；逗号或 | 分隔；* 表示全部') : t('逗号分隔；* 表示全部；支持 mcp__ 前缀') }}</span>
+          </div>
+          <div v-if="hookForm.event === 'file_changed'" class="es-row">
+            <label>{{ t('监听范围（可选）') }}</label>
+            <UiTextarea v-model="hookPathsText" rows="2" :placeholder="t('默认监听所有工作区；可填 src, package.json（逗号或换行分隔）')" style="--ui-textarea-min-h: 0" />
+            <span class="es-hint">{{ t('自动忽略 .git / node_modules / 临时文件；AI 自身工具写入不会触发，外部程序或手动改动才会触发') }}</span>
           </div>
           <div class="es-row">
             <label>{{ t('命令') }}</label>
             <UiTextarea v-model="hookForm.command" rows="3" placeholder='python C:\myhooks\lint.py' style="--ui-textarea-min-h: 0" />
-            <span class="es-hint">{{ t('上下文通过环境变量 AIVOICE_HOOK 传入（JSON）') }}</span>
+            <span class="es-hint">{{ hookForm.event === 'file_changed' ? t('通过 stdin 传 JSON（file_path / files / ws_root）；stdout 文本或 JSON additionalContext 会附进下一轮对话') : t('上下文通过环境变量 AIVOICE_HOOK 传入（JSON）') }}</span>
           </div>
           <div class="es-row">
             <label>{{ t('超时（秒）') }}</label>
@@ -153,7 +162,7 @@ async function delCmd(c: SlashCommand) {
             <div class="es-item-title">
               <span class="es-dot" :class="h.event"></span>
               {{ h.name }}
-              <em>{{ h.event === 'pre_tool' ? t('调用前') : t('调用后') }}</em>
+              <em>{{ t(hookEventShortLabel(h.event)) }}</em>
             </div>
             <div class="es-item-meta">{{ t('匹配') }} <code>{{ h.matcher }}</code> · <code class="es-cmd">{{ h.command }}</code></div>
           </div>
@@ -240,6 +249,7 @@ async function delCmd(c: SlashCommand) {
 .es-item-meta.es-pre { font-family: var(--font-mono, monospace); }
 .es-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none; }
 .es-dot.post_tool { background: #98c379; }
+.es-dot.file_changed { background: #e5c07b; }
 .es-slash { font-family: var(--font-mono, monospace); color: var(--accent); }
 .es-cmd { font-family: var(--font-mono, monospace); font-size: 10.5px; }
 </style>

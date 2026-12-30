@@ -12,12 +12,15 @@ const REPO = resolve(HERE, '..', '..')
 
 function args(argv) {
   const out = {
-    data: join(REPO, 'ios'), days: 7,
+    data: join(REPO, 'ios'), days: 7, maxAgeDays: 14, allowPartial: false, report: '',
     freshP90: 150_000, roundsP90: 25, cacheHit: 60, passRate: 90,
   }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
-    if (a === '--data') out.data = String(argv[++i] || '')
+    if (a === '--allow-partial') out.allowPartial = true
+    else if (a === '--report') out.report = String(argv[++i] || '')
+    else if (a === '--max-age-days') out.maxAgeDays = Math.max(1, Number(argv[++i]) || 14)
+    else if (a === '--data') out.data = String(argv[++i] || '')
     else if (a === '--days') out.days = Math.max(1, Number(argv[++i]) || 7)
     else if (a === '--fresh-p90') out.freshP90 = Math.max(0, Number(argv[++i]) || 0)
     else if (a === '--rounds-p90') out.roundsP90 = Math.max(0, Number(argv[++i]) || 0)
@@ -66,16 +69,23 @@ function metrics(rs) {
 const cur = metrics(window(0, cfg.days))
 const prev = metrics(window(cfg.days, cfg.days * 2))
 
-const reportPath = join(HERE, 'last-report.json')
+const reportPath = cfg.report ? resolve(cfg.report) : join(HERE, 'last-report.json')
 let evalReport = null
 if (existsSync(reportPath)) {
   try { evalReport = JSON.parse(readFileSync(reportPath, 'utf-8')) } catch { /* 坏报告按缺失处理 */ }
 }
 const passRate = evalReport?.summary?.pass_rate ?? 0
 const avgRounds = evalReport?.summary?.avg_rounds ?? 0
-// 防绕过：--case 只跑 1~2 个的「部分评测」也会覆盖 last-report.json，
-// 不带样本数门槛的话 2/2=100% 就能过发版门槛。
+// 防绕过：--case 部分评测默认不能过发版门槛；评测报告过期（旧报告冒充新版结果）也不能过。
+let expectedTotal = 0
+try {
+  const suite = JSON.parse(readFileSync(join(HERE, 'cases.json'), 'utf-8'))
+  expectedTotal = Array.isArray(suite?.cases) ? suite.cases.length : 0
+} catch { /* 读取失败回退最低 10 题门槛 */ }
+const minCaseCount = cfg.allowPartial ? 10 : Math.max(10, expectedTotal)
 const caseCount = Array.isArray(evalReport?.cases) ? evalReport.cases.length : 0
+const reportTsMs = evalReport?.ts ? new Date(evalReport.ts).getTime() : NaN
+const reportAgeDays = Number.isFinite(reportTsMs) ? Math.max(0, (Date.now() - reportTsMs) / DAY) : Infinity
 
 const L = []
 L.push('# aivoice 发版门槛')
@@ -91,7 +101,8 @@ function add(label, value, prior, limit, ok, fmt = (x) => String(x)) {
   L.push(`| ${label} | ${fmt(value)} | ${prior === null ? '—' : fmt(prior)} | ≥/≤ ${fmt(limit)} | ${ok ? 'PASS' : 'FAIL'} |`)
 }
 add('eval 通过率', passRate, null, cfg.passRate, passRate >= cfg.passRate, (x) => `${Number(x).toFixed(0)}%`)
-add('eval 样本数', caseCount, null, 10, caseCount >= 10)
+add('eval 样本数', caseCount, null, minCaseCount, caseCount >= minCaseCount)
+add('eval 报告年龄（天）', reportAgeDays, null, cfg.maxAgeDays, reportAgeDays <= cfg.maxAgeDays, (x) => Number.isFinite(Number(x)) ? Number(x).toFixed(2) : '缺失/无效')
 add('eval 平均轮次', avgRounds, null, 12, avgRounds > 0 && avgRounds <= 12, (x) => Number(x).toFixed(1))
 add('未缓存输入 p90', cur.freshP90, prev.freshP90, cfg.freshP90, cur.n > 0 && cur.freshP90 <= cfg.freshP90, (x) => Math.round(x).toLocaleString())
 add('工具轮次 p90', cur.roundsP90, prev.roundsP90, cfg.roundsP90, cur.n > 0 && cur.roundsP90 <= cfg.roundsP90, (x) => Math.round(x))

@@ -38,7 +38,7 @@ import { detect as toolchainDetect } from '../lib/tools/toolchain.js'
 import { wsResolve, wsGet, listAllTools, listBtasks, onBtaskChange, runTool, listAgentSessions, retryAgentSession } from '../tools.js'
 import { wsBackup } from '../lib/tools/wsbackup.js'
 import * as gitpanel from '../lib/tools/gitpanel.js'
-import { tokenOk, extractToken } from '../auth.js'
+import { tokenOk, extractToken, isMasterRequest } from '../auth.js'
 import { previewTicketOk, decoratePreviewHtml } from '../lib/tools/previewPage.js'
 import type { NodeWebSocket } from '@hono/node-ws'
 
@@ -199,10 +199,8 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     for (const [id, v] of [...heartbeats]) if (now - v.last > HB_TTL) heartbeats.delete(id)
   }
   /** 配对管理接口只认主口令：设备令牌不能批准别的设备，也不能改服务器配置 */
-  const masterOnly = (c: any) => {
-    const main = (loadConfig(store).access_token || '').trim()
-    return !!main && extractToken(c) === main
-  }
+  const masterOnly = (c: any) => isMasterRequest(store, c)
+  const denyNonMaster = (c: any, msg = '该操作需要主口令（可在电脑端操作）') => c.json({ ok: false, error: msg }, 403, NO_STORE)
 
   app.get('/api/pair', (c) => c.json({ ok: true, enabled: loadConfig(store).pairing_enabled !== false }, 200, NO_STORE))
   // v1 心跳登记 + 在线设备（前端 startPairHeartbeat / pairDevices 用）
@@ -469,6 +467,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     return out
   }
   app.post('/api/mcp/servers', async (c) => {
+    if (!masterOnly(c)) return denyNonMaster(c, '新增或修改 MCP 服务需要主口令（可在电脑端设置中操作）')
     const b = await bodyOf(c)
     const r = validateEntry(b)
     if (!r.ok) return c.json({ ok: false, error: r.err }, 400)
@@ -498,6 +497,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     }, 200, NO_STORE)
   })
   app.delete('/api/mcp/servers/:name', async (c) => {
+    if (!masterOnly(c)) return denyNonMaster(c, '删除 MCP 服务需要主口令')
     const name = c.req.param('name')
     const cfg = loadConfig(store)
     cfg.mcp_servers = (cfg.mcp_servers || []).filter((s: any) => s.name !== name)
@@ -506,6 +506,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     return c.json({ ok: true }, 200, NO_STORE)
   })
   app.post('/api/mcp/servers/:name/toggle', async (c) => {
+    if (!masterOnly(c)) return denyNonMaster(c, '启停 MCP 服务需要主口令')
     const name = c.req.param('name')
     const cfg = loadConfig(store)
     const s = (cfg.mcp_servers || []).find((x: any) => x.name === name)
@@ -521,6 +522,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     return c.json({ ok: true, enabled: true, connected, error: connected ? '' : (probe.error || '连接超时') }, 200, NO_STORE)
   })
   app.post('/api/mcp/servers/:name/verify', async (c) => {
+    if (!masterOnly(c)) return denyNonMaster(c, '验证 MCP 服务需要主口令')
     const cfg = loadConfig(store)
     const s = (cfg.mcp_servers || []).find((x: any) => x.name === c.req.param('name'))
     if (!s) return c.json({ ok: false, verified: false, error: '服务器不存在' }, 404, NO_STORE)
@@ -540,6 +542,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     }, 200, NO_STORE)
   })
   app.post('/api/mcp/servers/:name/reconnect', async (c) => {
+    if (!masterOnly(c)) return denyNonMaster(c, '重连 MCP 服务需要主口令')
     const name = c.req.param('name')
     await closeMcp(name)
     const cfg = loadConfig(store)
@@ -607,6 +610,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     return results.map(({ added: _added, ...rest }) => rest)
   }
   app.post('/api/mcp/servers/import', async (c) => {
+    if (!masterOnly(c)) return denyNonMaster(c, '导入 MCP 服务需要主口令')
     const b = await bodyOf(c)
     const { servers, error } = parseMcpImport(b)
     if (!servers.length) return c.json({ ok: false, error: error || '没有可导入的 MCP 服务器', results: [] }, 200, NO_STORE)
@@ -617,6 +621,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     return c.json({ ok: true, results: out }, 200, NO_STORE)
   })
   app.post('/api/mcp/servers/import-url', async (c) => {
+    if (!masterOnly(c)) return denyNonMaster(c, '从链接导入 MCP 服务需要主口令')
     const b = await bodyOf(c)
     const url = String(b.url || '').trim()
     if (!/^https?:\/\//.test(url)) return c.json({ ok: false, error: '需要 http(s) 链接', results: [] }, 200, NO_STORE)
@@ -633,6 +638,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     return c.json({ ok: true, results: out }, 200, NO_STORE)
   })
   app.post('/api/mcp/call', async (c) => {
+    if (!masterOnly(c)) return denyNonMaster(c, '直接调用 MCP 工具需要主口令（日常对话中的 MCP 工具请走正常对话并确认）')
     const b = await bodyOf(c)
     const cfg = loadConfig(store)
     const server = (cfg.mcp_servers || []).find((x: any) => x.name === q(b.server))
@@ -662,6 +668,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     return c.json({ ok: true, running: frpcRunning(), on: cfg.tunnel_on !== false, public_url: q(cfg.public_url) }, 200, NO_STORE)
   })
   app.post('/api/tunnel/toggle', async (c) => {
+    if (!masterOnly(c)) return denyNonMaster(c, '开启或关闭公网隧道需要主口令')
     const b = await bodyOf(c)
     const on = b.on === true
     const cfg = loadConfig(store)
@@ -740,6 +747,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
 
   // Shell 模式：输入框 ! 前缀的命令直接执行（不经模型），输出回显到界面
   app.post('/api/shell', async (c) => {
+    if (!masterOnly(c)) return denyNonMaster(c, 'Shell 直执模式仅限主口令或本机桌面使用')
     const b = await bodyOf(c)
     const command = String(b.command || '').trim()
     const wsId = String(b.ws_id || '').trim()
@@ -1288,6 +1296,10 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
   // 编辑器手动保存 / 内联改写落盘：写前自动备份（可回滚）、mtime 乐观锁防覆盖外部并行改动、保留 CRLF 行尾
   app.put('/api/ws/:wsid/file', async (c) => {
     const b = await bodyOf(c)
+    if (!masterOnly(c) && permMode(loadConfig(store)) === 'plan') return denyNonMaster(c, '计划模式下非主口令不能改写文件')
+    if (b.source === 'inline' && permMode(loadConfig(store)) === 'plan') {
+      return c.json({ ok: false, error: '计划模式下禁止内联 AI 改写落盘' }, 403, NO_STORE)
+    }
     const wsrow = wsGet(sessions, c.req.param('wsid'))
     if (!wsrow) return c.json({ ok: false, error: '工作区不存在' }, 404, NO_STORE)
     const rel = String(b.path || '').trim()
@@ -1551,6 +1563,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
 
   // 删除不真删，挪进数据目录的 ws_trash（可从磁盘找回），避免手滑丢代码
   app.post('/api/ws/fs/delete', async (c) => {
+    if (!masterOnly(c)) return denyNonMaster(c, '删除文件/目录需要主口令（可在电脑端操作）')
     const b = await bodyOf(c)
     const wsrow = wsGet(sessions, q(b.ws_id))
     if (!wsrow) return c.json({ ok: false, error: '工作区不存在' }, 404, NO_STORE)
@@ -1642,6 +1655,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     return c.json(gitpanel.unstage(base, b.paths), 200, NO_STORE)
   })
   app.post('/api/ws/:wsid/git/discard', async (c) => {
+    if (!masterOnly(c)) return denyNonMaster(c, '丢弃未提交改动需要主口令')
     const base = gitWs(c.req.param('wsid'))
     if (!base) return c.json({ ok: false, error: '工作区不存在' }, 404, NO_STORE)
     const b = await bodyOf(c)
@@ -1659,6 +1673,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     return c.json(gitpanel.branches(base), 200, NO_STORE)
   })
   app.post('/api/ws/:wsid/git/checkout', async (c) => {
+    if (!masterOnly(c)) return denyNonMaster(c, '切换 Git 分支需要主口令')
     const base = gitWs(c.req.param('wsid'))
     if (!base) return c.json({ ok: false, error: '工作区不存在' }, 404, NO_STORE)
     const b = await bodyOf(c)

@@ -65,11 +65,12 @@ desktop/dist/office-mii/
 desktop/.backup/
 
 # ---- 改代码时的临时 .bak（git 历史里有原始版本，不入库） ----
-# 注意：ios/ws_backups/*.bak 是运行时「工作区文件备份」功能的用户数据，
-# 必须保留跟踪，下面反向规则放行。
+# ios/ws_backups/ 是运行时用户数据备份，本地保留但绝不入库
 *.bak
 *.bak-*
-!ios/ws_backups/*.bak
+ios/ws_backups/
+workbuddy_relay_secret.json
+server/dist/
 
 # 聊天窗口输入/搜索框相对位置锚点缓存（运行时用户缓存）
 ios/cu_anchors.json

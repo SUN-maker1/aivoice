@@ -31,7 +31,7 @@ check('结果按输入顺序返回', r.batch?.[0]?.tool === 'ws_read_file' && r.
 check('聚合结果包含各工具输出', r.for_model.includes('alpha') && r.for_model.includes('beta') && r.for_model.includes('a.txt'))
 
 const long = await runTool('ws_batch', { calls: [{ tool: 'ws_read_file', args: { path: 'long.txt' } }] }, ctx)
-check('单项输出限制长度', (long.batch?.[0]?.output || '').length <= 1800 && long.for_model.length <= 8000)
+check('单项输出按类型限量（ws_read_file 放宽到 8000 防源码中段被剪、总结果 ≤20000）', (long.batch?.[0]?.output || '').length <= 8000 && (long.batch?.[0]?.output || '').length > 2000 && long.for_model.length <= 20000)
 
 const write = await runTool('ws_batch', { calls: [{ tool: 'ws_write_file', args: { path: 'evil.txt', content: 'bad' } }] }, ctx)
 check('拒绝写文件且不落盘', write.batch?.[0]?.ok === false && !existsSync(join(root, 'evil.txt')))

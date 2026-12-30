@@ -321,7 +321,7 @@ try {
   const k3X = buildThinkingWire({ id: 'kx', protocol: 'openai', base_url: 'https://api.example/v1' }, 'k3.2-flash', 'xhigh')
   const g5 = buildThinkingWire({ id: 'og', protocol: 'openai', base_url: 'https://api.openai.com/v1' }, 'gpt-5', 'xhigh')
   check('K3 纯模型 ID：off 映射 low 且标收敛，xhigh 映射 max；OpenAI GPT-5 xhigh 不映射非法 max', k3Off.params.reasoning_effort === 'low' && k3Off.clamped && k3X.params.reasoning_effort === 'max' && g5.params.reasoning_effort === 'high' && g5.maxCompletionTokens === true, JSON.stringify({ k3Off: k3Off.params, k3X: k3X.params, g5: g5.params }))
-  check('错误分类器单测：OpenAI 标准 invalid_request max_tokens 不算 tools 错也不算 context 错', !isToolsUnsupportedError(400, '{"error":{"type":"invalid_request_error","message":"Unsupported parameter: max_tokens"}}') && !isContextWindowError(400, 'max_tokens exceeds maximum') && isToolsUnsupportedError(400, 'Tools are not supported by this model') && messageTokens({ content: null, tool_calls: [{ function: { arguments: 'x'.repeat(12000) } }] }) > 2000)
+  check('错误分类器单测：OpenAI 标准 invalid_request max_tokens 不算 tools 错也不算 context 错', !isToolsUnsupportedError(400, '{"error":{"type":"invalid_request_error","message":"Unsupported parameter: max_tokens"}}') && !isContextWindowError(400, 'max_tokens exceeds maximum') && !isToolsUnsupportedError(400, '{"error":{"message":"tool_choice is not supported by this model"}}') && !isToolsUnsupportedError(400, 'Invalid value for tool_choice: none') && isToolsUnsupportedError(400, 'Tools are not supported by this model') && messageTokens({ content: null, tool_calls: [{ function: { arguments: 'x'.repeat(12000) } }] }) > 2000)
 
   captured.length = 0
   const beforeThinkCfg = loadConfig(srv.store)

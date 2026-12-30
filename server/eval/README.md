@@ -48,4 +48,4 @@ npm run eval:baseline # 成本基线（当前用 510 次历史请求的统计）
 npm run eval:gate     # 门槛判定：效果 + 成本一起看
 ```
 
-`eval:gate` 默认取最近 7 天 `usage_log`，与前 7 天对照，检查五项：eval 通过率 ≥90%、eval 平均轮次 ≤12、未缓存输入 p90 ≤150000、工具轮次 p90 ≤25、缓存命中率 ≥60%。阈值可用 `--pass-rate` / `--fresh-p90` / `--rounds-p90` / `--cache-hit` / `--days` / `--data` 覆盖；任一项不达标退出码为 1。这样「8/8 通过但 p90 涨到 80 万」不会再被当成发版绿灯。
+`eval:gate` 默认取最近 7 天 `usage_log`，与前 7 天对照，检查：eval 通过率 ≥90%、样本数为全集（`cases.json` 全部题目，跑子集需显式 `--allow-partial` 且至少 10 题）、评测报告生成时间在 14 天内（`--max-age-days` 可调）、eval 平均轮次 ≤12、未缓存输入 p90 ≤150000、工具轮次 p90 ≤25、缓存命中率 ≥60%。阈值可用 `--pass-rate` / `--fresh-p90` / `--rounds-p90` / `--cache-hit` / `--days` / `--data` 覆盖；任一项不达标退出码为 1。这样「8/8 通过但 p90 涨到 80 万」不会再被当成发版绿灯。

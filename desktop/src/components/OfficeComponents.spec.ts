@@ -115,6 +115,23 @@ describe('Office modal and panels mount cleanly', () => {
     w.unmount()
   })
 
+  it('simple 模式右栏不再锁死私聊：点详情（focusTab=tasks）能落到任务详情页', async () => {
+    const t = { id: 't1', characterId: 'c1', title: '俄罗斯方块', status: 'done', report: '报告正文' } as any
+    const w = mount(OfficeInspector, {
+      props: { character: char(), tasks: [t], meta, allCharacters: [char()], simple: true, focusTab: 'tasks', focusSeq: 1 },
+    })
+    await w.vm.$nextTick()
+    expect(w.find('.oi-tabs').exists()).toBe(true)
+    expect(w.find('.oi-tabs button.on').text()).toContain('任务')
+    expect(w.find('.oi-tasks-pane').exists()).toBe(true)
+    const chatBtn = w.findAll('.oi-tabs button').find((b) => b.text().includes('私聊'))
+    await chatBtn?.trigger('click')
+    expect(w.find('.oi-chat-pane').exists()).toBe(true)
+    await w.setProps({ focusTab: 'tasks', focusSeq: 3 })
+    expect(w.find('.oi-tasks-pane').exists()).toBe(true)
+    w.unmount()
+  })
+
   it('board drawer renders kanban/groups/outbox tabs', async () => {
     const w = mount(OfficeBoardDrawer, {
       props: { open: true, tab: 'tasks', tasks: [], groups: [], characters: [char()], deliverables: [] },

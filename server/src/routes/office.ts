@@ -6,6 +6,7 @@ import type { SessionStore } from '../store.js'
 import { listAllTools } from '../tools.js'
 import { OfficeRuntime } from '../lib/office/runtime.js'
 import { OFFICE_CAPABILITIES } from '../lib/office/policy.js'
+import { activeOfficeFileLocks } from '../lib/office/fileLocks.js'
 
 type Cfg = Record<string, any>
 
@@ -20,7 +21,8 @@ export function registerOfficeRoutes(app: Hono, stores: { cfg: ConfigStore; sess
   const json = async (c: any): Promise<Cfg> => { try { return await c.req.json() } catch { return {} } }
   const fail = (e: any) => ({ ok: false as const, error: String(e?.message || e || '操作失败') })
 
-  app.get('/api/office/state', (c) => c.json(runtime.getState(), 200, { 'Cache-Control': 'no-store' }))
+  app.get('/api/office/state', (c) => c.json({ ...runtime.getState(), fileLocks: activeOfficeFileLocks() }, 200, { 'Cache-Control': 'no-store' }))
+  app.get('/api/office/file-locks', (c) => c.json({ ok: true, locks: activeOfficeFileLocks() }, 200, { 'Cache-Control': 'no-store' }))
 
   app.get('/api/office/meta', (c) => {
     const cfg = loadConfig(stores.cfg)

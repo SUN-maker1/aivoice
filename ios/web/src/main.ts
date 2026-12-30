@@ -6,7 +6,7 @@ import './lib/boot' // 必须先于 App/state 执行：扫码带来的 ?token= �
 import { startEvents } from './lib/events'
 import App from './App.vue'
 import { state, ui } from './lib/state'
-import { openDrawer, closeDrawer } from './lib/api'
+import { openDrawer, closeDrawer, bootstrapLocalToken } from './lib/api'
 
 /* 全局 401 拦截：任何一个 /api 接口撞到口令失效（换了电脑服务端换了口令、口令被清等），
    立即清掉本地口令并弹出输入框。没有它，PWA 从后台恢复旧页面或服务端换口令后，
@@ -30,10 +30,13 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
 // 首屏骨架只负责 JS 到达前那几百毫秒，挂载前撤掉，免得和真实界面并存
 document.getElementById('sk')?.remove()
 
-createApp(App).mount('#app')
-
-// 接上电脑端的实时事件：手机发的指令在电脑处理完，会话一变化就立刻拉回来
-startEvents()
+async function mountMobileRoot() {
+  await bootstrapLocalToken()
+  createApp(App).mount('#app')
+  // 接上电脑端的实时事件：手机发的指令在电脑处理完，会话一变化就立刻拉回来
+  startEvents()
+}
+void mountMobileRoot()
 
 // 注册通知 Service Worker：主屏幕应用收推送用，不拦截任何请求
 if ('serviceWorker' in navigator) {

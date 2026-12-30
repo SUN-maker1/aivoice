@@ -679,6 +679,27 @@ html.layout-dragging *::after {
 html.layout-dragging iframe {
   pointer-events: none !important;
 }
+html.layout-dragging,
+html.layout-dragging * {
+  cursor: col-resize !important;
+}
+html.layout-dragging * {
+  animation-play-state: paused !important;
+}
+html.layout-dragging #messages,
+html.layout-dragging .sb-nav,
+html.layout-dragging .rp-body {
+  pointer-events: none !important;
+}
+.resize-drag-shield {
+  position: fixed;
+  inset: 0;
+  z-index: 2147483647;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-app-region: no-drag;
+  touch-action: none;
+}
 
 /* ---------------- 全局浮层位置微调 ---------------- */
 #toast {
@@ -861,6 +882,7 @@ html.layout-dragging iframe {
   min-width: 100%;
   width: max-content;
   line-height: 21px;
+  /* 不加 content-visibility：防止滚动容器内出现已挂载行空白不绘制 */
 }
 .md .code-ln {
   position: sticky;

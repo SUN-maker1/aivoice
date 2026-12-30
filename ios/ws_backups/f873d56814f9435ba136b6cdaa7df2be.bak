@@ -1,7 +1,0 @@
-{
-o=gsub(/{/,"{"); c=gsub(/}/,"}"); bal+=o-c;
-if(bal<0) printf "NEG at line %d: %s\n", NR, $0;
-if(bal==0 && prev>0 && $0 ~ /^}/) printf "CLOSE-FUNC line %d: %s\n", NR, $0;
-prev=bal;
-}
-BEGIN{prev=0; bal=0}

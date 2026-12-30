@@ -1,6 +1,7 @@
 // 无头 CDP 同会话自检 + 视觉证据门禁纯函数测试
 import { createServer } from 'node:http'
 import { runCdpBrowserAction, closeAllCdpBrowsers, findChromeExecutable } from './src/lib/tools/cdpBrowser.ts'
+import { handleBrowserTool } from './src/chat.ts'
 
 if (!findChromeExecutable()) {
   console.log('本机未找到 Chrome/Edge 可执行文件，跳过无头 CDP 浏览器测试（不报错）')
@@ -84,6 +85,30 @@ try {
   const sl = await runCdpBrowserAction('cdp-slowload', { action: 'screenshot', url: url.replace('/index.html', '/slowload') })
   const loadMs = Date.now() - tl0
   check('截图自动等待「正在唤醒沙漠」加载层消失后再截（不截黑屏加载页）', !!sl?.screenshot && loadMs >= 3000 && loadMs < 15000 && !(sl?.log || []).some((l) => /favicon\.ico/i.test(l)), `loadMs=${loadMs} errs=${JSON.stringify(sl?.page_errors)}`)
+
+  const preJsShot = await runCdpBrowserAction('cdp-combo-conv', { action: 'screenshot', url, js: "window.color='#0000ff'; 'pre-shot-ok'" })
+  check('screenshot 带 js：先执行 js 再返回截图与 eval_result',
+    preJsShot?.eval_result === 'pre-shot-ok' && !!preJsShot?.screenshot && !preJsShot?.error,
+    JSON.stringify({ ev: preJsShot?.eval_result, err: preJsShot?.error, hasShot: !!preJsShot?.screenshot }))
+  const afterPreJs = await runCdpBrowserAction('cdp-combo-conv', { action: 'eval', js: 'window.color' })
+  check('screenshot 的 js 在同一会话真实生效（状态保留给后续 eval）', afterPreJs?.eval_result === '#0000ff', String(afterPreJs?.eval_result))
+
+  const evalShot = await runCdpBrowserAction('cdp-combo-conv', { action: 'eval', js: "window.color='#123456'; 'eval-shot-ok'", screenshot: true })
+  check('eval 带 screenshot:true：一次返回 eval 结果与当前截图',
+    evalShot?.eval_result === 'eval-shot-ok' && !!evalShot?.screenshot && !evalShot?.error,
+    JSON.stringify({ ev: evalShot?.eval_result, err: evalShot?.error, hasShot: !!evalShot?.screenshot }))
+  const afterEvalShot = await runCdpBrowserAction('cdp-combo-conv', { action: 'eval', js: 'window.color' })
+  check('eval screenshot:true 的 js 生效且截图后页面状态正确', afterEvalShot?.eval_result === '#123456')
+
+  const badPre = await runCdpBrowserAction('cdp-combo-conv', { action: 'screenshot', js: "throw new Error('PRE_JS_BOOM')" })
+  check('screenshot 前置 js 抛错时如实报错且不谎报成功截图',
+    String(badPre?.error || '').includes('PRE_JS_BOOM') && !badPre?.screenshot,
+    JSON.stringify({ err: badPre?.error, hasShot: !!badPre?.screenshot }))
+
+  const toolCombo = await handleBrowserTool({ action: 'eval', js: "window.color='#abcdef'; 'tool-combo-ok'", screenshot: true, url }, 'cdp-combo-tool-conv', () => {})
+  check('handleBrowserTool 的 eval+screenshot:true 挂 model_images 且 ok=true',
+    toolCombo?.ok === true && toolCombo?.model_images?.length === 1 && String(toolCombo.for_model || '').includes('tool-combo-ok') && String(toolCombo.for_model || '').includes('已附最新渲染截图'),
+    JSON.stringify({ ok: toolCombo?.ok, imgs: toolCombo?.model_images?.length }))
 
   console.log('\n== 视觉证据门禁纯函数 ==')
   check('视觉分类命中金字塔网页提示词', classifyTaskRhythm('帮我生成一个古埃及金字塔动画，写一个网页', true) === 'visual')

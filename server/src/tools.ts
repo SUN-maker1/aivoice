@@ -4,9 +4,10 @@
 // 未实现：无——56 个 schema 全部有真实实现（ask_choice/ws_browser 由 chat 循环代理执行），
 // 模型幻觉出的未知工具名走 default 分支返回明确提示。
 import { spawn, spawnSync } from 'node:child_process'
+import { tmpdir } from 'node:os'
 import { randomBytes } from 'node:crypto'
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, appendFileSync, mkdirSync, openSync, readSync, closeSync } from 'node:fs'
-import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path'
+import { existsSync, realpathSync, readFileSync, readdirSync, statSync, writeFileSync, appendFileSync, mkdirSync, openSync, readSync, closeSync, unlinkSync, copyFileSync, rmSync, mkdtempSync } from 'node:fs'
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { diffLines } from 'diff'
 import type { Hono } from 'hono'
 import toolsData from './data/tools.json' with { type: 'json' }
@@ -18,10 +19,12 @@ import { llmOnceDetailed } from './lib/llm/llmonce.js'
 import { awaitProviderSlot, isQuotaExhausted, providerRpm } from './failover.js'
 import { clipHeadTail, foldStaleToolOutputs, budgetToolResult } from './lib/agent/longtask.js'
 import { extractErrorLine } from './lib/agent/workMemory.js'
-import { discoverProjectSkills, findSkill, mergeSkills, skillDetail } from './lib/agent/skills.js'
+import { discoverProjectSkills, discoverUserSkills, findSkill, mergeSkills, skillDetail } from './lib/agent/skills.js'
 import { checkCommandSandbox, checkHeavyBrowserInstall, scrubEnv } from './lib/tools/cmdSandbox.js'
 import { permMode, allows } from './lib/agent/permissions.js'
 import { buildMap, find as repoFind } from './lib/agent/repomap.js'
+import { markInternalFileWrite, beginInternalCommandWrites, endInternalCommandWrites } from './lib/integrations/fileWatcher.js'
+import { runOfficeWriteWithLock } from './lib/office/fileLocks.js'
 import { definition, references, diagnostics } from './lib/tools/lspclient.js'
 import { MemorySystem } from './lib/agent/memory.js'
 import { buildContext, extractText, wantsNews, buildAgentContext } from './lib/integrations/websearch.js'
@@ -42,10 +45,11 @@ import { describeBinary, hexDump, HEX_MAX_BYTES } from './lib/tools/bininspect.j
 import { wsBackup } from './lib/tools/wsbackup.js'
 import { buildPlan, isWaitingApproval, planApprovedText, READ_ONLY_TOOLS } from './lib/agent/planmode.js'
 import { parseFrontmatter } from './lib/agent/skills.js'
-import { pathRules } from './lib/agent/workspaceContext.js'
-import { syntaxCheck } from './lib/tools/syntaxCheck.js'
+import { officeToolGate, pathMatchesScope } from './lib/office/policy.js'
+import { lazyRulesForToolPaths } from './lib/agent/workspaceContext.js'
+import { syntaxCheckAsync } from './lib/tools/syntaxCheck.js'
 import { decodeBufferAuto, stripAnsi } from './lib/common/textdecode.js'
-import { archiveRead, archiveReadLoop } from './lib/agent/histarchive.js'
+import { archiveRead, archiveReadLoop, archiveAppend } from './lib/agent/histarchive.js'
 import { encodeDataUrl, imageSize, sniffMime } from './lib/tools/vision_image.js'
 import { generateImages } from './lib/integrations/imagegen.js'
 import { querySheet } from './lib/tools/sheetQuery.js'
@@ -185,7 +189,7 @@ export function selectToolSpec(body: Cfg): any[] {
     seen.add(name)
     if (body._plan_active && !READ_ONLY_TOOLS.has(name)) continue
     if (full || CORE_TOOLS.has(name)) spec.push(t)
-    else if (!HIDDEN_TOOLS.has(name)) deferred.push(name)
+    else if (!HIDDEN_TOOLS.has(name) && officeToolGate(body, name, {}).ok) deferred.push(name)
   }
   if (!full && !body._plan_active) spec.push(CORE_CU_SCHEMA)
   if (deferred.length) {
@@ -234,6 +238,51 @@ function wsGet(store: SessionStore, wsid: string): any | null {
   }
 }
 
+let PROTECTED_DATA_DIR = ''
+
+export function setProtectedDataDir(dataDir: string): void {
+  PROTECTED_DATA_DIR = String(dataDir || '').trim() ? resolve(String(dataDir)) : ''
+}
+
+function pathKey(p: string): string {
+  const r = resolve(p)
+  return process.platform === 'win32' ? r.toLowerCase() : r
+}
+
+/** 服务端自身的 config.json（明文 Key/主口令）、数据库与证书目录：禁止经工作区文件接口直读直写。 */
+export function isProtectedServerDataFile(absPath: string): boolean {
+  if (!PROTECTED_DATA_DIR || !absPath) return false
+  const rel = relative(PROTECTED_DATA_DIR, resolve(absPath))
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return false
+  const segs = rel.split(/[\\/]/)
+  const name = String(segs[segs.length - 1] || '').toLowerCase()
+  if (name === 'config.json' || name === 'workbuddy_relay_secret.json') return true
+  if (/\.(?:db|sqlite)(?:-wal|-shm|-journal)?$/i.test(name)) return true
+  if (segs[0]?.toLowerCase() === 'certs') return true
+  return false
+}
+
+function checkWorkspaceRealTarget(base: string, target: string): string | null {
+  try {
+    const realBase = realpathSync(base)
+    let cur = target
+    while (cur !== base && cur !== dirname(cur) && !existsSync(cur)) cur = dirname(cur)
+    const realAncestor = realpathSync(cur)
+    const realCandidate = resolve(realAncestor, relative(cur, target))
+    const rb = pathKey(realBase)
+    const rc = pathKey(realCandidate)
+    if (rc !== rb && !rc.startsWith(rb + sep)) {
+      return '路径越界：符号链接/junction 的真实目标在工作区之外，已拒绝访问。'
+    }
+    if (isProtectedServerDataFile(realCandidate) || isProtectedServerDataFile(target)) {
+      return '服务端配置、凭据或数据库文件受保护，请通过设置/配置接口修改，不可直接读写。'
+    }
+    return null
+  } catch {
+    return '路径真实位置无法解析（可能是循环链接、权限不足或已失效），已拒绝访问。'
+  }
+}
+
 function wsResolve(wsrow: any, relPath: string): { target: string | null; err: string | null } {
   const base = resolve(String(wsrow.path))
   const rel = (relPath || '').trim().replace(/\\/g, '/').replace(/^\/+/, '')
@@ -247,6 +296,11 @@ function wsResolve(wsrow: any, relPath: string): { target: string | null; err: s
   if (target !== base && !target.startsWith(base + sep)) {
     return { target: null, err: `路径越界：${relPath} 不在工作区范围内。` }
   }
+  if (isProtectedServerDataFile(target)) {
+    return { target: null, err: '服务端配置、凭据或数据库文件受保护，不可直接读写。' }
+  }
+  const realErr = checkWorkspaceRealTarget(base, target)
+  if (realErr) return { target: null, err: realErr }
   return { target, err: null }
 }
 
@@ -268,12 +322,16 @@ function readStateKey(rel: string): string {
 // 同参数复读短路（Codex 对齐）：同一对话里用相同参数反复读同一文件的同一段，
 // 第三次起直接跳过——模型卡壳复读时一轮能烧掉整份文件内容的 token。
 // 签名带 mtime：文件被改过后重读不受限。
-const REREAD_COUNT = new Map<string, number>()
-function rereadGuard(convId: string, rel: string, offset: number, limit: number, mtimeMs: number): number {
-  const key = `${String(convId || 'anon')}|${readStateKey(rel)}|${offset}|${limit}|${mtimeMs}`
-  const n = (REREAD_COUNT.get(key) || 0) + 1
-  REREAD_COUNT.set(key, n)
-  if (REREAD_COUNT.size > 2000) for (const k of [...REREAD_COUNT.keys()].slice(0, 400)) REREAD_COUNT.delete(k)
+// readState 每个用户回合新建一个对象：以它为 WeakMap 键，保证重读计数只在同一轮上下文内累计，
+// 跨轮恢复后模型上下文里已没有旧读取内容，绝不会再因“跨轮第 3 次重读”被误拦失忆。
+const REREAD_BY_STATE = new WeakMap<object, Map<string, number>>()
+function rereadGuard(readState: Record<string, number>, rel: string, offset: number, limit: number, mtimeMs: number): number {
+  let map = REREAD_BY_STATE.get(readState)
+  if (!map) { map = new Map(); REREAD_BY_STATE.set(readState, map) }
+  const key = `${readStateKey(rel)}|${offset}|${limit}|${mtimeMs}`
+  const n = (map.get(key) || 0) + 1
+  map.set(key, n)
+  if (map.size > 600) for (const k of [...map.keys()].slice(0, 120)) map.delete(k)
   return n
 }
 function globSimple(name: string, pattern: string): boolean {
@@ -363,7 +421,7 @@ function wsDiffLines(oldLines: string[], newLines: string[]) {
 
 /** 读后写冲突检测：文件在本会话读过之后被外部改动（mtime 变化）则拒绝覆盖，
  *  避免模型拿旧内容整文件覆盖掉用户/其它进程的改动。新建文件不受限。 */
-function staleWriteGuard(wsrow: any, rel: string, readState: Record<string, number>, verb = '编辑'): Cfg | null {
+function staleWriteGuard(wsrow: any, rel: string, readState: Record<string, number>, verb = '写入'): Cfg | null {
   const key = readStateKey(rel)
   const seen = readState[key]
   if (!seen) return null
@@ -388,7 +446,7 @@ function refreshReadState(wsrow: any, rel: string, readState: Record<string, num
 }
 
 // —— 写入 + diff 统计（_ws_write_with_diff 对齐；语法检查层未移植）——
-function wsWriteWithDiff(wsrow: any, rel: string, content: string, verb: string, opts?: { nonBlockingSyntax?: boolean }) {
+async function wsWriteWithDiff(wsrow: any, rel: string, content: string, verb: string, opts?: { nonBlockingSyntax?: boolean }) {
   const { target, err } = wsResolve(wsrow, rel)
   if (err || !target) return { summary: '路径无效', for_model: err, ok: false }
   let oldLines: string[] = []
@@ -410,6 +468,7 @@ function wsWriteWithDiff(wsrow: any, rel: string, content: string, verb: string,
     // 写入前进备份栈（已有文件存旧内容，新建文件记 created 标记，供 /api/ws/revert 与整轮检查点回滚）
     wsBackup()?.save(String(wsrow.id), rel, target)
     writeFileSync(target, Buffer.from(out, 'utf-8'))
+    markInternalFileWrite(target)
   } catch (e: any) {
     return { summary: '写入失败', for_model: `写入文件失败：${e?.message || e}。请告诉用户写入没有生效。`, ok: false }
   }
@@ -430,7 +489,7 @@ function wsWriteWithDiff(wsrow: any, rel: string, content: string, verb: string,
   }
   // 写后语法检查：错误原文回喂，模型下一轮就能看到，不用等整套构建。
   // append 分段写入的中间段可能天然未闭合：整文件语法提示降级为非阻塞提醒，不误判成必须立刻修的失败。
-  const rawSyntax = syntaxCheck(content, rel, String(wsrow.path))
+  const rawSyntax = await syntaxCheckAsync(content, rel, String(wsrow.path))
   const syntaxErr = opts?.nonBlockingSyntax ? '' : rawSyntax
   const pendingNote = opts?.nonBlockingSyntax && rawSyntax
     ? `\n\n（分段写入提示，非阻塞：当前合并内容暂未通过完整语法检查，若后面还有分段追加可忽略；若是最后一段请检查闭合括号/标签：\n${rawSyntax.slice(0, 500)}）`
@@ -1046,7 +1105,9 @@ export interface ToolCtx {
   body: Cfg
   readState: Record<string, number>
   /** chat 主循环注入的受控工具执行器：子代理内部工具同样过权限、确认卡与 hooks */
-  execAgentTool?: (name: string, args: Cfg) => Promise<Cfg>
+  execAgentTool?: (name: string, args: Cfg, ruleScope?: string) => Promise<Cfg>
+  /** 按需规则去重作用域（主循环=会话级，子代理独立 scope 防主会话已注入而子代理漏规则） */
+  ruleScope?: string
   /** 当前回合 MCP 全量 schema 池（供 ws_tool_search 检索延迟加载） */
   mcpSpecs?: Cfg[]
   /** 主循环当前实际使用的模型/运营商（failover 后同步，子代理跟随而不是死守旧 cfg.model） */
@@ -1102,7 +1163,14 @@ function isQuotaFailureText(err: string): boolean {
   return isQuotaExhausted(0, s) || /上游返回 402\b|余额不足|额度不足|额度已用尽|insufficient[_ ]?(?:quota|balance)|预扣费/i.test(s)
 }
 
-/** 简化子代理循环：独立上下文调 LLM，带工具子集，跑有限轮后返回汇报。 */
+/** 子代理循环：独立上下文、只读工具并行、按思考档匹配输出预算、轮数耗尽强制补一次纯文本总结。 */
+const SUBAGENT_RO_PARALLEL = new Set([
+  'ws_list_dir', 'ws_read_file', 'ws_grep', 'ws_glob', 'ws_symbols', 'ws_find',
+  'ws_definition', 'ws_references', 'ws_diagnostics', 'ws_recall',
+])
+
+let SUB_RULE_SCOPE_SEQ = 0
+
 async function runSubAgent(
   task: string, role: string, ctx: ToolCtx, maxRounds = 8,
   opts: { sessionId?: string; model?: string; thinking?: string; history?: Array<{ role: string; content: string }> } = {},
@@ -1114,29 +1182,31 @@ async function runSubAgent(
   try {
     const cfg = loadCfg(ctx.cfgStore)
     const model = String(opts.model || ctx.currentModel || cfg.model || '')
-    const thinkLevel = opts.thinking || 'low'
+    const rawThink = String(opts.thinking || (ctx.body as Cfg).thinking || 'low')
+    const thinkLevel = rawThink === 'persistent' ? 'high'
+      : ['off', 'low', 'medium', 'high', 'xhigh'].includes(rawThink) ? rawThink : 'low'
+    const maxOutTokens = thinkLevel === 'high' || thinkLevel === 'xhigh' ? 32_768 : 16_384
     const provByCurrent = (cfg.providers || []).find((p: any) => String(p.id || '') === String(ctx.currentProviderId || '') && (p.models || []).includes(model))
     const prov = provByCurrent || providerForModel(cfg, model) || (cfg.providers || [])[0]
     if (!prov) return { report: '', err: '没有可用的模型运营商。' }
     if (sess) { sess.model = model; sess.thinking = thinkLevel }
     const r = normalizeRole(role)
     const readonly = !AGENT_ROLES[r]!.write
-    const allow = new Set(readonly
-      ? ['ws_list_dir', 'ws_read_file', 'ws_grep', 'ws_glob', 'ws_symbols', 'ws_find', 'ws_git', 'ws_definition', 'ws_references', 'ws_diagnostics']
-      : ['ws_list_dir', 'ws_read_file', 'ws_grep', 'ws_glob', 'ws_symbols', 'ws_find', 'ws_git', 'ws_write_file', 'ws_edit_file', 'ws_run_command'])
-    const tools = WS_TOOLS.filter((t: any) => allow.has(t.function.name))
+    const roTools = ['ws_list_dir', 'ws_read_file', 'ws_read_media', 'ws_grep', 'ws_glob', 'ws_symbols', 'ws_find', 'ws_git', 'ws_definition', 'ws_references', 'ws_diagnostics', 'use_skill', 'ws_recall']
+    const wrTools = [...roTools, 'ws_write_file', 'ws_edit_file', 'ws_replace_in_files', 'ws_run_command', 'ws_preview', 'ws_browser']
+    const allow = new Set(readonly ? roTools : wrTools)
+    const poolTools = [...WS_TOOLS, ...UI_TOOLS]
+    const tools = poolTools.filter((t: any) => allow.has(t.function.name))
     const prior = (opts.history || []).filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content).slice(-16)
       .map((m) => ({ role: m.role, content: m.content }))
     const messages: any[] = [
-      { role: 'system', content: `你是子代理，在独立上下文里完成一个代码工作区子任务。\n${roleRules(r)}\n中间过程不进主对话，只回传最终汇报。需要改动但没权限时，把具体内容写进汇报让主代理执行。${ctx.body.ws_id ? `\n工作区 id：${ctx.body.ws_id}` : ''}` },
+      { role: 'system', content: `你是子代理，在独立上下文里完成一个代码工作区子任务。\n${roleRules(r)}\n中间过程不进主对话，只回传最终汇报。需要改动但没权限时，把具体内容写进汇报让主代理执行。严禁把未实际写入或未实际跑过的测试说成已完成。${ctx.body.ws_id ? `\n工作区 id：${ctx.body.ws_id}` : ''}` },
       ...prior,
       { role: 'user', content: task },
     ]
     const buildHistory = (finalReport: string) => [...prior, { role: 'user', content: task }, { role: 'assistant', content: finalReport }]
-    const subCtx: ToolCtx = { ...ctx, body: { ...ctx.body, _agent_depth: Number((ctx.body as any)._agent_depth || 0) + 1 } }
+    const subCtx: ToolCtx = { ...ctx, ruleScope: `sub:${++SUB_RULE_SCOPE_SEQ}:${String(ctx.body?.conv_id || '')}`, body: { ...ctx.body, _agent_depth: Number((ctx.body as any)._agent_depth || 0) + 1 } }
     let report = ''
-    // 子代理/审阅/复核/工作流的消耗此前完全不记账：界面显示的用量比真实账单低一截，
-    // 也看不出「钱其实是被子代理烧掉的」。这里按轮累加 usage，结束时落一条 kind 记录。
     const usageTotal = { prompt: 0, completion: 0, cached: 0 }
     let rounds = 0
     const logAgentUsage = () => {
@@ -1154,49 +1224,56 @@ async function runSubAgent(
           conv_id: String((ctx.body as any).conv_id || ''),
           kind: r === 'review' ? 'review' : 'agent',
         })
-      } catch {
-        /* 记账失败不影响子代理 */
-      }
+      } catch { /* 记账失败不影响子代理 */ }
     }
+    const callOnce = async (callMessages: any[], withTools: boolean) => {
+      let res: Awaited<ReturnType<typeof llmOnceDetailed>>
+      await acquireSubagentSlot()
+      try {
+        await awaitProviderSlot(String(prov.id || prov.name || 'default'), providerRpm(prov))
+        res = await llmOnceDetailed(ctx.cfgStore!, cfg, callMessages as any, {
+          model,
+          provider: prov,
+          maxTokens: withTools ? maxOutTokens : Math.max(maxOutTokens, 16_384),
+          timeoutMs: 120000,
+          tools: withTools && tools.length ? tools : undefined,
+          extraBody: { temperature: 0.3, ...thinkingParams(model, thinkLevel) },
+        })
+      } finally {
+        releaseSubagentSlot()
+      }
+      if (res.usage) {
+        usageTotal.prompt += res.usage.prompt
+        usageTotal.completion += res.usage.completion
+        usageTotal.cached += res.usage.cached
+      }
+      return res
+    }
+
     try {
+      let finishedWithText = false
       for (let round = 0; round < maxRounds; round++) {
         let res: Awaited<ReturnType<typeof llmOnceDetailed>>
         try {
-          await acquireSubagentSlot()
-          try {
-            await awaitProviderSlot(String(prov.id || prov.name || 'default'), providerRpm(prov))
-            res = await llmOnceDetailed(ctx.cfgStore, cfg, messages as any, {
-              model,
-              provider: prov,
-              maxTokens: 8192,
-              timeoutMs: 120000,
-              tools: tools.length ? tools : undefined,
-              extraBody: { temperature: 0.3, ...thinkingParams(model, thinkLevel) },
-            })
-          } finally {
-            releaseSubagentSlot()
-          }
+          res = await callOnce(messages, true)
         } catch (e: any) {
           return { report, err: `子代理请求异常：${e?.message || e}` }
-        }
-        if (res.usage) {
-          usageTotal.prompt += res.usage.prompt
-          usageTotal.completion += res.usage.completion
-          usageTotal.cached += res.usage.cached
         }
         if (res.error && (isQuotaExhausted(res.status, res.error) || isQuotaFailureText(res.error))) {
           return { report, err: `子代理遇到额度不足已停止（不自动换 Key 重试）：${res.error}` }
         }
         if (!res.message || (res.text === null && !res.message.tool_calls)) {
-          return { report, err: res.error || '子代理模型调用失败' }
+          if (round === maxRounds - 1) break
+          continue
         }
         rounds += 1
         const msg = res.message
         report = String(msg.content || '').trim() || report
         const calls: any[] = Array.isArray(msg.tool_calls) ? msg.tool_calls.slice(0, 16) : []
-        if (!calls.length) break
+        if (!calls.length) { finishedWithText = true; break }
         messages.push({ role: 'assistant', content: msg.content || null, tool_calls: calls })
-        for (const call of calls) {
+
+        const execOne = async (call: any): Promise<{ call: any; result: Cfg }> => {
           const name = String(call.function?.name || '')
           let args: Cfg = {}
           try { args = JSON.parse(call.function?.arguments || '{}') } catch { /* 忽略 */ }
@@ -1206,9 +1283,9 @@ async function runSubAgent(
           } else if (ctx.body._plan_active && !READ_ONLY_TOOLS.has(name)) {
             result = { summary: '计划模式已拦截写操作', for_model: `计划模式下子代理也不能执行 ${name}。`, ok: false }
           } else if (ctx.execAgentTool) {
-            try { result = await ctx.execAgentTool(name, args) } catch (e: any) { result = { ok: false, summary: '工具执行异常', for_model: String(e?.message || e) } }
+            try { result = await ctx.execAgentTool(name, args, subCtx.ruleScope) } catch (e: any) { result = { ok: false, summary: '工具执行异常', for_model: String(e?.message || e) } }
           } else {
-            const fresh = loadCfg(ctx.cfgStore)
+            const fresh = loadCfg(ctx.cfgStore!)
             const gate = allows(fresh, name)
             if (!gate.ok) result = { summary: '权限已拦截', for_model: gate.reason, ok: false }
             else result = await runTool(name, args, subCtx)
@@ -1216,15 +1293,56 @@ async function runSubAgent(
           if (sess) {
             sess.steps = [...(sess.steps || []), `${name}: ${String(result.summary || (result.ok === false ? '失败' : '完成')).slice(0, 70)}`].slice(-60)
           }
+          return { call, result }
+        }
+
+        const resultsByIdx: Array<{ call: any; result: Cfg } | undefined> = new Array(calls.length)
+        let ci = 0
+        while (ci < calls.length) {
+          const nm = String(calls[ci]?.function?.name || '')
+          if (SUBAGENT_RO_PARALLEL.has(nm)) {
+            let cj = ci
+            while (cj < calls.length && SUBAGENT_RO_PARALLEL.has(String(calls[cj]?.function?.name || ''))) cj++
+            const batch = await Promise.all(calls.slice(ci, cj).map((c) => execOne(c)))
+            for (let k = 0; k < batch.length; k++) resultsByIdx[ci + k] = batch[k]
+            ci = cj
+          } else {
+            resultsByIdx[ci] = await execOne(calls[ci])
+            ci++
+          }
+        }
+        for (const item of resultsByIdx) {
+          if (!item) continue
+          const name = String(item.call.function?.name || '')
+          const result = item.result
+          const txt = String(result.for_model ?? result.summary ?? '')
+          const rc = String(result.rules_context || '')
+          const rcIdx = rc ? txt.lastIndexOf(rc) : -1
+          const bodyTxt = rcIdx >= 0 ? txt.slice(0, rcIdx) + txt.slice(rcIdx + rc.length) : txt
+          const rulesTail = rcIdx >= 0 ? rc : ''
           messages.push({
             role: 'tool',
-            tool_call_id: call.id,
-            content: budgetToolResult(String(result.for_model ?? result.summary ?? '')),
+            tool_call_id: item.call.id,
+            content: name === 'use_skill' ? txt.slice(0, 32_000) : budgetToolResult(bodyTxt, 8000) + rulesTail,
           })
         }
-        foldStaleToolOutputs(messages, 4)
+        foldStaleToolOutputs(messages, 4, 3000, { protectCodeReads: true })
       }
-      const finalReport = clipHeadTail(report || '（子代理没有产出汇报）', 4000)
+
+      if (!finishedWithText) {
+        messages.push({
+          role: 'user',
+          content: '（系统：子代理工具步数已达上限，本轮严禁再调用任何工具。请立即基于已读到的文件、命令结果和已完成修改输出完整最终汇报：①已实际改动/完成的文件与事实；②关键结论或数据；③尚未完成或未能验证的部分与建议下一步。绝不编造没做过的写入或测试。）',
+        })
+        try {
+          const fin = await callOnce(messages, false)
+          const finText = String(fin.text || fin.message?.content || '').trim()
+          if (finText) { report = finText; rounds += 1 }
+        } catch { /* 总结失败回落已有 report */ }
+      }
+      const stepsSummary = (sess?.steps || []).slice(-8).join('；')
+      const fallback = `（子代理未产出有效文字汇报；已执行 ${rounds} 个模型轮，最近工具步骤：${stepsSummary || '无'}）`
+      const finalReport = clipHeadTail(report || fallback, 6000)
       return { report: finalReport, err: '', history: buildHistory(finalReport) }
     } finally {
       logAgentUsage()
@@ -1235,16 +1353,100 @@ async function runSubAgent(
 }
 
 // —— Git 版本快照（对齐 main.py ws_git：status/diff/log/branches/checkout 只读或本地，commit 不推送）——
-function gitRun(base: string, gargs: string[]): { rc: number; out: string } {
-  try {
-    const p = spawnSync('git', ['-C', base, ...gargs], {
-      encoding: 'buffer', timeout: 30_000, maxBuffer: 8 * 1024 * 1024, windowsHide: true,
-    })
-    const out = decodeBufferAuto(Buffer.concat([p.stdout || Buffer.alloc(0), p.stderr || Buffer.alloc(0)])).trim()
-    return { rc: p.status == null ? -1 : p.status, out }
-  } catch (e: any) {
-    return { rc: -1, out: `git 执行失败：${e?.message || e}` }
+const SHELL_TRACK_SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'coverage', 'out', 'target', '.venv', 'venv', '__pycache__', 'ws_backups', '.cache'])
+const SHELL_TRACK_SKIP_FILES = new Set(['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock'])
+
+/**
+ * 异步让出事件循环的轻量工作区文件 mtime 快照：覆盖所有扩展名文本/配置文件（不再因非白名单后缀漏管），
+ * 不把文件内容预读进内存（避免大仓库 GB 级内存峰值）；每遍历若干目录 setImmediate 让出一次，绝不卡死主进程。
+ */
+async function snapshotSourceFilesAsync(base: string): Promise<Map<string, { mtimeMs: number; size: number; bak?: boolean }>> {
+  const out = new Map<string, { mtimeMs: number; size: number; bak?: boolean }>()
+  let walked = 0
+  const walk = async (dir: string, depth: number): Promise<void> => {
+    if (depth > 10 || out.size >= 10000) return
+    if (++walked % 25 === 0) await new Promise((r) => setImmediate(r))
+    let ents: import('node:fs').Dirent[] = []
+    try { ents = readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const e of ents) {
+      if (out.size >= 10000) return
+      const name = String(e.name)
+      if (!name || name.startsWith('.') || SHELL_TRACK_SKIP_DIRS.has(name)) continue
+      const full = join(dir, name)
+      if (e.isDirectory()) { await walk(full, depth + 1); continue }
+      if (!e.isFile() || SHELL_TRACK_SKIP_FILES.has(name) || name.endsWith('.log') || name.endsWith('.tmp')) continue
+      try {
+        const st = statSync(full)
+        if (st.size > 64 * 1024 * 1024) continue
+        out.set(relative(base, full).replace(/\\/g, '/'), { mtimeMs: st.mtimeMs, size: st.size })
+      } catch { /* 忽略瞬时不可读文件 */ }
+    }
   }
+  await walk(base, 0)
+  return out
+}
+
+/** 只对真实有写文件迹象的命令做前后快照（排除 node --version、纯打印、=>、比较运算等误报），避免白付遍历成本 */
+function commandMayWriteFiles(cmd: string): boolean {
+  const c = String(cmd || '')
+  if (/(?:^|[\s|;&])>>?\s*[^\s|>&=]/.test(c)) return true
+  if (/(?:Set-Content|Out-File|Add-Content|writeFileSync|appendFileSync|createWriteStream|unlinkSync|renameSync|rmSync|mkdirSync|cpSync|copyFileSync)/.test(c)) return true
+  if (/\b(?:copy|xcopy|robocopy|move|del|rd|rmdir|remove-item|sed\s+-i)\b/i.test(c)) return true
+  if (/(?:^|[\s;&|])node\s+[^\s;"']+\.(?:mjs|cjs|js)\b/i.test(c)) return true
+  if (/(?:^|[\s;&|])python3?\s+[^\s;"']+\.py\b/i.test(c)) return true
+  if (/\bnpm\s+(?:run\s+)?build\b|\btsc\b|vite\s+build\b/i.test(c)) return true
+  return false
+}
+
+/** PowerShell -Command 嵌套包裹剥壳：支持外层双引号或单引号，只剥最外层一对引号，不破坏内部 \" 正则转义 */
+function unwrapPowerShellCommand(cmd: string): string {
+  const s0 = cmd.trim()
+  const bin = 'power' + 'shell'
+  const re = new RegExp('^' + bin + '(?:\\.exe)?\\s+(?:(?:-[a-zA-Z]+)(?:\\s+\\S+)?\\s+)*-(?:Command|c)\\s+([\\s\\S]+)$', 'i')
+  const m = re.exec(s0)
+  if (!m) return cmd
+  const innerRaw = String(m[1] || '').trim()
+  let inner = innerRaw
+  if (innerRaw.startsWith('"') && innerRaw.endsWith('"') && innerRaw.length >= 2) {
+    inner = innerRaw.slice(1, -1)
+  } else if (innerRaw.startsWith("'") && innerRaw.endsWith("'") && innerRaw.length >= 2) {
+    inner = innerRaw.slice(1, -1).replace(/''/g, "'")
+  }
+  return inner.trim() || cmd
+}
+
+function gitRunAsync(base: string, gargs: string[]): Promise<{ rc: number; out: string }> {
+  return new Promise((resolve) => {
+    try {
+      const p = spawn('git', ['-C', base, ...gargs], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+      const chunks: Buffer[] = []
+      let bytes = 0, settled = false
+      const done = (rc: number) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        const buf = Buffer.concat(chunks)
+        resolve({ rc, out: decodeBufferAuto(buf).trim() })
+      }
+      const timer = setTimeout(() => {
+        try { p.kill() } catch { /* ignore */ }
+        done(-1)
+      }, 30_000)
+      timer.unref?.()
+      p.stdout.on('data', (d: Buffer) => { if (bytes < 8 * 1024 * 1024) { chunks.push(d); bytes += d.length } })
+      p.stderr.on('data', (d: Buffer) => { if (bytes < 8 * 1024 * 1024) { chunks.push(d); bytes += d.length } })
+      p.on('error', (e: any) => {
+        if (!settled) {
+          settled = true
+          clearTimeout(timer)
+          resolve({ rc: -1, out: `git 执行失败：${e?.message || e}` })
+        }
+      })
+      p.on('close', (code) => done(code == null ? -1 : code))
+    } catch (e: any) {
+      resolve({ rc: -1, out: `git 执行失败：${e?.message || e}` })
+    }
+  })
 }
 function gitNotRepo(out: string): boolean {
   const o = (out || '').toLowerCase()
@@ -1260,8 +1462,62 @@ function capHeadTail(s: string, total = 2500, tail = 500): string {
    只在 Windows 可用；非 Windows 明确提示，不假装成功。 */
 export { CU_WRITE_ACTIONS, isComputerUseDangerous, wantsComputerUse, runComputerUse, abortComputerUse, computerUseStatus, prewarmComputerUse, onComputerUseLive, setComputerUseLiveCapture, onComputerUseAbort, resetComputerUseAbort, detectHumanGate, resumeAfterHumanGate, tryCuInstantCommand }
 
-/** 执行工具本体（确认/权限已在循环层处理）。返回 Python 同款 result dict。 */
-export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg> {
+/** 从本次工具调用及其结果里提取触碰的工作区路径（读/写/改、glob/grep 命中文件、列目录），用于按需规则匹配 */
+function touchedPathsForRules(name: string, args: Cfg, r: Cfg): string[] {
+  const out: string[] = []
+  const push = (v: unknown) => { const s = String(v || '').trim(); if (s) out.push(s) }
+  if (name === 'ws_read_file' || name === 'ws_write_file' || name === 'ws_edit_file' || name === 'ws_list_dir') {
+    push(args.path || (name === 'ws_list_dir' ? '.' : ''))
+  } else if (name === 'ws_glob' || name === 'ws_grep') {
+    push(args.path)
+    const files = (r as Cfg)?.detail?.files
+    if (Array.isArray(files)) {
+      for (const f of files.slice(0, 40)) push(typeof f === 'string' ? f : (f as Cfg)?.path)
+    }
+  } else if (name === 'ws_batch') {
+    const calls = Array.isArray(args.calls) ? args.calls.slice(0, 8) : []
+    for (const c of calls) push(c?.args?.path)
+  }
+  return out
+}
+
+/** 执行工具本体（确认/权限已在循环层处理）。返回 Python 同款 result dict。
+ *  外层统一附加 Claude Code 式路径规则（子目录 AGENTS.md + .claude/rules paths 命中）到 for_model 尾部；
+ *  rules_attached 记录附加字节数，供外层 budgetToolResult 截断时完整保留规则块（不进 system 前缀、不击穿缓存）。 */
+const OFFICE_LOCKED_WRITE_TOOLS = new Set(['ws_write_file', 'ws_edit_file', 'ws_notebook_edit'])
+
+export async function runTool(name: string, args: Cfg, ctx: ToolCtx, opts?: { skipRules?: boolean }): Promise<Cfg> {
+  const isOfficeWrite = String(ctx.body?.office_task_id || '').trim() !== '' && OFFICE_LOCKED_WRITE_TOOLS.has(name)
+  let r: Cfg
+  if (isOfficeWrite) {
+    const wsrow = wsGet(ctx.store, String(ctx.body?.ws_id || ''))
+    const { target } = wsrow ? wsResolve(wsrow, String(args.path || '')) : { target: null }
+    r = target
+      ? await runOfficeWriteWithLock(target, String(args.path || ''), ctx, () => runToolInner(name, args, ctx))
+      : await runToolInner(name, args, ctx)
+  } else {
+    r = await runToolInner(name, args, ctx)
+  }
+  if (opts?.skipRules || !r || typeof r !== 'object') return r
+  try {
+    const wsid = String(ctx.body?.ws_id || '')
+    if (!wsid) return r
+    const wsrow = wsGet(ctx.store, wsid)
+    const wsPath = String(wsrow?.path || '')
+    if (!wsPath) return r
+    const touched = touchedPathsForRules(name, args || {}, r)
+    if (!touched.length) return r
+    const sessionKey = String(ctx.ruleScope || ctx.body?.conv_id || '')
+    const block = lazyRulesForToolPaths(wsid, wsPath, touched, { sessionKey })
+    if (block) {
+      r.for_model = `${r.for_model ?? r.summary ?? ''}${block}`
+      r.rules_context = block
+    }
+  } catch { /* 规则注入失败不影响工具结果 */ }
+  return r
+}
+
+async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg> {
   const { store, cfgStore, body, readState } = ctx
   const wsid = String(body.ws_id || '')
   const wsrow = wsGet(store, wsid)
@@ -1318,13 +1574,13 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
             ? item.arguments
             : {}
         try {
-          const r = await runTool(tool, itemArgs, ctx)
+          const r = await runTool(tool, itemArgs, ctx, { skipRules: true })
           const ok = r.ok !== false
           return {
             index, tool, ok,
             summary: String(r.summary || ''),
             output: ok
-              ? clipHeadTail(String(r.for_model ?? r.output ?? ''), 1800)
+              ? clipHeadTail(String(r.for_model ?? r.output ?? ''), tool === 'ws_read_file' ? 8000 : 1800)
               : '',
             error: ok ? undefined : clipHeadTail(String(r.error || r.for_model || r.summary || '执行失败'), 1200),
           }
@@ -1332,7 +1588,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
           return { index, tool, ok: false, error: String(e?.message || e).slice(0, 300) }
         }
       }))
-      const forModel = results.map((r) => `## ${r.index + 1}. ${r.tool} (${r.ok ? 'ok' : 'error'})\n${r.ok ? r.output || r.summary : r.error}`).join('\n\n').slice(0, 8000)
+      const forModel = results.map((r) => `## ${r.index + 1}. ${r.tool} (${r.ok ? 'ok' : 'error'})\n${r.ok ? r.output || r.summary : r.error}`).join('\n\n').slice(0, 20000)
       return {
         summary: `只读批量编排：${results.length} 项（${Date.now() - started}ms）`,
         for_model: forModel,
@@ -1395,6 +1651,9 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       const resolved = bgTarget ? { target: bgTarget, err: '' } : wsResolve(wsrow, rel)
       const { target, err } = resolved
       if (err || !target) return { summary: '路径无效', for_model: err, ok: false }
+      if (SENSITIVE_FILE_RE.test(target) && !/\.env\.(?:example|sample|template|dist)$/i.test(basename(target))) {
+        return { summary: '敏感凭据文件已拦截', for_model: `为防密钥泄露，不允许通过工具直接读取敏感凭据文件（${rel}）。如需使用其中的配置，请让用户在设置页或环境变量中配置。`, ok: false }
+      }
       if (!existsSync(target) || !statSync(target).isFile()) {
         return { summary: '文件不存在', for_model: `工作区里没有这个文件：${rel}。可以用 ws_list_dir 先看看目录里有什么。`, ok: false, quiet: true }
       }
@@ -1479,7 +1738,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       readState[readStateKey(rel)] = statSync(target).mtimeMs
       // 同参数复读短路：第三次起直接拦（文件被改后 mtime 变，重读不受限）
       {
-        const rn = rereadGuard(String(body.conv_id || ''), rel, offset, limit, statSync(target).mtimeMs)
+        const rn = rereadGuard(readState, rel, offset, limit, statSync(target).mtimeMs)
         if (rn >= 3) {
           return {
             summary: `重复读取已跳过（同参数第 ${rn} 次）`,
@@ -1489,9 +1748,17 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
           }
         }
       }
-      const dirRules = pathRules(wsid, String(wsrow.path), rel)
       if (offset || limit) {
         const w = readWindow(lines.length, offset, limit)
+        if (w.start >= lines.length) {
+          return {
+            ok: false,
+            quiet: true,
+            summary: `offset 超出文件总行数（${lines.length} 行）`,
+            for_model: `文件 ${rel} 一共只有 ${lines.length} 行，你请求的 offset=${args.offset} 已超出末尾，没有可读取的行。请把 offset 设为 1~${lines.length} 之间的整数（或用负 offset 如 -50 读最后 50 行），不要继续增大 offset 猜测。`,
+            label: '工作区 › 读取 ' + rel,
+          }
+        }
         const seg = lines.slice(w.start, w.end)
         // UI 明细保留整个读取窗口，模型侧仍按 READ_MAX_CHARS 限量，避免一次读取撑爆上下文
         const fullNumbered = seg.map((ln, i) => `${w.start + i + 1}\t${ln}`).join('\n')
@@ -1507,7 +1774,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         const lastShown = w.start + shown
         return {
           summary: `已读取 ${rel}（第 ${w.start + 1}-${lastShown} 行，共 ${lines.length} 行）`,
-          for_model: `【工作区文件 ${rel}】共 ${lines.length} 行，以下是第 ${w.start + 1}-${lastShown} 行（行号\t内容）：\n${numbered || '（空）'}${lastShown < lines.length ? `\n\n…（后面还有 ${lines.length - lastShown} 行，用 offset=${lastShown + 1} 继续读）` : ''}${dirRules}`,
+          for_model: `【工作区文件 ${rel}】共 ${lines.length} 行，以下是第 ${w.start + 1}-${lastShown} 行（行号\t内容）：\n${numbered || '（空）'}${lastShown < lines.length ? `\n\n…（后面还有 ${lines.length - lastShown} 行，用 offset=${lastShown + 1} 继续读）` : ''}`,
           label: '工作区 › 读取 ' + rel,
           detail: { t: 'read', path: rel, total: lines.length, from: w.start + 1, to: w.start + seg.length, snippet: fullNumbered || '' },
         }
@@ -1525,7 +1792,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       const snippet = lines.map((ln, i) => `${i + 1}\t${ln}`).join('\n')
       return {
         summary: `已读取 ${rel}`,
-        for_model: `【工作区文件 ${rel}】共 ${total} 字：\n${cut}${note}${dirRules}`,
+        for_model: `【工作区文件 ${rel}】共 ${total} 字：\n${cut}${note}`,
         label: '工作区 › 读取 ' + rel,
         detail: { t: 'read', path: rel, total: lines.length, from: 1, to: lines.length, snippet },
       }
@@ -1544,7 +1811,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       const { target } = wsResolve(wsrow, rel)
       const existed = !!target && existsSync(target) && statSync(target).isFile()
       const finalContent = append && existed ? wsReadText(target) + content : content
-      const r = wsWriteWithDiff(wsrow, rel, finalContent, existed ? '修改' : '写入', append ? { nonBlockingSyntax: true } : undefined)
+      const r = await wsWriteWithDiff(wsrow, rel, finalContent, existed ? '修改' : '写入', append ? { nonBlockingSyntax: true } : undefined)
       refreshReadState(wsrow, rel, readState, r)
       return r
     }
@@ -1557,9 +1824,9 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         // 界面不弹红色失败行（双端 skipRow 识别 quiet），也不计入底部文件改动卡。
         return { summary: '编辑未生效', for_model: err || '编辑失败。', label: '工作区 › 编辑 ' + (rel || '?'), ok: false, quiet: true }
       }
-      const stale = staleWriteGuard(wsrow, rel, readState, '编辑')
-      if (stale) return stale
-      const r: Cfg = wsWriteWithDiff(wsrow, rel, content, '编辑')
+      // wsApplyEdits 已在最新磁盘内容上完成 old 唯一匹配，局部替换不会拿旧全文覆盖别人改动；
+      // 不再仅因 mtime 变化硬拒（脚本/格式化器刚改过同一文件时不会误伤，写前 wsBackup 仍会备份现盘内容）。
+      const r: Cfg = await wsWriteWithDiff(wsrow, rel, content, '编辑')
       refreshReadState(wsrow, rel, readState, r)
       if (partialNotes?.length && appliedCount != null && totalCount != null) {
         r.partial = true
@@ -1701,20 +1968,28 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         }
       }
       const isPs = kind === 'powershell'
-      // Windows cmd /c 直接拼参数会吞掉命令里的嵌套双引号（如 node -e "process.exit(3)" 退出码变 0）。
-      // 用 /d /s /c "..." + windowsVerbatimArguments 保留原始引号，退出码与 & 连接符都准确。
-      // PS5.1 的 Get-Content 默认按 ANSI(GBK) 读取无 BOM 的 UTF-8 文件导致中文乱码；
-      // 通过 PSDefaultParameterValues 设置默认编码为 UTF8（用户显式 -Encoding 参数仍优先），stdout 仍走 decodeBufferAuto。
-      const psCommand = "$PSDefaultParameterValues['Get-Content:Encoding']='UTF8';\n" + command
-      const shellCmd = isPs ? ['powershell', '-NoProfile', '-NonInteractive', '-Command', psCommand] : ['cmd', '/d', '/s', '/c', `"${command}"`]
+      // PowerShell 用 -EncodedCommand（UTF-16LE Base64）传脚本：外层不再提前展开 $变量，嵌套引号与中文路径完整保留。
+      // 末尾显式退出 $LASTEXITCODE：原生子进程非零退出码透传给解释器进程退出码（修掉测试 FAIL 却退出码 0 的假绿）。
+      const unwrapped = isPs ? unwrapPowerShellCommand(command) : command
+      const psBody = "$PSDefaultParameterValues['Get-Content:Encoding']='UTF8';\n[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;\n"
+        + unwrapped
+        + "\n$__lastExit = $LASTEXITCODE\nif ($null -ne $__lastExit) { exit $__lastExit }\n"
+      const psEncoded = Buffer.from(psBody, 'utf16le').toString('base64')
+      const shellCmd = isPs ? ['powershell', '-NoProfile', '-NonInteractive', '-EncodedCommand', psEncoded] : ['cmd', '/d', '/s', '/c', `"${command}"`]
       const freshCfg = ctx.cfgStore ? loadCfg(ctx.cfgStore) : {}
       const wantFullSandbox = String(args.sandbox || '').toLowerCase() === 'full'
       const bypassMode = permMode(freshCfg) === 'bypass'
       const useFullSandbox = wantFullSandbox && bypassMode
       if (!useFullSandbox) {
         // 完全访问模式下允许访问工作区外的工具链/依赖路径（仍拦系统目录与危险系统操作）
-        const sb = checkCommandSandbox(command, kind, base, { allowOutsideWrite: bypassMode })
-        if (!sb.ok) return { summary: '沙箱已拦截', for_model: sb.reason, label: '工作区 › 沙箱', ok: false }
+        const sb = checkCommandSandbox(command, kind, base, { allowOutsideWrite: bypassMode, dataDir: String(ctx.cfgStore?.dataDir || PROTECTED_DATA_DIR || '') })
+        if (!sb.ok) {
+          const sbReason = String(sb.reason || '')
+          const tip = /Program Files|系统目录/.test(sbReason)
+            ? ' 提示：若只是运行装在 Program Files 的浏览器等工具，请用 kind="cmd" 并把可执行文件完整路径加引号放在命令最开头直接执行，不要在数组变量里拼系统目录路径。'
+            : ''
+          return { summary: '沙箱已拦截', for_model: sbReason + tip, label: '工作区 › 沙箱', ok: false }
+        }
       }
       // 带上 ws_toolchain 记住的工具目录（envWithPath），否则「已加入本会话 PATH」只是句空话
       const rawEnv = envWithPath(base, { ...(process.env as Record<string, string>), AIVOICE_SESSION_ID: String(body.conv_id || ''), AIVOICE_WORKSPACE_ID: wsid, CI: '1' })
@@ -1792,6 +2067,33 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         }
       }
 
+      const trackShellWrites = commandMayWriteFiles(command)
+      const enforceScopes = Array.isArray((body as Cfg).write_scopes) && ((body as Cfg).write_scopes as any[]).length > 0
+      const beforeSnap = trackShellWrites || enforceScopes ? await snapshotSourceFilesAsync(base) : null
+      // 写入范围受限任务的回滚副本放系统临时目录（不落工作区 .bak、不占内存），单文件上限 32MB，finally 必清理
+      let scopeSnapDir = ''
+      if (beforeSnap && enforceScopes) {
+        try {
+          scopeSnapDir = mkdtempSync(join(tmpdir(), 'aivoice-scope-bak-'))
+          let bakCount = 0
+          for (const [rel, meta] of beforeSnap) {
+            if (++bakCount % 40 === 0) await new Promise((r) => setImmediate(r)) // 定期让出主进程事件循环
+            meta.bak = false
+            const full = join(base, rel)
+            if (meta.size > 32 * 1024 * 1024) continue
+            try {
+              const dest = join(scopeSnapDir, rel)
+              mkdirSync(dirname(dest), { recursive: true })
+              copyFileSync(full, dest)
+              meta.bak = true
+            } catch { /* 备份失败的文件绝不删除，如实记入未回滚清单 */ }
+          }
+        } catch {
+          if (scopeSnapDir) { try { rmSync(scopeSnapDir, { recursive: true, force: true }) } catch { /* ignore */ } scopeSnapDir = '' }
+        }
+      }
+
+      beginInternalCommandWrites(base)
       const proc = startProc()
       const t: BgTask = { id: '', proc, cmd: command, buf: '', done: false, exit: null, ts: Date.now(), conv_id: convId, waiters: [], consumed: false }
       bgReader(t)
@@ -1809,6 +2111,8 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         })
       })
       if (!finished) {
+        endInternalCommandWrites(base)
+        if (scopeSnapDir) { try { rmSync(scopeSnapDir, { recursive: true, force: true }) } catch { /* ignore */ } scopeSnapDir = '' }
         // Kimi Code 同款：前台超时不杀进程，转后台继续跑；完成后系统自动送回结果
         const tid = randomBytes(4).toString('hex')
         t.id = tid
@@ -1837,14 +2141,109 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         textOut = textOut.slice(0, head) + marker + textOut.slice(-Math.max(200, cap - head - marker.length))
       }
       const errLine = failed ? extractErrorLine(textOut) : ''
+
+      // Shell 写文件治理补全：命令落盘后 diff mtime，把脚本/命令改的文件同步到 readState、返回 changedFiles 供主循环纳入验证追踪与语法检查。
+      let changedFiles: string[] = []
+      let rolledBackFiles: string[] = []
+      let rollbackFailed: string[] = []
+      let syntaxWarn = ''
+      if (beforeSnap) {
+        try {
+          const afterSnap = await snapshotSourceFilesAsync(base)
+          for (const [rel, meta] of afterSnap) {
+            const prev = beforeSnap.get(rel)
+            if (!prev || prev.mtimeMs !== meta.mtimeMs || prev.size !== meta.size) changedFiles.push(rel)
+          }
+          // 命令删除的文件也算变动（同步从 readState 清掉旧 mtime，并让主循环知道验证环境变了）
+          const deletedRels: string[] = []
+          for (const [rel] of beforeSnap) if (!afterSnap.has(rel)) deletedRels.push(rel)
+
+          if (enforceScopes) {
+            const scopes = ((body as Cfg).write_scopes as any[]).map(String)
+            const touchedOutside = new Set<string>([...changedFiles, ...deletedRels].filter((r) => !pathMatchesScope(r, scopes)))
+            for (const rel of touchedOutside) {
+              const prevMeta: any = beforeSnap.get(rel)
+              try {
+                const full = resolve(base, rel)
+                let restored = false
+                if (prevMeta) {
+                  // 原本已存在：只凭系统临时目录里的完整副本恢复，绝无「无 buf 就 unlink 删除用户大文件」的路径
+                  if (prevMeta.bak && existsSync(join(scopeSnapDir, rel))) {
+                    mkdirSync(dirname(full), { recursive: true })
+                    copyFileSync(join(scopeSnapDir, rel), full)
+                    restored = true
+                  }
+                } else if (existsSync(full) && statSync(full).isFile()) {
+                  // 纯新建文件：删除即可恢复「未写入」状态
+                  unlinkSync(full)
+                  restored = true
+                }
+                if (restored) rolledBackFiles.push(rel)
+                else rollbackFailed.push(rel)
+              } catch {
+                rollbackFailed.push(rel)
+              }
+            }
+            // 保留范围内且未被越界回滚的变动文件
+            changedFiles = changedFiles.filter((r) => !rolledBackFiles.includes(r) && pathMatchesScope(r, scopes))
+          } else {
+            changedFiles = [...changedFiles, ...deletedRels]
+          }
+
+          // 只刷新本命令实际改动（且未被越界回滚）或删除的文件：绝不连带刷新无关文件的 mtime，
+          // 否则「Shell 改 B 的同时外部改了 A」会把外部对 A 的改动洗成已读，导致旧全文静默覆盖。
+          const touchedByShell = new Set<string>([...changedFiles, ...deletedRels])
+          for (const rel of touchedByShell) {
+            try {
+              const full = resolve(base, rel)
+              if (existsSync(full) && statSync(full).isFile()) readState[readStateKey(rel)] = statSync(full).mtimeMs
+              else delete readState[readStateKey(rel)]
+            } catch { /* ignore */ }
+          }
+          const synNotes: string[] = []
+          for (const rel of changedFiles.slice(0, 6)) {
+            try {
+              const full = resolve(base, rel)
+              if (!existsSync(full) || !statSync(full).isFile() || statSync(full).size > 512_000) continue
+              const txt = readFileSync(full, 'utf-8')
+              const errText = await syntaxCheckAsync(txt, rel, base)
+              if (errText) synNotes.push(`${rel}：\n${errText.slice(0, 500)}`)
+            } catch { /* ignore */ }
+          }
+          if (synNotes.length) syntaxWarn = `\n\n⚠️ 命令写入/改动的文件写后语法检查未通过：\n${synNotes.join('\n')}\n请先修复这些语法错误再继续。`
+        } finally {
+          if (scopeSnapDir) { try { rmSync(scopeSnapDir, { recursive: true, force: true }) } catch { /* ignore */ } }
+        }
+      }
+      endInternalCommandWrites(base) // 无论是否做快照都必须配对释放 beginInternalCommandWrites
+
+      let forModel = `命令（${kind}，在工作区 ${wsrow.name} 目录下执行，退出码 ${t.exit}${failed ? '，未通过' : ''}）：\n${command}\n${errLine ? `\n首条报错：${errLine}\n` : ''}\n输出：\n${textOut || '（无输出）'}${sandboxNote}`
+      if (changedFiles.length) {
+        forModel += `\n\n（本次命令实际写入/修改了 ${changedFiles.length} 个工作区文件：${changedFiles.slice(0, 20).join('、')}${changedFiles.length > 20 ? ' 等' : ''}。已同步纳入本会话改动与验证追踪。）`
+      }
+      if (rolledBackFiles.length) {
+        forModel += `\n\n（写入范围越界已自动回滚：本任务仅允许写 ${((body as Cfg).write_scopes || []).join('、')}，以下范围外文件改动已被恢复未生效：${rolledBackFiles.slice(0, 15).join('、')}。请只在允许范围内修改文件。）`
+      }
+      if (!failed && /(?:^|[;&|\s])cd\s+/.test(command) && /cannot find|系统找不到|目录名称无效|找不到路径/i.test(textOut)) {
+        forModel += `\n（提示：命令默认工作目录固定为工作区根目录 ${base}，不能 cd 到工作区外目录；操作工作区子目录请直接用相对子目录路径。）`
+      }
+      if (rollbackFailed.length) {
+        forModel += `\n\n⚠️ 写入范围越界且以下 ${rollbackFailed.length} 个文件未能自动回滚（可能过大无副本或被进程锁定）：${rollbackFailed.slice(0, 10).join('、')}。请人工核对并恢复这些文件，严禁忽略！`
+      }
+      forModel += syntaxWarn
+
       return {
-        ok: !failed,
-        summary: failed ? `命令失败：${command.slice(0, 36)}（退出码 ${t.exit}）` : `已执行 ${kind}：${command.slice(0, 36)}（退出码 ${t.exit}）`,
-        for_model: `命令（${kind}，在工作区 ${wsrow.name} 目录下执行，退出码 ${t.exit}${failed ? '，未通过' : ''}）：\n${command}\n${errLine ? `\n首条报错：${errLine}\n` : ''}\n输出：\n${textOut || '（无输出）'}${sandboxNote}`,
+        ok: !failed && !syntaxWarn && rollbackFailed.length === 0,
+        summary: syntaxWarn ? `命令退出码 0，但改动文件有语法错误` : failed ? `命令失败：${command.slice(0, 36)}（退出码 ${t.exit}）` : `已执行 ${kind}：${command.slice(0, 36)}（退出码 ${t.exit}）`,
+        for_model: forModel,
         label: '工作区 › 命令',
         output: t.buf.trim(), // UI 明细全量（子进程 maxBuffer 8MB 兜底）；for_model 仍按 cap 精简
         exit: t.exit,
         cmd: command,
+        changedFiles,
+        syntax_error: syntaxWarn || undefined,
+        scope_rolled_back: rolledBackFiles.length ? rolledBackFiles : undefined,
+        scope_rollback_incomplete: rollbackFailed.length ? rollbackFailed : undefined,
       }
     }
 
@@ -1968,7 +2367,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       if (!['status', 'diff', 'log', 'commit', 'branches', 'checkout'].includes(action)) action = 'status'
 
       if (action === 'branches') {
-        const { rc, out } = gitRun(base, ['branch', '--list'])
+        const { rc, out } = await gitRunAsync(base, ['branch', '--list'])
         if (rc !== 0) return { summary: 'Git branches 失败', for_model: `列出分支失败：\n${out.slice(0, 1200)}`, ok: false }
         const lines = out.split(/\r?\n/).filter(Boolean).map((l) => l.replace(/^\*\s*/, '✓ '))
         return {
@@ -1981,29 +2380,29 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         const name = String(args.name || '').trim()
         if (!name) return { summary: '缺少分支名', for_model: 'ws_git checkout 需要 name（分支名）。', ok: false }
         const gargs = args.create ? ['checkout', '-b', name] : ['checkout', name]
-        const { rc, out } = gitRun(base, gargs)
+        const { rc, out } = await gitRunAsync(base, gargs)
         if (rc !== 0) return { summary: '切换分支失败', for_model: `切换分支失败：\n${out.slice(0, 1200)}`, ok: false }
         return { summary: `已切换到分支 ${name}`, for_model: `已切换到分支 ${name}（未推送远程）。`, label: '工作区 › Git 分支' }
       }
       if (action === 'commit') {
         const msg = String(args.message || '').trim().slice(0, 200)
         if (!msg) return { summary: '缺少提交说明', for_model: 'ws_git commit 需要 message 参数（一句话说明这次提交做了什么）。', ok: false }
-        let st = gitRun(base, ['status', '--porcelain'])
+        let st = await gitRunAsync(base, ['status', '--porcelain'])
         if (st.rc === -2 || gitNotRepo(st.out)) return { summary: '不是 git 仓库', for_model: '这个工作区还不是 git 仓库（没有 .git）。先征得用户同意，再用 ws_run_command 执行 git init 初始化，然后重新提交快照。', ok: false }
         if (st.rc !== 0) return { summary: 'git status 失败', for_model: `git status 失败：\n${st.out.slice(0, 1200)}`, ok: false }
         if (!st.out.trim()) return { summary: '没有可提交的改动', for_model: '工作区当前没有未提交的改动，不需要新快照。' }
-        let a = gitRun(base, ['add', '-A'])
+        let a = await gitRunAsync(base, ['add', '-A'])
         if (a.rc !== 0) return { summary: 'git add 失败', for_model: `git add -A 失败：\n${a.out.slice(0, 1500)}`, ok: false }
-        let c = gitRun(base, ['commit', '-m', msg])
+        let c = await gitRunAsync(base, ['commit', '-m', msg])
         let identityNote = ''
         if (c.rc !== 0 && /identity|user\.name|tell me who you are/i.test(c.out)) {
-          gitRun(base, ['config', 'user.name', 'AI 助手'])
-          gitRun(base, ['config', 'user.email', 'ai@aivoice.local'])
-          c = gitRun(base, ['commit', '-m', msg])
+          await gitRunAsync(base, ['config', 'user.name', 'AI 助手'])
+          await gitRunAsync(base, ['config', 'user.email', 'ai@aivoice.local'])
+          c = await gitRunAsync(base, ['commit', '-m', msg])
           identityNote = '\n（仓库原本没配 Git 身份，已自动用「AI 助手 <ai@aivoice.local>」提交。）'
         }
         if (c.rc !== 0) return { summary: 'git commit 失败', for_model: `git commit 失败：\n${c.out.slice(0, 1500)}`, ok: false }
-        const last = gitRun(base, ['log', '--oneline', '-1'])
+        const last = await gitRunAsync(base, ['log', '--oneline', '-1'])
         return {
           summary: `Git 快照已提交：${msg.slice(0, 40)}`,
           for_model: `Git 快照已提交（只提交到本地仓库，不推送远程）：\n${last.out}${identityNote}\n用户随时可回退到这个版本。`,
@@ -2011,9 +2410,9 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         }
       }
       if (action === 'diff') {
-        const unst = gitRun(base, ['diff', '--stat'])
+        const unst = await gitRunAsync(base, ['diff', '--stat'])
         if (unst.rc === -2 || gitNotRepo(unst.out)) return { summary: '不是 git 仓库', for_model: '这个工作区还不是 git 仓库，没有版本历史可用。', ok: false }
-        const staged = gitRun(base, ['diff', '--cached', '--stat'])
+        const staged = await gitRunAsync(base, ['diff', '--cached', '--stat'])
         const body = [staged.out, unst.out].filter((x) => x && x.trim()).join('\n')
         return {
           summary: '未提交改动统计' + (body ? '' : '（无改动）'),
@@ -2025,7 +2424,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       const gargs = action === 'log'
         ? ['log', '--oneline', '-12']
         : ['status', '--short', '--branch']
-      const { rc, out } = gitRun(base, gargs)
+      const { rc, out } = await gitRunAsync(base, gargs)
       if (rc === -2 || gitNotRepo(out)) return { summary: '不是 git 仓库', for_model: '这个工作区还不是 git 仓库（没有 .git）。', ok: false }
       if (rc !== 0) return { summary: `Git ${action} 失败`, for_model: `git ${action} 失败：\n${out.slice(0, 1200)}`, ok: false }
       return {
@@ -2086,12 +2485,36 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
         seenNames.add(n)
         return true
       })
-      const terms = q.split(/\s+/).filter(Boolean)
-      const matches = spec.filter((t: any) => {
-        const f = t.function || {}
-        const hay = `${f.name || ''} ${f.description || ''}`.toLowerCase()
-        return hay.includes(q) || (terms.length > 1 && terms.every((w) => hay.includes(w)))
+      const terms = q.split(/[\s,，]+/).filter(Boolean)
+      const planOnly = !!ctx.body?._plan_active
+      // 权限预过滤：绝不给模型推荐它当前角色/权限档根本无权调用的工具（否则激活后再被拦白烧一轮）
+      const allowedSpec = spec.filter((t: any) => {
+        const n = String(t?.function?.name || '')
+        if (!n) return false
+        if (planOnly && !READ_ONLY_TOOLS.has(n)) return false
+        return officeToolGate(ctx.body, n, {}).ok
       })
+      const scored = allowedSpec.map((t: any) => {
+        const f = t.function || {}
+        const name = String(f.name || '').toLowerCase()
+        const hay = `${name} ${String(f.description || '')}`.toLowerCase()
+        let score = 0
+        if (name === q) score += 200
+        if (hay.includes(q)) score += 60
+        let matchedTerms = 0
+        for (const w of terms) {
+          if (name.includes(w)) { score += 12; matchedTerms++ }
+          else if (hay.includes(w)) { score += 4; matchedTerms++ }
+        }
+        if (matchedTerms === terms.length && terms.length) score += 15
+        return { t, score, matchedTerms }
+      }).filter((x) => x.score > 0)
+      // 优先整词全命中；无全命中时给分数足够高的已授权相关工具，并如实说明是部分匹配
+      const fullHits = scored.filter((x) => terms.length > 1 && x.matchedTerms === terms.length)
+      const poolHits = fullHits.length ? fullHits : scored.filter((x) => terms.length <= 1 || x.matchedTerms >= Math.max(1, Math.ceil(terms.length * 0.34)))
+      poolHits.sort((a, b) => b.score - a.score)
+      const matches = poolHits.map((x) => x.t)
+      const partialNote = !fullHits.length && terms.length > 1 ? `（未找到同时包含全部关键词的授权工具，以下按相关度给出当前权限可调用的工具）` : ''
       const all = [...new Set(spec.map((t: any) => String(t?.function?.name || '')).filter(Boolean))]
       if (!matches.length) return { summary: '没有匹配的工具', for_model: `没有找到和「${q}」相关的工具。部分可用工具：${all.slice(0, 80).join('、')}`, ok: false, quiet: true }
       const lines = matches.slice(0, 6).map((t: any) => {
@@ -2108,7 +2531,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       })
       return {
         summary: `找到 ${matches.length} 个工具`,
-        for_model: `工具「${q}」的完整参数（已激活到后续轮次，可直接调用英文函数名：${matches.slice(0, 6).map((t: any) => t.function.name).join('、')}，不要再用中文显示名查找）：\n${lines.join('\n')}`,
+        for_model: `工具「${q}」的完整参数${partialNote}（已激活到后续轮次，可直接调用英文函数名：${matches.slice(0, 6).map((t: any) => t.function.name).join('、')}，不要再用中文显示名查找）：\n${lines.join('\n')}`,
         label: '工具检索',
         activated_tools: matches.slice(0, 6).map((t: any) => t.function.name),
       }
@@ -2336,6 +2759,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
           const rel = relative(String(wsrow.path), p).split(sep).join('/')
           wsBackup()?.save(String(wsrow.id), rel, p)
           writeFileSync(p, newText, 'utf-8')
+          markInternalFileWrite(p)
         } catch { continue }
         changedFiles++
         changedCount += hits.length
@@ -2361,6 +2785,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       cells[cell].source = String(args.source ?? '').split('\n').map((l: string, i: number) => i ? l + '\n' : l)
       wsBackup()?.save(String(wsrow.id), rel, target)
       writeFileSync(target, JSON.stringify(nb, null, 1), 'utf-8')
+      markInternalFileWrite(target)
       readState[readStateKey(rel)] = statSync(target).mtimeMs
       return { summary: `已更新单元格 ${cell}`, for_model: `已更新 ${rel} 的第 ${cell} 个单元格，其它单元格未动。`, label: '笔记本 › 编辑', ok: true }
     }
@@ -2664,15 +3089,68 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
     case 'ws_compact': {
       const keep = Math.max(2, Math.min(Math.trunc(Number(args.keep) || 6), 100))
       const hint = String(args.hint || '').trim().slice(0, 300)
-      const hist: any[] = Array.isArray(body.history) ? body.history : []
-      const early = hist.length > keep ? hist.slice(0, -keep) : []
-      // 轻量摘要：直接取早期消息的文本片段拼成前情提要（完整 LLM 摘要需二次模型调用，前端 compact 事件会替换历史）
-      const digestTxt = early.map((m: any) => `${m?.role || ''}: ${String(m?.content || '').slice(0, 300)}`).join('\n').slice(0, 4000)
-      const digest = digestTxt ? `（早期对话摘要 · 保留最近 ${keep} 条）\n${digestTxt}`.slice(0, 1200) : '（无早期历史可摘要）'
+      const msgText = (m: any): string => {
+        const c = m?.content
+        if (typeof c === 'string') return c
+        if (Array.isArray(c)) return c.map((p: any) => p?.type === 'text' ? String(p.text || '') : '[图片]').join(' ')
+        if (m?.role === 'tool') return String(c ?? m?.tool_call_id ?? '')
+        return String(c ?? '')
+      }
+      // 优先用显式 history；真实聊天里读 body.messages 或服务端持久化的完整工具上下文，绝不因为读错字段生成空摘要
+      let hist: any[] = Array.isArray(body.history) && body.history.length ? body.history
+        : Array.isArray(body.messages) && body.messages.length ? body.messages
+        : (ctx.store.convContextGet(String(body.conv_id || '')) || [])
+      const cleanHist = hist.filter((m) => m && m.role && msgText(m).trim())
+      // keep 按「轮」理解（每轮一条 user 消息起算）：找到倒数第 keep 条 user 消息的位置作为切点，绝不从半个问答中间切断
+      const userIdx: number[] = []
+      cleanHist.forEach((m, i) => { if (m.role === 'user') userIdx.push(i) })
+      const cutIdx = userIdx.length > keep ? userIdx[userIdx.length - keep]! : 0
+      const early = cleanHist.slice(0, cutIdx)
+      if (!early.length || cutIdx <= 0) {
+        return {
+          ok: true,
+          summary: '当前上下文较短，无需压缩',
+          for_model: `当前可见历史只有 ${cleanHist.length} 条（不足 ${keep} 轮以上可压缩的余量），本次未压缩、未丢弃任何内容。`,
+          label: '上下文压缩',
+        }
+      }
+      const lines: string[] = []
+      for (const m of early.slice(-60)) {
+        const role = m.role === 'user' ? '用户' : m.role === 'assistant' ? '助手' : '工具'
+        const txt = msgText(m).replace(/\s+/g, ' ').trim().slice(0, 240)
+        if (txt) lines.push(`${role}：${txt}`)
+      }
+      let digestTxt = lines.join('\n').slice(0, 3400)
+      if (digestTxt.length < 80) digestTxt = lines.join('\n')
+      const digest = `【早期对话要点（压缩 ${early.length} 条，保留最近 ${Math.min(userIdx.length, keep)} 轮）】\n${digestTxt}`
+      const cidW = String(body.conv_id || '')
+      const arW = cidW ? archiveAppend(ctx.store.getDataDir(), cidW, early) : { first: 0, appended: 0, total: 0, firstAny: 0, lastAny: 0 }
+      const arFirstW = Number(arW.firstAny || arW.first || 0)
+      const arLastW = Number(arW.lastAny || arFirstW || 0)
+      const arNoteW = arFirstW > 0 ? `\n\n【原文存档指针】被压缩的原文已保存在本地存档（第 ${arFirstW}~${arLastW} 行，累计 ${arW.total} 行），需要精确细节用 ws_recall(index=${arFirstW}, count=${Math.min(50, Math.max(1, arLastW - arFirstW + 1))}) 取回。` : ''
+      const finalDigest = `${digest}${hint ? `\n特别保留方向：${hint}` : ''}`.slice(0, 4000) + arNoteW
+      // 同步裁剪服务端 conv_context 的尾部完整工具历史（保留下限轮工具调用/结果），下一轮跨轮恢复仍能命中并接上保留尾部
+      if (cidW) {
+        try {
+          const prevCtx = (ctx.store.convContextGet(cidW) || []).filter((m: any) => m?.role !== 'system')
+          const retainedFirstUserKey = String(msgText(cleanHist[cutIdx])).trim().slice(0, 50)
+          let matchPos = -1
+          for (let i = prevCtx.length - 1; i >= 0; i--) {
+            if (prevCtx[i]?.role === 'user' && !String(msgText(prevCtx[i])).trim().startsWith('【')) {
+              if (retainedFirstUserKey && String(msgText(prevCtx[i])).trim().startsWith(retainedFirstUserKey.slice(0, 40))) { matchPos = i; break }
+            }
+          }
+          if (matchPos >= 0) {
+            ctx.store.convContextSave(cidW, [{ role: 'user', content: '【前情提要】\n' + finalDigest }, ...prevCtx.slice(matchPos)])
+          } else {
+            ctx.store.convContextDelete([cidW])
+          }
+        } catch { /* conv_context 同步失败下次自动回落重建 */ }
+      }
       return {
-        summary: `已压缩 ${early.length} 条历史`,
-        for_model: `上下文已压缩。前情提要：${digest}${hint ? `\n特别保留：${hint}` : ''}`,
-        compact: { conv_id: String(body.conv_id || ''), keep, hint, digest },
+        summary: `已生成前情提要（可压缩 ${early.length} 条）`,
+        for_model: `前情提要已生成（模型正常交付时不要复述本摘要，直接回答用户当前问题）：\n${finalDigest}`,
+        compact: { conv_id: cidW, keep, cutCount: cutIdx, hint, digest: finalDigest, recoverable: arFirstW > 0 },
         label: '上下文压缩', ok: true,
       }
     }
@@ -2946,7 +3424,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       if (!wsrow) return { ...NO_WORKSPACE, ok: false }
       const focus = String(args.focus || '').trim()
       const paths = (Array.isArray(args.paths) ? args.paths : []).map(String)
-      const diffTxt = gitRun(String(wsrow.path), ['diff', '--stat']).out.slice(0, 4000)
+      const diffTxt = (await gitRunAsync(String(wsrow.path), ['diff', '--stat'])).out.slice(0, 4000)
       const task = `你是审阅者，只做只读复查，绝不修改任何文件。逐项检查：①明显的逻辑 bug/空指针/越界；②边界条件与异常路径；③改了接口/签名后漏改的引用；④回归风险；⑤验证是否覆盖到改动点。\n${focus ? `重点方向：${focus}。\n` : ''}${paths.length ? `只看这些路径：${paths.join(', ')}。\n` : ''}汇报格式：先给结论（可交付/有问题），再按「严重/一般/建议」列问题，每条写清文件:行号、为什么是问题、怎么改。没问题就明确说没发现，不要编造。\n\n【本轮 diff】\n${diffTxt || '（无 diff）'}`
       const { report, err } = await runSubAgent(task, 'review', ctx)
       return { summary: err ? `审阅失败：${err}` : '审阅完成', for_model: err ? err : `【审阅者汇报】\n${report}\n\n以上是审阅材料，请综合后自己决策，不要照搬原文。`, label: '工作区 › 审阅者', report, ok: !err }
@@ -2956,7 +3434,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       if (!wsrow) return { ...NO_WORKSPACE, ok: false }
       const goal = String(args.goal || '请判定本轮任务是否已达成').trim()
       const focus = String(args.focus || '').trim()
-      const diffTxt = gitRun(String(wsrow.path), ['diff', '--stat']).out.slice(0, 2000)
+      const diffTxt = (await gitRunAsync(String(wsrow.path), ['diff', '--stat'])).out.slice(0, 2000)
       const task = `你是对抗式完成判定者。目标：「${goal}」。${focus ? `重点：${focus}。` : ''}\n先零成本预检：改完有没有重跑绿验证？看下面的 diff 状态。\n然后派 3 个怀疑者视角试图驳倒「已达成」的结论。只有证据充分才判 achieved，否则列缺口。\n只输出 JSON：{"outcome":"achieved|not_achieved","gaps":["缺口1"],"summary":"一句话"}\n\n【改动状态】\n${diffTxt || '（无 diff）'}`
       const { report, err } = await runSubAgent(task, 'review', ctx, 4)
       let verdict: any = null
@@ -2972,18 +3450,19 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       if (!goal || angles.length < 2 || angles.length > 8) return { summary: '参数不对', for_model: 'ws_workflow 需要 goal 和 2~8 路 angles（每路含 task）。', ok: false }
       const reports: string[] = []
       let quotaStopped = false
-      for (const a of angles) {
-        const label = String(a.label || a.name || '视角')
-        const task = String(a.task || '').trim()
-        if (!task) continue
-        const { report, err } = await runSubAgent(`总目标：${goal}\n你的视角：${label}\n任务：${task}`, 'explore', ctx, 6)
-        if (err && isQuotaFailureText(err)) {
-          quotaStopped = true
-          reports.push(`【${label}】额度不足已停止：${err.slice(0, 200)}`)
-          break
+      const angleItems = angles.map((a: any) => ({ label: String(a.label || a.name || '视角'), task: String(a.task || '').trim() })).filter((a: any) => a.task)
+      const angleOut: string[] = new Array(angleItems.length)
+      let angleCursor = 0
+      await Promise.all(Array.from({ length: Math.min(3, angleItems.length) }, async () => {
+        while (angleCursor < angleItems.length && !quotaStopped) {
+          const idx = angleCursor++
+          const item = angleItems[idx]!
+          const { report, err } = await runSubAgent(`总目标：${goal}\n你的视角：${item.label}\n任务：${item.task}`, 'explore', ctx, 8)
+          if (err && isQuotaFailureText(err)) quotaStopped = true
+          angleOut[idx] = `【${item.label}】${err ? `（本路失败：${err.slice(0, 200)}）` : String(report).slice(0, 3000)}`
         }
-        reports.push(`【${label}】${err ? `（本路失败：${err.slice(0, 200)}）` : report.slice(0, 1200)}`)
-      }
+      }))
+      for (let i = 0; i < angleOut.length; i++) if (angleOut[i]) reports.push(angleOut[i]!)
       if (!quotaStopped && args.cross_check !== false && reports.length) {
         const { report, err } = await runSubAgent(`下面是多个视角对同一目标的分析。做交叉核对：指出矛盾点、共识、遗漏。目标：${goal}\n\n${reports.join('\n\n')}`, 'plan', ctx, 4)
         if (report) reports.push(`【交叉核对】${report.slice(0, 1200)}`)
@@ -3109,7 +3588,7 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx): Promise<Cf
       if (!name) return { summary: '缺少技能名', for_model: 'use_skill 需要 name 参数（可用技能见系统提示的「可用技能」清单）。', ok: false }
       const cfg = ctx.cfgStore ? loadCfg(ctx.cfgStore) : {}
       const wsrow = ctx.body?.ws_id ? wsGet(ctx.store, String(ctx.body.ws_id)) : null
-      const skills = mergeSkills(Array.isArray(cfg.skills) ? cfg.skills : [], wsrow?.path ? discoverProjectSkills(String(wsrow.path)) : [])
+      const skills = mergeSkills(Array.isArray(cfg.skills) ? cfg.skills : [], wsrow?.path ? discoverProjectSkills(String(wsrow.path)) : [], discoverUserSkills())
       const sk = findSkill(skills, name)
       if (!sk) {
         return {

@@ -4,6 +4,7 @@
 // 主口令或任一已信任设备的令牌都算通过；设备令牌由配对流程签发，只存 sha256，可随时吊销。
 import { createHash, timingSafeEqual } from 'node:crypto'
 import type { Context, Next } from 'hono'
+import { getConnInfo } from '@hono/node-server/conninfo'
 import type { ConfigStore } from './config.js'
 import { loadConfig } from './config.js'
 
@@ -47,7 +48,35 @@ export function masterTokenOk(store: ConfigStore, token: string): boolean {
   return !!main && safeEqual(String(token || '').trim(), main)
 }
 
+function isLoopbackHostname(h: string): boolean {
+  const clean = String(h || '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+  return clean === 'localhost' || clean === '::1' || clean.startsWith('127.')
+}
+
+/** 本机可信回环判定：socket 真实来源 IP 为回环 + Host 为回环域名 + Origin 为空或回环 + 非跨站 Sec-Fetch。
+ *  四层同时满足才免口令，防局域网伪造 Host 与恶意网页 DNS rebinding / CSRF 借本机白名单。 */
+export function isLocalTrustedRequest(c: Context): boolean {
+  if (!isLoopbackHostname(c.req.header('host') || '')) return false
+  const origin = String(c.req.header('origin') || '').trim()
+  if (origin) {
+    try {
+      if (!isLoopbackHostname(new URL(origin).hostname)) return false
+    } catch {
+      return false
+    }
+  }
+  if (String(c.req.header('sec-fetch-site') || '').toLowerCase() === 'cross-site') return false
+  try {
+    const info = getConnInfo(c)
+    const addr = String(info?.remote?.address || '').trim().toLowerCase()
+    return addr === '::1' || addr.startsWith('127.') || addr === '::ffff:127.0.0.1' || addr.startsWith('::ffff:127.')
+  } catch {
+    return false
+  }
+}
+
 export function isMasterRequest(store: ConfigStore, c: Context): boolean {
+  if (!extractToken(c).trim() && ((c as any).get?.('localTrusted') === true || isLocalTrustedRequest(c))) return true
   return masterTokenOk(store, extractToken(c))
 }
 
@@ -55,6 +84,11 @@ export function createAuthMiddleware(store: ConfigStore) {
   return async (c: Context, next: Next) => {
     const path = new URL(c.req.url).pathname
     if (path.startsWith('/api/')) {
+      // 仅未显式携带口令的本机回环请求自动视同主权限；显式设备令牌仍保持非主身份不被回环提权
+      if (!extractToken(c).trim() && isLocalTrustedRequest(c)) {
+        c.set('localTrusted', true)
+        return next()
+      }
       if (PUBLIC_PATHS.has(path) || path.startsWith('/api/preview/')) {
         return next()
       }

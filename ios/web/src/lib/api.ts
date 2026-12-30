@@ -19,6 +19,22 @@ export function saveToken(token: string) {
   else localStorage.removeItem('aivoice.token')
 }
 
+/** 本机回环打开网页版时免口令换取真实 token，WS / 预览等仍走原 tokenOk 校验。 */
+export async function bootstrapLocalToken(): Promise<boolean> {
+  try {
+    const res = await fetch('/api/local-bootstrap', { cache: 'no-store' })
+    if (!res.ok) return false
+    const j = await res.json()
+    const tok = String(j?.token || '').trim()
+    if (j?.ok && tok) {
+      saveToken(tok)
+      ui.tokenPrompt = false
+      return true
+    }
+  } catch { /* 非本机回环时走原口令流程 */ }
+  return false
+}
+
 async function jsonFetch(url: string, init?: RequestInit) {
   const res = await fetch(url, { cache: 'no-store', ...init, headers: apiHeaders(init?.headers as Record<string, string>) })
   let body: any = null
@@ -125,6 +141,26 @@ export async function selectModel(providerId: string, model: string) {
     toast('切换失败：' + e.message)
     return false
   }
+}
+
+export async function getWorkbuddyStatus() {
+  const { res, body } = await jsonFetch('/api/workbuddy/status')
+  if (!res.ok || !body?.ok) throw new Error(body?.error || 'WorkBuddy AI 状态查询失败')
+  return body
+}
+
+export async function enableWorkbuddyProvider(activate = false) {
+  const { res, body } = await jsonFetch('/api/workbuddy/enable', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ activate }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '接入 WorkBuddy AI 失败')
+  await loadProviders()
+  const cfg = await jsonFetch('/api/config')
+  if (cfg.body) state.cfg = cfg.body
+  if (body.provider?.id) state.openGroups.add(body.provider.id)
+  return body
 }
 
 export async function updateProviderModels(providerId: string, models: string[]) {

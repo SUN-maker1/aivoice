@@ -56,7 +56,7 @@ export interface Msg {
   /** AI 干活时维护的任务清单（todo_write 工具同步） */
   todo?: { text: string; done: boolean }[]
   /** 工具活动历史（聚合摘要用） */
-  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null }[]
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
   /** 思考分段（两次工具调用之间的思考各一段） */
   thinkSegs?: { sec: number; at: number; text?: string; tl?: number; commentary?: boolean }[]
   usage?: Usage
@@ -399,7 +399,7 @@ export const live = reactive({
   /** AI 干活时维护的任务清单 */
   todo: null as { text: string; done: boolean }[] | null,
   /** 工具活动历史（不覆盖，逐条追加；ts=发生时间，命令类带 cmd/out/exit 供时间线展开） */
-  activity: [] as { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null }[],
+  activity: [] as { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[],
   /** 思考分段：两次工具调用之间的思考各算一段（时间线里的「思考过程 · Ns」行） */
   thinkSegs: [] as { sec: number; at: number; text?: string; tl?: number; commentary?: boolean }[],
   /** 本轮已读/写的工作区文件（含 diff 行级数据，时间线里的修改行靠它下拉展开） */
@@ -411,7 +411,7 @@ export const live = reactive({
   /** 正在执行中的工具（时间线末尾的「蓝点慢闪」运行行） */
   runningTool: null as { kind: string; label: string; at?: number } | null,
   /** 长文件写入的实时预览：模型正在生成 content 参数，边生成边显示（path/lines/chars/tail/cps） */
-  prep: null as { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number } | null,
+  prep: null as { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number; field?: string; editIndex?: number } | null,
   widgets: null as { title: string; code: string; loading?: string[]; at?: number; tl?: number }[] | null,
 })
 
@@ -505,7 +505,21 @@ function storedConvs(): Conv[] {
   for (const conv of state.convs.slice(80)) {
     if (conv.resumeTasks?.length) stored.push(conv)
   }
-  return stored
+  // 单次编辑 diff 不落 localStorage（重开历史回退到 wsFiles 最新 diff），避免大 diff 撑爆序列化耗时与配额
+  return stored.map((c) => ({
+    ...c,
+    messages: (c.messages || []).map((m) => {
+      if (!m.activity?.length) return m
+      return {
+        ...m,
+        activity: m.activity.map((a) => {
+          const { diff, diffFull, ...rest } = a
+          void diff; void diffFull
+          return rest
+        }),
+      }
+    }),
+  }))
 }
 
 export function saveStore(immediate = false) {
@@ -594,7 +608,7 @@ export async function syncToServer() {
       const local = new Map(state.convs.map((c) => [c.id, c]))
       for (const sc of j.convs) {
         const lc = local.get(sc.id)
-        if (!lc || (sc.ts || 0) >= (lc.ts || 0)) {
+        if (!lc || (sc.ts || 0) > (lc.ts || 0)) {
           const merged: Conv = { ...sc }
           if (lc?.resumeTasks?.length) merged.resumeTasks = lc.resumeTasks
           local.set(sc.id, merged)

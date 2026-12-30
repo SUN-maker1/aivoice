@@ -43,6 +43,28 @@ export function parseCsvRows(text: string, maxRows = 400, delimiter?: string): s
   return rows.slice(0, maxRows)
 }
 
+/** 把汇报 Markdown 清洗成一行干净纯文本（去掉 ##、**、`、表格竖线与代码块），用于列表摘要展示。 */
+export function plainSummaryLine(text: string, max = 72): string {
+  const s = String(text || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/^#{1,6}\s*/gm, '')
+    .replace(/\*\*([^*]*)\*\*/g, '$1')
+    .replace(/[*_]{1,2}/g, '')
+    .replace(/^\s*[-—>*]+\s*/gm, '')
+    .replace(/\|/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return s.length > max ? s.slice(0, Math.max(1, max - 1)) + '…' : s
+}
+
+/** 工作区 HTML 相对路径 -> 服务端静态预览路径（带相对 js/css 的页面必须走 URL 而非 srcdoc）。 */
+export function buildWorkspacePreviewPath(wsId: string, relPath: string): string {
+  const ws = String(wsId || '').trim()
+  const enc = String(relPath || '').replace(/\\/g, '/').split('/').filter(Boolean).map((s) => encodeURIComponent(s)).join('/')
+  return ws && enc ? `/api/preview/${encodeURIComponent(ws)}/${enc}` : ''
+}
+
 /** 自动弹出成果窗时默认展示最能体现「效果」的文件：网页 > 结果报告 md > CSV > 代码 > 汇报文档。 */
 export function pickBestResultItem<T extends ResultItemLike>(items: T[]): T | null {
   if (!items.length) return null

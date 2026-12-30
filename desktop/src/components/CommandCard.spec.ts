@@ -85,4 +85,13 @@ describe('CommandCard 命令详情卡', () => {
     await btn.trigger('click')
     expect(w.find('.cmd-out-scroll').classes()).not.toContain('nowrap')
   })
+
+  it('shell prop 识别 CMD/PowerShell 卡片标题；中文行全角字符带 wch 定宽格且文本不丢', () => {
+    const w = mount(CommandCard, {
+      props: { cmd: 'dir v1.0.7', shell: 'cmd', out: '2026/12/30  <DIR>  目录\n1 个文件' },
+    })
+    expect(w.find('.cmd-title').text()).toBe('CMD')
+    expect(w.findAll('.wch').map((n) => n.text())).toEqual(['目', '录', '个', '文', '件'])
+    expect(w.findAll('.cmd-out-ln')[0]!.text()).toBe('2026/12/30  <DIR>  目录')
+  })
 })

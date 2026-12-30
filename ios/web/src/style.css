@@ -259,6 +259,8 @@ body{height:100dvh}
 .md p{margin:0 0 .78em;line-height:1.7}
 .md > :first-child{margin-top:0}
 .md > :last-child{margin-bottom:0}
+.md > .md-stable > :first-child{margin-top:0}
+.md > .md-tail > :last-child{margin-bottom:0}
 .md{color:var(--txt)}
 .md strong{font-weight:600;color:var(--txt)}
 .md .h1,.md .h2,.md .h3,.md .h4{font-weight:600;margin:1.2em 0 .45em;letter-spacing:0;line-height:1.4;color:var(--txt)}

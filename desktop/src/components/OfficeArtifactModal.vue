@@ -2,8 +2,9 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import type { OfficeResultItem } from '../lib/officeTypes'
 import { fetchOfficeTaskResult, fetchOfficeTaskResultContent, revealOfficePath } from '../lib/officeApi'
+import { previewUrl } from '../lib/api'
 import { mdToHtml } from '../lib/md'
-import { parseCsvRows, pickBestResultItem, prettyCodeText } from '../lib/officeResultView'
+import { buildWorkspacePreviewPath, parseCsvRows, pickBestResultItem, prettyCodeText } from '../lib/officeResultView'
 import { toast } from '../lib/state'
 import Icon from './Icon.vue'
 
@@ -28,6 +29,10 @@ const isHtml = computed(() => kind.value === 'html')
 const isCsv = computed(() => kind.value === 'csv')
 const isMd = computed(() => kind.value === 'md' || kind.value === 'report')
 const isCode = computed(() => kind.value === 'code')
+const htmlFrameSrc = computed(() => {
+  if (!isHtml.value || !relPath.value || !wsId.value) return ''
+  return previewUrl(buildWorkspacePreviewPath(wsId.value, relPath.value))
+})
 
 const mdHtml = computed(() => {
   if (!isMd.value || mode.value !== 'preview') return ''
@@ -166,7 +171,14 @@ async function reveal(openDir: boolean) {
         <div v-if="loadingList" class="oam-tip">正在整理本次任务的产出文件…</div>
         <div v-else-if="err" class="oam-tip err">{{ err }}</div>
         <div v-else-if="loadingContent" class="oam-tip">正在读取文件内容…</div>
-        <iframe v-else-if="isHtml && mode === 'preview'" class="oam-frame" sandbox="allow-scripts" :srcdoc="content" />
+        <iframe
+          v-else-if="isHtml && mode === 'preview'"
+          :key="activeKey"
+          class="oam-frame"
+          :src="htmlFrameSrc || undefined"
+          :srcdoc="htmlFrameSrc ? undefined : content"
+          :sandbox="htmlFrameSrc ? 'allow-scripts allow-forms allow-modals allow-popups allow-same-origin' : 'allow-scripts allow-forms allow-modals'"
+        />
         <template v-else-if="isCsv && mode === 'preview'">
           <div class="oam-csv-meta">数据表格 · 共 {{ Math.max(0, csvAll.length - 1) }} 行数据（可直接拖选复制单元格）</div>
           <div class="oam-csv-wrap">

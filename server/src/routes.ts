@@ -17,7 +17,7 @@ import {
   saveConfig,
   type ConfigStore,
 } from './config.js'
-import { isMasterRequest } from './auth.js'
+import { isMasterRequest, isLocalTrustedRequest } from './auth.js'
 
 const NO_STORE = { 'Cache-Control': 'no-store' }
 
@@ -27,11 +27,12 @@ import { setCuFreeMode } from './lib/tools/computerUse.js'
 import { previewTicketFor } from './lib/tools/previewPage.js'
 import type { NodeWebSocket } from '@hono/node-ws'
 import type { SessionStore } from './store.js'
+import type { FileWatchService } from './lib/integrations/fileWatcher.js'
 
 export function registerRoutes(
   app: Hono,
   store: ConfigStore,
-  opts: { port: number; tunnelState?: { running: boolean }; httpsState?: { running: boolean }; desktopDist?: string; marketDir?: string; ws?: NodeWebSocket; sessions?: SessionStore },
+  opts: { port: number; tunnelState?: { running: boolean }; httpsState?: { running: boolean }; desktopDist?: string; marketDir?: string; ws?: NodeWebSocket; sessions?: SessionStore; fileWatch?: FileWatchService },
 ) {
   app.get('/api/desktop-ls', (c) => {
     try {
@@ -43,6 +44,12 @@ export function registerRoutes(
   })
 
   // main.py:16787 — {ok, model, time}
+  app.get('/api/local-bootstrap', (c) => {
+    if (!isMasterRequest(store, c)) return c.json({ ok: false, error: '仅限本机回环或主口令访问' }, 403, NO_STORE)
+    const cfg = loadConfig(store)
+    return c.json({ ok: true, token: String(cfg.access_token || '').trim() }, 200, NO_STORE)
+  })
+
   app.get('/api/health', (c) => {
     const cfg = loadConfig(store)
     return c.json({ ok: true, model: cfg.model ?? null, time: Math.floor(Date.now() / 1000) })
@@ -88,6 +95,7 @@ export function registerRoutes(
       (body.api_key && String(body.api_key).trim() && !String(body.api_key).includes('•'))
       || (body.base_url && String(body.base_url).trim())
       || body.protocol === 'anthropic' || body.protocol === 'openai'
+      || ('github_token' in body)
     )) {
       return c.json({ ok: false, error: '修改接口协议、地址或 API Key 需要主口令' }, 403)
     }
@@ -362,7 +370,7 @@ export function registerRoutes(
   }
 
   // 资源型路由（providers/skills/commands/hooks/memories/kb/billing/share…）
-  if (opts.sessions) registerResourceRoutes(app, { store, sessions: opts.sessions })
+  if (opts.sessions) registerResourceRoutes(app, { store, sessions: opts.sessions, fileWatch: opts.fileWatch })
 
   // 其余路由（pair/push/mcp/tunnel/tasks/jobs/plan/goal/preview/asr…）
   if (opts.sessions) registerMiscRoutes(app, { store, sessions: opts.sessions, port: opts.port, marketDir: opts.marketDir, ws: opts.ws })

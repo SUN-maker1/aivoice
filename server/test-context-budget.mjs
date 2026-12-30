@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { selectToolSpec, runTool } from './src/tools.ts'
-import { workspaceOverview, clearWorkspaceContextCache } from './src/lib/agent/workspaceContext.ts'
+import { workspaceOverview, rootGuideForSystem, clearWorkspaceContextCache } from './src/lib/agent/workspaceContext.ts'
 import { foldStaleToolOutputs } from './src/lib/agent/longtask.ts'
 import { checkCommandSandbox } from './src/lib/tools/cmdSandbox.ts'
 import { historyBudget, emergencyShrinkMessages } from './src/chat.ts'
@@ -76,7 +76,7 @@ async function main() {
   const ov = workspaceOverview('ws_sdk', sdkRoot)
   const ovTok = estTokens(ov)
   check('大型 SDK 概览 ≤ 4000 字符', ov.length <= 4000, `chars=${ov.length} tokens=${ovTok}`)
-  check('概览包含工程画像与指引', /技术栈/.test(ov) && /SDK 约定/.test(ov))
+  check('概览包含工程画像，AGENTS.md 指引独立完整进 system', /技术栈/.test(ov) && /SDK 约定/.test(rootGuideForSystem(sdkRoot)) && !/SDK 约定/.test(ov))
 
   console.log('\n== 2. 15 轮编译工具循环：新旧上下文策略对比 ==')
   const oldPolicy = simulateCompileLoop(15, { rawCap: 8000, startFoldRound: 3, keepRecent: 4, foldChars: 2400 })

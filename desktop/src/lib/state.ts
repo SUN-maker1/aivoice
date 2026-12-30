@@ -120,7 +120,7 @@ export interface Msg {
 
   /** 工具活动历史（聚合摘要用） */
 
-  activity?: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null }[]
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
 
   /** 思考分段（两次工具调用之间的思考各一段） */
 
@@ -1048,7 +1048,7 @@ export interface LiveState {
 
   /** 工具活动历史（不覆盖，逐条追加；ts=发生时间，secs=真实执行耗时，命令类带 cmd/out/exit 供时间线展开） */
 
-  activity: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null }[]
+  activity: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
 
   /** 思考分段：两次工具调用之间的思考各算一段（时间线里的「思考过程 · Ns」行） */
 
@@ -1072,7 +1072,7 @@ export interface LiveState {
 
   /** 长文件写入的实时预览：模型正在生成 content 参数，边生成边显示（path/lines/chars/tail/cps） */
 
-  prep: { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number } | null
+  prep: { kind?: string; path: string; lines: number; chars: number; tail: string; cps: number; at: number; field?: string; editIndex?: number } | null
 
   /** 模型正在生成 ws_plan 参数（计划骨架屏：卡片框架先出，内容好了瞬间替换） */
 
@@ -1089,6 +1089,9 @@ export interface LiveState {
   /** 本轮用户/配置所选模型（发请求前记录，用来和实际模型对账） */
 
   requestedModel: string
+
+  /** 本轮流式消息的稳定渲染 key：结束时与落库消息共用，让 Vue 原地复用同一个 MessageRow 实例与 DOM */
+  turnKey: string
 
   /** 本轮实际调用的模型；首帧 runtime_model 事件到达后写入，failover 时更新 */
 
@@ -1155,6 +1158,8 @@ function makeLive(): LiveState {
     widgets: null,
 
     requestedModel: '',
+
+    turnKey: '',
 
     runtimeModel: null,
 
@@ -1404,13 +1409,20 @@ export function saveStore(immediate = false) {
 
     saveTimer = undefined
 
-    // 序列化时剔除 activity.out（命令原始输出，常达数十 KB，前端从不读取、只是存量垃圾），
+    // 序列化时剔除 activity.out / 单次 diff（原始输出与大 diff 常达数十 KB，重开历史可回退到 wsFiles 最新 diff），
     // 显著降低长任务会话的落盘体积与主线程 stringify 耗时；内存数据不动。
     const slim = state.convs.slice(0, 80).map((c) => ({
       ...c,
       messages: (c.messages || []).map((m) => {
         if (!m.activity?.length) return m
-        return { ...m, activity: m.activity.map((a) => { const { out, ...rest } = a; return rest }) }
+        return {
+          ...m,
+          activity: m.activity.map((a) => {
+            const { out, diff, diffFull, ...rest } = a
+            void out; void diff; void diffFull
+            return rest
+          }),
+        }
       }),
     }))
     localStorage.setItem(LS_CONV, JSON.stringify(slim))
@@ -1578,7 +1590,7 @@ export async function syncToServer() {
 
         const lc = local.get(sc.id)
 
-        if (!lc || (sc.ts || 0) >= (lc.ts || 0)) {
+        if (!lc || (sc.ts || 0) > (lc.ts || 0)) {
           // resumeTasks 是客户端恢复状态，不随服务端快照覆盖或上传。
           local.set(sc.id, lc?.resumeTasks?.length ? { ...sc, resumeTasks: lc.resumeTasks } : sc)
         }

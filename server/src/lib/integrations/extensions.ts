@@ -1,5 +1,5 @@
 // 扩展点（对齐 ios/extensions.py）：Hooks（工具前后钩子）+ 自定义斜杠命令。
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 
 export const HOOK_EVENTS = [
   'pre_tool', 'post_tool', 'permission_request', 'permission_denied',
@@ -7,10 +7,15 @@ export const HOOK_EVENTS = [
   'stop', 'stop_failure', 'turn_started', 'interrupt',
   'pre_compact', 'post_compact', 'subagent_start', 'subagent_stop',
   'notification', 'task_completed', 'task_started', 'config_change',
-  'post_tool_failure', 'permission_result',
+  'post_tool_failure', 'permission_result', 'file_changed',
 ]
 /** 可阻断主流程的事件（其余为观察型，fail-open） */
 export const BLOCKABLE_HOOK_EVENTS = new Set(['pre_tool', 'post_tool', 'user_prompt_submit', 'stop', 'permission_request'])
+/** 运行时代码实际会派发的事件（未在此列表里的 HOOK_EVENTS 名称只保留配置兼容，界面选项应以本列表为准） */
+export const EMITTED_HOOK_EVENTS = [
+  'pre_tool', 'post_tool', 'user_prompt_submit', 'session_start', 'turn_started',
+  'pre_compact', 'post_compact', 'stop', 'session_end', 'task_completed', 'file_changed',
+]
 
 export function normHooks(cfg: Record<string, any>): any[] {
   if (!Array.isArray(cfg.hooks)) cfg.hooks = []
@@ -27,15 +32,27 @@ export function saveHook(cfg: Record<string, any>, body: Record<string, any>, hi
   if (!command) return { ok: false, id: '', err: '命令不能为空' }
   const timeout = Math.max(1, Math.min(Math.trunc(Number(body.timeout) || 10), 60))
   const enabled = typeof body.enabled === 'boolean' ? body.enabled : true
+  const paths = Array.isArray(body.paths)
+    ? [...new Set<string>(body.paths.map((p: unknown) => String(p || '').trim().slice(0, 240)).filter(Boolean))].slice(0, 20)
+    : []
+  const wsId = String(body.ws_id || '').trim().slice(0, 80)
   const hooks = normHooks(cfg)
   const ts = Math.trunc(Date.now() / 1000)
   if (hid) {
     const target = hooks.find((h) => h.id === hid)
     if (!target) return { ok: false, id: '', err: '钩子不存在' }
     Object.assign(target, { name, event, matcher, command, timeout, enabled, ts })
+    if (event === 'file_changed') {
+      target.paths = paths
+      if (wsId) target.ws_id = wsId
+      else delete target.ws_id
+    } else {
+      delete target.paths
+      delete target.ws_id
+    }
   } else {
     hid = 'hk' + String(Date.now()).slice(-10)
-    hooks.push({ id: hid, name, event, matcher, command, timeout, enabled, ts })
+    hooks.push({ id: hid, name, event, matcher, command, timeout, enabled, ts, ...(event === 'file_changed' ? { paths, ...(wsId ? { ws_id: wsId } : {}) } : {}) })
     cfg.hooks = hooks
   }
   return { ok: true, id: hid, err: '' }
@@ -112,8 +129,123 @@ export function runHooks(cfg: Record<string, any>, event: string, toolName: stri
   return out
 }
 
-/** 插件 manifest 声明的 hooks 合并进配置（Kimi Code 插件 manifest hooks 同款）：
- *  manifest.hooks 与 cfg.hooks 同格式，按 id 去重，不覆盖用户已禁用的同名 hook。 */
+function spawnHookAsync(command: string, timeoutSec: number, payload: string, label: string): Promise<{ name: string; ok: boolean; output: string; stdout: string; timedOut: boolean }> {
+  return new Promise((resolve) => {
+    let child: ReturnType<typeof spawn> | null = null
+    let settled = false
+    let stdout = '', stderr = '', timedOut = false
+    const finish = (ok: boolean, output: string) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve({ name: label, ok, output: output.slice(0, 800), stdout, timedOut })
+    }
+    const timer = setTimeout(() => {
+      timedOut = true
+      try {
+        if (child?.pid && process.platform === 'win32') spawn('taskkill', ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true }).on('error', () => {})
+        else child?.kill('SIGKILL')
+      } catch { /* ignore */ }
+      setTimeout(() => finish(false, `超时（${timeoutSec}s）`), 500).unref?.()
+    }, timeoutSec * 1000)
+    timer.unref?.()
+    try {
+      child = spawn(command, {
+        shell: true, windowsHide: true,
+        env: { ...process.env, AIVOICE_HOOK: payload.slice(0, 20000) } as Record<string, string>,
+      })
+    } catch (e: any) {
+      finish(false, `${e?.name || 'Error'}: ${e?.message || e}`)
+      return
+    }
+    child.stdout?.on('data', (d) => { stdout = (stdout + String(d)).slice(0, 64_000) })
+    child.stderr?.on('data', (d) => { stderr = (stderr + String(d)).slice(0, 64_000) })
+    child.on('error', (e: any) => finish(false, `${e?.message || e}`))
+    child.on('close', (code) => {
+      const msg = (stdout || stderr).trim()
+      finish(code === 0 && !timedOut, msg)
+    })
+    try { child.stdin?.on('error', () => {}); child.stdin?.end(payload) } catch { /* ignore */ }
+  })
+}
+
+/**
+ * 异步 Hooks（工具循环主用）：异步 spawn 不阻塞 Electron 主进程事件循环；多个命中 hook 并行执行；
+ * 完整上下文 JSON（≤200KB）走 stdin 传入（兼容 Kimi/Codex 脚本），同时 AIVOICE_HOOK 环境变量保留前 20k 兼容旧脚本。
+ */
+export async function runHooksAsync(cfg: Record<string, any>, event: string, toolName: string, context: Record<string, any>): Promise<Record<string, any>> {
+  const hooks = normHooks(cfg).filter((h) => h.enabled === true && h.event === event && hookMatch(String(h.matcher || '*'), toolName))
+  return runHookEntriesAsync(hooks, event, toolName, context)
+}
+
+/** 按已选定的 hook 配置并行执行（供 file_changed 调度器先按文件列表精确分组后直接调用） */
+export async function runHookEntriesAsync(hooksIn: any[], event: string, toolName: string, context: Record<string, any>): Promise<Record<string, any>> {
+  const out: Record<string, any> = { block: false, reason: '', logs: [], args: {}, replace: {}, additionalContext: '', updatedToolOutput: null }
+  const hooks = (Array.isArray(hooksIn) ? hooksIn : []).filter((h) => h && h.enabled !== false)
+  if (!hooks.length) return out
+  // 先逐字段限长再 JSON.stringify，绝不从 JSON 字符串中间硬切导致 hook 端 JSON.parse 永远失败
+  const safeCtx: Record<string, any> = { ...(context || {}) }
+  if (typeof safeCtx.result === 'string' && safeCtx.result.length > 100_000) safeCtx.result = safeCtx.result.slice(0, 100_000) + '\n…（hook 输入过长已限长）'
+  if (typeof safeCtx.text === 'string' && safeCtx.text.length > 20_000) safeCtx.text = safeCtx.text.slice(0, 20_000)
+  let payload = JSON.stringify({ event, tool: toolName, session_id: context?.conv_id || '', ...safeCtx })
+  if (payload.length > 190_000 && typeof safeCtx.result === 'string') {
+    safeCtx.result = safeCtx.result.slice(0, 20_000)
+    payload = JSON.stringify({ event, tool: toolName, session_id: context?.conv_id || '', ...safeCtx })
+  }
+  const results = await Promise.all(hooks.map(async (h) => {
+    const label = String(h.name || h.id || 'hook')
+    const timeout = Math.max(1, Math.min(Math.trunc(Number(h.timeout) || 10), 60))
+    try {
+      return await spawnHookAsync(String(h.command || ''), timeout, payload, label)
+    } catch (e: any) {
+      return { name: label, ok: false, output: String(e?.message || e).slice(0, 300), stdout: '', timedOut: false }
+    }
+  }))
+  for (const r of results) {
+    out.logs.push({ name: r.name, ok: r.ok, output: r.output })
+    const msg = r.stdout.trim()
+    if (event === 'file_changed' && r.ok && msg && !msg.startsWith('{')) {
+      out.additionalContext = (out.additionalContext ? out.additionalContext + '\n' : '') + msg.slice(0, 2000)
+    }
+    const parseEvents = ['pre_tool', 'post_tool', 'permission_request', 'user_prompt_submit', 'stop', 'session_start', 'turn_started', 'pre_compact', 'file_changed']
+    if (parseEvents.includes(event) && r.ok && msg.startsWith('{')) {
+      try {
+        const j = JSON.parse(msg)
+        if (j && typeof j === 'object') {
+          const hso = j.hookSpecificOutput && typeof j.hookSpecificOutput === 'object' ? j.hookSpecificOutput : {}
+          const denied = j.block === true || hso.permissionDecision === 'deny'
+          if (denied && BLOCKABLE_HOOK_EVENTS.has(event) && !out.block) {
+            out.block = true
+            out.reason = String(hso.permissionDecisionReason || j.reason || '钩子拦截了这次调用').slice(0, 500)
+          }
+          // pre_tool 允许补充新的可选参数键（不再限制只能覆盖已有键）
+          if (event === 'pre_tool' && (j.args && typeof j.args === 'object' ? j.args : hso.updatedInput)) {
+            const updated = j.args && typeof j.args === 'object' ? j.args : hso.updatedInput
+            Object.assign(out.args, updated)
+          }
+          if (event === 'post_tool' && (j.replace && typeof j.replace === 'object' ? j.replace : hso.updatedToolOutput)) {
+            const replaced = j.replace && typeof j.replace === 'object' ? j.replace : hso.updatedToolOutput
+            if (typeof replaced === 'string') out.replace.for_model = replaced.slice(0, 20000)
+            else for (const k of ['summary', 'for_model', 'ok', 'label']) if (k in replaced) out.replace[k] = replaced[k]
+          }
+          if (['user_prompt_submit', 'session_start', 'turn_started', 'pre_compact', 'file_changed'].includes(event)) {
+            const extra = String(hso.additionalContext || j.additionalContext || j.message || '').trim()
+            if (extra) out.additionalContext = (out.additionalContext ? out.additionalContext + '\n' : '') + extra.slice(0, 4000)
+          }
+        }
+      } catch { /* 非 JSON stdout 忽略 */ }
+    }
+  }
+  return out
+}
+
+/** 观察型生命周期事件后台触发（不等返回、绝不阻塞主流程） */
+export function emitHookAsync(cfg: Record<string, any>, event: string, toolName: string, context: Record<string, any>): void {
+  try { void runHooksAsync(cfg, event, toolName, context).catch(() => {}) } catch { /* fail-open */ }
+}
+
+/** 插件 manifest 声明的 hooks 合并进配置：默认 enabled=false 待用户在扩展页人工开启，
+ *  绝不让第三方 manifest 未经审核就获得静默执行任意命令的能力。 */
 export function mergeManifestHooks(cfg: Record<string, any>, hooks: any[]): any[] {
   const current = normHooks(cfg)
   const ids = new Set(current.map((h: any) => String(h.id || '')))
@@ -125,7 +257,7 @@ export function mergeManifestHooks(cfg: Record<string, any>, hooks: any[]): any[
     if ((id && ids.has(id)) || (name && names.has(name))) continue
     if (!HOOK_EVENTS.includes(String(raw.event || ''))) continue
     if (!String(raw.command || '').trim()) continue
-    const entry = { ...raw, id: id || 'hk' + String(Date.now()).slice(-10), enabled: raw.enabled !== false, source: 'manifest' }
+    const entry = { ...raw, id: id || 'hk' + String(Date.now()).slice(-10), enabled: false, source: 'manifest' }
     current.push(entry)
     ids.add(entry.id)
     names.add(name)

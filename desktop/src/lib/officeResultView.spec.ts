@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { parseCsvRows, pickBestResultItem, prettyCodeText } from './officeResultView'
+import { buildWorkspacePreviewPath, parseCsvRows, pickBestResultItem, prettyCodeText } from './officeResultView'
+
+describe('buildWorkspacePreviewPath', () => {
+  it('子目录 HTML 生成带编码的 /api/preview 路径，正斜杠归一', () => {
+    expect(buildWorkspacePreviewPath('ws1', 'games/tetris/index.html')).toBe('/api/preview/ws1/games/tetris/index.html')
+    expect(buildWorkspacePreviewPath('ws1', 'v1.1.0\\index.html')).toBe('/api/preview/ws1/v1.1.0/index.html')
+    expect(buildWorkspacePreviewPath('', 'index.html')).toBe('')
+  })
+})
 
 describe('officeResultView 成果查看纯函数', () => {
   it('解析带引号逗号、换行与转义引号的 CSV', () => {

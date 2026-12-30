@@ -103,6 +103,9 @@ export class SessionStore {
         body TEXT, state TEXT, updated REAL
       );
       CREATE INDEX IF NOT EXISTS turn_checkpoints_conv ON turn_checkpoints(conv_id, updated);
+      CREATE TABLE IF NOT EXISTS conv_context(
+        conv_id TEXT PRIMARY KEY, ts REAL, data TEXT
+      );
     `)
     // 旧库迁移：逐列补（SQLite 不支持 IF NOT EXISTS 加列）
     const addCol = (table: string, col: string, ddl: string) => {
@@ -135,6 +138,7 @@ export class SessionStore {
     addCol('usage_log', 'retry_reasons', "TEXT DEFAULT ''")
     addCol('usage_log', 'failovers', 'INTEGER DEFAULT 0')
     addCol('usage_log', 'status', "TEXT DEFAULT 'ok'")
+    addCol('usage_log', 'reasoning_tokens', 'INTEGER DEFAULT 0')
     db.prepare('INSERT OR IGNORE INTO sync_state(id, rev) VALUES(1, 0)').run()
   }
 
@@ -361,6 +365,34 @@ export class SessionStore {
     try { this.open().prepare('DELETE FROM turn_checkpoints WHERE task_id=?').run(taskId) } catch { /* ignore */ }
   }
 
+  /** 跨用户回合持久化的完整工具消息序列（含 assistant.tool_calls 与 tool 结果），供下一轮恢复而非只回传正文 */
+  convContextSave(convId: string, messages: any[]): void {
+    if (!convId || !Array.isArray(messages)) return
+    try {
+      this.open().prepare(
+        'INSERT INTO conv_context(conv_id, ts, data) VALUES(?,?,?) ON CONFLICT(conv_id) DO UPDATE SET ts=excluded.ts, data=excluded.data',
+      ).run(convId, Date.now() / 1000, JSON.stringify(messages))
+    } catch { /* 持久化失败退回无状态模式，不影响本轮 */ }
+  }
+  convContextGet(convId: string): any[] | null {
+    if (!convId) return null
+    try {
+      const r = this.open().prepare('SELECT data FROM conv_context WHERE conv_id=?').get(convId) as any
+      if (!r) return null
+      const parsed = JSON.parse(r.data || '[]')
+      return Array.isArray(parsed) && parsed.length ? parsed : null
+    } catch {
+      return null
+    }
+  }
+  convContextDelete(convIds: string[]): void {
+    if (!Array.isArray(convIds) || !convIds.length) return
+    try {
+      const stmt = this.open().prepare('DELETE FROM conv_context WHERE conv_id=?')
+      for (const id of convIds) if (id) stmt.run(String(id))
+    } catch { /* ignore */ }
+  }
+
   // —— 知识库文档（对齐 main.py kb_* 路由）——
   kbList(folder = '', limit = 200): Cfg[] {
     const db = this.open()
@@ -519,8 +551,8 @@ export class SessionStore {
       const db = this.open()
       db.prepare(
         `INSERT INTO usage_log(ts, provider, model, prompt, completion, cached, cost, rounds, conv_id, kind,
-          ttft_ms, ttft_avg_ms, gen_ms, tps, retries, retry_reasons, failovers, status)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          ttft_ms, ttft_avg_ms, gen_ms, tps, retries, retry_reasons, failovers, status, reasoning_tokens)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       ).run(
         entry.ts ?? Date.now() / 1000,
         String(entry.provider || ''),
@@ -540,6 +572,7 @@ export class SessionStore {
         String(entry.retry_reasons || '').slice(0, 200),
         Math.max(0, Math.trunc(Number(entry.failovers) || 0)),
         String(entry.status || 'ok').slice(0, 20),
+        Math.max(0, Math.trunc(Number(entry.reasoning_tokens) || 0)),
       )
     } catch {
       /* 记账失败不阻塞对话 */
@@ -551,7 +584,7 @@ export class SessionStore {
     try {
       return this.open().prepare(
         `SELECT ts, provider, model, prompt, completion, cached, cost, rounds, conv_id, kind,
-          ttft_ms, ttft_avg_ms, gen_ms, tps, retries, retry_reasons, failovers, status
+          ttft_ms, ttft_avg_ms, gen_ms, tps, retries, retry_reasons, failovers, status, reasoning_tokens
          FROM usage_log WHERE ts>=? AND ts<=? ORDER BY ts DESC LIMIT ?`,
       ).all(fromTs, toTs, limit) as Cfg[]
     } catch {

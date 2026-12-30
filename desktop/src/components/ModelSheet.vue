@@ -12,6 +12,8 @@ import {
   deleteProvider,
   updateProviderModels,
   saveModelMeta,
+  getWorkbuddyStatus,
+  enableWorkbuddyProvider,
 } from '../lib/api'
 import { CAP_INFO, CAP_KEYS, CAP_LEGEND, THINK_LEVELS, fmtCtx, modelMeta } from '../lib/models'
 import { t } from '../lib/i18n'
@@ -28,6 +30,9 @@ const addBoxFor = ref<string | null>(null)
 const addModelName = ref('')
 const refreshing = ref<string | null>(null)
 const saving = ref(false)
+const wbStatus = ref<any>(null)
+const wbEnabling = ref(false)
+const wbHasProvider = computed(() => state.providers.some((p: any) => p.workbuddy === 'ai' || p.id === 'workbuddy-ai'))
 const keyVisible = ref(false)
 // 正在展开“能力与参数”的模型（providerId|model）
 const metaFor = ref<string | null>(null)
@@ -75,6 +80,7 @@ watch(
     if (open) {
       filter.value = ''
       loadProviders()
+      void loadWbStatus()
       // 从模型浮层「添加运营商」入口进来时直达表单，省去再点一次
       if (ui.modelSheetAddForm) startAdd()
       else showForm.value = false
@@ -111,6 +117,29 @@ function startEdit(prov: any) {
   form.initialModel = ''
   keyVisible.value = false
   showForm.value = true
+}
+
+async function loadWbStatus() {
+  try {
+    wbStatus.value = await getWorkbuddyStatus()
+  } catch {
+    wbStatus.value = null
+  }
+}
+
+async function doEnableWorkbuddy() {
+  if (wbEnabling.value) return
+  wbEnabling.value = true
+  try {
+    const j = await enableWorkbuddyProvider(false)
+    const fm = j.freeModels?.length ? j.freeModels : j.models || []
+    toast(t('已接入 WorkBuddy AI：') + fm.slice(0, 3).join('、') + t(' 等模型，返回列表点选即可使用'), 4200)
+    await loadWbStatus()
+  } catch (e: any) {
+    toast(t('接入失败：') + (e?.message || String(e)), 5000)
+  } finally {
+    wbEnabling.value = false
+  }
 }
 
 function applyPreset(p: (typeof presets.value)[number]) {
@@ -458,6 +487,22 @@ function backToList() {
         <div class="provider-form-intro">
           <h3>{{ state.editingProvider ? t('编辑运营商') : t('添加运营商') }}</h3>
         </div>
+        <div class="wb-free-card">
+          <div class="wb-free-head">
+            <b>{{ t('WorkBuddy AI 免费额度模型') }}</b>
+            <span class="wb-free-tag">{{ t('本机登录免 Key') }}</span>
+          </div>
+          <p class="wb-free-desc">{{ t('复用本机已登录的 WorkBuddy AI 账号免费额度（Hy4.1 flash 等 x0.00 模型），支持工具调用、思考与看图，经本地服务自动中转。') }}</p>
+          <div v-if="wbStatus?.freeModels?.length" class="wb-free-models">{{ wbStatus.freeModels.join(' · ') }}</div>
+          <div v-if="wbStatus && !wbStatus.installed" class="wb-free-warn">{{ t('未检测到本机 WorkBuddy AI 登录信息，请先打开并登录 WorkBuddy AI。') }}</div>
+          <div class="wb-free-actions">
+            <button type="button" class="wb-free-btn" :disabled="wbEnabling || (wbStatus && !wbStatus.installed)" @click="doEnableWorkbuddy">
+              {{ wbEnabling ? t('正在接入…') : wbHasProvider ? t('更新 WorkBuddy 模型') : t('一键接入免费模型') }}
+            </button>
+            <span v-if="wbHasProvider" class="wb-free-added">{{ t('已添加，可在列表中直接选用') }}</span>
+          </div>
+        </div>
+
         <div class="provider-presets">
           <span>{{ t('快速填入常用服务') }}</span>
           <div class="preset-chips">
@@ -508,3 +553,22 @@ function backToList() {
       </section>
   </UiSheet>
 </template>
+
+<style scoped>
+.wb-free-card {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border: 1px solid rgba(0, 146, 115, 0.28);
+  border-radius: 12px;
+  background: rgba(0, 146, 115, 0.07);
+}
+.wb-free-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.wb-free-tag { font-size: 12px; color: #009273; font-weight: 600; }
+.wb-free-desc { margin: 8px 0 6px; font-size: 12.5px; line-height: 1.55; opacity: 0.85; }
+.wb-free-models { font-size: 12px; font-family: ui-monospace, Consolas, monospace; opacity: 0.75; word-break: break-all; }
+.wb-free-warn { margin-top: 6px; font-size: 12px; color: #d97706; }
+.wb-free-actions { margin-top: 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.wb-free-btn { padding: 7px 14px; border-radius: 8px; border: none; background: #009273; color: #fff; font-weight: 600; cursor: pointer; }
+.wb-free-btn:disabled { opacity: 0.55; cursor: default; }
+.wb-free-added { font-size: 12px; color: #009273; }
+</style>

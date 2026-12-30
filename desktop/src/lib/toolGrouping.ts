@@ -80,13 +80,13 @@ export function groupConsecutiveCommands<T extends GroupableRow>(rows: readonly 
 /** 去掉命令文本开头的 shell 前缀（powershell: / cmd: / bash: 等），便于摘要展示与复制 */
 export function cleanCommandText(cmd?: string): string {
   const raw = String(cmd || '').trim()
-  const m = raw.match(/^(?:powershell|pwsh|cmd|bash|sh|zsh)\s*:\s*([\s\S]*)$/i)
+  const m = raw.match(/^(?:powershell|pwsh|cmd|bash|sh|zsh)\s*[：:]\s*([\s\S]*)$/i)
   return (m ? m[1] : raw).trim()
 }
 
 /** 命令卡顶栏的 shell 名称：PowerShell / CMD / Shell，未标注时用 fallback */
 export function shellKindLabel(cmd?: string, fallback = 'Commands'): string {
-  const m = String(cmd || '').trim().match(/^(powershell|pwsh|cmd|bash|sh|zsh)\s*:/i)
+  const m = String(cmd || '').trim().match(/^(powershell|pwsh|cmd|bash|sh|zsh)\s*[：:]/i)
   if (!m) return fallback
   const k = m[1].toLowerCase()
   if (k === 'powershell' || k === 'pwsh') return 'PowerShell'

@@ -16,7 +16,11 @@ import { initCuLatency } from './lib/tools/cuLatency.js'
 import { setAuxUsageLogger } from './lib/llm/auxUsageLog.js'
 import { estimateCost } from './llm.js'
 import { registerRoutes } from './routes.js'
+import { registerWorkbuddyRoutes } from './routes/workbuddy.js'
+import { setWorkbuddyRelayPort } from './lib/llm/workbuddyRelay.js'
+import { applyProvidersPreset } from './lib/llm/providerPreset.js'
 import { registerChatRoutes } from './chat.js'
+import { setProtectedDataDir } from './tools.js'
 export { setPersistentKeepAwakeHook } from './chat.js'
 import { registerOfficeRoutes } from './routes/office.js'
 import { registerPublicRoutes, registerWebFallback } from './routes/public.js'
@@ -25,8 +29,9 @@ import { configure as configurePermissions } from './lib/agent/permissions.js'
 import { configureWsBackup } from './lib/tools/wsbackup.js'
 import { loadConfig } from './config.js'
 import { startJobLoop } from './lib/integrations/jobs.js'
+import { createFileWatchService, type FileWatchService } from './lib/integrations/fileWatcher.js'
 import { scheduleMemoryPipeline } from './lib/agent/memoryPipeline.js'
-import { prewarmComputerUse, setCuFreeMode } from './lib/tools/computerUse.js'
+import { prewarmComputerUse, setCuFreeMode, shutdownComputerUseDaemon } from './lib/tools/computerUse.js'
 
 const WRITE_TOOL_NAMES = [
   'ws_write_file', 'ws_edit_file', 'ws_replace_in_files', 'ws_notebook_edit', 'ws_run_command',
@@ -45,6 +50,8 @@ export interface ServerOptions {
   webDist?: string
   /** 插件市场本地索引目录（含 index.json）；在线索引拉不到时兜底 */
   marketDir?: string
+  /** 生产启动时按内置 providers-preset 对齐运营商列表（保留本地已有 api_key）；测试默认关闭 */
+  applyProviderPreset?: boolean
 }
 
 export interface AppBundle {
@@ -53,6 +60,8 @@ export interface AppBundle {
   dataDir: string
   sessions: SessionStore
   officeRuntime?: { dispose: () => void }
+  fileWatcher: FileWatchService
+  cuWarmTimer?: NodeJS.Timeout | null
   /** 实际绑定的端口；Electron 随机端口模式下，端口确定后调用方要回填，server_info 才准确 */
   setBoundPort: (p: number) => void
   /** 把 WebSocket 升级事件接上 HTTP server（startServer 内部已调用；自管 server 时需要自己调） */
@@ -66,6 +75,7 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
   setCuFreeMode(!!loadConfig(store).cu_free_mode)
   const sessions = new SessionStore(dataDir)
   configureWsBackup(dataDir)
+  setProtectedDataDir(dataDir)
   initCuLatency(dataDir)
   setAuxUsageLogger((entry) => {
     try {
@@ -80,9 +90,12 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
     }
   })
   const holder = { port: opts.port ?? 8080 }
+  setWorkbuddyRelayPort(holder.port)
   const app = new Hono()
   const ws = createNodeWebSocket({ app })
   app.use('*', createAuthMiddleware(store))
+  const fileWatcher = createFileWatchService({ store, sessions, dataDir })
+  registerWorkbuddyRoutes(app, store)
   registerRoutes(app, store, {
     get port() {
       return holder.port
@@ -93,13 +106,15 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
     marketDir: opts.marketDir,
     ws,
     sessions,
+    fileWatch: fileWatcher,
   })
   registerChatRoutes(app, { cfg: store, sessions })
   const officeRuntime = registerOfficeRoutes(app, { cfg: store, sessions })
   scheduleMemoryPipeline(store, sessions)
   // 后台预热 Computer Use 常驻 PowerShell（仅 Windows），首次桌面操控零冷启动
+  let cuWarmTimer: NodeJS.Timeout | null = null
   if (process.platform === 'win32') {
-    const cuWarmTimer = setTimeout(() => prewarmComputerUse(), 1500)
+    cuWarmTimer = setTimeout(() => prewarmComputerUse(), 1500)
     cuWarmTimer.unref?.()
   }
   // 公开路由（扫码文件页 /f/、分享页 /s/）——不走口令，注册在常规资源路由之后
@@ -111,8 +126,10 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
     store,
     sessions,
     officeRuntime,
+    fileWatcher,
     dataDir,
-    setBoundPort: (p: number) => (holder.port = p),
+    cuWarmTimer,
+    setBoundPort: (p: number) => { holder.port = p; setWorkbuddyRelayPort(p) },
     injectWS: (server: Server) => ws.injectWebSocket(server),
   }
 }
@@ -134,6 +151,13 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   const address = server.address()
   const boundPort = typeof address === 'object' && address ? address.port : (opts.port ?? 8080)
   bundle.setBoundPort(boundPort)
+  if (opts.applyProviderPreset) {
+    try {
+      applyProvidersPreset(bundle.store)
+    } catch (e: any) {
+      console.warn('[aivoice-server] 运营商预设对齐跳过：', e?.message || e)
+    }
+  }
   bundle.injectWS(server as unknown as Server)
   // 自动化任务调度（每 20s 扫一遍，到点推送 iPhone）——长驻模式才跑
   startJobLoop(bundle.store, bundle.sessions)
@@ -193,7 +217,10 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
     host,
     close: () =>
       new Promise((resolveClose) => {
+        if (bundle.cuWarmTimer) { clearTimeout(bundle.cuWarmTimer); bundle.cuWarmTimer = null }
+        try { shutdownComputerUseDaemon() } catch { /* ignore */ }
         try { bundle.officeRuntime?.dispose() } catch { /* ignore */ }
+        try { bundle.fileWatcher.dispose() } catch { /* ignore */ }
         // 先掐活连接（keep-alive 空闲 socket 会让 Windows 下进程退出时触发 libuv 断言崩溃：
         // !(handle->flags & UV_HANDLE_CLOSING)）
         ;(server as any).closeAllConnections?.()

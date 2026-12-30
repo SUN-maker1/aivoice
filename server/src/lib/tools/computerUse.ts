@@ -591,6 +591,11 @@ function daemonTimeoutFor(req: Cfg): number {
   return CU_REQ_TIMEOUT_MS
 }
 
+/** 服务端关闭时主动回收 CU 常驻 PowerShell，避免守护进程 stdio 句柄让 Node 进程无法正常退出 */
+export function shutdownComputerUseDaemon(): void {
+  try { cuKillDaemon('server 关闭，回收 CU 守护进程') } catch { /* ignore */ }
+}
+
 function cuKillDaemon(reason = 'daemon 已关闭') {
   if (cuPreviewTimer) { clearInterval(cuPreviewTimer); cuPreviewTimer = null }
   for (const w of cuWaiters.values()) { clearTimeout(w.timer); w.reject(new Error(reason)) }

@@ -34,7 +34,8 @@ async function main() {
   check('服务绑定端口', srv.port > 0, String(srv.port))
 
   console.log('\n== 鉴权 ==')
-  check('无口令请求被拒', (await fetch(base + '/api/health')).status === 401)
+  check('本机回环无口令免密放行', (await fetch(base + '/api/health')).status === 200)
+  check('跨站 Origin 无口令请求被拒 401', (await fetch(base + '/api/health', { headers: { Origin: 'https://evil.example.com' } })).status === 401)
   check('带口令健康', (await get('/api/health')).j.ok === true)
 
   console.log('\n== 工作区 HTTP 链路 ==')

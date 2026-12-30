@@ -261,9 +261,10 @@ body{height:100dvh}
 /* ---------------- 消息 ----------------
    对齐 GPT / Claude 的排布：两侧都不要头像，用户消息是右侧气泡，
    助手回答就是纯文本铺满整行，视觉重心全在内容上。 */
-/* 长会话渲染护栏：屏外消息跳过布局/绘制，只保留占位高度，滚动与搜索高照常工作。
-   不用虚拟列表是为了不动 DOM 结构——分叉、搜索跳转、展开工具明细都依赖消息一直在 DOM 里。 */
-.msg{display:flex;margin-bottom:26px;animation:fade .22s ease both;position:relative;content-visibility:auto;contain-intrinsic-size:auto 120px}
+/* 长会话已用 messageWindow 窗口化（默认尾部 60 条）+ 明细懒挂载。
+   不在 .msg 上叠 content-visibility:auto：其占位高度(120px)与真实消息高度(上千px)差十倍以上，
+   动态展开 <details>/懒挂载时易触发 Chromium 跳过态尺寸缓存不刷新，把 scrollHeight 压小导致滚不到底。 */
+.msg{display:flex;margin-bottom:26px;animation:fade .22s ease both;position:relative}
 @keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
 .avatar{
   width:30px;height:30px;border-radius:50%;flex:none;margin-top:1px;
@@ -287,6 +288,8 @@ body{height:100dvh}
 .md p{margin:0 0 .78em;line-height:1.7}
 .md > :first-child{margin-top:0}
 .md > :last-child{margin-bottom:0}
+.md > .md-stable > :first-child{margin-top:0}
+.md > .md-tail > :last-child{margin-bottom:0}
 .md .h1,.md .h2,.md .h3,.md .h4{font-weight:600;margin:1.2em 0 .45em;letter-spacing:0;line-height:1.4;color:var(--txt)}
 .md .h1{font-size:21px;font-weight:700}
 .md .h2{font-size:19px;font-weight:650;margin:1.3em 0 .48em}
@@ -1014,6 +1017,7 @@ html.kb-open{--safe-b:0px}
 
 /* 主题自适应代码表面（命令卡 / read 片段 / 右栏 diff）：token 颜色跟随深/浅色主题 */
 .code-surface {
+  tab-size: 4;
   font-family: var(--font-mono);
   font-kerning: normal;
   font-variant-ligatures: contextual;

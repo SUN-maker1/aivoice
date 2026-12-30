@@ -88,21 +88,161 @@ export interface CommandOutputPreview {
   lang: string
   rawLines: string[]
   htmlLines: string[]
+  /** 每行左侧 gutter 显示的真实行号（grep/findstr `行号:代码` 输出时取原文件行号，否则为 1..N） */
+  nos: (number | string)[]
+  /** 非代码文本的显示行：非表格对齐的普通句子里折叠连续空格/制表符（复制仍用原文） */
+  displayLines: string[]
+  /** 非代码 grep 输出是否也显示真实行号 gutter */
+  gutter?: boolean
+}
+
+/** 把 \t 按代码自身列位置展开为固定 tab 宽度空格，避免 `28645:` 等前缀把 tab 停靠点整体推偏 */
+export function expandTabs(line: string, tabSize = 4): string {
+  if (!line.includes('\t')) return line
+  let out = ''
+  let col = 0
+  for (const ch of line) {
+    if (ch === '\t') {
+      const n = tabSize - (col % tabSize)
+      out += ' '.repeat(n)
+      col += n
+    } else {
+      out += ch
+      col++
+    }
+  }
+  return out
+}
+
+const GREP_CMD_RE = /\b(?:findstr|grep|rg|ag|ack|Select-String)\b/i
+const BARE_NO_RE = /^(\d{1,7}):(.*)$/
+const FILE_NO_RE = /^((?:[A-Za-z]:)?[^:\s][^:]{0,200}?):(\d{1,7}):(.*)$/
+const CLOCK_TIME_RE = /^\d{1,2}:\d{2}:\d{2}/
+
+/** 识别 findstr / rg / grep `行号:代码` 或 `文件:行号:代码` 输出：剥离前缀让 gutter 显示真实文件行号。 */
+function parseGrepLines(lines: string[], command: string): { nos: (number | string)[]; codeLines: string[]; files: (string | undefined)[] } | null {
+  const nonEmpty = lines.filter((l) => l.trim())
+  if (!nonEmpty.length) return null
+  const hitCount = (arr: string[]) => arr.reduce((n, l) => n + (!CLOCK_TIME_RE.test(l) && (BARE_NO_RE.test(l) || FILE_NO_RE.test(l)) ? 1 : 0), 0)
+  const grepCmd = GREP_CMD_RE.test(command)
+  const ratio = hitCount(nonEmpty) / nonEmpty.length
+  if (!grepCmd && (ratio < 0.6 || nonEmpty.length < 2)) return null
+  if (grepCmd && ratio < 0.5) return null
+  let matched = 0
+  const nos: (number | string)[] = []
+  const codeLines: string[] = []
+  const files: (string | undefined)[] = []
+  for (const l of lines) {
+    const mb = !CLOCK_TIME_RE.test(l) ? BARE_NO_RE.exec(l) : null
+    const mf = !mb ? FILE_NO_RE.exec(l) : null
+    if (mb) {
+      nos.push(Number(mb[1]))
+      codeLines.push(expandTabs(mb[2]))
+      files.push(undefined)
+      matched++
+    } else if (mf && (grepCmd || l.trim())) {
+      const f = mf[1]
+      const base = f.split(/[\\/]/).pop() || f
+      nos.push(Number(mf[2]))
+      codeLines.push(expandTabs(mf[3]))
+      files.push(base)
+      matched++
+    } else {
+      nos.push('')
+      codeLines.push(expandTabs(l))
+      files.push(undefined)
+    }
+  }
+  if (matched < 1) return null
+  return { nos, codeLines, files }
+}
+
+function spaceRunStarts(s: string): number[] {
+  const out: number[] = []
+  const re = /[ \t]{2,}/g
+  let m: RegExpExecArray | null
+  while ((m = re.exec(s))) out.push(m.index)
+  return out
+}
+
+/** 普通文本显示行：相邻行共享列起点时视为表格保留对齐；孤立的固定宽度填充（如中文 copy 的「已复制       1 个文件。」）折叠成单空格。 */
+export function formatPlainOutputLines(lines: string[]): string[] {
+  const starts = lines.map(spaceRunStarts)
+  const multi = lines.map((l, i) => l.trim().length > 0 && starts[i].length > 0)
+  return lines.map((ln, i) => {
+    if (!ln.trim()) return ln
+    const hasMulti = multi[i]
+    if (!hasMulti) return expandTabs(ln)
+    const neighbors = [i - 1, i + 1].filter((j) => j >= 0 && j < lines.length && multi[j])
+    const isTableRow = neighbors.some((j) => starts[i].some((a) => starts[j].some((b) => Math.abs(a - b) <= 8)))
+    if (isTableRow) return expandTabs(ln)
+    return ln.replace(/\t/g, '    ').replace(/ {2,}/g, ' ').trimEnd()
+  })
+}
+
+/* 中文 Windows 控制台（GBK/cp936）按「1 汉字 = 2 列、1 拉丁字符/空格 = 1 列」计算 dir/findstr 等输出的列起点；
+   而前端字体栈里拉丁用 JetBrains Mono（0.6em），汉字回退到雅黑（1em），两者比例是 1:1.67 而不是 1:2，
+   导致行内每出现一个汉字后面的列就偏一点。这里把全角字符逐个放进 width:2ch 的格子，
+   半角片段保持普通文本，让后续所有列严格落在 N×ch 的等宽网格上。 */
+const WIDE_TERM_CHAR = /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60\uFFE0-\uFFE6]/
+
+export function isWideTermChar(ch: string): boolean {
+  return WIDE_TERM_CHAR.test(ch)
+}
+
+/** 把一行终端文本切成渲染片段：半角连续段合并为一个片段（自然 1ch/字），全角字符逐字成片段（配 .wch 2ch 定宽居中）。 */
+export function termLineSegs(line: string): { t: string; wide: boolean }[] {
+  const out: { t: string; wide: boolean }[] = []
+  for (const ch of line || '') {
+    const wide = isWideTermChar(ch)
+    if (wide) out.push({ t: ch, wide: true })
+    else {
+      const last = out[out.length - 1]
+      if (last && !last.wide) last.t += ch
+      else out.push({ t: ch, wide: false })
+    }
+  }
+  return out
 }
 
 export function buildCommandOutputPreview(command: string, output: string): CommandOutputPreview {
   const normalized = stripAnsi(output).replace(/\r\n?/g, '\n')
   const rawLines = normalized.split('\n').filter((l, i, a) => !(i === a.length - 1 && l === ''))
   const lang = inferCommandCodeLang(command, output) || 'txt'
+  const grep = parseGrepLines(rawLines, command)
   const labelMap: Record<string, string> = {
     html: 'HTML', js: 'JavaScript', json: 'JSON', py: 'Python', css: 'CSS', sh: 'Shell',
     clike: 'Code', ini: 'Config', make: 'Make', md: 'Markdown',
   }
-  if (lang === 'txt') return { isCode: false, label: '', lang, rawLines, htmlLines: [] }
+  if (lang === 'txt' && grep) {
+    // grep 命中文件后缀可推断语言时用推断语言高亮代码；推不出来退化为带真实行号的纯文本
+    const withPath = command.match(/[\w./\\~-]+\.(?:ts|tsx|js|jsx|mjs|vue|py|html?|css|json|go|java|c|cpp|h)\b/i)
+    const inferred = withPath ? langOf(withPath[0]) : 'txt'
+    const nos = grep.nos
+    // 命令卡纯文本一律保留原始空白（只展开 Tab），不折叠连续空格，保证列对齐
+    const plainLines = grep.codeLines.map((l) => expandTabs(l))
+    if (inferred === 'txt') {
+      return { isCode: false, label: '', lang: 'txt', rawLines, htmlLines: [], nos, displayLines: plainLines, gutter: true }
+    }
+    return { isCode: true, label: (labelMap[inferred] || 'Code'), lang: inferred, rawLines: grep.codeLines, htmlLines: highlightCodeText(grep.codeLines.join('\n'), inferred), nos, displayLines: plainLines }
+  }
+  if (lang === 'txt') {
+    return {
+      isCode: false, label: '', lang, rawLines, htmlLines: [],
+      nos: rawLines.map((_, i) => i + 1),
+      displayLines: rawLines.map((l) => expandTabs(l)),
+    }
+  }
   // 文件后缀优先显示更具体的标签（如 TS / JS）
   const m = command.match(/\.(ts|tsx|js|jsx|vue|py|html?)\b/i)
   const extLabel = m ? ({ ts: 'TypeScript', tsx: 'TSX', js: 'JavaScript', jsx: 'JSX', vue: 'Vue', py: 'Python', htm: 'HTML', html: 'HTML' } as Record<string, string>)[m[1].toLowerCase()] : ''
-  return { isCode: true, label: extLabel || labelMap[lang] || 'Code', lang, rawLines, htmlLines: highlightCodeText(rawLines.join('\n'), lang) }
+  const codeLines = (grep ? grep.codeLines : rawLines).map((l) => expandTabs(l))
+  return {
+    isCode: true, label: extLabel || labelMap[lang] || 'Code', lang,
+    rawLines: codeLines, htmlLines: highlightCodeText(codeLines.join('\n'), lang),
+    nos: grep ? grep.nos : rawLines.map((_, i) => i + 1),
+    displayLines: codeLines,
+  }
 }
 
 export interface DiffLineLike { t: string; s: string; a?: number; b?: number }

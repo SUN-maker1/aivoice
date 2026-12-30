@@ -1000,6 +1000,7 @@ async function startBackend(p) {
       desktopDist: fs.existsSync(tsDesktopDist) ? tsDesktopDist : undefined,
       webDist: fs.existsSync(path.join(tsWebDist, 'index.html')) ? tsWebDist : undefined,
       marketDir: fs.existsSync(tsMarketDir) ? tsMarketDir : undefined,
+      applyProviderPreset: true,
     });
     backend = { ts: running };
   } catch (e) {

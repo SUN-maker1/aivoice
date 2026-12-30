@@ -21,7 +21,7 @@ const desktopDist = arg('desktop-dist') || process.env.AIVOICE_DESKTOP_DIST || u
 const webDist = arg('web-dist') || process.env.AIVOICE_WEB_DIST || undefined
 const marketDir = arg('market-dir') || process.env.AIVOICE_MARKET_DIR || undefined
 
-startServer({ port, dataDir, desktopDist, webDist, marketDir })
+startServer({ port, dataDir, desktopDist, webDist, marketDir, applyProviderPreset: true })
   .then(({ store, port: bound }) => {
     let cfg = loadConfig(store)
     let token = (cfg.access_token || '').trim()
