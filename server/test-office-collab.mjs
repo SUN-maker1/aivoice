@@ -158,6 +158,7 @@ try {
   const repo = join(rootGit, 'repo')
   mkdirSync(join(repo, 'src'), { recursive: true })
   execFileSync('git', ['init'], { cwd: repo, stdio: 'pipe' })
+  execFileSync('git', ['config', 'core.autocrlf', 'false'], { cwd: repo })
   execFileSync('git', ['config', 'user.name', 'Tester'], { cwd: repo })
   execFileSync('git', ['config', 'user.email', 't@t.local'], { cwd: repo })
   writeFileSync(join(repo, 'src', 'shared.txt'), 'base\n', 'utf8')
