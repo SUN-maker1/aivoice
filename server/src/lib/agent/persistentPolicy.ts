@@ -7,10 +7,14 @@ export interface PersistentPolicy {
   upstreamTimeoutMs: number
   firstTokenTimeoutMs: number
   maxTokens: number
+  /** 初始/每次刷新的时间预算（Codex persistent_turn_budget.budget_seconds=86400 → 默认 24h） */
   wallClockFuseMs: number
-  /** 累计输入 token 安全上限：persistent 不按软闸停任务，但必须有兜底天花板，防卡在「每轮换个新路径」的死循环里无限烧。
-   *  默认 1000 万，可用 body/cfg 的 persistent_token_hard 调整，设 0 关闭。 */
+  /** deadline 自动续期间隔（Codex refresh_interval_seconds=43200 → 默认 12h；0 = 固定 deadline 不续期） */
+  wallClockRefreshMs: number
+  /** 累计输入 token 安全上限：默认 0 关闭（思考档只是思考强度，不按累计 token 收口任务）；
+   *  显式 persistent_token_hard 可设（显式时按累计总输入计），设 0 关闭。 */
   tokenFuse: number
+  tokenFuseExplicit: boolean
   stallRounds: number
   checkpointRounds: number
   checkpointTokenStep: number
@@ -37,7 +41,9 @@ export function resolvePersistentPolicy(enabled: boolean, body: Record<string, a
       firstTokenTimeoutMs: 45_000,
       maxTokens: 16_384,
       wallClockFuseMs: 0,
+      wallClockRefreshMs: 0,
       tokenFuse: 0,
+      tokenFuseExplicit: false,
       stallRounds: 5,
       checkpointRounds: 0,
       checkpointTokenStep: 0,
@@ -47,17 +53,24 @@ export function resolvePersistentPolicy(enabled: boolean, body: Record<string, a
     }
   }
   const wallMsRaw = body.persistent_max_ms != null ? body.persistent_max_ms : body.persistent_max_minutes != null ? Number(body.persistent_max_minutes) * 60_000 : cfg.persistent_max_minutes != null ? Number(cfg.persistent_max_minutes) * 60_000 : undefined
-  let wallClockFuseMs = 28_800_000
+  let wallClockFuseMs = 86_400_000
   if (wallMsRaw != null) {
     const n = Number(wallMsRaw)
-    wallClockFuseMs = Number.isFinite(n) && n === 0 ? 0 : Number.isFinite(n) && n > 0 ? Math.min(86_400_000, Math.max(50, n)) : 28_800_000
+    wallClockFuseMs = Number.isFinite(n) && n === 0 ? 0 : Number.isFinite(n) && n > 0 ? Math.min(86_400_000, Math.max(50, n)) : 86_400_000
+  }
+  // 显式固定 deadline 参数（persistent_max_ms/minutes）时默认不自动续期，除非显式指定 refresh；默认 12h 续期对齐 Codex
+  const refreshMsRaw = body.persistent_refresh_ms ?? cfg.persistent_refresh_ms ?? (body.persistent_refresh_hours != null ? Number(body.persistent_refresh_hours) * 3_600_000 : cfg.persistent_refresh_hours != null ? Number(cfg.persistent_refresh_hours) * 3_600_000 : undefined)
+  let wallClockRefreshMs = wallMsRaw != null ? 0 : 43_200_000
+  if (refreshMsRaw != null) {
+    const r = Number(refreshMsRaw)
+    wallClockRefreshMs = Number.isFinite(r) && r === 0 ? 0 : Number.isFinite(r) && r > 0 ? Math.min(wallClockFuseMs || 86_400_000, Math.max(1_000, r)) : wallClockRefreshMs
   }
   const timeoutRaw = body.upstream_timeout_ms != null ? body.upstream_timeout_ms : cfg.persistent_upstream_timeout_ms
   const fuseTokRaw = body.persistent_token_hard != null ? body.persistent_token_hard : cfg.persistent_token_hard
-  let tokenFuse = 10_000_000
+  let tokenFuse = 0
   if (fuseTokRaw != null) {
     const n = Number(fuseTokRaw)
-    tokenFuse = Number.isFinite(n) && n === 0 ? 0 : Number.isFinite(n) && n > 0 ? Math.min(100_000_000, Math.max(100_000, Math.trunc(n))) : 10_000_000
+    tokenFuse = Number.isFinite(n) && n === 0 ? 0 : Number.isFinite(n) && n > 0 ? Math.min(100_000_000, Math.max(100_000, Math.trunc(n))) : 0
   }
   return {
     enabled: true,
@@ -65,7 +78,9 @@ export function resolvePersistentPolicy(enabled: boolean, body: Record<string, a
     firstTokenTimeoutMs: clampNum(body.first_token_timeout_ms ?? cfg.persistent_first_token_timeout_ms, 120_000, 10_000, 600_000),
     maxTokens: clampNum(body.max_tokens, 65_536, 4_096, 128_000),
     wallClockFuseMs,
+    wallClockRefreshMs,
     tokenFuse,
+    tokenFuseExplicit: fuseTokRaw != null,
     stallRounds: clampNum(body.stall_rounds, 15, 2, 60),
     checkpointRounds: clampNum(body.persistent_checkpoint_rounds ?? cfg.persistent_checkpoint_rounds, 100, 10, 2_000),
     checkpointTokenStep: clampNum(body.persistent_checkpoint_tokens ?? cfg.persistent_checkpoint_tokens, 3_000_000, 100_000, 100_000_000),
@@ -106,10 +121,16 @@ export function evaluatePersistentBoundary(args: {
   tokenHardExplicit: boolean
   /** persistent 默认累计 token 安全上限（0=关闭）；显式 token_hard 优先于它 */
   tokenFuse?: number
+  /** 是否来自显式 persistent_token_hard（true 时按累计总输入判；false/缺省默认保险丝优先按 weightedBudgetTokens 加权口径判） */
+  tokenFuseExplicit?: boolean
+  /** 加权预算 tokens（未缓存全计 + 缓存×权重 + 输出，与 budgetTokensNow 同口径）；缺省退回 usagePrompt */
+  weightedBudgetTokens?: number
   noProgressRounds: number
   stallRounds: number
   wallClockFuseMs: number
   wallElapsedMs: number
+  /** 主循环滚动续期后的当前 deadline 剩余毫秒：提供时优先按它判定墙钟到期（Codex 滚动 deadline 模式） */
+  remainingWallMs?: number
   nextCheckpointRound: number
   nextCheckpointPrompt: number
   checkpointRounds: number
@@ -126,8 +147,20 @@ export function evaluatePersistentBoundary(args: {
     return { action: 'forced_final', reason: `工具轮数达到长任务默认步数保险丝 ${defMax} 轮（如需继续更长任务可显式传 max_rounds）` }
   }
   const fuseTok = Number(args.tokenFuse || 0)
-  if (fuseTok > 0 && args.usagePrompt >= fuseTok) {
-    return { action: 'forced_final', hardToken: true, reason: `本轮累计输入 ${Math.round(args.usagePrompt / 10000)} 万 tokens，已达 persistent 安全上限（默认 ${Math.round(fuseTok / 10000)} 万，可用 persistent_token_hard 调整，0 关闭）` }
+  if (fuseTok > 0) {
+    const useWeighted = !args.tokenFuseExplicit && args.weightedBudgetTokens != null
+    const cur = useWeighted ? Math.max(0, Number(args.weightedBudgetTokens) || 0) : args.usagePrompt
+    if (cur >= fuseTok) {
+      const reason = useWeighted
+        ? `本轮加权累计预算 ${Math.round(cur / 10000)} 万 tokens（含缓存账面累计输入 ${Math.round(args.usagePrompt / 10000)} 万），已达 persistent 默认安全上限（默认 ${Math.round(fuseTok / 10000)} 万加权预算，可用 persistent_token_hard 调整，0 关闭）`
+        : `本轮累计输入 ${Math.round(args.usagePrompt / 10000)} 万 tokens，已达 persistent 安全上限（${args.tokenFuseExplicit ? '显式' : '默认'}上限 ${Math.round(fuseTok / 10000)} 万，可用 persistent_token_hard 调整，0 关闭）`
+      return { action: 'forced_final', hardToken: true, reason }
+    }
+  }
+  if (args.remainingWallMs != null && args.wallClockFuseMs > 0 && args.remainingWallMs <= 0) {
+    const mins = args.wallClockFuseMs / 60000
+    const fuseTxt = mins >= 1 ? `${Math.round(mins)} 分钟` : `${Math.max(1, Math.round(args.wallClockFuseMs / 1000))} 秒`
+    return { action: 'forced_final', reason: `连续运行已达墙钟保险丝 ${fuseTxt}（当前预算窗口到期且未再续期）` }
   }
   if (args.wallClockFuseMs > 0 && args.wallElapsedMs >= args.wallClockFuseMs) {
     const mins = args.wallClockFuseMs / 60000
@@ -154,6 +187,61 @@ export function evaluatePersistentBoundary(args: {
     }
   }
   return { action: 'continue' }
+}
+
+const HANDOFF_CONTINUE_RE = /(?:回|回复|发)\s*[「『"']?继续|继续的话我会|请(?:你|您)继续|再(?:发|说)一次?「?继续/
+const CLAIMED_LIMIT_RE = /工具轮数(?:到|已达|达到)上限|轮数(?:已)?到上限|工具轮.{0,4}(?:耗尽|用完)|已达.{0,6}轮.{0,4}上限/
+const SELF_UNFINISHED_RE = /(?:遗留|未完成|尚未|还没|未复检|没复检|没来得及|未截图(?:确认|复检)|没重新截图确认|下一步(?:计划|动作|我会|先)|我会(?:复检|继续|再))/
+
+/** Codex `PersistentTurnBudgetState` 式 deadline 滚动续期：距上次刷新达到 refreshMs 就把 deadline 顺延到 now + budgetMs，并生成 Codex 同款文案。 */
+export function refreshPersistentDeadlineIfDue(args: {
+  nowMs: number
+  lastRefreshMs: number
+  budgetMs: number
+  refreshMs: number
+}): { refreshed: boolean; lastRefreshMs: number; deadlineMs: number; message: string } {
+  if (args.budgetMs <= 0 || args.refreshMs <= 0 || args.nowMs - args.lastRefreshMs < args.refreshMs) {
+    return { refreshed: false, lastRefreshMs: args.lastRefreshMs, deadlineMs: 0, message: '' }
+  }
+  const deadlineMs = args.nowMs + args.budgetMs
+  return {
+    refreshed: true,
+    lastRefreshMs: args.nowMs,
+    deadlineMs,
+    message: `The task deadline is ${new Date(deadlineMs).toISOString()}.`,
+  }
+}
+
+/** persistent 模型在工具仍可用、未达保险丝时用「回继续」或虚假的「轮数到上限」提前交棒时，拦回继续执行（有连续上限防死循环）。 */
+export function evaluatePersistentEarlyStop(input: {
+  enabled: boolean
+  forcedFinal: boolean
+  cancelled: boolean
+  toolRounds: number
+  defaultMaxRounds: number
+  text: string
+  pendingTodos?: string[]
+  consecutiveNudges: number
+  maxConsecutiveNudges?: number
+}): { nudge: boolean; reason: string; tip: string } {
+  const none = { nudge: false, reason: '', tip: '' }
+  if (!input.enabled || input.forcedFinal || input.cancelled) return none
+  const maxN = input.maxConsecutiveNudges ?? 3
+  if (input.consecutiveNudges >= maxN) return none
+  const text = String(input.text || '').trim()
+  if (!text) return none
+  const handoff = HANDOFF_CONTINUE_RE.test(text)
+  const falseLimit = CLAIMED_LIMIT_RE.test(text) && (SELF_UNFINISHED_RE.test(text) || handoff)
+  const todoLeft = (input.pendingTodos || []).filter(Boolean).slice(0, 5)
+  const todoUnfinished = todoLeft.length > 0 && (handoff || SELF_UNFINISHED_RE.test(text))
+  if (!handoff && !falseLimit && !todoUnfinished) return none
+  const capText = input.defaultMaxRounds > 0 ? `显式保险丝 ${input.defaultMaxRounds} 轮` : '思考档不设工具轮数上限'
+  const todoPart = todoLeft.length ? `当前未完成 Todo：${todoLeft.join('；')}。` : ''
+  return {
+    nudge: true,
+    reason: falseLimit ? 'persistent_false_limit_claim' : 'persistent_handoff_text',
+    tip: `（系统拦截提前收尾）当前工具仍然可用、并未到达任何轮数或 token 上限（你已执行 ${input.toolRounds} 个工具轮，${capText}；思考档只代表思考深度，上下文接近安全线会自动压缩滚动）。${falseLimit ? '你正文中关于「工具轮数到上限」的判断不成立。' : ''}${todoPart}你上面列出的「遗留 / 下一步」里属于当前就能执行的工作，请现在直接继续调用工具逐项完成并做真实复检（视觉改动必须重新 ws_browser screenshot 看图确认），正文不要再写「回继续」让用户手动续跑。只有当你确实已全部完成用户目标、或遇到必须用户本人介入的外部条件（如人工登录/需要用户拍板的方向分歧）时，才可再次交付正文。`,
+  }
 }
 
 export interface PersistentTaskBoardInfo {

@@ -586,7 +586,7 @@
         },
         "GLM-5.3-Flash": {
           "model": "GLM-5.3-Flash",
-          "thinking": "persistent",
+          "thinking": "high",
           "ctx": 262144,
           "ctx_source": "upstream",
           "caps": [
@@ -631,7 +631,7 @@
           "ctx_source": "upstream",
           "caps": [],
           "model": "MiniCPM5-2B",
-          "thinking": "persistent",
+          "thinking": "high",
           "caps_source": "upstream"
         },
         "MiniCPM-V-4.7-1B": {
@@ -665,7 +665,7 @@
           "ctx_source": "upstream",
           "caps": [],
           "model": "Qwen3.8-Flash-Next",
-          "thinking": "persistent",
+          "thinking": "high",
           "caps_source": "upstream"
         },
         "Qwen4-35B-A3B": {
@@ -676,7 +676,7 @@
           ],
           "caps_source": "upstream",
           "model": "Qwen4-35B-A3B",
-          "thinking": "persistent"
+          "thinking": "high"
         },
         "Clef": {
           "caps": [

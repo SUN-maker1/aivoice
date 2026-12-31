@@ -1,4 +1,4 @@
-import { classifyTaskRhythm, taskRhythmCard } from './src/lib/agent/taskRhythm.ts'
+import { classifyTaskRhythm, taskRhythmCard, resolveContextTaskRhythm, persistentRhythmCard } from './src/lib/agent/taskRhythm.ts'
 
 let pass = 0, fail = 0
 const check = (label, cond, detail = '') => {
@@ -33,6 +33,13 @@ check('飞机拆解图/爆炸图等三维拆解创作归为视觉任务（拿到
     && classifyTaskRhythm('做一个三维机械臂展示和立体模型预览', true) === 'visual')
 check('代码逻辑「拆解」不误判为视觉拆解图',
   classifyTaskRhythm('帮我拆解一下这个函数的结构逻辑并写成 markdown 说明', true) !== 'visual')
+
+check('「继续我要…」短追问缺视觉词时回退到本会话最近一条视觉任务节奏，不丢看图门禁/视觉轮数',
+  classifyTaskRhythm('继续我要真实 的无畏契约那样的枪和皮肤 还有英雄的手和技能', true) === null
+    && resolveContextTaskRhythm('继续我要真实 的无畏契约那样的枪和皮肤 还有英雄的手和技能', ['我现在想弄一个1:1还原无畏契约的网页版 具体是第一人称'], true) === 'visual'
+    && resolveContextTaskRhythm('把颜色改成蓝色', ['帮我做一个动画网页'], true) === 'quick-edit')
+check('persistent 专用节奏卡对齐 Codex keep-going 自问与禁「回继续」，不含固定轮数上限/2～4 轮短冲刺锚点',
+  persistentRhythmCard('visual').includes('keep going') && !persistentRhythmCard('visual').includes('120') && !persistentRhythmCard('visual').includes('用 2～4 轮') && persistentRhythmCard('visual').includes('回继续'))
 
 console.log(`\n=== 结果：${pass} 通过 / ${fail} 失败 ===`)
 process.exit(fail ? 1 : 0)

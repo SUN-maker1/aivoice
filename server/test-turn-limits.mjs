@@ -8,6 +8,7 @@ import { handleBrowserTool } from './src/chat.ts'
 import { mergeBrowserState } from './src/lib/tools/browserbridge.ts'
 import { budgetToolResult, userExplicitlyForbidsTestRun } from './src/lib/agent/longtask.ts'
 import { fullToolSpec } from './src/tools.ts'
+import { searchCallsLimitForPolicy } from './src/lib/agent/turnPolicy.ts'
 
 let pass = 0, fail = 0
 const check = (label, cond, detail = '') => {
@@ -274,6 +275,14 @@ async function main() {
       JSON.stringify({ w: specW?.description?.slice(0, 80) }))
     check('ws_browser schema 带 screenshot 布尔参数且 js 说明支持 screenshot/view 前置执行',
       specB?.parameters?.properties?.screenshot?.type === 'boolean' && specB.parameters.properties.js.description.includes('screenshot/view 可选'),
+      '')
+
+    check('检索上限按策略分流：persistent/reasoning 为 8，普通 chat/quick_edit/engineering 仍为 4',
+      searchCallsLimitForPolicy({ kind: 'persistent' }) === 8
+      && searchCallsLimitForPolicy({ kind: 'reasoning' }) === 8
+      && searchCallsLimitForPolicy({ kind: 'chat' }) === 4
+      && searchCallsLimitForPolicy({ kind: 'quick_edit' }) === 4
+      && searchCallsLimitForPolicy({ kind: 'engineering' }) === 4,
       '')
 
   } finally {

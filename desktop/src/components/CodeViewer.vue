@@ -142,7 +142,11 @@ onUnmounted(() => {
 })
 
 const lang = computed(() => langOf(codeView.name || codeView.path))
-const langLabel = computed(() => (lang.value === 'txt' ? t('纯文本') : lang.value.toUpperCase()))
+const langLabel = computed(() => {
+  if (codeView.image) return (codeView.name.split('.').pop() || 'img').toUpperCase()
+  return lang.value === 'txt' ? t('纯文本') : lang.value.toUpperCase()
+})
+const imgRawSize = ref(false)
 const MAX_LINES = 4000
 const allLines = computed(() => (codeView.text ? highlightLines(codeView.text, lang.value) : []))
 const lines = computed(() => (allLines.value.length > MAX_LINES ? allLines.value.slice(0, MAX_LINES) : allLines.value))
@@ -466,7 +470,7 @@ watch(
     outlineItems.value = []
     refItems.value = []
     diagItems.value = []
-    if (codeView.path) {
+    if (codeView.path && !codeView.image) {
       editorCtx.wsId = codeView.wsId
       editorCtx.path = codeView.path
       editorCtx.cursorLine = 1
@@ -614,7 +618,7 @@ const diagNote = ref('')
 const diagLoading = ref(false)
 
 async function loadOutline() {
-  if (!codeView.path) return
+  if (!codeView.path || codeView.image) return
   outlineLoading.value = true
   try { outlineItems.value = await wsFileOutline(codeView.wsId, codeView.path) } catch { outlineItems.value = [] }
   finally { outlineLoading.value = false }
@@ -705,8 +709,14 @@ function onReadLineDblClick(l: number) {
       </div>
     </div>
 
+    <!-- 图片模式工具条 -->
+    <div v-if="codeView.path && codeView.image" class="cv-bar">
+      <span class="cv-crumb-dim">{{ t('图片预览 · 点击图片切换原始尺寸/适应窗口') }}</span>
+      <button class="cv-abtn" style="margin-left:auto" @click="openCodeViewer(codeView.wsId, codeView.path)">{{ t('刷新') }}</button>
+    </div>
+
     <!-- IDE 工具条 -->
-    <div v-if="codeView.path" class="cv-bar">
+    <div v-else-if="codeView.path" class="cv-bar">
       <button class="cv-abtn" :class="{ on: editing }" :title="t('切换阅读/编辑模式')" @click="toggleEdit">{{ editing ? t('阅读') : t('编辑') }}</button>
       <button class="cv-abtn" :class="{ on: dirty }" :disabled="!dirty || saving" :title="t('保存到磁盘（Ctrl+S），自动备份旧版')" @click="saveFile('manual', false)">{{ saving ? t('保存中…') : t('保存') }}</button>
       <span class="cv-sep"></span>
@@ -772,9 +782,12 @@ function onReadLineDblClick(l: number) {
       <div v-if="codeView.tree" class="cv-tree-mask" @click="codeView.tree = false"></div>
 
       <!-- 阅读模式（虚拟滚动 + 点行号选行） -->
-      <div v-show="!editing" ref="scroller" class="cv-scroll" @scroll.passive="onScroll">
+      <div v-show="!editing" ref="scroller" class="cv-scroll" :class="{ 'cv-scroll-img': codeView.image }" @scroll.passive="onScroll">
         <div v-if="codeView.loading" class="cv-note">{{ t('读取文件…') }}</div>
         <div v-else-if="codeView.error" class="cv-note err">{{ codeView.error }}</div>
+        <div v-else-if="codeView.image" class="cv-img-stage" :class="{ raw: imgRawSize }">
+          <img :src="codeView.image" :alt="codeView.name" class="cv-img-el" :class="{ raw: imgRawSize }" :title="t('点击切换原始尺寸/适应窗口')" @click="imgRawSize = !imgRawSize" />
+        </div>
         <div v-else-if="!codeView.path" class="cv-welcome">
           <svg width="46" height="46" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" /><path d="M14 3v5h5" /><path d="M9 13h6M9 17h4" /></svg>
           <b>{{ t('打开一个文件开始阅读') }}</b>
@@ -794,7 +807,7 @@ function onReadLineDblClick(l: number) {
       </div>
 
       <!-- 编辑模式 -->
-      <div v-if="editing" class="cv-edit-wrap">
+      <div v-if="editing && !codeView.image" class="cv-edit-wrap">
         <div ref="gutterPreWrap" class="cv-gutter-wrap"><pre class="cv-gutter-pre">{{ draftLinesText }}</pre></div>
         <textarea
           ref="editTa"
@@ -1180,6 +1193,34 @@ function onReadLineDblClick(l: number) {
 }
 .cv-note.err {
   color: #f85149;
+}
+.cv-scroll-img {
+  font-family: var(--font-ui, -apple-system, 'Segoe UI', sans-serif);
+}
+.cv-img-stage {
+  min-height: 100%;
+  min-width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  box-sizing: border-box;
+}
+.cv-img-stage.raw {
+  align-items: flex-start;
+  justify-content: flex-start;
+}
+.cv-img-el {
+  max-width: 100%;
+  max-height: calc(100vh - 170px);
+  object-fit: contain;
+  cursor: zoom-in;
+  display: block;
+}
+.cv-img-el.raw {
+  max-width: none;
+  max-height: none;
+  cursor: zoom-out;
 }
 .cv-welcome {
   position: absolute;

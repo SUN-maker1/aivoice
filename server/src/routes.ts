@@ -116,6 +116,10 @@ export function registerRoutes(
       const t = Number(body.temperature)
       if (Number.isFinite(t)) cfg.temperature = Math.max(0, Math.min(2, t))
     }
+    if ('temperature_mode' in body) {
+      const m = String(body.temperature_mode || '').trim()
+      if (m === 'auto' || m === 'manual') cfg.temperature_mode = m
+    }
     if ('temperature_profiles' in body && typeof body.temperature_profiles === 'object' && body.temperature_profiles) {
       const profiles: Record<string, number> = { ...(cfg.temperature_profiles || {}) }
       for (const [scene, val] of Object.entries(body.temperature_profiles)) {

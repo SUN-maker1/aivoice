@@ -24,7 +24,6 @@ import { openSettings, apiHeaders, withToken } from './api'
 import { playDoneSound } from './sound'
 import { shrinkDataUrl } from './images'
 import { activeModel, activeModelMeta, modelMeta } from './models'
-import { retractTrailingCommentary } from './toolText'
 
 
 /** 手动 /compact：直接调后端真实压缩接口（原文先落盘存档、可撤销） */
@@ -402,6 +401,8 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     })
   }
   live.thinkSegs = []
+  live.ctxPrompt = 0
+  live.ctxBreakdown = null
   let segStartAt = Date.now()
   /* 每段思考各自的文本起点：分段落盘时切出属于这一段的内容，
      时间线里每段「思考过程」展开是自己那段，而不是整份思考链 */
@@ -801,8 +802,8 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               // full(短) 长，paint() 里 shown.length>=full.length 会直接 return，
               // 裁剪文本永远显示不出来（纠偏两次后 break 时用户就一直对着满屏复读）。
               full = trimmed
-              shown = ''
-              live.text = ''
+              shown = full
+              live.text = shown
               resetPending = false
             }
             live.thinking = false
@@ -841,6 +842,15 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             live.thinking = false
             live.note = '输出较长，正在分段续写…'
             scrollToBottom(false, false, conv.id)
+            continue
+          }
+          if (obj.status === 'continue_nudge') {
+            // 与桌面一致：早停续做保留已显示正文，只补段落分隔继续流式
+            if (full && !full.endsWith('\n\n')) full += full.endsWith('\n') ? '\n' : '\n\n'
+            resetPending = false
+            live.thinking = false
+            live.note = ''
+            paint()
             continue
           }
           if (obj.status === 'tool_limit') {
@@ -932,22 +942,11 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             continue
           }
           if (obj.status === 'commentary') {
-            const txt = String(obj.text || '')
-            const rf = retractTrailingCommentary(full, txt)
-            let removed = rf.removed
-            if (rf.removed) full = rf.text
-            else {
-              const rh = retractTrailingCommentary(heldText, txt)
-              if (rh.removed) { heldText = rh.text; removed = true }
+            // 与桌面端一致：已显示在正文里的过渡句保留原位不撤回闪没，也不重复归档
+            const txt = String(obj.text || '').trim()
+            if (txt && !full.includes(txt)) {
+              live.thinkSegs.push({ sec: 1, at: Date.now(), text: txt, tl: full.length, commentary: true })
             }
-            if (removed) {
-              if (shown.length > full.length) shown = full
-              live.text = shown
-              const cap = full.length
-              for (const a of live.activity) if (typeof a.tl === 'number' && a.tl > cap) a.tl = cap
-              for (const s of live.thinkSegs) if (typeof s.tl === 'number' && s.tl > cap) s.tl = cap
-            }
-            if (txt.trim()) live.thinkSegs.push({ sec: 1, at: Date.now(), text: txt.trim(), tl: full.length, commentary: true })
             continue
           }
           if (obj.status === 'bg_waiting') {
@@ -1006,6 +1005,16 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             continue
           }
           if (obj.status === 'round_usage') {
+            const rp = Number(obj.prompt) || 0
+            if (rp > 0) live.ctxPrompt = rp
+            continue
+          }
+          if (obj.status === 'context_usage') {
+            const p = Number(obj.prompt) || 0
+            if (p > 0) {
+              live.ctxPrompt = p
+              if (obj.breakdown && typeof obj.breakdown === 'object') live.ctxBreakdown = obj.breakdown
+            }
             continue
           }
           if (obj.status === 'empty_reply_retry') {
@@ -1132,8 +1141,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               // 不进用户可见的时间线，只保留在服务端日志里。
               const sum0 = String(t.summary || t.label || t.name)
               const label0 = String(t.label || '')
+              const hasToolImgs = Array.isArray(t.images) && t.images.length > 0
               const skipRow =
-                t.name === 'ws_browser' ||
+                (t.name === 'ws_browser' && !hasToolImgs) ||
                 t.name === 'ws_preview' ||
                 t.name === 'ws_toolchain' ||
                 // quiet（服务端标记）：模型能自行恢复的内部小失败，过程不吵用户（与桌面端一致）
@@ -1158,15 +1168,12 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                 diffTruncated: typeof t.diff?.truncated === 'boolean' ? t.diff.truncated : undefined,
                 diffFullTruncated: typeof t.diff?.fullTruncated === 'boolean' ? t.diff.fullTruncated : undefined,
                 detail: t.detail ?? null,
+                images: t.name !== 'generate_image' && hasToolImgs ? t.images.slice(0, 4) : undefined,
                 ok: t.ok !== false,
                 tl: full.length,
               })
-              if ((t.name === 'generate_image' || t.name === 'cu_desktop') && Array.isArray(t.images) && t.images.length) {
-                toolImages = t.name === 'cu_desktop'
-                  ? await Promise.all(t.images.map(async (u: string) => {
-                      try { return await shrinkDataUrl(u, 1440, 0.85) } catch { return u }
-                    }))
-                  : t.images
+              if (t.name === 'generate_image' && hasToolImgs) {
+                toolImages = t.images
               }
               // 工作区文件工具：记下读/写过的文件，回答结束后展示成可点条目（点开进代码阅读器）
               // 失败的写入/编辑未落盘，不计入底部文件改动清单

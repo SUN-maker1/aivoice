@@ -141,7 +141,17 @@ export function createScrollFollow(host: {
     return true
   }
 
-  return { scrollToBottom, stop, markProgrammatic, isProgrammatic }
+  /** ResizeObserver / 布局回调里同帧立即贴底：在浏览器绘制本帧前完成 scrollTop 修正，避免「先画出长高内容→下一帧再跳滚」的锯齿弹跳。 */
+  function pinNow(sc: ScrollTarget | null): void {
+    if (!sc) return
+    markProgrammatic()
+    if (typeof sc.scrollTo === 'function') {
+      try { sc.scrollTo({ top: sc.scrollHeight, behavior: 'instant' }); return } catch { /* fallback */ }
+    }
+    sc.scrollTop = sc.scrollHeight
+  }
+
+  return { scrollToBottom, stop, markProgrammatic, isProgrammatic, pinNow }
 }
 
 /* =====================================================================
@@ -200,8 +210,8 @@ export function planToggleScroll(input: ToggleScrollInput): ScrollPlan | null {
 
   const topInset = 8
   const bottomInset = 14
-  const revealMax = Math.max(120, Math.min(input.clientHeight * 0.6, 420))
-  const desiredBottom = Math.min(input.contentBottom, input.anchorBottom + revealMax)
+  // 目标底边必须是容器真实底边：若按 anchorBottom + 固定比例截断，标题偏上时命令卡（含 440px 输出框）底边仍在视口外，会被误判已可见而零滚动
+  const desiredBottom = input.contentBottom
   const needed = desiredBottom - (input.viewBottom - bottomInset)
   // 向上最多允许把标题行顶到距视口顶 topInset 的位置；标题已偏上时也可向上轻推把它露全
   const summarySafeTop = input.scrollTop + (input.anchorTop - input.viewTop - topInset)

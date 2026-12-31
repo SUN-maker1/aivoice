@@ -48,96 +48,48 @@ function mountAssistant(activity: any[], streaming = false) {
   })
 }
 
-describe('MessageRow 连续命令折叠组（Kimi 式默认收起）', () => {
+describe('MessageRow 命令行只增不减（不折组防弹跳）', () => {
   beforeEach(() => setLang('zh'))
 
-  it('2 条连续命令不折叠；≥3 条收成一行，默认关上且内部清单懒挂载', async () => {
-    const two = mountAssistant([act('ls'), act('pwd')])
-    expect(two.findAll('.op-row.cmd-group-row')).toHaveLength(0)
-    expect(two.findAll('.op-row.k-命令')).toHaveLength(2)
+  it('连续命令保持各自独立行、默认收起且不折成 cmd-group-row；展开各自查看自己的输出', async () => {
+    const four = mountAssistant([act('echo one', 'out-one'), act('Get-ChildItem .'), act('echo three', 'out-three'), act('ls -Force')])
+    expect(four.findAll('.cmd-group-row')).toHaveLength(0)
+    const rows = four.findAll('.op-row.k-命令')
+    expect(rows).toHaveLength(4)
+    expect(rows.every((r) => !(r.element as HTMLDetailsElement).open)).toBe(true)
 
-    const four = mountAssistant([act('Get-ChildItem .'), act('Get-ChildItem .'), act('ls skills'), act('ls -Force')])
-    const group = four.find('details.cmd-group-row')
-    expect(group.exists()).toBe(true)
-    expect((group.element as HTMLDetailsElement).open).toBe(false)
-    expect(group.find('summary .op-verb').text()).toBe('运行了 4 条命令')
-    expect(group.findAll('.cg-item')).toHaveLength(0)
-
-    ;(group.element as HTMLDetailsElement).open = true
-    group.element.dispatchEvent(new Event('toggle'))
+    ;(rows[2].element as HTMLDetailsElement).open = true
+    rows[2].element.dispatchEvent(new Event('toggle'))
     await four.vm.$nextTick()
-    expect(group.findAll('.cg-item')).toHaveLength(4)
-    expect(group.findAll('.cg-item').every((d) => !(d.element as HTMLDetailsElement).open)).toBe(true)
-    expect(group.findAll('.cg-item-cmd')[0].text()).toBe('Get-ChildItem .')
+    expect(rows[2].find('.cmd-strip .cmd-text').text()).toBe('echo three')
+    expect(rows[2].find('.cmd-out-box').text()).toContain('out-three')
+    expect((rows[0].element as HTMLDetailsElement).open).toBe(false)
   })
 
-  it('打开组只出命令清单，再点单条才展开对应卡片；其它子项不受影响', async () => {
-    const w = mountAssistant([act('echo one', 'out-one'), act('echo two', 'out-two'), act('echo three', 'out-three')])
-    const group = w.find('details.cmd-group-row')
-    ;(group.element as HTMLDetailsElement).open = true
-    group.element.dispatchEvent(new Event('toggle'))
-    await w.vm.$nextTick()
-
-    const items = group.findAll('details.cg-item')
-    ;(items[1].element as HTMLDetailsElement).open = true
-    items[1].element.dispatchEvent(new Event('toggle'))
-    await w.vm.$nextTick()
-
-    expect((items[0].element as HTMLDetailsElement).open).toBe(false)
-    expect((items[1].element as HTMLDetailsElement).open).toBe(true)
-    expect((items[2].element as HTMLDetailsElement).open).toBe(false)
-    // 第 2 个子项的命令卡渲染的是第 2 条自己的输出
-    expect(items[1].find('.cmd-strip .cmd-text').text()).toBe('echo two')
-    expect(items[1].find('.cmd-out-box').text()).toContain('out-two')
-  })
-
-  it('流式中用户手动打开的组不会被顶关，手动关上的组不会被新命令顶开', async () => {
-    const list = [act('cmd1'), act('cmd2'), act('cmd3')]
+  it('流式中第 4/5 条命令进来时，已有命令行 DOM 原地保留，手动展开的行不被顶关也不顶开其它行', async () => {
+    const list = [act('cmd1', 'out1'), act('cmd2', 'out2'), act('cmd3', 'out3')]
     const w = mountAssistant(list, true)
-    const group = w.find('details.cmd-group-row')
-    ;(group.element as HTMLDetailsElement).open = true
-    group.element.dispatchEvent(new Event('toggle'))
+    const firstThree = w.findAll('.op-row.k-命令').map((r) => r.element as HTMLDetailsElement)
+    ;(firstThree[1] as HTMLDetailsElement).open = true
+    firstThree[1].dispatchEvent(new Event('toggle'))
     await w.vm.$nextTick()
 
-    // 第 4 条命令完成进来
-    await w.setProps({ activity: [...list, act('cmd4')] })
-    const g2 = w.find('details.cmd-group-row')
-    expect((g2.element as HTMLDetailsElement).open).toBe(true)
-    expect(g2.find('summary .op-verb').text()).toBe('运行了 4 条命令')
-    expect(g2.findAll('.cg-item')).toHaveLength(4)
-
-    // 用户手动关上 → 第 5 条进来也保持关闭
-    ;(g2.element as HTMLDetailsElement).open = false
-    await w.setProps({ activity: [...list, act('cmd4'), act('cmd5')] })
-    const g3 = w.find('details.cmd-group-row')
-    expect((g3.element as HTMLDetailsElement).open).toBe(false)
-    expect(g3.find('summary .op-verb').text()).toBe('运行了 5 条命令')
+    await w.setProps({ activity: [...list, act('cmd4', 'out4')] })
+    await w.setProps({ activity: [...list, act('cmd4', 'out4'), act('cmd5', 'out5')] })
+    const after = w.findAll('.op-row.k-命令')
+    expect(after).toHaveLength(5)
+    expect(after.slice(0, 3).map((r) => r.element as HTMLDetailsElement)).toEqual(firstThree)
+    expect((after[1].element as HTMLDetailsElement).open).toBe(true)
+    expect((after[0].element as HTMLDetailsElement).open).toBe(false)
+    expect((after[3].element as HTMLDetailsElement).open).toBe(false)
   })
 
-  it('组内有失败命令时摘要行标出失败数但仍保持收起；穿插其它工具只合并各自连续段', async () => {
-    const mixed: any[] = [
-      act('a'), act('b'),
-      { kind: '查阅', label: '已读取 package.json', ok: true, ts: ++seq, secs: 1 },
-      act('c'), act('d', 'boom', false), act('e'),
-    ]
-    const w = mountAssistant(mixed)
-    // 第一段只有 2 条不折叠；第二段 3 条折成一组
-    expect(w.findAll('details.cmd-group-row')).toHaveLength(1)
-    const group = w.find('details.cmd-group-row')
-    expect((group.element as HTMLDetailsElement).open).toBe(false)
-    expect(group.find('summary .op-verb').text()).toBe('运行了 3 条命令')
-    expect(group.find('.cg-fail-meta').text()).toContain('1 条失败')
-    expect(group.findAll('.cg-item')).toHaveLength(0)
-    ;(group.element as HTMLDetailsElement).open = true
-    group.element.dispatchEvent(new Event('toggle'))
-    await w.vm.$nextTick()
-    expect(group.findAll('.cg-item')[1].classes()).toContain('fail')
-  })
-
-  it('英文界面摘要显示 Ran N commands', () => {
-    setLang('en')
-    const w = mountAssistant([act('ls'), act('pwd'), act('whoami')])
-    expect(w.find('.cmd-group-row summary .op-verb').text()).toBe('Ran 3 commands')
+  it('穿插失败命令仍各自独立成行且失败行带 fail 状态', () => {
+    const w = mountAssistant([act('a'), act('d', 'boom', false), act('e')])
+    const rows = w.findAll('.op-row.k-命令')
+    expect(rows).toHaveLength(3)
+    expect(rows[1].classes()).toContain('fail')
+    expect(rows[0].classes()).not.toContain('fail')
   })
 
   it('单文件读取行不可展开；0 命中的空结果行不进时间线', () => {

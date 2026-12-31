@@ -24,6 +24,8 @@ export interface OnceDetailedResult {
   status: number
   finishReason: string
   error: string
+  /** 上游 Retry-After 或本地建议的瞬时错误退避毫秒数（0 表示未指定） */
+  retryAfterMs: number
 }
 
 export interface OnceOptions {
@@ -35,6 +37,7 @@ export interface OnceOptions {
   extraBody?: Cfg
   onUsage?: (usage: OnceUsage) => void
   onError?: (message: string) => void
+  signal?: AbortSignal
 }
 
 export async function llmOnceDetailed(
@@ -43,10 +46,10 @@ export async function llmOnceDetailed(
   messages: Msg[],
   opts: OnceOptions = {},
 ): Promise<OnceDetailedResult> {
-  const fail = (msg: string, status = 0, usage: OnceUsage | null = null): OnceDetailedResult => {
+  const fail = (msg: string, status = 0, usage: OnceUsage | null = null, retryAfterMs = 0): OnceDetailedResult => {
     lastLlmError = msg
     opts.onError?.(msg)
-    return { text: null, message: null, usage, status, finishReason: '', error: msg }
+    return { text: null, message: null, usage, status, finishReason: '', error: msg, retryAfterMs }
   }
   lastLlmError = ''
   const model = (opts.model || cfg.model || '').trim()
@@ -115,14 +118,21 @@ export async function llmOnceDetailed(
         method: 'POST',
         headers: llmHeaders(prov, false),
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(opts.timeoutMs ?? 60000),
+        signal: opts.signal ? AbortSignal.any([opts.signal, AbortSignal.timeout(opts.timeoutMs ?? 60000)]) : AbortSignal.timeout(opts.timeoutMs ?? 60000),
       })
     } catch (exc: any) {
-      return fail(`${exc?.name || 'Error'}: ${exc?.message || exc}`)
+      return fail(`${exc?.name || 'Error'}: ${exc?.message || exc}`, 0, null, 2000)
     }
 
     if (!res.ok) {
       const detail = (await res.text().catch(() => '')).slice(0, 300)
+      const raHeader = res.headers.get('retry-after')
+      let retryAfterMs = 0
+      if (raHeader) {
+        const sec = Number(raHeader)
+        retryAfterMs = Number.isFinite(sec) ? Math.round(sec * 1000) : Math.max(0, Date.parse(raHeader) - Date.now())
+      }
+      if (!retryAfterMs && (res.status === 429 || res.status >= 500)) retryAfterMs = 2000
       // 余额/额度耗尽绝不重试、绝不换参绕试
       if (isQuotaExhausted(res.status, detail)) return fail(`上游返回 ${res.status}: ${detail}`, res.status)
       if (hasThinkParams && thinkAdaptCount < 3 && isThinkingParamError(res.status, detail)) {
@@ -136,7 +146,7 @@ export async function llmOnceDetailed(
           continue
         }
       }
-      return fail(`上游返回 ${res.status}: ${detail}`, res.status)
+      return fail(`上游返回 ${res.status}: ${detail}`, res.status, null, Math.min(60_000, Math.max(0, retryAfterMs)))
     }
 
     let raw: any
@@ -167,6 +177,7 @@ export async function llmOnceDetailed(
       status: 200,
       finishReason: String(choice?.finish_reason || ''),
       error: '',
+      retryAfterMs: 0,
     }
   }
   return fail('上游请求重试次数已用尽')

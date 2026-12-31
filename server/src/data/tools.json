@@ -1503,7 +1503,7 @@
    "type": "function",
    "function": {
     "name": "ws_write_file",
-    "description": "把完整新内容写入文件（不存在则创建，存在则整文件覆盖）。只改局部优先 ws_edit_file。单文件在单次输出预算内能闭合 JSON 就一次写完（几百行不必硬拆）；特别大可能撞 max_tokens 时才用 append=true 追加（append=true 是 ws_write_file 参数，ws_edit_file 无 append），或拆模块并行写。写权限按当前权限档执行。",
+    "description": "写入新文件或整文件覆盖（默认覆盖整个文件）。新建文件用它一次写完；已存在的大文件/本轮已写过的骨架只改局部时必须用 ws_edit_file（合并 edits 一次提交），不要反复整文件重发全文。特别大的新文件可分次 append=true 追加（append=true 是 ws_write_file 参数，ws_edit_file 无 append），或拆主 HTML+CSS/JS 模块并行写。",
     "parameters": {
      "type": "object",
      "properties": {
@@ -1518,6 +1518,10 @@
       "append": {
        "type": "boolean",
        "description": "true = 追加到文件末尾（大文件分段写用），缺省 false = 整文件覆盖"
+      },
+      "full_rewrite": {
+       "type": "boolean",
+       "description": "可选，默认 false。仅当用户明确要求全文重写、或某大文件确实必须整体替换时传 true 放行（系统对大文件整写有一次软保护提示）"
       }
      },
      "required": [
@@ -2091,7 +2095,7 @@
    "type": "function",
    "function": {
     "name": "ws_agent",
-    "description": "派子代理独立完成子任务：有自己的上下文，在工作区读/搜/按需写，最后汇报结论。适合大范围调研（「找出所有用到 X 的地方并总结」）或独立批量改写。单个任务用它；一次要干好几件互不重叠的活，用 ws_agents 并行。写入跟随工作区权限（默认权限=只读，改动汇报给主代理执行）。它返回的汇报只供你推理，用户端胶囊已展示过程；正文只给综合结论，不要原文转述。",
+    "description": "派一个子代理在完全独立上下文里完成自包含子任务（它看不到主对话历史，也不回传中间过程，只回传精简汇报）。适合：①跨 ≥4 个文件或陌生模块的大范围只读调研（explore）；②独立代码/方案审查（review）；③范围清晰的独立实现（coder）。简单单文件小改自己直接做，不要为琐事委派。多个互不依赖的子任务用 ws_agents 并行。模型默认沿用当前模型，用户没要求换模型就不要填 model。",
     "parameters": {
      "type": "object",
      "properties": {
@@ -2114,15 +2118,24 @@
         "plan",
         "review"
        ],
-       "description": "子代理类型：explore=只读快速调研；coder=默认可写；plan=只读出方案；review=只读审查。查问题用 explore，大范围改写用 coder，复杂改造先 plan。"
+       "description": "explore=只读快速调研（默认，思考 off）；coder=可写实现（思考 low）；plan=只读列方案（思考 low）；review=只读审查（思考 low）。默认只读 explore，要让它写文件必须显式传 kind=coder。"
       },
       "model": {
        "type": "string",
-       "description": "可选：这个子代理用哪个模型（填配置里已有的模型 ID）。不填用主对话模型；用户在界面给这个槽位预设了模型时，以用户预设为准。"
+       "description": "可选：指定子代理模型 ID。默认留空沿用主对话当前模型；仅当用户明确要求子代理换模型时才填。"
       },
       "resume": {
        "type": "string",
        "description": "可选：子代理会话 ID（汇报末尾的 ag_xxx）。续做上次任务时带上，它会记得之前的上下文，不用重新交代背景。"
+      },
+      "thinking": {
+       "type": "string",
+       "enum": [
+        "off",
+        "low",
+        "medium"
+       ],
+       "description": "可选思考档覆盖：默认 explore=off，其余角色=low。不要为普通机械检索填 high。"
       }
      },
      "required": [
@@ -2135,13 +2148,13 @@
    "type": "function",
    "function": {
     "name": "ws_agents",
-    "description": "并行/swarm 派多个子代理同时干活（Claude Code 并行 subagent / Kimi Code AgentSwarm）：把一个大任务拆成几块互不重叠的子任务，一次全部发出，服务端并行执行，各自汇报，最后你汇总。比一个一个串行快得多。硬要求：各子任务的 paths 不能重叠（重叠会互相覆盖）。适合「同时改 4 个模块」「并行调研 3 个方向」「批量补齐 10 个文件」。每份汇报只供你推理：用户端胶囊已显示谁在做什么，正文只写一句综合结论，严禁把各份汇报原文（含「### 1.」编号）贴进正文。 也支持 swarm 模式：传 prompt_template（含 {{item}}）+ items 批量派生（最多 128 个），可选 max_concurrency 控制并发。",
+    "description": "一次并行派出 2~8 个独立上下文子代理干活并汇总精简汇报（服务端并发执行）。优先用于：①多个方向互不依赖的并行代码调研（kind=explore，paths 可各给负责目录）；②互不重叠文件范围的并行实现（kind=coder，每个子任务必须显式给互不重叠的 paths，服务端强制限制写入范围并拦截重叠）。各自 task 必须自包含（子代理看不到主对话历史），写清目标、边界与期望汇报格式。模型默认沿用当前模型。",
     "parameters": {
      "type": "object",
      "properties": {
       "tasks": {
        "type": "array",
-       "description": "2~6 个子任务，每个都写清目标、期望产出、负责的路径",
+       "description": "2~8 个并行子任务：每个写清自包含目标、期望产出、负责路径（coder 必填 paths）",
        "items": {
         "type": "object",
         "properties": {
@@ -2168,7 +2181,7 @@
            "plan",
            "review"
           ],
-          "description": "子代理角色：explore=只读调研（温度 0.1），plan=只读出方案（0.2），review=只读审查（0.1），coder=可写实现（0.3）。默认 coder。"
+          "description": "explore=只读调研（默认，思考 off）；review=只读审查（low）；plan=只读方案（low）；coder=可写实现（low，并行时必须给非重叠 paths）"
          },
          "model": {
           "type": "string",
@@ -2199,7 +2212,7 @@
       },
       "max_concurrency": {
        "type": "integer",
-       "description": "同时运行的子代理数上限，默认 8"
+       "description": "同时运行的子代理数上限，默认 8（服务端另有全局并发闸门，低 RPM 渠道安全）"
       }
      },
      "required": []

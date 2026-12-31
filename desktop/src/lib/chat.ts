@@ -28,7 +28,8 @@ import {
   type RuntimeModel,
 } from './state'
 import { mdToHtml, extractCodeBlocks } from './md'
-import { REVEAL_TICK_MS, revealStepSize } from './revealPace'
+import { drainFrameChars, MAX_REVEAL_DRAIN_FRAMES, revealFrameChars } from './revealPace'
+import { capOutputTail } from './sessionSlim'
 import { createScrollFollow } from './scrollFollow'
 import { enqueueServerAudio, enqueueSpeechChunk, stopSpeaking, waitTtsIdle } from './tts'
 import { openSettings, apiHeaders, withToken, notifyOS, injectChatMessage, cancelChat } from './api'
@@ -38,7 +39,6 @@ import { activeModel, activeModelMeta, modelMeta } from './models'
 import { firstTokenWatchdogMs, FIRST_TOKEN_WATCHDOG_DEFAULT_MS } from './thinkWatchdog'
 import { t } from './i18n'
 import { setPanelTab } from './shell'
-import { retractTrailingCommentary } from './toolText'
 import { setFixedMessageKey } from './messageWindow'
 
 let liveTurnSeq = 0
@@ -133,6 +133,14 @@ export function scrollToBottom(force = false, smooth = false, convId?: string) {
   })
   if (!ok) { updateJumpLatest(); return }
   ui.jumpLatest = false
+}
+
+/** 布局/ResizeObserver 同帧贴底（仅当 ui.stick 为 true 时）：同步写完 scrollTop，本帧绘制前不留底部空隙。 */
+export function pinBottomImmediate(convId?: string) {
+  if (convId !== undefined && convId !== state.activeId) return
+  if (!ui.stick) return
+  const sc = document.querySelector<HTMLElement>('#scroller')
+  if (sc) scrollFollow.pinNow(sc)
 }
 
 /** 用户明确向上滚动：立即停跟随、取消排队帧（仅在有 smooth 跟随滚动时中止它），直到用户主动滚回底部或点「回到最新」。 */
@@ -464,11 +472,19 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   // 带图消息的「查看图像」行不再发送瞬间就记：等模型真正开始输出（首个思考/正文 token）再补，
   // 否则用户刚点发送就弹出「正在查看 1 张图像」，看着像没思考就先看图。见下方 firstTokAt 处。
   live.thinkSegs = []
+  live.reasoningLive = false
+  live.reasoningSegAt = 0
+  live.reasoningSegOffset = 0
+  live.reasoningSegTl = 0
+  live.ctxPrompt = 0
+  live.ctxPromptExact = false
+  live.ctxBreakdown = null
   let segStartAt = Date.now()
   /* 每段思考各自的文本起点：分段落盘时切出属于这一段的内容，
      时间线里每段「思考过程」展开是自己那段，而不是整份思考链 */
   let segStartLen = 0
   let segStartTl = 0
+  let toolStartAt = 0
   live.bashRunning = false
   live.editRunning = false
   ;(ui as any).bashLogs = []
@@ -559,6 +575,38 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   /* heldText 仅作兜底缓冲（正文已随到随出直进 full）；lastReasoningAt 用于思考段计时 */
   let heldText = ''
   let lastReasoningAt = 0
+  /* 当前思考段（burst）：首次思考 token 到达时开始，工具参数生成/工具执行/正文输出时立即收束。
+     reasoningLive 只在这一段真正输出 reasoning 时为 true，供时间线原位渲染「正在思考」行。 */
+  let burstActive = false
+  const startThinkBurst = () => {
+    if (burstActive) return
+    burstActive = true
+    segStartAt = Date.now()
+    segStartLen = reasoningFull.length
+    segStartTl = full.length
+    lastReasoningAt = 0
+    live.reasoningLive = true
+    live.reasoningSegAt = segStartAt
+    live.reasoningSegOffset = segStartLen
+    live.reasoningSegTl = segStartTl
+  }
+  const endThinkBurst = () => {
+    live.reasoningLive = false
+    if (!burstActive) return
+    burstActive = false
+    const endAt = lastReasoningAt > segStartAt ? lastReasoningAt : Date.now()
+    if (reasoningFull.length > segStartLen) {
+      live.thinkSegs.push({
+        sec: Math.max(1, Math.round((endAt - segStartAt) / 1000)),
+        at: segStartAt,
+        text: reasoningFull.slice(segStartLen),
+        tl: segStartTl,
+      })
+    }
+    segStartAt = Date.now()
+    segStartLen = reasoningFull.length
+    segStartTl = full.length
+  }
   /* 思考链显示节流：下游 sanitize+重渲染是 O(全文)/次，每个 token 都刷会把主线程压死。
      显示层最多 180ms 刷一次（上方 reasoning 分支使用），流结束统一补最终值。 */
   let lastReasoningPaint = 0
@@ -604,27 +652,18 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     scrollToBottom(false, false, conv.id)
   }
 
-  /* 打字机平滑器（ChatGPT/Claude 式「低延迟 + 均匀水流 + 限速追赶」，曲线在 revealPace.ts 纯函数可测）：
-     积压 ≤6 字立即出（零附加延迟）；平时 ~20Hz（50ms 一帧）摊平网络成簇推送；积压再大追赶速度也封顶在
-     1600 字/秒，绝不把一整屏几千字在零点几秒内砸到屏幕上。md.ts 增量渲染保证每帧只重扫尾部变化。
-     切后台或系统开启减少动态效果时直接同步吐出，不拖 TTS 队列。 */
-  let lastRevealAt = 0
+  /* Codex `frameTextDeltaQueue`（oLe）式帧节奏：同一 item 的 delta 先合进 full，按 rAF 帧合并消费；
+     平时每帧最多 revealFrameChars（24 字，约 1440 字/秒上限，高于模型常规解码速率且每帧重绘工作量恒定）；
+     收流进入 drain 时按 drainFrameChars 切帧，最多 8 帧排完任意积压（替代旧 3600 字/s 导致末段慢放十几秒）。
+     切后台或系统开启减少动态效果时直接吐出，不拖 TTS/收尾队列。 */
   let draining = false
-  const step = (mult = 1) => {
-    // resetPending 时 shown 仍留着旧长度，必须先把起点归零再切 piece；
-    // 否则 full.slice(shown.length) 会把新答案前 shown.length 个字永久跳掉（画面卡在旧文本或从半句蹦出）
-    if (resetPending && full.length > 0) shown = ''
-    const backlog = full.length - shown.length
-    if (backlog <= 0) return
-    const n = Math.min(backlog, revealStepSize(backlog) * mult)
-    lastRevealAt = Date.now()
-    reveal(full.slice(shown.length, shown.length + n))
-  }
+  let drainFramesLeft = 0
   const finishDrain = () => {
     if (!drainResolve) return
     const done = drainResolve
     drainResolve = null
     draining = false
+    drainFramesLeft = 0
     done()
   }
   const paint = () => {
@@ -633,47 +672,45 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       finishDrain()
       return
     }
-    if (document.hidden || reduceMotion) {
-      lastRevealAt = Date.now()
-      reveal(full.slice(shown.length))
-      return
-    }
     if (raf !== null) return
     raf = requestAnimationFrame(() => {
       raf = null
-      if (shown.length < full.length) {
-        // 正常输出 ~20Hz 摊平；收流 drain 按真实帧间隔 dt 限速推进（约 3600 字/秒封顶），
-        // 不再 16ms 一帧灌 4×80=320 字导致末段代码/正文瞬间砸满整屏、每帧整段重排。
-        const now = Date.now()
-        if (draining) {
-          const dt = now - lastRevealAt
-          if (dt >= 14) {
-            const backlog = full.length - shown.length
-            const n = Math.min(backlog, Math.max(12, Math.round(3600 * dt / 1000)))
-            lastRevealAt = now
-            reveal(full.slice(shown.length, shown.length + n))
-          }
-        } else if (now - lastRevealAt >= REVEAL_TICK_MS - 4) {
-          step(1)
-        }
-        paint()
-      } else {
+      if (shown.length >= full.length) {
         finishDrain()
+        return
+      }
+      const backlog = full.length - shown.length
+      const n = document.hidden || reduceMotion
+        ? backlog
+        : draining
+          ? drainFrameChars(backlog, Math.max(1, drainFramesLeft))
+          : revealFrameChars(backlog)
+      if (n > 0) reveal(full.slice(shown.length, shown.length + n))
+      if (draining) drainFramesLeft = Math.max(0, drainFramesLeft - 1)
+      if (shown.length >= full.length) {
+        finishDrain()
+      } else if (draining && drainFramesLeft <= 0) {
+        // 公式本应在最后一帧清空；极端情况下兜底一次吐完，绝不挂住收尾 Promise
+        reveal(full.slice(shown.length))
+        finishDrain()
+      } else {
+        paint()
       }
     })
   }
 
-  /** 网络收完后等渲染按平滑曲线追平再结束（极端积压/主线程卡顿有 15s 兜底直接吐完） */
+  /** 网络收完后等渲染按 Codex 8 帧窗口追平再结束（极端环境保留 2s 保险丝直接吐完） */
   const drainText = () => {
     if (resetPending && full.length > 0) shown = ''
     if (shown.length >= full.length) return Promise.resolve()
     return new Promise<void>((resolve) => {
       draining = true
+      drainFramesLeft = MAX_REVEAL_DRAIN_FRAMES
       const timer = setTimeout(() => {
         if (!drainResolve) return
         reveal(full.slice(shown.length))
         finishDrain()
-      }, 15000)
+      }, 2000)
       drainResolve = () => { clearTimeout(timer); resolve() }
       paint()
     })
@@ -692,7 +729,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       if (live.reasoningDur != null) am.reasoningDur = live.reasoningDur
     }
     if (live.todo && live.todo.length) am.todo = live.todo.map((x) => ({ ...x }))
+    endThinkBurst()
     if (live.activity.length) am.activity = live.activity.map((x) => ({ ...x }))
+    if (live.thinkSegs.length) am.thinkSegs = live.thinkSegs.map((x) => ({ ...x }))
     return am
   }
 
@@ -869,6 +908,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             break
           }
           if (obj.reasoning) {
+            startThinkBurst()
             reasoningFull += obj.reasoning
             lastReasoningAt = Date.now()
             if (!live.reasoningStart) live.reasoningStart = Date.now()
@@ -1016,13 +1056,11 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               resetPending = true
             }
             if (trimmed) {
-              // 服务端已给出裁剪后的完整正文：必须立即把屏幕上的旧复读整段换掉。
-              // 不能只设 full=trimmed 还留着 resetPending —— 此时 shown(满屏复读) 比
-              // full(短) 长，paint() 里 shown.length>=full.length 会直接 return，
-              // 裁剪文本永远显示不出来（纠偏两次后 break 时用户就一直对着满屏复读）。
+              // 裁剪的是重复尾巴：直接把 shown 截到 trimmed 长度即可保留前半段原文，
+              // 不清空成空白再重放（避免「闪没再蹦出一大堆」）。
               full = trimmed
-              shown = ''
-              live.text = ''
+              shown = full
+              live.text = shown
               resetPending = false
             }
             live.thinking = false
@@ -1061,6 +1099,15 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             live.thinking = false
             live.note = t('输出较长，正在分段续写…')
             scrollToBottom(false, false, conv.id)
+            continue
+          }
+          if (obj.status === 'continue_nudge') {
+            // 早停拦截续做：已显示正文一字不删，只补段落分隔让后续正文顺接在下面，杜绝整段闪掉重写
+            if (full && !full.endsWith('\n\n')) full += full.endsWith('\n') ? '\n' : '\n\n'
+            resetPending = false
+            live.thinking = false
+            live.note = ''
+            paint()
             continue
           }
           if (obj.status === 'tool_limit') {
@@ -1102,6 +1149,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             continue
           }
           if (obj.tool_start) {
+            endThinkBurst()
             const ts = obj.tool_start
             if (String(ts.name || '') === 'ws_run_command') {
               // 工具参数已解析完、正式开始执行：用完整命令替换流式半截 prep.tail，并切到「执行中」骨架态
@@ -1114,12 +1162,14 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               const curRt = live.runningTool as { kind?: string; at?: number } | null
               const prevAt: number | undefined = curRt && curRt.kind === '命令' ? curRt.at : undefined
               live.runningTool = { kind: '命令', label: t('正在执行'), at: prevAt || Number(ts.ts) || Date.now(), phase: 'running' }
+              toolStartAt = live.runningTool.at || Date.now()
               live.note = ''
               scrollToBottom(false, false, conv.id)
             }
             continue
           }
           if (obj.status === 'tool_prep') {
+            endThinkBurst()
             // 长写入参数生成中：模型正在一段段吐出文件内容。
             // 不再只显示「正在写入 xxx」干等——把已经生成的部分实时下发到界面，
             // 用户像看打字机一样看着文件长出来（行数/字数/速度都在跳）。
@@ -1161,11 +1211,13 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               const cur = live.runningTool.label
               if (!cur.includes(path)) live.runningTool.label = `${verb} ${path}`
             }
+            if (!toolStartAt) toolStartAt = live.runningTool?.at || Date.now()
             live.note = ''
             scrollToBottom(false, false, conv.id)
             continue
           }
           if (obj.status === 'reasoning') {
+            startThinkBurst()
             live.thinking = false
             // 「思考中」由置顶思考块独占显示，状态行不再写一遍（WorkBuddy 式去重）
             live.note = ''
@@ -1178,6 +1230,18 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             // 每轮工具结束用上游真实 completion ÷ 纯生成耗时校准速度，不再只靠字符估算
             const tps = Number(obj.tps)
             if (tps > 0 && tps < 10000) live.tps = Math.round(tps)
+            const rp = Number(obj.prompt) || 0
+            if (rp > 0) { live.ctxPrompt = rp; live.ctxPromptExact = true }
+            continue
+          }
+          if (obj.status === 'context_usage') {
+            // 每次上游请求发出前/每轮结束推送的完整上下文输入 tokens（含工具 schema、工具结果与系统提示）
+            const p = Number(obj.prompt) || 0
+            if (p > 0) {
+              live.ctxPrompt = p
+              live.ctxPromptExact = obj.exact !== false
+              if (obj.breakdown && typeof obj.breakdown === 'object') live.ctxBreakdown = obj.breakdown
+            }
             continue
           }
           if (obj.status === 'injected') {
@@ -1200,22 +1264,12 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             continue
           }
           if (obj.status === 'commentary') {
-            const txt = String(obj.text || '')
-            const rf = retractTrailingCommentary(full, txt)
-            let removed = rf.removed
-            if (rf.removed) full = rf.text
-            else {
-              const rh = retractTrailingCommentary(heldText, txt)
-              if (rh.removed) { heldText = rh.text; removed = true }
+            // 已经流进正文的过渡句保留在正文原位置（用户正在读的句子绝不撤回闪没），
+            // 也不重复塞进「过程说明」折叠行；只有未出现在正文里的旁白才归档到 thinkSegs。
+            const txt = String(obj.text || '').trim()
+            if (txt && !full.includes(txt)) {
+              live.thinkSegs.push({ sec: 1, at: Date.now(), text: txt, tl: full.length, commentary: true })
             }
-            if (removed) {
-              if (shown.length > full.length) shown = full
-              live.text = shown
-              const cap = full.length
-              for (const a of live.activity) if (typeof a.tl === 'number' && a.tl > cap) a.tl = cap
-              for (const s of live.thinkSegs) if (typeof s.tl === 'number' && s.tl > cap) s.tl = cap
-            }
-            if (txt.trim()) live.thinkSegs.push({ sec: 1, at: Date.now(), text: txt.trim(), tl: full.length, commentary: true })
             continue
           }
           // Kimi Code 式后台任务：正文已先出，这里挂起等进程完成事件（不烧模型轮次）
@@ -1424,6 +1478,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             continue
           }
           if (obj.tool) {
+            endThinkBurst()
             const tool = obj.tool
             live.thinking = false
             if (tool.name === 'ws_plan') live.planPrep = false // 计划工具出结果（含空壳打回）：骨架屏退场
@@ -1436,22 +1491,9 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               live.bashRunning = false
               live.editRunning = false
             }
-            if (tool.status === 'running' && reasoningFull.length > segStartLen) {
-              // 只要有新思考就切段（不再限 5 秒/1.5 秒时间窗）：否则隔久了的思考
-              // 不会进时间线，用户就少了一段可下拉看的「思考过程」
-              live.thinkSegs.push({
-                sec: Math.max(1, Math.round((Date.now() - segStartAt) / 1000)),
-                at: segStartAt,
-                text: reasoningFull.slice(segStartLen),
-                tl: segStartTl,
-              })
-              segStartAt = Date.now()
-              segStartLen = reasoningFull.length
-              segStartTl = full.length
-            }
             if (tool.name === 'ws_run_command' && tool.status !== 'running' && tool.cmd !== undefined) {
               const logs = (ui as any).bashLogs as { label: string; cmd?: string; out?: string; exit?: number; ts: number }[]
-              logs.push({ label: tool.summary || tool.cmd, cmd: tool.cmd, out: tool.output || '', exit: tool.exit, ts: Date.now() })
+              logs.push({ label: tool.summary || tool.cmd, cmd: tool.cmd, out: capOutputTail(tool.output), exit: tool.exit, ts: Date.now() })
               if (logs.length > 50) logs.splice(0, logs.length - 50)
             }
             if (tool.status === 'running' && bodyRevealed) {
@@ -1466,12 +1508,15 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
             } else {
               live.runningTool = null
               live.prep = null
+              const doneToolStartAt = toolStartAt || Date.now()
+              toolStartAt = 0
               /* 不上时间线的行：预览操作（过程噪音）+ 护栏拦截（计划模式只读拦截、
                  重复读短路/拦截）+ 计划卡内部状态（没有待批计划/已退出等，用户看不懂） */
               const sum = String(tool.summary || tool.label || tool.name)
               const label0 = String(tool.label || '')
+              const hasToolImgs = Array.isArray(tool.images) && tool.images.length > 0
               const skipRow =
-                tool.name === 'ws_browser' ||
+                (tool.name === 'ws_browser' && !hasToolImgs) ||
                 tool.name === 'ws_preview' ||
                 // 工具链自动发现是内部准备动作（找到几个编译器、挂了哪条 PATH），
                 // 对用户没有信息量：只在终端日志里留痕，不进对话时间线。
@@ -1491,10 +1536,10 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               if (!skipRow) live.activity.push({
                 kind: actKind(tool.name, tool.label || tool.name),
                 label: tool.summary || tool.label || tool.name,
-                ts: Date.now(),
+                ts: doneToolStartAt,
                 secs: typeof tool.secs === 'number' ? tool.secs : undefined,
                 cmd: tool.name === 'ws_run_command' ? tool.cmd : undefined,
-                out: tool.name === 'ws_run_command' ? tool.output : undefined,
+                out: tool.name === 'ws_run_command' ? capOutputTail(tool.output) : undefined,
                 exit: tool.name === 'ws_run_command' ? tool.exit : undefined,
                 added: tool.diff && typeof tool.diff.added === 'number' ? tool.diff.added : undefined,
                 removed: tool.diff && typeof tool.diff.removed === 'number' ? tool.diff.removed : undefined,
@@ -1503,17 +1548,15 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
                 diffTruncated: typeof tool.diff?.truncated === 'boolean' ? tool.diff.truncated : undefined,
                 diffFullTruncated: typeof tool.diff?.fullTruncated === 'boolean' ? tool.diff.fullTruncated : undefined,
                 detail: tool.detail ?? null,
+                images: tool.name !== 'generate_image' && hasToolImgs ? tool.images.slice(0, 4) : undefined,
                 ok: tool.ok !== false,
                 tl: full.length,
               })
               // 工具过程完全静音：用户只要「整轮完成」一声反馈（下方 playDoneSound），
-              // 每次工具调用都响会变成噪音轰炸（长任务几十次调用）
-              if ((tool.name === 'generate_image' || tool.name === 'cu_desktop') && Array.isArray(tool.images) && tool.images.length) {
-                toolImages = tool.name === 'cu_desktop'
-                  ? await Promise.all(tool.images.map(async (u: string) => {
-                      try { return await shrinkDataUrl(u, 1440, 0.85) } catch { return u }
-                    }))
-                  : tool.images
+              // 每次工具调用都响会变成噪音轰炸（长任务几十次调用）。
+              // 截图统一挂在对应工具行内展开查看；底部大图区只放生图结果。
+              if (tool.name === 'generate_image' && hasToolImgs) {
+                toolImages = tool.images
               }
               // 工作区文件工具：记下读/写过的文件，回答结束后展示成可点条目（点开进代码阅读器）
               // 失败的写入/编辑未落盘，绝不计入底部「文件改动」清单
@@ -1566,6 +1609,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
 
           const piece = obj.delta || ''
           if (!piece) continue
+          endThinkBurst()
 
           // WorkBuddy 式正文随到随出：服务端逐 token 推 delta，正文一到就进 full，
           // 由打字机平滑器按积压量逐帧摊平，不再等整条流结束才一次性砸出一大堆。
@@ -1581,14 +1625,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       }
     }
 
-    if (reasoningFull && lastReasoningAt > segStartAt) {
-      live.thinkSegs.push({
-        sec: Math.max(1, Math.round((lastReasoningAt - segStartAt) / 1000)),
-        at: segStartAt,
-        text: reasoningFull.slice(segStartLen),
-        tl: segStartTl,
-      })
-    }
+    endThinkBurst()
     // 流结束：补上思考链最终值（显示层节流的最后一次落盘），并放出攒住的正文
     live.reasoning = reasoningFull
     if (heldText) {
@@ -1654,6 +1691,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
         activity: live.activity.map((x) => ({ ...x })),
       }
       if (live.todo && live.todo.length) am.todo = live.todo.map((x) => ({ ...x }))
+      if (live.thinkSegs.length) am.thinkSegs = live.thinkSegs.map((x) => ({ ...x }))
       if (usageInfo) am.usage = usageInfo
       conv.messages.push(am)
       registerBranch(conv, am)
@@ -1799,6 +1837,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     // 计划卡/进度胶囊/输入栏 spinner 全部挂在 live.active 上，卡在这里就永远转圈。
     live.active = false
     live.streaming = false
+    live.reasoningLive = false
     // 流结束（含出错/中断）时等待中的确认/选择卡不应残留
     state.pendingConfirm = null
     state.pendingChoice = null

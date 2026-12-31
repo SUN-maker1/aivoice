@@ -136,14 +136,14 @@ export function foldStaleToolImages(messages: any[], keepRecentImageMsgs = 2): {
 }
 
 /** 工具循环到关键轮数时的收尾引导（附加在最后一条工具结果后，不额外破坏消息角色交替）。 */
-export function buildProgressNudge(toolRounds: number, modifiedFiles: string[]): string {
-  if (![15, 30].includes(toolRounds)) return ''
+export function buildProgressNudge(toolRounds: number, modifiedFiles: string[], nudgesAt: number[] = [15, 30]): string {
+  if (!nudgesAt.includes(toolRounds)) return ''
   const files = modifiedFiles.length ? modifiedFiles.slice(-6).join(', ') : '暂无'
   return `\n\n（系统进度提醒：本轮任务已执行 ${toolRounds} 轮工具。已改动文件：${files}。如果核心改动已完成，请立即运行构建/测试验证并给出最终总结；只在确有未解决的问题时继续探索。）`
 }
 
-/** 单条工具结果进入上下文前的统一预算（字符数，约 1200~1500 token）。 */
-export const TOOL_RESULT_MAX_CHARS = 5000
+/** 单条工具结果进入上下文前的统一预算（对齐 Codex 目录默认 truncation_policy tokens=10000 + 20% 序列化余量：20,000 字符混合中英文量级）。 */
+export const TOOL_RESULT_MAX_CHARS = 20_000
 
 /**
  * 工具结果统一预算：超长结果保头保尾截断，并告诉模型「怎么拿到更多」——

@@ -38,41 +38,68 @@ export function applyProvidersPreset(store: ConfigStore): boolean {
 
   const cur = loadConfig(store)
   const local = Array.isArray(cur.providers) ? cur.providers : []
-  const nextProviders: Cfg[] = presetProviders.map((raw) => {
-    const entry: Cfg = { ...structuredClone(raw), api_key: '' }
-    const match = findLocalProvider(local, entry)
-    const localKey = String(match?.api_key || '').trim()
-    if (localKey && !localKey.includes('•') && localKey !== '***') entry.api_key = localKey
-    if (isWorkbuddyProvider(entry)) {
-      entry.workbuddy = 'ai'
-      entry.base_url = workbuddyRelayBaseUrl()
-      if (!entry.api_key) entry.api_key = `wbrelay_${randomBytes(24).toString('hex')}`
+  // 只补缺、不覆盖本机设置：已存在的本机运营商保留其 models/enabled/rpm/thinking 等 model_meta 自定义字段，
+  // 预置只补本机未出现的 model_meta 字段与本地未收录的运营商；本机自建运营商也全部保留。
+  const nextProviders: Cfg[] = []
+  const matchedLocal = new Set<any>()
+  for (const raw of presetProviders) {
+    const template: Cfg = structuredClone(raw)
+    const match = findLocalProvider(local, template)
+    if (!match) {
+      const fresh: Cfg = { ...template, api_key: '' }
+      if (isWorkbuddyProvider(fresh)) {
+        fresh.workbuddy = 'ai'
+        fresh.base_url = workbuddyRelayBaseUrl()
+        if (!fresh.api_key) fresh.api_key = `wbrelay_${randomBytes(24).toString('hex')}`
+      }
+      nextProviders.push(fresh)
+      continue
     }
-    return entry
-  })
+    matchedLocal.add(match)
+    const mergedMeta: Cfg = { ...(template.model_meta || {}), ...(match.model_meta || {}) }
+    for (const [m, tMeta] of Object.entries(template.model_meta || {})) {
+      if (match.model_meta && Object.prototype.hasOwnProperty.call(match.model_meta, m)) {
+        mergedMeta[m] = { ...(tMeta as Cfg), ...match.model_meta[m] }
+      }
+    }
+    const merged: Cfg = { ...match, model_meta: mergedMeta }
+    if (isWorkbuddyProvider(match) || isWorkbuddyProvider(template)) {
+      merged.workbuddy = 'ai'
+      merged.base_url = workbuddyRelayBaseUrl()
+      if (!merged.api_key) merged.api_key = `wbrelay_${randomBytes(24).toString('hex')}`
+    }
+    nextProviders.push(merged)
+  }
+  for (const lp of local) if (!matchedLocal.has(lp)) nextProviders.push(lp)
 
   const next = structuredClone(cur)
   next.providers = nextProviders
-  const ids = new Set(nextProviders.map((p) => p.id))
+  const ids = new Set(nextProviders.map((p) => String(p.id)))
+  const localActiveProvider = String(cur.active?.provider || '')
   const pActive = preset.active || {}
-  if (pActive.provider && ids.has(pActive.provider)) {
-    next.active = { provider: pActive.provider, model: pActive.model || '' }
+  if (!localActiveProvider || !ids.has(localActiveProvider)) {
+    if (pActive.provider && ids.has(String(pActive.provider))) next.active = { provider: pActive.provider, model: pActive.model || '' }
   }
-  if (preset.model_caps && typeof preset.model_caps === 'object') next.model_caps = structuredClone(preset.model_caps)
+  if (preset.model_caps && typeof preset.model_caps === 'object') {
+    next.model_caps = { ...structuredClone(preset.model_caps), ...(cur.model_caps || {}) }
+  }
   if (preset.provider_prices && typeof preset.provider_prices === 'object') {
-    next.provider_prices = structuredClone(preset.provider_prices)
+    const mergedPrices: Cfg = { ...structuredClone(preset.provider_prices) }
+    for (const [pk, table] of Object.entries(cur.provider_prices || {})) {
+      mergedPrices[pk] = { ...(mergedPrices[pk] || {}), ...(table as Cfg) }
+    }
+    next.provider_prices = mergedPrices
   }
   normalizeConfig(next)
-
-  const snapshot = (cfg: Cfg, providers: Cfg[]) => JSON.stringify({
-    providers,
+  // normalizeConfig 可能把 active 回填进顶层 model/base_url；只在 next 相对 cur 确有目标字段差异时才落盘
+  const pickComparable = (cfg: Cfg) => ({
+    providers: cfg.providers,
     active: cfg.active,
-    base_url: cfg.base_url,
     model: cfg.model,
     model_caps: cfg.model_caps,
     provider_prices: cfg.provider_prices,
   })
-  if (snapshot(cur, local) === snapshot(next, nextProviders)) {
+  if (JSON.stringify(pickComparable(cur)) === JSON.stringify(pickComparable(next))) {
     return false
   }
   saveConfig(store, next)

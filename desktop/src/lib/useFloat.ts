@@ -21,6 +21,8 @@ export interface FloatSource {
   align: () => PopAlign
   /** 固定宽度（px）；'anchor' = 与锚点等宽；undefined = 内容自然宽 */
   width: () => number | 'anchor' | undefined
+  /** 固定高度（px）：搜索/过滤导致结果数变化时盒子高度与 top 不跳动（内层列表滚动） */
+  height?: () => number | undefined
   gap: () => number
   maxHeight: () => number | undefined
   /** 顶部额外让出的高度（标题栏） */
@@ -64,7 +66,8 @@ export function useFloat(el: Ref<HTMLElement | null>, src: FloatSource) {
     const vh = window.innerHeight
     const width = src.width()
     const w = width === 'anchor' ? r.width : typeof width === 'number' ? Math.min(width, vw - 20) : node.offsetWidth
-    const h = naturalHeight(node)
+    const fixedH = src.height?.()
+    const h = typeof fixedH === 'number' && fixedH > 0 ? fixedH : naturalHeight(node)
     lastNatural = h
     lastAnchorKey = rectKey(r)
     const p = placePopover(r, { w, h }, vw, vh, {
@@ -79,6 +82,7 @@ export function useFloat(el: Ref<HTMLElement | null>, src: FloatSource) {
       left: `${Math.round(p.left)}px`,
       top: `${Math.round(p.top)}px`,
       maxHeight: `${Math.round(p.maxHeight)}px`,
+      ...(typeof fixedH === 'number' && fixedH > 0 ? { height: `${Math.round(Math.min(fixedH, p.maxHeight))}px` } : {}),
       transformOrigin: p.origin,
       '--ui-pop-y': p.above ? '6px' : '-6px',
       ...(width === 'anchor'
@@ -99,15 +103,15 @@ export function useFloat(el: Ref<HTMLElement | null>, src: FloatSource) {
     if (Math.abs(naturalHeight(node) - lastNatural) > 0.5) place()
   }
 
-  /** 锚点位移：rAF 里比一次矩形（只读，不改样式），变了才重摆。
-   *  比 ResizeObserver 多覆盖「位置变了但尺寸没变」——展开右面板、窗口移动都算。 */
+  /** 锚点位移：每 150ms 比一次矩形（只读，变了才重摆），避免浮层打开期间常驻 60fps 强制布局读取拖慢输入 */
   let raf = 0
   function watchAnchor() {
-    raf = requestAnimationFrame(watchAnchor)
     const a = src.anchor()
-    if (!a) return
-    const key = rectKey(a.getBoundingClientRect())
-    if (key !== lastAnchorKey) place()
+    if (a) {
+      const key = rectKey(a.getBoundingClientRect())
+      if (key !== lastAnchorKey) place()
+    }
+    raf = window.setTimeout(watchAnchor, 150) as unknown as number
   }
 
   function onKey(e: KeyboardEvent) {
@@ -139,7 +143,7 @@ export function useFloat(el: Ref<HTMLElement | null>, src: FloatSource) {
         ro = new ResizeObserver(onResize)
         ro.observe(el.value)
       }
-      if (!raf) raf = requestAnimationFrame(watchAnchor)
+      if (!raf) raf = window.setTimeout(watchAnchor, 150) as unknown as number
     } else {
       window.removeEventListener('resize', place)
       window.removeEventListener('scroll', onScroll, true)
@@ -147,7 +151,7 @@ export function useFloat(el: Ref<HTMLElement | null>, src: FloatSource) {
       document.removeEventListener('pointerdown', onDocDown, true)
       ro?.disconnect()
       ro = null
-      if (raf) cancelAnimationFrame(raf)
+      if (raf) clearTimeout(raf)
       raf = 0
     }
   }

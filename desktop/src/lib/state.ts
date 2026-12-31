@@ -1,5 +1,6 @@
 import { reactive, watch } from 'vue'
 import { localizeServerMessage } from './serverText'
+import { buildSlimConvs } from './sessionSlim'
 import { uiSound } from './sound'
 import type { ToolDetail } from './toolDetail'
 
@@ -120,7 +121,7 @@ export interface Msg {
 
   /** 工具活动历史（聚合摘要用） */
 
-  activity?: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; images?: string[]; detail?: ToolDetail | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
 
   /** 思考分段（两次工具调用之间的思考各一段） */
 
@@ -816,6 +817,7 @@ export const codeView = reactive({
   path: '',
   name: '',
   text: '',
+  image: '',
   mtime: 0,
   loading: false,
   error: '',
@@ -964,6 +966,11 @@ watch(
       ui.focus = key
       closeGlobalLayers(key)
     }
+    // 已关闭的全局 sheet 不留残留 focus 键：否则下次重开同名 sheet 时 ui.focus 值不变，Composer 本地弹层 watch 收不到通知
+    if (ui.focus.startsWith('sheet:')) {
+      const k = ui.focus.slice(6) as (typeof SHEET_KEYS)[number]
+      if ((SHEET_KEYS as readonly string[]).includes(k) && !ui[k]) ui.focus = ''
+    }
     ui.scrim = SHEET_KEYS.filter((k) => k !== 'skills').some((k) => ui[k]) || ui.editIndex >= 0
   },
   { flush: 'sync' },
@@ -1048,11 +1055,27 @@ export interface LiveState {
 
   /** 工具活动历史（不覆盖，逐条追加；ts=发生时间，secs=真实执行耗时，命令类带 cmd/out/exit 供时间线展开） */
 
-  activity: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
+  activity: { kind: string; label: string; ok: boolean; ts?: number; secs?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; images?: string[]; detail?: ToolDetail | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
 
   /** 思考分段：两次工具调用之间的思考各算一段（时间线里的「思考过程 · Ns」行） */
 
   thinkSegs: { sec: number; at: number; text?: string; tl?: number; commentary?: boolean }[]
+
+  /** 当前思考段正在实时输出思考链（工具参数生成/执行期间为 false） */
+
+  reasoningLive: boolean
+
+  /** 当前思考段的开始时间戳、在 reasoning 中的字符起点、开始时的正文长度（时间线内嵌定位用） */
+
+  reasoningSegAt: number
+  reasoningSegOffset: number
+  reasoningSegTl: number
+
+  /** 当前会话最近一次请求的上下文窗口输入 tokens（服务端 context_usage / round_usage 实时下发） */
+
+  ctxPrompt: number
+  ctxPromptExact: boolean
+  ctxBreakdown: { system?: number; history?: number; tools?: number; cached?: number; other?: number } | null
 
   /** 本轮已读/写的工作区文件（含 diff 行级数据，时间线里的修改行靠它下拉展开） */
 
@@ -1140,6 +1163,14 @@ function makeLive(): LiveState {
     activity: [],
 
     thinkSegs: [],
+
+    reasoningLive: false,
+    reasoningSegAt: 0,
+    reasoningSegOffset: 0,
+    reasoningSegTl: 0,
+    ctxPrompt: 0,
+    ctxPromptExact: false,
+    ctxBreakdown: null,
 
     wsFiles: null,
 
@@ -1409,23 +1440,9 @@ export function saveStore(immediate = false) {
 
     saveTimer = undefined
 
-    // 序列化时剔除 activity.out / 单次 diff（原始输出与大 diff 常达数十 KB，重开历史可回退到 wsFiles 最新 diff），
-    // 显著降低长任务会话的落盘体积与主线程 stringify 耗时；内存数据不动。
-    const slim = state.convs.slice(0, 80).map((c) => ({
-      ...c,
-      messages: (c.messages || []).map((m) => {
-        if (!m.activity?.length) return m
-        return {
-          ...m,
-          activity: m.activity.map((a) => {
-            const { out, diff, diffFull, ...rest } = a
-            void out; void diff; void diffFull
-            return rest
-          }),
-        }
-      }),
-    }))
-    localStorage.setItem(LS_CONV, JSON.stringify(slim))
+    // 统一瘦身契约（sessionSlim）：剔除 activity.out/diff/diffFull、detail 超大行预算封顶、wsFiles.diffFull 不落盘且 diff 限 200 行。
+    // 内存数据不动；上传/回写共用同一函数，杜绝某处又把未瘦身数据写回 localStorage。
+    localStorage.setItem(LS_CONV, JSON.stringify(buildSlimConvs(state.convs)))
 
     if (state.activeId) localStorage.setItem(LS_ACTIVE, state.activeId)
 
@@ -1516,7 +1533,8 @@ let syncing = false
 
 let pendingSync = false
 
-
+/** 记录上次成功推给服务端的各会话 ts：本地未再变化的会话不再每次全量上传几 MB messages。 */
+const lastSentTsById = new Map<string, number>()
 
 export async function syncToServer() {
 
@@ -1534,6 +1552,13 @@ export async function syncToServer() {
 
   try {
 
+    const toUpload = state.convs.filter((c) => lastSentTsById.get(c.id) !== c.ts)
+    const sentTs = new Map(toUpload.map((c) => [c.id, c.ts] as const))
+    const uploadConvs = buildSlimConvs(toUpload, { forUpload: true }).map(({ resumeTasks: _resumeTasks, ...conv }) => {
+      void _resumeTasks
+      return conv
+    })
+
     const res = await fetch('/api/sync?token=' + encodeURIComponent(state.accessToken), {
 
       method: 'POST',
@@ -1542,7 +1567,7 @@ export async function syncToServer() {
 
       body: JSON.stringify({
 
-        convs: state.convs.map(({ resumeTasks: _resumeTasks, ...conv }) => conv),
+        convs: uploadConvs,
 
         deleted_ids: state.deletedIds,
 
@@ -1559,6 +1584,9 @@ export async function syncToServer() {
 
     if (!j?.ok || !Array.isArray(j.convs)) return
 
+    for (const [id, ts] of sentTs) lastSentTsById.set(id, ts)
+    let convsChanged = false
+
     // 其它设备的删除：本地同步移除。
     // 生成中的会话延后处理（服务端保护 + 游标不推进，删除会随下次同步重发）——
     // 否则任务还在跑，对话框却被同步隔空抹掉，且 activeId 被切走。
@@ -1570,7 +1598,9 @@ export async function syncToServer() {
 
       const set = new Set(gone.filter((id) => !streaming.has(id)))
 
-      state.convs = state.convs.filter((c) => !set.has(c.id))
+      const nextConvs = state.convs.filter((c) => !set.has(c.id))
+      if (nextConvs.length !== state.convs.length) convsChanged = true
+      state.convs = nextConvs
 
     }
 
@@ -1593,11 +1623,17 @@ export async function syncToServer() {
         if (!lc || (sc.ts || 0) > (lc.ts || 0)) {
           // resumeTasks 是客户端恢复状态，不随服务端快照覆盖或上传。
           local.set(sc.id, lc?.resumeTasks?.length ? { ...sc, resumeTasks: lc.resumeTasks } : sc)
+          convsChanged = true
         }
 
       }
 
-      state.convs = [...local.values()].sort((a, b) => (b.ts || 0) - (a.ts || 0))
+      const mergedArr = [...local.values()].sort((a, b) => (b.ts || 0) - (a.ts || 0))
+      // Codex 式引用稳定：元素引用与顺序都没变就不换 state.convs 数组引用，避免无意义触发整批列表更新
+      if (mergedArr.length !== state.convs.length || mergedArr.some((c, i) => c !== state.convs[i])) {
+        state.convs = mergedArr
+        convsChanged = true
+      }
 
       if (state.activeId && !state.convs.some((c) => c.id === state.activeId)) {
 
@@ -1617,7 +1653,9 @@ export async function syncToServer() {
 
     }
 
-    localStorage.setItem(LS_CONV, JSON.stringify(state.convs.slice(0, 80)))
+    if (convsChanged) {
+      try { localStorage.setItem(LS_CONV, JSON.stringify(buildSlimConvs(state.convs))) } catch { /* 缓存写失败不影响同步 */ }
+    }
 
     state.deletedIds = []
 

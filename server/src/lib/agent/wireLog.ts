@@ -20,6 +20,7 @@ export interface WireToolRecord {
 interface ConvState {
   nextSeq: number
   approxBytes: number
+  /** 按 `${turn}\0${callId}` 存工具执行结果；无 turn 的旧记录以 callId 存（仅供未传 turn 的旧调用方） */
   tools: Map<string, WireToolRecord>
 }
 
@@ -74,7 +75,8 @@ function stateFor(dataDir: string, convId: string): { path: string; st: ConvStat
           const seq = Number(obj?.seq)
           if (Number.isFinite(seq) && seq >= nextSeq) nextSeq = seq + 1
           if (obj?.type === 'tool_result' && obj?.callId) {
-            cacheToolResult(st, String(obj.callId), {
+            const key = obj.turn ? `${String(obj.turn)}\u0000${String(obj.callId)}` : String(obj.callId)
+            cacheToolResult(st, key, {
               name: String(obj.name || ''),
               ok: obj.ok !== false,
               summary: String(obj.summary || ''),
@@ -117,13 +119,15 @@ export function appendWire(
   }
 }
 
-export function recordWireToolResult(dataDir: string, convId: string, callId: string, rec: WireToolRecord): void {
+export function recordWireToolResult(dataDir: string, convId: string, callId: string, rec: WireToolRecord, turn = ''): void {
   if (!callId || !dataDir || !convId) return
   try {
     const { st } = stateFor(dataDir, convId)
-    cacheToolResult(st, callId, rec)
+    const key = turn ? `${turn}\u0000${callId}` : callId
+    cacheToolResult(st, key, rec)
     appendWire(dataDir, convId, 'tool_result', {
       callId,
+      ...(turn ? { turn } : {}),
       name: rec.name,
       ok: rec.ok !== false,
       summary: String(rec.summary || '').slice(0, 400),
@@ -132,12 +136,13 @@ export function recordWireToolResult(dataDir: string, convId: string, callId: st
   } catch { /* ignore */ }
 }
 
-/** 查询同一 tool_call_id 是否已有执行结果（含重启后从 wire 尾部重建）：命中即不应重复执行副作用工具 */
-export function lookupWireToolResult(dataDir: string, convId: string, callId: string): WireToolRecord | null {
+/** 查询同一轮内同一 tool_call_id 是否已有执行结果（含重启后恢复同一 turn 时从 wire 尾部重建）。
+ *  传入 turn 时严格只匹配同一 turn，绝不命中其它用户回合的同名 tool_call_id（如 call_0）。 */
+export function lookupWireToolResult(dataDir: string, convId: string, callId: string, turn = ''): WireToolRecord | null {
   if (!callId || !dataDir || !convId) return null
   try {
     const { st } = stateFor(dataDir, convId)
-    return st.tools.get(callId) || null
+    return st.tools.get(turn ? `${turn}\u0000${callId}` : callId) || null
   } catch {
     return null
   }

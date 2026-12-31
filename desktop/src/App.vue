@@ -10,7 +10,7 @@ import { state, ui, codeView, loadStore, saveStore, newConv, activeConv, syncToS
 import { loadConfig, closeAll, saveToken, openWsSheet, startPairHeartbeat } from './lib/api'
 
 
-import { sendMessage, scrollToBottom, pauseFollowBottom, updateJumpLatest, applyScrollPlan, resumeStoredTasks, compactConversationNow } from './lib/chat'
+import { sendMessage, scrollToBottom, pinBottomImmediate, pauseFollowBottom, updateJumpLatest, applyScrollPlan, resumeStoredTasks, compactConversationNow } from './lib/chat'
 import { bottomGap, innerScrollConsumesWheel, isScrollUpKey, nextStickAfterScroll, planAnchorKeepScroll } from './lib/scrollFollow'
 import { cancelDisclosureScroll, handleDisclosureClick } from './lib/disclosureScroll'
 import { loadArtifacts, addArtifact } from './lib/artifacts'
@@ -413,7 +413,7 @@ function onWheel(e: WheelEvent) {
 
 /** 点开/收起操作明细时的视口规则（桌面与手机一致）：
  *  - 点最底部（消息流末尾）的展开 → 视角往最下面走并贴底跟随；
- *  - 点中部的展开 → 只向下滚到能看清展开详情，不把标题顶出视口，也不拽到全篇底部；
+ *  - 点中部的展开 → 平滑滚到露出展开详情底边，不把标题顶出视口，也不拽到全篇底部；
  *  - 点不可展开行 / summary 内的复制预览按钮 → 不动滚动也不停跟随；
  *  - 「显示更早」类上方前插 → 锚点元素在屏幕上原地不动；
  *  - 高度过渡期间平滑跟滚，用户一滚轮/触摸立即停。 */
@@ -977,7 +977,7 @@ onMounted(async () => {
       prevH = h
 
 
-      if (ui.stick) requestAnimationFrame(() => scrollToBottom(false))
+      if (ui.stick) pinBottomImmediate()
 
 
     })
@@ -1026,7 +1026,7 @@ onMounted(async () => {
     messagesRO = new ResizeObserver(() => {
 
 
-      if (liveHere.value && ui.stick) scrollToBottom(false)
+      if (liveHere.value && ui.stick) pinBottomImmediate(state.activeId)
 
 
     })
@@ -1213,6 +1213,10 @@ onUnmounted(() => {
           :error="it.isLive ? live.error : it.m.error"
           :reasoning="it.isLive ? live.reasoning : it.m.reasoning"
           :think-segs="it.isLive ? live.thinkSegs : it.m.thinkSegs"
+          :reasoning-live="it.isLive ? live.reasoningLive : undefined"
+          :reasoning-seg-at="it.isLive ? live.reasoningSegAt : undefined"
+          :reasoning-seg-tl="it.isLive ? live.reasoningSegTl : undefined"
+          :reasoning-seg-offset="it.isLive ? live.reasoningSegOffset : undefined"
           :reasoning-dur="it.isLive ? live.reasoningDur : it.m.reasoningDur"
           :reasoning-sec="it.isLive ? live.reasoningSec : undefined"
           :todo="it.isLive ? live.todo : it.m.todo"

@@ -189,19 +189,28 @@ async function main() {
   console.log('== persistentPolicy 纯策略单测 ==')
   const {
     resolvePersistentPolicy, planPersistentCompaction, evaluatePersistentBoundary,
-    buildPersistentTaskBoard, buildPersistentCheckpointMessage,
+    buildPersistentTaskBoard, buildPersistentCheckpointMessage, evaluatePersistentEarlyStop, refreshPersistentDeadlineIfDue,
   } = await import('./src/lib/agent/persistentPolicy.ts')
+
+  const realHandoffText = '## 遗留（2 条）1. 火墙最后一次调整没复检。改完后工具轮数到上限，没重新截图确认。回「继续」的话我会：复检火墙效果、继续堆枪身贴花。'
+  const esHit = evaluatePersistentEarlyStop({ enabled: true, forcedFinal: false, cancelled: false, toolRounds: 74, defaultMaxRounds: 120, text: realHandoffText, pendingTodos: [], consecutiveNudges: 0 })
+  check('persistent 74/120 轮以「工具轮数到上限 + 回继续」交接且留自做遗留 → 拦回续做并纠正上限误判',
+    esHit.nudge === true && esHit.reason === 'persistent_false_limit_claim' && esHit.tip.includes('74') && esHit.tip.includes('120'))
+  check('persistent 早停拦截：模型真完成正文 / forcedFinal 保险丝 / 连续拦截满 3 次时不拦截防死循环',
+    !evaluatePersistentEarlyStop({ enabled: true, forcedFinal: false, cancelled: false, toolRounds: 12, defaultMaxRounds: 120, text: '枪身和皮肤与五个技能均已完成并全部截图验证通过。', pendingTodos: [], consecutiveNudges: 0 }).nudge
+    && !evaluatePersistentEarlyStop({ enabled: true, forcedFinal: true, cancelled: false, toolRounds: 120, defaultMaxRounds: 120, text: realHandoffText, pendingTodos: [], consecutiveNudges: 0 }).nudge
+    && !evaluatePersistentEarlyStop({ enabled: true, forcedFinal: false, cancelled: false, toolRounds: 74, defaultMaxRounds: 120, text: realHandoffText, pendingTodos: [], consecutiveNudges: 3 }).nudge)
 
   const npPol = resolvePersistentPolicy(false)
   const pPol = resolvePersistentPolicy(true)
   check('非 persistent 保持原策略值（300s 超时/12k 思考硬闸/5 轮打转/1 次断流重试/无 token 保险丝）',
     npPol.upstreamTimeoutMs === 300_000 && npPol.reasoningHardCapChars === 12_000 && npPol.stallRounds === 5 && npPol.stallRetryMax === 1 && npPol.maxTokens === 16_384 && npPol.tokenFuse === 0)
-  check('persistent 默认策略（30min 单请求超时/120s 首字/8h 墙钟保险丝/1000 万 token 安全上限/15 轮全局打转/压缩间隔 3 轮/思考硬闸无限）',
-    pPol.upstreamTimeoutMs === 1_800_000 && pPol.firstTokenTimeoutMs === 120_000 && pPol.wallClockFuseMs === 28_800_000 && pPol.tokenFuse === 10_000_000
-    && pPol.stallRounds === 15 && pPol.compactMinIntervalRounds === 3 && pPol.reasoningHardCapChars === Number.POSITIVE_INFINITY && pPol.maxTokens === 65_536)
+  check('persistent 默认策略（30min 单请求超时/120s 首字/Codex 24h 墙钟 + 12h 自动续期/默认无 token 上限/15 轮全局打转/压缩间隔 3 轮/思考硬闸无限）',
+    pPol.upstreamTimeoutMs === 1_800_000 && pPol.firstTokenTimeoutMs === 120_000 && pPol.wallClockFuseMs === 86_400_000 && pPol.wallClockRefreshMs === 43_200_000 && pPol.tokenFuse === 0
+    && pPol.stallRounds === 15 && pPol.compactMinIntervalRounds === 3 && pPol.reasoningHardCapChars === Number.POSITIVE_INFINITY && pPol.maxTokens === 65_536 && npPol.wallClockRefreshMs === 0)
   const customPol = resolvePersistentPolicy(true, { persistent_max_minutes: 10, stall_rounds: 20, upstream_timeout_ms: 999_999_999, persistent_max_ms: 0, persistent_token_hard: 2_000_000 })
   check('persistent 参数覆盖与保险丝关闭（persistent_max_ms=0 / persistent_token_hard=0 关闭，越界参数夹到上下限）',
-    customPol.stallRounds === 20 && customPol.upstreamTimeoutMs === 7_200_000 && customPol.wallClockFuseMs === 0 && customPol.tokenFuse === 2_000_000
+    customPol.stallRounds === 20 && customPol.upstreamTimeoutMs === 7_200_000 && customPol.wallClockFuseMs === 0 && customPol.wallClockRefreshMs === 0 && customPol.tokenFuse === 2_000_000
     && resolvePersistentPolicy(true, { persistent_token_hard: 0 }).tokenFuse === 0
     && resolvePersistentPolicy(true, { persistent_checkpoint_rounds: 4 }).checkpointRounds === 10)
 
@@ -230,6 +239,24 @@ async function main() {
     && evaluatePersistentBoundary({ ...bBase, usagePrompt: 10_000_001 }).action === 'forced_final'
     && evaluatePersistentBoundary({ ...bBase, usagePrompt: 10_000_001, tokenFuse: 0 }).action === 'checkpoint'
     && evaluatePersistentBoundary({ ...bBase, nextCheckpointRound: 200, nextCheckpointPrompt: 6_000_000 }).action === 'continue')
+  check('persistent 默认 tokenFuse 按加权预算判（缓存命中占 94% 时不误杀），显式 persistent_token_hard 仍按总输入判',
+    evaluatePersistentBoundary({ ...bBase, usagePrompt: 10_000_000, weightedBudgetTokens: 1_530_000, tokenFuseExplicit: false }).action !== 'forced_final'
+    && evaluatePersistentBoundary({ ...bBase, usagePrompt: 10_000_001, weightedBudgetTokens: 10_000_001, tokenFuseExplicit: false }).action === 'forced_final'
+    && evaluatePersistentBoundary({ ...bBase, usagePrompt: 10_000_001, weightedBudgetTokens: 500_000, tokenFuseExplicit: true }).action === 'forced_final'
+    && resolvePersistentPolicy(true, {}).tokenFuseExplicit === false
+    && resolvePersistentPolicy(true, { persistent_token_hard: 2_000_000 }).tokenFuseExplicit === true)
+
+  {
+    const t0 = Date.UTC(2026, 11, 31, 12, 0, 0)
+    const r1 = refreshPersistentDeadlineIfDue({ nowMs: t0 + 11 * 3_600_000, lastRefreshMs: t0, budgetMs: 86_400_000, refreshMs: 43_200_000 })
+    const r2 = refreshPersistentDeadlineIfDue({ nowMs: t0 + 12 * 3_600_000, lastRefreshMs: t0, budgetMs: 86_400_000, refreshMs: 43_200_000 })
+    check('Codex 滚动 deadline：11h 未续期，满 12h 自动顺延新 24h deadline 并输出 UTC deadline 文案',
+      r1.refreshed === false && r2.refreshed === true && r2.deadlineMs === t0 + 12 * 3_600_000 + 86_400_000
+      && r2.message === `The task deadline is ${new Date(r2.deadlineMs).toISOString()}.`)
+    check('滚动 deadline 剩余 ≤0 时边界触发 forced_final（而正剩余不触发墙钟停）',
+      evaluatePersistentBoundary({ ...bBase, remainingWallMs: 0 }).action === 'forced_final'
+      && evaluatePersistentBoundary({ ...bBase, remainingWallMs: 3_600_000 }).action !== 'forced_final')
+  }
 
   const board = buildPersistentTaskBoard({
     goal: '完成全仓重构并跑通测试', toolRounds: 12, modifiedFiles: ['a.ts', 'b.ts'], lastWriteRound: 10, lastVerifyRound: 11,
@@ -315,16 +342,17 @@ async function main() {
     check('persistent 长链路相位机终态 done 且无非法迁移',
       endPhaseEv >= 1 && phaseEvA.length > 0 && Number((wireA.filter((e) => e.type === 'turn_end').pop())?.invalidTransitions || 0) === 0)
 
-    // B. 非 persistent 同模型仍在软闸处强制收尾（默认护栏不回归）
+    // B. 非 persistent 默认无工具轮数上限（思考档只代表思考深度）：跑满模型自己的 40 轮自行交付；显式 max_rounds 仍生效
     const evsB = await runSseChat(base, H, {
       conv_id: 'conv_p_np', model: 'm-p-np', thinking: 'high', ws_id: wsId,
       messages: [{ role: 'user', content: '普通模式对照任务' }],
     })
     const wireB = readWireEvents(dataDir, 'conv_p_np', 500)
     const endB = wireB.filter((e) => e.type === 'turn_end').pop()
-    check('非 persistent（high）不按默认累计 token 软闸提前停，跑满 30 轮默认步数上限走 tool_limit 收尾且 <40 轮',
-      evsB.some((e) => e.status === 'tool_limit') && Number(endB?.toolRounds || 0) < 40 && evsB.some((e) => e.delta === '普通模式收尾摘要'),
+    check('非 persistent（high）默认不按累计 token 也不按 30 轮上限停，跑满模型 40 轮自行交付、无 tool_limit',
+      !evsB.some((e) => e.status === 'tool_limit') && Number(endB?.toolRounds || 0) === 40 && evsB.some((e) => e.delta === '长任务完成交付'),
       JSON.stringify({ toolRounds: endB?.toolRounds, limits: evsB.filter((e) => e.status === 'tool_limit').length }))
+    // 显式 max_rounds 收口契约由 test-turn-limits.mjs（max_rounds=5/10 独立模型）覆盖
 
     // C. 思考 1.2 万字硬闸：persistent 豁免，high 仍触发 reasoning_capped 并关思考(off)续答
     const evsC1 = await runSseChat(base, H, {

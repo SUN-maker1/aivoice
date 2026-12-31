@@ -3,7 +3,12 @@
 
 export type TaskRhythmKind = 'single-shot' | 'quick-edit' | 'visual' | 'engineering' | 'reasoning' | null
 
-const EXPLICIT_SINGLE_RE = /一次性(?:给我|写完|生成|输出|做完)|直接给(?:出|我)?完整|完整文件|不要拆|别拆|一次写完/i
+export const EXPLICIT_FULL_FILE_RE = /一次性(?:给我|写完|生成|输出|做完)|直接给(?:出|我)?完整|完整文件|不要拆|别拆|一次写完|(?:整个|全文|整份|整体)(?:重新生成|重写|重做)|全部重写|全量重写|full\s*rewrite/i
+const EXPLICIT_SINGLE_RE = EXPLICIT_FULL_FILE_RE
+
+export function wantsExplicitFullFile(text: string): boolean {
+  return EXPLICIT_FULL_FILE_RE.test(String(text || ''))
+}
 const READ_ONLY_QA_RE = /只回答|只列|只描述|仅回答|不要修改|不要改|不要动|不改任何|无需修改/i
 const EXPLICIT_WRITE_RE = /改成|改为|改名为|新增|新建|写入|修复|实现|创建一个|写一个|生成/i
 const QUICK_EDIT_RE = /把[\s\S]{1,60}?(?:改(?:成|为)|(?<!替)换(?:成|为)(?!什么)|调成|改名(?:为|成))|改一下|改个|微调|调一下|(?:修改|调整).{1,14}(?:参数|数值|颜色|字号|大小|透明度|位置|文案|文字|配置)/i
@@ -29,12 +34,37 @@ export function classifyTaskRhythm(userText: string, hasWorkspace: boolean): Tas
   return null
 }
 
-export function taskRhythmCard(userText: string, hasWorkspace: boolean): string | null {
-  const kind = classifyTaskRhythm(userText, hasWorkspace)
+/** 结合本会话最近几条用户消息解析节奏：「继续…」类短追问本身缺视觉关键词时，回退到最近一条能识别的任务文本，避免绕过看图门禁或把视觉任务掉回 30 轮。 */
+export function resolveContextTaskRhythm(userText: string, recentPriorUserTexts: readonly string[], hasWorkspace: boolean): TaskRhythmKind {
+  const direct = classifyTaskRhythm(userText, hasWorkspace)
+  if (direct) return direct
+  for (const prior of recentPriorUserTexts) {
+    const pk = classifyTaskRhythm(prior, hasWorkspace)
+    if (pk) return pk
+  }
+  return null
+}
+
+/** persistent 长任务提示（忠实提炼 Codex models.json persistent_instructions 的核心原则，剔除 Codex 专有工具名，不改用户思考档）。 */
+export function persistentRhythmCard(kind: TaskRhythmKind): string {
+  const tail = kind === 'visual'
+    ? '视觉/网页改动每一组落盘后都必须用 ws_browser screenshot（或带 js 一次改状态再截图）亲眼看图复检，最后修改未复检就绝不准交总结。'
+    : '每一组代码/文件改动落盘后都跑最小可验证命令确认结果，再推进下一项。'
+  return [
+    '【Persistent mode instructions · 持续模式（对齐 Codex persistent 语义）】从现在起本会话处于持续模式，直到用户明确停止、取消或改向。',
+    '1. 目标与主动性：主动预判并完成对用户底层目标有用的后续工作，不把第一个「还行」的结果当终点；部分进展、遇到障碍或收益递减都不是停手理由，换方法排查与验证。不做无意义、偏离目标或用户明确禁止的改动。',
+    `2. 执行与验证：${tail}需要查看当前时间可调用 current_time 工具。长操作跟进到底，不把中间结果或不变的状态当成完成。`,
+    '3. 结束前自问（关键）：在准备结束回合前问自己——「如果用户只回复一句 keep going（继续），我下一步会做什么？」只要那件有意义的事仍在任务范围内且能完成、改进或验证结果，现在就当场做完并重新评估，绝不把「回继续 / 你发个继续我再做」推给用户。',
+    '4. 最终正文即终局：发出最终回答正文会立即结束整个回合。只要还有未完成的活跃目标或有价值的后续工作，就不要只用正文汇报进度结束回合——用简短过程说明同步里程碑后立刻继续调用工具。只有当你已完成并验证了用户的全部活跃目标、或遇到必须由用户本人介入的外部条件（人工登录/关键方向拍板）、或额度耗尽时，才可输出最终交付说明。用户的新补充请求视为叠加任务，除非其明确改向或叫停。',
+  ].join('\n')
+}
+
+export function taskRhythmCard(userText: string, hasWorkspace: boolean, kindOverride?: TaskRhythmKind): string | null {
+  const kind = kindOverride !== undefined ? kindOverride : classifyTaskRhythm(userText, hasWorkspace)
   if (!kind) return null
   switch (kind) {
     case 'visual':
-      return '【本轮执行节奏 · 视觉骨架优先】本轮是视觉/网页/动画创作：第 1 轮把整体构图机位、主体比例位置、光影色彩基调与模块结构想清楚，尽快写出能完整跑起来、材质基调到位的最小骨架（用户指定新建目录就放新目录；默认大场景可拆成主 HTML + 少量本地 JS 模块分别写，单文件大小以单次输出能完整闭合 JSON 为准；若用户明确要求一次性写完整文件、集中在一个文件里或不要拆模块，尊重其单文件/完整文件结构要求直接写完整，但仍必须截图看图验证；用户明说不看现有文件就直接写新文件、不探查旧工程，也不要花轮次读 vendor 第三方库源码猜版本）。落盘后用 ws_preview 打开并用 ws_browser screenshot 亲眼看图（截图会自动等待常见加载层淡出并重载最新代码），重点检查：主体完整入镜且构图突出、曝光不过曝洗平也不死黑、材质清晰有层次、所有文字对比度足够且不被边缘裁切。用 2～4 轮有重点的修改提升画面质感，改完就截图对比；动画随时间变化时固定到同一时刻再对比截图，不要拿不同时刻的画面互调参数（ws_browser 可直接用 action=screenshot 带 js 参数先固定状态再截图，或 action=eval 带 screenshot:true 一次拿图，不必拆成两轮）。效率要求：同文件多处小改合并进一个 ws_edit_file 的 edits 数组一次提交，不同文件独立修改在同一轮并行发起多个 tool_calls，别一轮只改一两行把步数耗尽；新大模块按内聚功能分文件写，避免为追加代码把一轮拆成五六次小追加。RGB 像素均值只用于排查黑屏，不算看图验收。已定位的明确问题当场改完并复检，不要只列问题说「回继续」把收尾推给用户。'
+      return '【本轮执行节奏 · 视觉骨架优先】本轮是视觉/网页/动画创作：第 1 轮把整体构图机位、主体比例位置、光影色彩基调与模块结构想清楚，尽快写出能完整跑起来、材质基调到位的最小骨架（用户指定新建目录就放新目录；默认大场景可拆成主 HTML + 少量本地 JS 模块分别写，单文件大小以单次输出能完整闭合 JSON 为准；若用户明确要求一次性写完整文件、集中在一个文件里或不要拆模块，尊重其单文件/完整文件结构要求直接写完整，但仍必须截图看图验证；用户明说不看现有文件就直接写新文件、不探查旧工程，也不要花轮次读 vendor 第三方库源码猜版本）。落盘后用 ws_preview 打开并用 ws_browser screenshot 亲眼看图（截图会自动等待常见加载层淡出并重载最新代码），重点检查：主体完整入镜且构图突出、曝光不过曝洗平也不死黑、材质清晰有层次、所有文字对比度足够且不被边缘裁切。用 2～4 轮有重点的修改提升画面质感，改完就截图对比；动画随时间变化时固定到同一时刻再对比截图，不要拿不同时刻的画面互调参数（ws_browser 可直接用 action=screenshot 带 js 参数先固定状态再截图，或 action=eval 带 screenshot:true 一次拿图，不必拆成两轮）。效率要求：同文件多处小改合并进一个 ws_edit_file 的 edits 数组一次提交，不同文件独立修改在同一轮并行发起多个 tool_calls，别一轮只改一两行把步数耗尽；新大模块按内聚功能分文件写，避免为追加代码把一轮拆成五六次小追加。已存在的大文件（或本轮已写过的整页骨架）后续修改一律用 ws_edit_file 合并 edits 局部精修，禁止每轮 ws_write_file 整文件重发全文（除非用户明确要求全文重写）。RGB 像素均值只用于排查黑屏，不算看图验收。已定位的明确问题当场改完并复检，不要只列问题说「回继续」把收尾推给用户。'
     case 'engineering':
       return '【本轮执行节奏 · 工程迭代】本轮是工程代码任务：先读关键接口契约再动手（用户明确禁止读文件时遵其要求），按模块分文件落地，避免单条超大写入 JSON 被输出上限截断；写完运行针对性测试/构建获取真实反馈再继续。已定位明确改法的 bug 当场修到验证通过，不要仅输出方案后让用户「回继续」。'
     case 'quick-edit':

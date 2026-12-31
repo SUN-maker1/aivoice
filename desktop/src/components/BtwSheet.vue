@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../lib/i18n'
-import { nextTick, ref } from 'vue'
-import { activeConv, state } from '../lib/state'
+import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { activeConv, state, ui } from '../lib/state'
 import { withToken, apiHeaders } from '../lib/api'
 import Icon from './Icon.vue'
 
@@ -18,6 +18,20 @@ function show() {
   nextTick(() => inp.value?.focus())
 }
 defineExpose({ show })
+
+function onEscKey(e: KeyboardEvent) {
+  if (e.key === 'Escape' && open.value && !e.isComposing) {
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    open.value = false
+  }
+}
+watch(
+  () => [ui.modelSheet, ui.settings, ui.toolSheet, ui.kbSheet, ui.fsSheet, ui.wsSheet],
+  (vals) => { if (vals.some(Boolean)) open.value = false },
+)
+onMounted(() => window.addEventListener('keydown', onEscKey, true))
+onUnmounted(() => window.removeEventListener('keydown', onEscKey, true))
 
 async function ask() {
   const q = question.value.trim()
@@ -42,8 +56,7 @@ async function ask() {
 </script>
 
 <template>
-  <Transition name="cpal">
-    <div v-if="open" class="btw-backdrop" @click="open = false">
+  <div v-if="open" class="btw-backdrop" @click="open = false">
       <div class="btw" @click.stop>
         <div class="btw-head">
           <Icon name="message" :size="14" />
@@ -59,8 +72,7 @@ async function ask() {
           <div v-else class="btw-tip">{{ t('这个问题不会加到主对话里，也不占它的上下文。回答仅用于当下的参考。') }}</div>
         </div>
       </div>
-    </div>
-  </Transition>
+  </div>
 </template>
 
 <style scoped>

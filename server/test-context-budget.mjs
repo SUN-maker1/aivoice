@@ -84,9 +84,9 @@ async function main() {
   const savedPct = Math.round((1 - newPolicy.cumulative / oldPolicy.cumulative) * 100)
   console.log(`  旧策略：15 轮累计 ${oldPolicy.cumulative} tok，末轮 ${oldPolicy.finalPrompt} tok`)
   console.log(`  新策略：15 轮累计 ${newPolicy.cumulative} tok，末轮 ${newPolicy.finalPrompt} tok（省 ${savedPct}%）`)
-  // 常驻核心工具含 show_widget 与视觉自检 ws_preview/ws_browser 后共 24 个完整 schema（较 22 基线增约 550 token），阈值相应校准，仍约束折叠有显著节省与有界末轮
+  // 常驻核心 24 个完整 schema + 精简常驻委派 CORE_AGENT_SCHEMA（ws_agent 约 400 token）：末轮阈值校准到 19k 内，仍严格约束折叠有 ≥32% 节省
   check('15 轮累计输入下降 ≥32%（24 常驻核心基线）', savedPct >= 32, `saved=${savedPct}%`)
-  check('末轮请求控制在 18.2k tokens 内（24 常驻核心基线）', newPolicy.finalPrompt < 18_200, String(newPolicy.finalPrompt))
+  check('末轮请求控制在 19k tokens 内（含精简常驻委派 ws_agent）', newPolicy.finalPrompt < 19_000, String(newPolicy.finalPrompt))
   const loop30 = simulateCompileLoop(30, { rawCap: 4000, startFoldRound: 2, keepRecent: 3, foldChars: 1000 })
   check('30 轮极限循环末轮仍 < 23.8k tokens（24 常驻核心基线）', loop30.finalPrompt < 23_800, String(loop30.finalPrompt))
 

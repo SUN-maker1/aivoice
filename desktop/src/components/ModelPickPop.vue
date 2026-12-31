@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t } from '../lib/i18n'
 import { computed, nextTick, ref, watch } from 'vue'
-import { state, toast } from '../lib/state'
+import { state, ui, toast } from '../lib/state'
 import { loadProviders, selectModel, openModelSheet, updateProviderModels } from '../lib/api'
 import { modelMeta, modelTier } from '../lib/models'
 import Icon from './Icon.vue'
@@ -153,7 +153,13 @@ async function pick(prov: any, m: string) {
 }
 
 function close() {
+  if (ui.focus === 'pop:model') ui.focus = ''
   emit('close')
+}
+function onAddModelEnter(e: KeyboardEvent, prov: any) {
+  if (e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  void submitAddModel(prov)
 }
 </script>
 
@@ -163,6 +169,7 @@ function close() {
     :anchor="anchor"
     align="end"
     :width="460"
+    :height="420"
     :max-height="620"
     :top-reserve="46"
     :scroll="false"
@@ -220,7 +227,7 @@ function close() {
                   spellcheck="false"
                   autocomplete="off"
                   :disabled="addingModel"
-                  @keydown.enter.prevent="submitAddModel(g.prov)"
+                  @keydown.enter="onAddModelEnter($event, g.prov)"
                 />
                 <button type="button" :disabled="addingModel" @click="submitAddModel(g.prov)">{{ addingModel ? t('添加中…') : t('添加') }}</button>
               </div>

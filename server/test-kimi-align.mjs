@@ -284,8 +284,13 @@ async function main() {
       messages: [{ role: 'user', content: '执行一次计数命令' }, { role: 'assistant', content: '第一轮完成' }, { role: 'user', content: '第二轮重放同ID（测试）' }],
     })
     const counterTxt = readFileSync(join(wsDir, 'count.txt'), 'utf-8').trim().split('\n').filter(Boolean)
-    check('同一 tool_call_id 在模拟重启后重放时直接复用 wire 结果，真实命令只执行 1 次',
-      evsB1.some((e) => e.delta === '第一轮完成') && evsB2.some((e) => e.delta === '第二轮完成') && counterTxt.length === 1,
+    const turnB1 = readWireEvents(dataDir, 'conv_dup', 500).find((e) => e.type === 'llm_response')?.turn
+    const sameTurnRec = turnB1 ? lookupWireToolResult(dataDir, 'conv_dup', 'call_fixed_dup_1', turnB1) : null
+    const otherTurnRec = lookupWireToolResult(dataDir, 'conv_dup', 'call_fixed_dup_1', 'brand_new_turn_id')
+    check('清内存模拟重启后：同一 turn 仍能从磁盘 wire 重建幂等结果（跨轮不串）',
+      !!sameTurnRec && otherTurnRec === null, JSON.stringify({ turnB1, hasSame: !!sameTurnRec, other: otherTurnRec }))
+    check('新用户回合复用同一 tool_call_id 视为新调用真实执行（不再错误返回旧结果跳过副作用），两轮各执行 1 次',
+      evsB1.some((e) => e.delta === '第一轮完成') && evsB2.some((e) => e.delta === '第二轮完成') && counterTxt.length === 2,
       JSON.stringify({ counterLines: counterTxt, b2Err: evsB2.filter((e) => e.error) }))
 
     // C1. 跨轮摘要遇额度错误：在进主模型前就停止（主模型 0 次调用）

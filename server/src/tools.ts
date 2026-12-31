@@ -6,17 +6,21 @@
 import { spawn, spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { randomBytes } from 'node:crypto'
-import { existsSync, realpathSync, readFileSync, readdirSync, statSync, writeFileSync, appendFileSync, mkdirSync, openSync, readSync, closeSync, unlinkSync, copyFileSync, rmSync, mkdtempSync } from 'node:fs'
+import { existsSync, realpathSync, readFileSync, readdirSync, statSync, writeFileSync, appendFileSync, mkdirSync, openSync, readSync, closeSync, unlinkSync, copyFileSync, rmSync, mkdtempSync, writeSync, createReadStream } from 'node:fs'
+import { readdir as fsReaddir, stat as fsStat } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { diffLines } from 'diff'
 import type { Hono } from 'hono'
+import { boundReadDetailSnippet, boundGrepDetailGroups, capDetailLine, capUiCommandOutput, MODEL_GREP_LINE_MAX_CHARS, UI_GLOB_DETAIL_MAX_FILES } from './lib/tools/detailFormat.js'
 import toolsData from './data/tools.json' with { type: 'json' }
 import type { SessionStore } from './store.js'
 import type { ConfigStore } from './config.js'
 import { loadConfig as loadCfg, apiRoot, authHeaders } from './config.js'
 import { usageOf, estimateCost, thinkingParams, providerForModel } from './llm.js'
 import { llmOnceDetailed } from './lib/llm/llmonce.js'
-import { awaitProviderSlot, isQuotaExhausted, providerRpm } from './failover.js'
+import { awaitProviderSlot, isQuotaExhausted, providerRpm, providerReqKey } from './failover.js'
+import { appendWire, wireLogPath } from './lib/agent/wireLog.js'
+import { SUBAGENT_POLICY, subagentThinkLevel } from './lib/agent/turnPolicy.js'
 import { clipHeadTail, foldStaleToolOutputs, budgetToolResult } from './lib/agent/longtask.js'
 import { extractErrorLine } from './lib/agent/workMemory.js'
 import { discoverProjectSkills, discoverUserSkills, findSkill, mergeSkills, skillDetail } from './lib/agent/skills.js'
@@ -45,7 +49,7 @@ import { describeBinary, hexDump, HEX_MAX_BYTES } from './lib/tools/bininspect.j
 import { wsBackup } from './lib/tools/wsbackup.js'
 import { buildPlan, isWaitingApproval, planApprovedText, READ_ONLY_TOOLS } from './lib/agent/planmode.js'
 import { parseFrontmatter } from './lib/agent/skills.js'
-import { officeToolGate, pathMatchesScope } from './lib/office/policy.js'
+import { officeToolGate, pathMatchesScope, writeScopesOverlap } from './lib/office/policy.js'
 import { lazyRulesForToolPaths } from './lib/agent/workspaceContext.js'
 import { syntaxCheckAsync } from './lib/tools/syntaxCheck.js'
 import { decodeBufferAuto, stripAnsi } from './lib/common/textdecode.js'
@@ -144,6 +148,26 @@ const HIDDEN_TOOLS = new Set([
   'ws_worktree', 'ws_team', 'ws_workflow', 'ws_channel', 'ws_wakeup', 'ws_remote',
   'ws_artifact', 'ws_fork', 'ws_compact', 'ws_notify',
 ])
+/** 精简常驻子代理委派 schema（约 200 token，对齐 CORE_CU_SCHEMA 做法）：让模型在工作区无需先搜工具即可直接派只读子代理，
+ *  同一轮多个只读 ws_agent 调用由主循环 independentToolBatch 并行执行；批量模板 swarm 的 ws_agents 仍走 ws_tool_search 检索激活。 */
+export const CORE_AGENT_SCHEMA = {
+  type: 'function',
+  function: {
+    name: 'ws_agent',
+    description: '派独立上下文子代理干活并回精简汇报（子代理看不到主对话历史，同轮多个只读调用并行执行）。大范围查代码用 explore，审查用 review。',
+    parameters: {
+      type: 'object',
+      properties: {
+        task: { type: 'string', description: '自包含任务书+期望精炼汇报' },
+        kind: { type: 'string', enum: ['explore', 'coder', 'plan', 'review'], description: '默认explore只读；coder可写需paths' },
+        paths: { type: 'array', items: { type: 'string' }, description: 'coder限定写入路径前缀' },
+        resume: { type: 'string', description: '可选复用子代理ID续问' },
+      },
+      required: ['task'],
+    },
+  },
+}
+
 function leanSchema(tool: any): any {
   const f = tool.function || {}
   const firstLine = String(f.description || '').split('\n')[0]?.slice(0, 60) || ''
@@ -189,9 +213,11 @@ export function selectToolSpec(body: Cfg): any[] {
     seen.add(name)
     if (body._plan_active && !READ_ONLY_TOOLS.has(name)) continue
     if (full || CORE_TOOLS.has(name)) spec.push(t)
+    else if (name === 'ws_agent' && body.ws_id && !body._plan_active) continue // 下方注入精简常驻 schema，避免重复占位或同时出现在延迟目录
     else if (!HIDDEN_TOOLS.has(name) && officeToolGate(body, name, {}).ok) deferred.push(name)
   }
   if (!full && !body._plan_active) spec.push(CORE_CU_SCHEMA)
+  if (!full && !body._plan_active && body.ws_id && officeToolGate(body, 'ws_agent', {}).ok) spec.push(CORE_AGENT_SCHEMA)
   if (deferred.length) {
     const idx = spec.findIndex((t) => t.function?.name === 'ws_tool_search')
     if (idx >= 0) {
@@ -366,6 +392,83 @@ export function readWindow(totalLines: number, offset: number, limit: number): {
   const total = Math.max(0, totalLines)
   const end = Math.min(start + req, total)
   return { start, end, truncated: end < total }
+}
+
+export const LARGE_FILE_STREAM_BYTES = 2 * 1024 * 1024
+
+/** 大文件流式行窗口读取：逐 64KB 块解码并切行，只保留目标窗口行（负 offset 用环形数组），绝不把全文件行数组留在内存。 */
+export function readLargeLinesWindow(
+  target: string,
+  offset: number,
+  limit: number,
+  rawOffset: number,
+): Promise<{ totalLines: number; startIdx: number; selected: string[] }> {
+  return new Promise((resolveP, rejectP) => {
+    const reqLines = limit > 0 ? Math.min(Math.trunc(limit), READ_MAX_LINES) : READ_MAX_LINES
+    const isNeg = rawOffset < 0
+    // 正 offset 的 0-based 起点与 readWindow 对齐：offset<=1 时为 0，否则 offset-1
+    const startIdx = isNeg ? 0 : Math.max(0, Math.max(1, Math.trunc(offset) || 1) - 1)
+    const selected: string[] = []
+    const ring: Array<string | undefined> = new Array(Math.max(1, reqLines))
+    let ringFilled = 0
+    let ringCursor = 0
+    let lineNo0 = 0 // 0-based 当前完整行号
+    let carry = ''
+    let endsWithNl = false
+    let mode: 'utf-8' | 'gbk' = 'utf-8'
+    let decoder = new TextDecoder('utf-8')
+    const probe = new TextDecoder('utf-8', { fatal: true })
+    const cleanLine = (s: string) => {
+      const t = s.endsWith('\r') ? s.slice(0, -1) : s
+      return t.length > READ_MAX_CHARS ? `${t.slice(0, READ_MAX_CHARS)}…（该行超长已截断）` : t
+    }
+    const acceptLine = (rawLine: string) => {
+      const ln = cleanLine(rawLine)
+      if (isNeg) {
+        ring[ringCursor] = ln
+        ringCursor = (ringCursor + 1) % ring.length
+        ringFilled = Math.min(ringFilled + 1, ring.length)
+      } else if (lineNo0 >= startIdx && lineNo0 < startIdx + reqLines) {
+        selected.push(ln)
+      }
+      lineNo0++
+    }
+    const feed = (d: Buffer, final: boolean) => {
+      if (!final && d.length) {
+        if (mode === 'utf-8') {
+          try { probe.decode(d, { stream: true }) } catch { mode = 'gbk'; decoder = new TextDecoder('gbk') }
+        }
+      }
+      const text = final ? decoder.decode() : decoder.decode(d, { stream: true })
+      if (text) { endsWithNl = text.endsWith('\n'); carry += text }
+      if (carry.length > READ_MAX_CHARS * 4 && !carry.includes('\n')) carry = carry.slice(0, READ_MAX_CHARS)
+      const parts = carry.split('\n')
+      carry = parts.pop() ?? ''
+      for (const p of parts) acceptLine(p)
+      if (final) {
+        if (carry.length > 0 || lineNo0 === 0 || endsWithNl) acceptLine(carry)
+      }
+    }
+    const rs = createReadStream(target, { highWaterMark: 64 * 1024 })
+    rs.on('data', (chunk) => { try { feed(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk), false) } catch (e) { rs.destroy(e as Error) } })
+    rs.on('error', (e) => rejectP(e))
+    rs.on('end', () => {
+      try {
+        feed(Buffer.alloc(0), true)
+        const totalLines = lineNo0
+        if (isNeg) {
+          const ringOut: string[] = []
+          for (let i = 0; i < ringFilled; i++) ringOut.push(String(ring[(ringCursor - ringFilled + i + ring.length) % ring.length] || ''))
+          const firstStoredIdx = totalLines - ringOut.length
+          const wantStart = Math.max(0, totalLines + rawOffset)
+          const relStart = Math.max(0, Math.min(ringOut.length, wantStart - firstStoredIdx))
+          resolveP({ totalLines, startIdx: wantStart, selected: ringOut.slice(relStart, relStart + reqLines) })
+        } else {
+          resolveP({ totalLines, startIdx, selected })
+        }
+      } catch (e) { rejectP(e) }
+    })
+  })
 }
 
 // —— 行级 diff（{t,s,a,b}）：UI 明细全量保留，不截断行、不折叠上下文、不限制行数 ——
@@ -725,8 +828,19 @@ interface BgTask {
   consumed: boolean
   /** 完整输出落盘路径（Kimi Code TaskOutput 同款：返回 output_path，用 Read 分页看全量） */
   outputPath?: string
+  /** 已收尾标记：settleBgTask 幂等保护 */
+  settled?: boolean
+  /** exit 后等待 stdio 管道排空的超时器（防孙进程继承句柄挂住 close） */
+  exitTimer?: NodeJS.Timeout | null
+  _cleanupIo?: () => void
+  _ioDropped?: boolean
 }
 const BG_TASKS = new Map<string, BgTask>()
+let lastBgFileGcAt = 0
+/** 内存中只保留最近 256K 字符滚动尾部（Codex EXEC_OUTPUT_MAX_BYTES 同款有界保留思路），全量字节始终写入 outputPath 文件 */
+export const BG_MEM_MAX_CHARS = 262_144
+/** 子进程 exit 后最多再等 stdio 管道收尾的时间（对齐 Codex IO_DRAIN_TIMEOUT_MS 防孙进程继承管道导致永久挂起） */
+export const PROC_EXIT_DRAIN_MS = 800
 /** 后台任务输出落盘目录（dataDir/bg_output），让 TaskOutput 能返回 output_path 供分页读 */
 function bgOutputPath(cfgStore: ConfigStore | undefined, tid: string): string {
   const dir = String(cfgStore?.dataDir || '').trim()
@@ -750,6 +864,8 @@ type AgentSessionRec = {
   role: string; task: string; parent: string; status: string; done: boolean; report: string; ts: number; readonly: boolean
   model?: string; thinking?: string; err?: string; steps?: string[]; startedAt?: number; ctx?: ToolCtx
   history?: Array<{ role: string; content: string }>
+  write_scopes?: string[]
+  wire_path?: string
 }
 const AGENT_SESSIONS = new Map<string, AgentSessionRec>()
 const AGENT_SESSIONS_MAX = 40
@@ -761,7 +877,7 @@ export function listAgentSessions(): Cfg[] {
     .sort((a, b) => b[1].ts - a[1].ts)
     .map(([id, a]) => ({
       id, conv_id: a.parent, task: a.task, role: a.role, model: a.model || '', team: a.parent,
-      status: a.status, readonly: a.readonly, write_scopes: a.readonly ? [] : ['workspace'],
+      status: a.status, readonly: a.readonly, write_scopes: a.readonly ? [] : (a.write_scopes || []),
       report: a.report || '', error: a.err || '', steps: (a.steps || []).slice(-40),
       secs: a.startedAt ? Math.max(0, ((a.done ? a.ts : now) - a.startedAt) / 1000) : null,
       ts: a.ts,
@@ -793,6 +909,23 @@ function bgGc(): void {
   for (const [k, t] of BG_TASKS) {
     if ((t.done && now - t.ts > 3600_000) || now - t.ts > 24 * 3600_000) BG_TASKS.delete(k)
   }
+  // 前台命令也会先落 outputPath 再决定是否转后台：每 5 分钟顺带清理超过 24 小时的孤儿日志文件（跳过仍在运行的任务文件）
+  if (now - lastBgFileGcAt > 300_000) {
+    lastBgFileGcAt = now
+    try {
+      const sample = [...BG_TASKS.values()].find((t) => t.outputPath)?.outputPath
+      const dir = sample ? dirname(sample) : ''
+      if (dir && existsSync(dir)) {
+        const livePaths = new Set([...BG_TASKS.values()].filter((t) => !t.done && t.outputPath).map((t) => t.outputPath))
+        for (const fn of readdirSync(dir)) {
+          if (!fn.endsWith('.log')) continue
+          const full = join(dir, fn)
+          if (livePaths.has(full)) continue
+          try { if (now - statSync(full).mtimeMs > 24 * 3600_000) unlinkSync(full) } catch { /* ignore */ }
+        }
+      }
+    } catch { /* 文件清理失败不影响任务 */ }
+  }
 }
 
 /** 前端 /api/tasks 与 /api/events 共用的后台任务视图（字段与 desktop/src/lib/api.ts 的 BTask 对齐） */
@@ -817,7 +950,7 @@ function bgTaskView(t: BgTask): BgTaskView {
     ts: t.ts,
     secs: Math.max(0, Math.round((Date.now() - t.ts) / 1000)),
     conv_id: t.conv_id || '',
-    out_tail: t.buf.replace(/\r\n/g, '\n').trim().slice(-1200),
+    out_tail: t.buf.slice(-2000).replace(/\r\n/g, '\n').trim().slice(-1200),
     consumed: t.consumed,
     output_path: t.outputPath,
   }
@@ -833,11 +966,15 @@ function notifyBtask(t: BgTask): void {
     try { fn(view) } catch { /* 单个订阅者异常不影响其它订阅者 */ }
   }
 }
-/** 任务进入终态：唤醒所有挂起等待者，再广播状态变化 */
+/** 任务进入终态：先冲刷解码尾字节并关闭输出文件句柄，再唤醒所有挂起等待者并广播状态变化（幂等） */
 function settleBgTask(t: BgTask, code: number | null): void {
-  if (t.done) return
+  if (t.done || t.settled) return
+  t.settled = true
   t.done = true
-  t.exit = code
+  if (t.exitTimer) { clearTimeout(t.exitTimer); t.exitTimer = null }
+  try { t._cleanupIo?.() } catch { /* 清理 IO 失败不阻塞收尾 */ }
+  t._cleanupIo = undefined
+  t.exit = code ?? t.exit ?? -1
   t.ts = Date.now()
   const waiters = t.waiters.splice(0)
   for (const w of waiters) {
@@ -942,22 +1079,69 @@ export function waitBgTaskDone(id: string, timeoutMs = BTASK_TIMEOUT_MS, isCance
 }
 
 function bgReader(t: BgTask): void {
-  // 保留原始字节再整段解码：Windows 下 cl/msbuild/gcc 中文输出是 GBK（ACP），
-  // 直接 toString('utf-8') 会把编译错误喂成乱码；多字节字符跨 chunk 分裂也要整段解码才正确。
-  let raw: Buffer = Buffer.alloc(0)
-  const append = (d: Buffer) => {
-    raw = raw.length ? Buffer.concat([raw, d]) : d
-    // UI 输出全量保留，不再滚动丢弃前段；完整输出同时落盘，模型侧读增量时再按预算精简
-    t.buf = stripAnsi(decodeBufferAuto(raw))
-    if (t.outputPath) {
-      try { appendFileSync(t.outputPath, d) } catch { /* 落盘失败不影响主流程 */ }
+  // O(1)/分片 流式解码 + 有界内存尾部 + 单文件句柄持续落盘：
+  // 旧实现每个分片都对全部历史字节 concat + UTF-8/GBK 全量重解码（5MB 输出实测纯 CPU 卡主线程 24s），且 buf 无上限。
+  // 用 TextDecoder {stream:true} 增量解码正确处理多字节跨块；UTF-8 严格探测遇非法字节才切 GBK 解码器。
+  let fd: number | null = null
+  if (t.outputPath) {
+    try { fd = openSync(t.outputPath, 'w') } catch { fd = null }
+  }
+  let mode: 'utf-8' | 'gbk' | 'utf-16le' | 'utf-16be' | null = null
+  const utf8Probe = new TextDecoder('utf-8', { fatal: true })
+  let decoder = new TextDecoder('utf-8')
+  const decodePiece = (d: Buffer, final: boolean): string => {
+    if (final) return stripAnsi(decoder.decode())
+    if (!d.length) return ''
+    if (!mode) {
+      if (d.length >= 2 && d[0] === 0xff && d[1] === 0xfe) { mode = 'utf-16le'; decoder = new TextDecoder('utf-16le') }
+      else if (d.length >= 2 && d[0] === 0xfe && d[1] === 0xff) { mode = 'utf-16be'; decoder = new TextDecoder('utf-16be') }
+      else {
+        try { utf8Probe.decode(d, { stream: true }); mode = 'utf-8'; decoder = new TextDecoder('utf-8') }
+        catch { mode = 'gbk'; decoder = new TextDecoder('gbk') }
+      }
+    } else if (mode === 'utf-8') {
+      try { utf8Probe.decode(d, { stream: true }) }
+      catch { mode = 'gbk'; decoder = new TextDecoder('gbk') }
     }
+    return stripAnsi(decoder.decode(d, { stream: true }))
+  }
+  const pushText = (txt: string) => {
+    if (!txt) return
+    t.buf += txt
+    if (t.buf.length > BG_MEM_MAX_CHARS) {
+      const cut = t.buf.length - BG_MEM_MAX_CHARS
+      t.buf = t.buf.slice(cut)
+      t.readOffset = Math.max(0, (t.readOffset || 0) - cut)
+      t._ioDropped = true
+    }
+  }
+  t._cleanupIo = () => {
+    try { pushText(decodePiece(Buffer.alloc(0), true)) } catch { /* ignore */ }
+    if (fd !== null) { try { closeSync(fd) } catch { /* ignore */ } fd = null }
+  }
+  const append = (raw: Buffer | string) => {
+    const d = Buffer.isBuffer(raw) ? raw : Buffer.from(String(raw))
+    if (fd !== null) { try { writeSync(fd, d, 0, d.length) } catch { /* 落盘失败不影响主流程 */ } }
+    try { pushText(decodePiece(d, false)) } catch { /* 解码异常不影响落盘与后续输出 */ }
   }
   // stdout 与 stderr 都必须消费：否则报错信息丢失，且 stderr 写满管道缓冲（64KB）会让子进程死锁
   t.proc.stdout?.on('data', append)
   t.proc.stderr?.on('data', append)
-  t.proc.on('close', (code: number | null) => settleBgTask(t, code))
+  t.proc.on('close', (code: number | null) => settleBgTask(t, code ?? t.exit ?? -1))
   t.proc.on('error', () => settleBgTask(t, -1))
+  // Codex IO_DRAIN_TIMEOUT 思路：直接子进程 exit 已拿到真实退出码，但孙进程继承 stdout/stderr 会让 close 迟迟不来；
+  // 给 800ms 本地管道收尾窗口后主动结束读取并结算，不再白等 60s 超时转后台。
+  t.proc.on('exit', (code: number | null) => {
+    if (typeof code === 'number') t.exit = code
+    if (t.done) return
+    if (t.exitTimer) clearTimeout(t.exitTimer)
+    t.exitTimer = setTimeout(() => {
+      t.exitTimer = null
+      try { t.proc.stdout?.destroy?.(); t.proc.stderr?.destroy?.() } catch { /* ignore */ }
+      settleBgTask(t, t.exit ?? -1)
+    }, PROC_EXIT_DRAIN_MS)
+    t.exitTimer.unref?.()
+  })
 }
 
 /** 等待会话产生输出或退出（交互式写入 / 短等待用） */
@@ -990,6 +1174,42 @@ function readTaskDelta(t: BgTask): string {
 function capTaskDelta(delta: string, maxChars = 8000): string {
   if (delta.length <= maxChars) return delta
   return delta.slice(0, maxChars - 1200) + '\n…（输出过大，中间已省略：后续把命令重定向到工作区文件（如 > out.txt）再用 ws_grep / ws_read_file 分段读）…\n' + delta.slice(-1000)
+}
+
+/** 模型侧拿「头+尾」代表样本，UI 侧只拿尾部最多 20K 字符（Codex 20K 上限同款；完整原文始终在 outputPath 日志文件里） */
+function commandOutputForModel(t: BgTask): { text: string; uiText: string } {
+  let uiFull = ''
+  let headTxt = ''
+  try {
+    if (t.outputPath && existsSync(t.outputPath)) {
+      const sz = statSync(t.outputPath).size
+      if (sz > 0) {
+        // 只读文件尾部最多 96KB 字节做 UI 预览，不再把 2MB 日志整个 readFileSync 进字符串
+        const readBytes = Math.min(sz, 96 * 1024)
+        const fd = openSync(t.outputPath, 'r')
+        try {
+          const hb = Buffer.alloc(readBytes)
+          const n = readSync(fd, hb, 0, readBytes, sz - readBytes)
+          const tailStr = decodeBufferAuto(hb.subarray(0, n))
+          uiFull = tailStr
+          if (sz > readBytes) {
+            const hbHead = Buffer.alloc(32 * 1024)
+            const nh = readSync(fd, hbHead, 0, hbHead.length, 0)
+            headTxt = decodeBufferAuto(hbHead.subarray(0, nh)).trim()
+          }
+          uiFull = uiFull.trim()
+        } finally { closeSync(fd) }
+      }
+    }
+  } catch { /* 文件读取失败回落内存尾部 */ }
+  let text = t.buf.trim()
+  if (t._ioDropped && headTxt) {
+    const tailTxt = t.buf.slice(-96 * 1024).trim()
+    text = `${headTxt}\n…（中间输出因过长未留在内存；完整日志已保存：${t.outputPath}，可用 ws_read_file 传该完整路径加 offset/limit 分页读取）…\n${tailTxt}`
+  } else if (t._ioDropped && t.outputPath) {
+    text = `${t.buf.trim()}\n\n（前段输出超出内存保留窗口已滚动省略；完整日志在 ${t.outputPath}，可用 ws_read_file 传该路径读取）`
+  }
+  return { text, uiText: capUiCommandOutput(uiFull || t.buf.trim()) }
 }
 
 // —— 确认卡 / 选择卡 注册表（chat 循环与 HTTP 路由共享）——
@@ -1104,8 +1324,10 @@ export interface ToolCtx {
   cfgStore?: ConfigStore
   body: Cfg
   readState: Record<string, number>
-  /** chat 主循环注入的受控工具执行器：子代理内部工具同样过权限、确认卡与 hooks */
-  execAgentTool?: (name: string, args: Cfg, ruleScope?: string) => Promise<Cfg>
+  /** chat 主循环注入的受控工具执行器：子代理内部工具同样过权限、确认卡与 hooks；subCtx 携带子代理独立 body/作用域 */
+  execAgentTool?: (name: string, args: Cfg, ruleScope?: string, subCtx?: ToolCtx) => Promise<Cfg>
+  /** 用户停止当前主任务时供子代理/排队退避立即中止 */
+  isCancelled?: () => boolean
   /** 按需规则去重作用域（主循环=会话级，子代理独立 scope 防主会话已注入而子代理漏规则） */
   ruleScope?: string
   /** 当前回合 MCP 全量 schema 池（供 ws_tool_search 检索延迟加载） */
@@ -1171,41 +1393,87 @@ const SUBAGENT_RO_PARALLEL = new Set([
 
 let SUB_RULE_SCOPE_SEQ = 0
 
+function normalizeSubPaths(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  return raw.map((s) => String(s || '').trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+|\/+$/g, '')).filter(Boolean)
+}
+
+async function sleepInterruptible(ms: number, isCancelled?: () => boolean): Promise<void> {
+  const deadline = Date.now() + ms
+  while (Date.now() < deadline) {
+    if (isCancelled?.()) return
+    await new Promise((r) => setTimeout(r, Math.min(150, Math.max(20, deadline - Date.now()))))
+  }
+}
+
+const SUBAGENT_FILE_WRITE_TOOLS = new Set(['ws_write_file', 'ws_edit_file', 'ws_replace_in_files'])
+
 async function runSubAgent(
-  task: string, role: string, ctx: ToolCtx, maxRounds = 8,
-  opts: { sessionId?: string; model?: string; thinking?: string; history?: Array<{ role: string; content: string }> } = {},
-): Promise<{ report: string; err: string; history?: Array<{ role: string; content: string }> }> {
+  task: string, role: string, ctx: ToolCtx, maxRounds = SUBAGENT_POLICY.maxRoundsSingle,
+  opts: { sessionId?: string; model?: string; thinking?: string; paths?: string[]; history?: Array<{ role: string; content: string }> } = {},
+): Promise<{ report: string; err: string; history?: Array<{ role: string; content: string }>; wirePath?: string }> {
   const sess = opts.sessionId ? AGENT_SESSIONS.get(opts.sessionId) : undefined
   if (ctx.cfgStore && sess) { sess.ctx = ctx; sess.startedAt = sess.startedAt || Date.now() }
   if (!ctx.cfgStore) return { report: '', err: '子代理需要配置存储（cfgStore），当前调用上下文不提供。' }
   if (Number((ctx.body as any)._agent_depth || 0) >= 1) return { report: '', err: '子代理不能再派子代理（禁止递归）。' }
+  const r = normalizeRole(role)
   try {
     const cfg = loadCfg(ctx.cfgStore)
     const model = String(opts.model || ctx.currentModel || cfg.model || '')
-    const rawThink = String(opts.thinking || (ctx.body as Cfg).thinking || 'low')
-    const thinkLevel = rawThink === 'persistent' ? 'high'
-      : ['off', 'low', 'medium', 'high', 'xhigh'].includes(rawThink) ? rawThink : 'low'
+    // 默认思考档按角色定（explore=off，其余=low），绝不继承主对话的 high/xhigh 让机械调研也跟着重思考
+    const thinkLevel = subagentThinkLevel(r, opts.thinking)
     const maxOutTokens = thinkLevel === 'high' || thinkLevel === 'xhigh' ? 32_768 : 16_384
     const provByCurrent = (cfg.providers || []).find((p: any) => String(p.id || '') === String(ctx.currentProviderId || '') && (p.models || []).includes(model))
     const prov = provByCurrent || providerForModel(cfg, model) || (cfg.providers || [])[0]
     if (!prov) return { report: '', err: '没有可用的模型运营商。' }
     if (sess) { sess.model = model; sess.thinking = thinkLevel }
-    const r = normalizeRole(role)
     const readonly = !AGENT_ROLES[r]!.write
     const roTools = ['ws_list_dir', 'ws_read_file', 'ws_read_media', 'ws_grep', 'ws_glob', 'ws_symbols', 'ws_find', 'ws_git', 'ws_definition', 'ws_references', 'ws_diagnostics', 'use_skill', 'ws_recall']
     const wrTools = [...roTools, 'ws_write_file', 'ws_edit_file', 'ws_replace_in_files', 'ws_run_command', 'ws_preview', 'ws_browser']
     const allow = new Set(readonly ? roTools : wrTools)
     const poolTools = [...WS_TOOLS, ...UI_TOOLS]
     const tools = poolTools.filter((t: any) => allow.has(t.function.name))
+
+    const scopePaths = normalizeSubPaths(opts.paths)
+    const effectiveScopePaths = !readonly ? scopePaths : []
+    const parentScopes = Array.isArray((ctx.body as Cfg).write_scopes) ? ((ctx.body as Cfg).write_scopes as any[]).map(String) : []
+    const subBody: Cfg = { ...ctx.body, _agent_depth: Number((ctx.body as any)._agent_depth || 0) + 1 }
+    if (effectiveScopePaths.length) subBody.write_scopes = effectiveScopePaths
+    else if (parentScopes.length) subBody.write_scopes = parentScopes
+
+    // 上下文隔离：除显式 resume 的同一会话自身摘要历史外，绝不继承主对话消息；独立 readState 与 ruleScope
     const prior = (opts.history || []).filter((m) => (m.role === 'user' || m.role === 'assistant') && m.content).slice(-16)
-      .map((m) => ({ role: m.role, content: m.content }))
+      .map((m) => ({ role: m.role, content: typeof m.content === 'string' ? m.content.slice(0, 6000) : m.content }))
+    const taskPacket = [
+      '【子任务目标】',
+      task.slice(0, 24_000),
+      effectiveScopePaths.length ? `\n【允许写入范围】\n${effectiveScopePaths.join('、')}（只允许写这些路径，越界写入会被本地拦截；只读查证不受限）` : '',
+      '\n【汇报要求】\n向主代理回传精炼结论：①结论/已完成事项；②精确文件路径:行号与关键返回值或报错原文；③已实际跑过的验证及结果。不要贴大段文件原文或过程旁白（控制在 1500 字内）。',
+    ].join('\n')
     const messages: any[] = [
-      { role: 'system', content: `你是子代理，在独立上下文里完成一个代码工作区子任务。\n${roleRules(r)}\n中间过程不进主对话，只回传最终汇报。需要改动但没权限时，把具体内容写进汇报让主代理执行。严禁把未实际写入或未实际跑过的测试说成已完成。${ctx.body.ws_id ? `\n工作区 id：${ctx.body.ws_id}` : ''}` },
+      { role: 'system', content: `你是子代理，在独立上下文里完成一个代码工作区子任务。你看不到主对话历史，下面这条用户消息就是主代理交给你的完整任务书。\n${roleRules(r)}\n中间过程不进主对话，只回传最终汇报。需要改动但没权限时，把具体内容写进汇报让主代理执行。严禁把未实际写入或未实际跑过的测试说成已完成。${subBody.ws_id ? `\n工作区 id：${subBody.ws_id}` : ''}` },
       ...prior,
-      { role: 'user', content: task },
+      { role: 'user', content: taskPacket },
     ]
     const buildHistory = (finalReport: string) => [...prior, { role: 'user', content: task }, { role: 'assistant', content: finalReport }]
-    const subCtx: ToolCtx = { ...ctx, ruleScope: `sub:${++SUB_RULE_SCOPE_SEQ}:${String(ctx.body?.conv_id || '')}`, body: { ...ctx.body, _agent_depth: Number((ctx.body as any)._agent_depth || 0) + 1 } }
+    const subCtx: ToolCtx = {
+      ...ctx,
+      readState: {},
+      ruleScope: `sub:${++SUB_RULE_SCOPE_SEQ}:${String(ctx.body?.conv_id || '')}`,
+      body: subBody,
+    }
+
+    // 每个子代理独立 sidechain wire 文件（对齐 Kimi agent-{id}.jsonl / Codex rollout 隔离）：主会话只收汇报
+    const subWireDir = String(ctx.cfgStore.dataDir || ctx.store.getDataDir?.() || '')
+    const parentConv = String(ctx.body?.conv_id || 'sub')
+    const subWireConv = `${parentConv}-${opts.sessionId || 'sub_' + randomBytes(4).toString('hex')}`
+    const wirePath = subWireDir ? wireLogPath(subWireDir, subWireConv) : ''
+    if (sess) sess.wire_path = wirePath
+    const wireSub = (type: string, payload: Record<string, unknown>) => {
+      if (subWireDir) appendWire(subWireDir, subWireConv, type, payload)
+    }
+    wireSub('subagent_start', { sessionId: opts.sessionId || '', parentConv, role: r, model, thinking: thinkLevel, paths: effectiveScopePaths, task: task.slice(0, 1500) })
+
     let report = ''
     const usageTotal = { prompt: 0, completion: 0, cached: 0 }
     let rounds = 0
@@ -1221,55 +1489,92 @@ async function runSubAgent(
           cached: usageTotal.cached,
           cost,
           rounds,
-          conv_id: String((ctx.body as any).conv_id || ''),
+          conv_id: parentConv,
           kind: r === 'review' ? 'review' : 'agent',
         })
       } catch { /* 记账失败不影响子代理 */ }
     }
+
+    // 单次模型调用的瞬时错误独立重试（首次 + 最多 2 次退避），绝不把失败 LLM 请求丢进 maxRounds 工具轮里无退避盲重 8 次
     const callOnce = async (callMessages: any[], withTools: boolean) => {
-      let res: Awaited<ReturnType<typeof llmOnceDetailed>>
-      await acquireSubagentSlot()
-      try {
-        await awaitProviderSlot(String(prov.id || prov.name || 'default'), providerRpm(prov))
-        res = await llmOnceDetailed(ctx.cfgStore!, cfg, callMessages as any, {
-          model,
-          provider: prov,
-          maxTokens: withTools ? maxOutTokens : Math.max(maxOutTokens, 16_384),
-          timeoutMs: 120000,
-          tools: withTools && tools.length ? tools : undefined,
-          extraBody: { temperature: 0.3, ...thinkingParams(model, thinkLevel) },
-        })
-      } finally {
-        releaseSubagentSlot()
+      let lastRes: Awaited<ReturnType<typeof llmOnceDetailed>> | null = null
+      const timeoutMs = thinkLevel === 'high' || thinkLevel === 'xhigh' ? 240_000 : 120_000
+      for (let att = 0; att < SUBAGENT_POLICY.maxAttemptsPerLlmCall; att++) {
+        if (ctx.isCancelled?.()) return { text: null, message: null, usage: null, status: 0, finishReason: '', error: '任务已被用户停止', retryAfterMs: 0 }
+        // 与主循环共享同一个 `${provId}|${model}` RPM 窗口；先等 RPM 位再占子代理并发许可，避免排队时占住并发名额
+        await awaitProviderSlot(providerReqKey(prov, model), providerRpm(prov), () => !!ctx.isCancelled?.())
+        await acquireSubagentSlot()
+        let res: Awaited<ReturnType<typeof llmOnceDetailed>>
+        try {
+          if (ctx.isCancelled?.()) {
+            res = { text: null, message: null, usage: null, status: 0, finishReason: '', error: '任务已被用户停止', retryAfterMs: 0 }
+          } else {
+            res = await llmOnceDetailed(ctx.cfgStore!, cfg, callMessages as any, {
+              model,
+              provider: prov,
+              maxTokens: withTools ? maxOutTokens : Math.max(maxOutTokens, 16_384),
+              timeoutMs,
+              tools: withTools && tools.length ? tools : undefined,
+              extraBody: { temperature: r === 'explore' || r === 'review' ? 0.1 : 0.3, ...thinkingParams(model, thinkLevel) },
+            })
+          }
+        } finally {
+          releaseSubagentSlot()
+        }
+        lastRes = res
+        if (res.usage) {
+          usageTotal.prompt += res.usage.prompt
+          usageTotal.completion += res.usage.completion
+          usageTotal.cached += res.usage.cached
+        }
+        if (!res.error) return res
+        if (isQuotaExhausted(res.status, res.error) || isQuotaFailureText(res.error)) return res
+        const st = Number(res.status || 0)
+        const transient = st === 0 || st === 429 || st >= 500
+        if (!transient || att >= SUBAGENT_POLICY.maxAttemptsPerLlmCall - 1) return res
+        const waitMs = Math.min(SUBAGENT_POLICY.backoffMaxMs, Math.max(Number(res.retryAfterMs) || 0, SUBAGENT_POLICY.backoffBaseMs * Math.pow(2, att)))
+        wireSub('subagent_retry', { attempt: att + 1, status: st, waitMs, error: res.error.slice(0, 240) })
+        await sleepInterruptible(waitMs, ctx.isCancelled)
       }
-      if (res.usage) {
-        usageTotal.prompt += res.usage.prompt
-        usageTotal.completion += res.usage.completion
-        usageTotal.cached += res.usage.cached
-      }
-      return res
+      return lastRes!
     }
 
     try {
       let finishedWithText = false
+      let emptyResRetries = 0
       for (let round = 0; round < maxRounds; round++) {
+        if (ctx.isCancelled?.()) return { report, err: '子代理已随主任务停止而中止', wirePath }
         let res: Awaited<ReturnType<typeof llmOnceDetailed>>
         try {
           res = await callOnce(messages, true)
         } catch (e: any) {
-          return { report, err: `子代理请求异常：${e?.message || e}` }
+          return { report, err: `子代理请求异常：${e?.message || e}`, wirePath }
         }
         if (res.error && (isQuotaExhausted(res.status, res.error) || isQuotaFailureText(res.error))) {
-          return { report, err: `子代理遇到额度不足已停止（不自动换 Key 重试）：${res.error}` }
+          return { report, err: `子代理遇到额度不足已停止（不自动换 Key 重试）：${res.error}`, wirePath }
+        }
+        if (res.error) {
+          // callOnce 内部已对 429/5xx/网络超时做过退避重试仍失败：如实报错返回主代理，不再消耗 maxRounds 盲重
+          wireSub('subagent_error', { error: res.error.slice(0, 300), status: res.status })
+          return { report, err: `子代理模型请求失败（已退避重试仍失败）：${String(res.error).slice(0, 240)}`, wirePath }
         }
         if (!res.message || (res.text === null && !res.message.tool_calls)) {
-          if (round === maxRounds - 1) break
+          // 200 空回复最多换提示重试 1 次，不再连空转 maxRounds 次
+          if (emptyResRetries >= 1 || round === maxRounds - 1) break
+          emptyResRetries++
+          messages.push({ role: 'user', content: '（系统提示：你上一轮未输出正文或工具调用。请直接调用工具推进，或立即给出精炼汇报正文。）' })
           continue
         }
+        emptyResRetries = 0
         rounds += 1
         const msg = res.message
         report = String(msg.content || '').trim() || report
         const calls: any[] = Array.isArray(msg.tool_calls) ? msg.tool_calls.slice(0, 16) : []
+        wireSub('llm_response', {
+          round: rounds, finishReason: res.finishReason, contentChars: String(msg.content || '').length,
+          toolNames: calls.map((c) => String(c.function?.name || '')),
+          promptTokens: res.usage?.prompt || 0, completionTokens: res.usage?.completion || 0,
+        })
         if (!calls.length) { finishedWithText = true; break }
         messages.push({ role: 'assistant', content: msg.content || null, tool_calls: calls })
 
@@ -1277,13 +1582,23 @@ async function runSubAgent(
           const name = String(call.function?.name || '')
           let args: Cfg = {}
           try { args = JSON.parse(call.function?.arguments || '{}') } catch { /* 忽略 */ }
+          const targetPaths = name === 'ws_replace_in_files'
+            ? (Array.isArray(args.paths) ? args.paths.map(String) : [])
+            : [String(args.path || args.file_path || '')].filter(Boolean)
+          const outsideSub = effectiveScopePaths.length > 0 && SUBAGENT_FILE_WRITE_TOOLS.has(name) && targetPaths.some((p) => !pathMatchesScope(p, effectiveScopePaths))
+          const outsideParent = parentScopes.length > 0 && SUBAGENT_FILE_WRITE_TOOLS.has(name) && targetPaths.some((p) => !pathMatchesScope(p, parentScopes))
           let result: Cfg
-          if (!allow.has(name) || AGENT_FORBIDDEN.has(name)) {
+          if (ctx.isCancelled?.()) {
+            result = { ok: false, quiet: true, summary: '任务已停止', for_model: '用户已停止当前任务，本次工具未执行。' }
+          } else if (!allow.has(name) || AGENT_FORBIDDEN.has(name)) {
             result = { summary: '角色权限外工具已拦截', for_model: `当前子代理角色（${r}）无权调用 ${name}，本次未执行。`, ok: false }
           } else if (ctx.body._plan_active && !READ_ONLY_TOOLS.has(name)) {
             result = { summary: '计划模式已拦截写操作', for_model: `计划模式下子代理也不能执行 ${name}。`, ok: false }
+          } else if (outsideSub || outsideParent) {
+            const allowText = (outsideSub ? effectiveScopePaths : parentScopes).join('、')
+            result = { ok: false, summary: '超出子代理写入范围', for_model: `目标文件超出本子代理允许写入范围（仅允许写：${allowText}）。本次未写入；请只改负责范围内的文件，或在汇报中建议主代理处理范围外文件。` }
           } else if (ctx.execAgentTool) {
-            try { result = await ctx.execAgentTool(name, args, subCtx.ruleScope) } catch (e: any) { result = { ok: false, summary: '工具执行异常', for_model: String(e?.message || e) } }
+            try { result = await ctx.execAgentTool(name, args, subCtx.ruleScope, subCtx) } catch (e: any) { result = { ok: false, summary: '工具执行异常', for_model: String(e?.message || e) } }
           } else {
             const fresh = loadCfg(ctx.cfgStore!)
             const gate = allows(fresh, name)
@@ -1293,6 +1608,7 @@ async function runSubAgent(
           if (sess) {
             sess.steps = [...(sess.steps || []), `${name}: ${String(result.summary || (result.ok === false ? '失败' : '完成')).slice(0, 70)}`].slice(-60)
           }
+          wireSub('subagent_tool', { round: rounds, name, ok: result.ok !== false, summary: String(result.summary || '').slice(0, 200) })
           return { call, result }
         }
 
@@ -1322,14 +1638,15 @@ async function runSubAgent(
           const rulesTail = rcIdx >= 0 ? rc : ''
           messages.push({
             role: 'tool',
-            tool_call_id: item.call.id,
+            tool_call_id: item.call.id || `subcall_${rounds}_${resultsByIdx.indexOf(item)}`,
             content: name === 'use_skill' ? txt.slice(0, 32_000) : budgetToolResult(bodyTxt, 8000) + rulesTail,
           })
         }
         foldStaleToolOutputs(messages, 4, 3000, { protectCodeReads: true })
       }
 
-      if (!finishedWithText) {
+      // 只有正常耗尽工具步数或空回复收尾才补强制总结；模型接口故障/额度/用户停止绝不追加总结请求
+      if (!finishedWithText && !ctx.isCancelled?.()) {
         messages.push({
           role: 'user',
           content: '（系统：子代理工具步数已达上限，本轮严禁再调用任何工具。请立即基于已读到的文件、命令结果和已完成修改输出完整最终汇报：①已实际改动/完成的文件与事实；②关键结论或数据；③尚未完成或未能验证的部分与建议下一步。绝不编造没做过的写入或测试。）',
@@ -1342,9 +1659,10 @@ async function runSubAgent(
       }
       const stepsSummary = (sess?.steps || []).slice(-8).join('；')
       const fallback = `（子代理未产出有效文字汇报；已执行 ${rounds} 个模型轮，最近工具步骤：${stepsSummary || '无'}）`
-      const finalReport = clipHeadTail(report || fallback, 6000)
-      return { report: finalReport, err: '', history: buildHistory(finalReport) }
+      const finalReport = clipHeadTail(report || fallback, SUBAGENT_POLICY.reportMaxChars)
+      return { report: finalReport, err: '', history: buildHistory(finalReport), wirePath }
     } finally {
+      wireSub('subagent_end', { rounds, promptTokens: usageTotal.prompt, completionTokens: usageTotal.completion })
       logAgentUsage()
     }
   } catch (e: any) {
@@ -1367,7 +1685,8 @@ async function snapshotSourceFilesAsync(base: string): Promise<Map<string, { mti
     if (depth > 10 || out.size >= 10000) return
     if (++walked % 25 === 0) await new Promise((r) => setImmediate(r))
     let ents: import('node:fs').Dirent[] = []
-    try { ents = readdirSync(dir, { withFileTypes: true }) } catch { return }
+    // 用 fs.promises 真正异步 I/O，不在 Node 主线程里同步 readdirSync/statSync 上万次
+    try { ents = await fsReaddir(dir, { withFileTypes: true }) } catch { return }
     for (const e of ents) {
       if (out.size >= 10000) return
       const name = String(e.name)
@@ -1376,7 +1695,7 @@ async function snapshotSourceFilesAsync(base: string): Promise<Map<string, { mti
       if (e.isDirectory()) { await walk(full, depth + 1); continue }
       if (!e.isFile() || SHELL_TRACK_SKIP_FILES.has(name) || name.endsWith('.log') || name.endsWith('.tmp')) continue
       try {
-        const st = statSync(full)
+        const st = await fsStat(full)
         if (st.size > 64 * 1024 * 1024) continue
         out.set(relative(base, full).replace(/\\/g, '/'), { mtimeMs: st.mtimeMs, size: st.size })
       } catch { /* 忽略瞬时不可读文件 */ }
@@ -1648,6 +1967,13 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
       for (const bt of BG_TASKS.values()) {
         if (bt.outputPath && (rel === bt.outputPath || basename(rel) === basename(bt.outputPath))) { bgTarget = bt.outputPath; break }
       }
+      const dataRoot = String(ctx.cfgStore?.dataDir || PROTECTED_DATA_DIR || '')
+      const bgOutDir = dataRoot ? resolve(dataRoot, 'bg_output') : ''
+      if (!bgTarget && bgOutDir && /\.log$/i.test(rel)) {
+        const cand = isAbsolute(rel) ? resolve(rel) : resolve(bgOutDir, rel)
+        const relInBg = relative(bgOutDir, cand)
+        if (relInBg && !relInBg.startsWith('..') && !isAbsolute(relInBg) && existsSync(cand) && statSync(cand).isFile()) bgTarget = cand
+      }
       const resolved = bgTarget ? { target: bgTarget, err: '' } : wsResolve(wsrow, rel)
       const { target, err } = resolved
       if (err || !target) return { summary: '路径无效', for_model: err, ok: false }
@@ -1716,6 +2042,58 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
           label: '工作区 › 二进制 ' + rel,
         }
       }
+      let offset = Math.max(0, Math.trunc(Number(args.offset) || 0))
+      const limit = Math.max(0, Math.trunc(Number(args.limit) || 0))
+      const rawOffset = Math.trunc(Number(args.offset) || 0)
+      readState[readStateKey(rel)] = st.mtimeMs
+      // 同参数复读短路：第三次起直接拦（文件被改后 mtime 变，重读不受限）；放在读文件前连大文件重读也零读取成本
+      {
+        const rn = rereadGuard(readState, rel, rawOffset < 0 ? rawOffset : offset, limit, st.mtimeMs)
+        if (rn >= 3) {
+          return {
+            summary: `重复读取已跳过（同参数第 ${rn} 次）`,
+            for_model: `文件 ${rel} 的这一行段你已经用相同参数读过 ${rn - 1} 次了，内容不会变。不要再用相同 offset/limit 重读同一个文件；需要别的段落就改 offset/limit，想确认改动效果就调用 ws_verify 或运行构建/测试。`,
+            label: '工作区 › 读取 ' + rel,
+            ok: false,
+          }
+        }
+      }
+      if (st.size > LARGE_FILE_STREAM_BYTES) {
+        try {
+          const lw = await readLargeLinesWindow(target, offset, limit, rawOffset)
+          const totalL = lw.totalLines
+          const start0 = rawOffset < 0 ? lw.startIdx : (offset || limit ? Math.max(0, Math.max(1, offset || 1) - 1) : 0)
+          if (totalL > 0 && lw.selected.length === 0) {
+            return {
+              ok: false,
+              quiet: true,
+              summary: `offset 超出文件总行数（${totalL} 行）`,
+              for_model: `文件 ${rel} 一共只有 ${totalL} 行，你请求的 offset=${args.offset} 已超出末尾，没有可读取的行。请把 offset 设为 1~${totalL} 之间的整数（或用负 offset 如 -50 读最后 50 行），不要继续增大 offset 猜测。`,
+              label: '工作区 › 读取 ' + rel,
+            }
+          }
+          const fullNumbered = lw.selected.map((ln, i) => `${start0 + i + 1}\t${ln}`).join('\n')
+          let numbered = fullNumbered
+          if (numbered.length > READ_MAX_CHARS) {
+            numbered = numbered.slice(0, READ_MAX_CHARS)
+            const nl = numbered.lastIndexOf('\n')
+            if (nl > 0) numbered = numbered.slice(0, nl)
+          }
+          const shown = numbered ? numbered.split('\n').length : 0
+          const lastShown = Math.min(totalL, start0 + shown)
+          const fromLabel = lw.selected.length ? start0 + 1 : 0
+          const more = lastShown < totalL ? `\n\n…（后面还有 ${totalL - lastShown} 行，用 offset=${lastShown + 1} 继续读）` : ''
+          const rd = boundReadDetailSnippet(fullNumbered)
+          return {
+            summary: `已读取 ${rel}（第 ${fromLabel}-${lastShown} 行，共 ${totalL} 行）`,
+            for_model: `【工作区文件 ${rel}】共 ${totalL} 行，以下是第 ${fromLabel}-${lastShown} 行（行号\t内容）：\n${numbered || '（空）'}${more}`,
+            label: '工作区 › 读取 ' + rel,
+            detail: { t: 'read', path: rel, total: totalL, from: fromLabel, to: rd.emittedLines > 0 ? fromLabel + rd.emittedLines - 1 : fromLabel, snippet: rd.snippet },
+          }
+        } catch (e: any) {
+          return { summary: '读取失败', for_model: `大文件流式读取失败：${String(e?.message || e).slice(0, 200)}`, ok: false, quiet: true }
+        }
+      }
       let raw: Buffer
       try {
         raw = readFileSync(target)
@@ -1730,24 +2108,7 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
       }
       const total = text.length
       const lines = text.split(/\r?\n/)
-      let offset = Math.max(0, Math.trunc(Number(args.offset) || 0))
-      const limit = Math.max(0, Math.trunc(Number(args.limit) || 0))
-      // 负 offset = 从文件末尾倒数（Kimi Code Read 同款）：-1 读最后一行，-100 读最后 100 行
-      const rawOffset = Math.trunc(Number(args.offset) || 0)
       if (rawOffset < 0) offset = Math.max(0, lines.length + rawOffset)
-      readState[readStateKey(rel)] = statSync(target).mtimeMs
-      // 同参数复读短路：第三次起直接拦（文件被改后 mtime 变，重读不受限）
-      {
-        const rn = rereadGuard(readState, rel, offset, limit, statSync(target).mtimeMs)
-        if (rn >= 3) {
-          return {
-            summary: `重复读取已跳过（同参数第 ${rn} 次）`,
-            for_model: `文件 ${rel} 的这一行段你已经用相同参数读过 ${rn - 1} 次了，内容不会变。不要再用相同 offset/limit 重读同一个文件；需要别的段落就改 offset/limit，想确认改动效果就调用 ws_verify 或运行构建/测试。`,
-            label: '工作区 › 读取 ' + rel,
-            ok: false,
-          }
-        }
-      }
       if (offset || limit) {
         const w = readWindow(lines.length, offset, limit)
         if (w.start >= lines.length) {
@@ -1772,11 +2133,12 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
           shown = numbered.split('\n').length
         }
         const lastShown = w.start + shown
+        const rd = boundReadDetailSnippet(fullNumbered)
         return {
           summary: `已读取 ${rel}（第 ${w.start + 1}-${lastShown} 行，共 ${lines.length} 行）`,
           for_model: `【工作区文件 ${rel}】共 ${lines.length} 行，以下是第 ${w.start + 1}-${lastShown} 行（行号\t内容）：\n${numbered || '（空）'}${lastShown < lines.length ? `\n\n…（后面还有 ${lines.length - lastShown} 行，用 offset=${lastShown + 1} 继续读）` : ''}`,
           label: '工作区 › 读取 ' + rel,
-          detail: { t: 'read', path: rel, total: lines.length, from: w.start + 1, to: w.start + seg.length, snippet: fullNumbered || '' },
+          detail: { t: 'read', path: rel, total: lines.length, from: w.start + 1, to: rd.emittedLines > 0 ? w.start + rd.emittedLines : w.start + seg.length, snippet: rd.snippet },
         }
       }
       const cap = READ_MAX_CHARS
@@ -1788,13 +2150,13 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
       const cutLines = cut.split(/\r?\n/)
       const shownLines = cutLines.length
       const note = total <= cap ? '' : `\n\n…（文件共 ${total} 字 / ${lines.length} 行，这里只返回了前 ${shownLines} 行；继续读请用 offset=${shownLines + 1}，不要凭这一段猜后面的内容）`
-      // 界面明细全量，不省略；模型侧仍按 9000 字保护上下文
-      const snippet = lines.map((ln, i) => `${i + 1}\t${ln}`).join('\n')
+      // UI 明细按行数/单行长度限容（防读压缩包单行几十万字撑爆状态与布局），模型侧仍按 9000 字保护上下文
+      const rd = boundReadDetailSnippet(lines.map((ln, i) => `${i + 1}\t${ln}`).join('\n'))
       return {
         summary: `已读取 ${rel}`,
         for_model: `【工作区文件 ${rel}】共 ${total} 字：\n${cut}${note}`,
         label: '工作区 › 读取 ' + rel,
-        detail: { t: 'read', path: rel, total: lines.length, from: 1, to: lines.length, snippet },
+        detail: { t: 'read', path: rel, total: lines.length, from: 1, to: rd.emittedLines || lines.length, snippet: rd.snippet },
       }
     }
 
@@ -1867,31 +2229,35 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
             ? `匹配 ${pattern} 的文件（共 ${matches.length} 个，以下为前 ${modelMatches.length} 个）：\n${modelMatches.join('\n')}${matches.length > 200 ? '\n…（完整清单已在界面展示）' : ''}`
             : `没有文件匹配 ${pattern}。`,
           label: '工作区 › 找文件 ' + pattern,
-          detail: { t: 'glob', pattern, files: matches, truncated: false },
+          detail: { t: 'glob', pattern, files: matches.slice(0, UI_GLOB_DETAIL_MAX_FILES), truncated: matches.length > UI_GLOB_DETAIL_MAX_FILES },
         }
       }
       const pattern = String(args.pattern || '').trim()
-      if (!pattern) return { summary: '缺少搜索词', for_model: 'ws_grep 需要 pattern 参数（正则表达式）。' }
-      // 防退化：模型复读搜索结果当 pattern（main.py:6158 同款）
-      if (/^\d+\s*处?$/.test(pattern) || /[（(]\s*\d+\s*处\s*[）)]?/.test(pattern) || (pattern.includes('处）') || pattern.includes('处)')) || (pattern.match(/\|/g) || []).length > 12) {
+      if (!pattern) return { summary: '缺少搜索词', for_model: 'ws_grep 需要 pattern 参数（正则表达式）。', ok: false, quiet: true }
+      // 多标识符 | 组合是正常正则，不设分支数/「处」字误杀；只兜底超长输入防失控
+      if (pattern.length > 2000) {
         return {
-          summary: '搜索词无效',
-          for_model: `你传的 pattern「${pattern.slice(0, 40)}」看起来是上一条搜索结果的复述（含「处」或结果数字），不是要找的代码关键词。请给出真实的代码标识符/字符串，如 fillStyle、strokeStyle、createElement；不要复述工具返回的结果文本。`,
+          summary: '搜索词过长',
+          for_model: `pattern 长度 ${pattern.length} 超过 2000 字符上限。多关键词可用 | 组合（几十个标识符没问题）或拆成 2~3 次搜索。`,
           ok: false,
+          quiet: true,
         }
       }
       let rx: RegExp
       try {
         rx = new RegExp(pattern)
       } catch (e: any) {
-        return { summary: '正则无效', for_model: `正则表达式无效：${e?.message || e}。请修正后重试。`, ok: false }
+        return { summary: '正则无效', for_model: `正则表达式无效：${e?.message || e}。请修正后重试（字面文本里的 [ ( * ? 等字符需加反斜杠转义）。`, ok: false, quiet: true }
       }
       const include = String(args.include || '').trim()
-      const allHits: string[] = []
-      // 结构化明细（给前端 Kimi Code 式分组卡片）：全量命中，不省略任何文件/行/字符
+      let totalMatches = 0
+      const modelHits: string[] = []
       const groups: { path: string; count: number; total: number; lines: { n: number; text: string }[] }[] = []
       for (const p of walkFiles(base, includeIgnored)) {
-        if (include && !globMatch(basename(p), include)) continue
+        const baseName = basename(p)
+        if (include && !globMatch(baseName, include)) continue
+        // 压缩产物（*.min.js / *.min.css）单行可达数十万字符：除非显式单文件或 include 明确带 .min，否则默认跳过
+        if (!singleFile && !include.includes('.min') && /\.min\.(?:js|mjs|css)$/i.test(baseName)) continue
         try {
           const psize = statSync(p).size
           // 目录遍历仍跳过 >1MB 的大文件；显式指定单个文件时放宽到 32MB（反汇编落盘动辄几 MB）
@@ -1925,9 +2291,14 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
           const lines: { n: number; text: string }[] = []
           for (let i = 0; i < fileLines.length; i++) {
             if (rx.test(fileLines[i]!)) {
-              const lineText = fileLines[i]!.trim()
-              lines.push({ n: i + 1, text: lineText })
-              allHits.push(`${rel}:${i + 1}: ${lineText}`)
+              const rawLine = fileLines[i]!.trim()
+              totalMatches++
+              if (modelHits.length < GREP_MAX_HITS) {
+                const mLine = rawLine.length > MODEL_GREP_LINE_MAX_CHARS ? rawLine.slice(0, MODEL_GREP_LINE_MAX_CHARS) + ' …' : rawLine
+                modelHits.push(`${rel}:${i + 1}: ${mLine}`)
+              }
+              // 界面明细行在收集时就封顶 500 字符，绝不把 three.min.js 的 60 万字符单行留在内存状态里
+              lines.push({ n: i + 1, text: capDetailLine(rawLine) })
             }
           }
           if (lines.length) groups.push({ path: rel, count: lines.length, total: fileLines.length, lines })
@@ -1935,15 +2306,14 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
           continue
         }
       }
-      // 模型侧仍按 GREP_MAX_HITS 限量，避免一次宽泛搜索把上下文撑爆；界面明细是全量的
-      const hits = allHits.slice(0, GREP_MAX_HITS)
-      const truncated = allHits.length > GREP_MAX_HITS
-      const detail = { t: 'grep', pattern, matches: allHits.length, files: groups, moreFiles: 0, truncated: false }
+      const bounded = boundGrepDetailGroups(groups)
+      const truncated = totalMatches > modelHits.length
+      const detail = { t: 'grep', pattern, matches: totalMatches, files: bounded.files, moreFiles: bounded.moreFiles, truncated: bounded.truncated }
       return {
-        summary: `已搜索 ${pattern.slice(0, 60)}（${allHits.length} 处）`,
-        for_model: hits.length
-          ? `在工作区搜索 /${pattern}/ 的结果（共 ${allHits.length} 处，以下为前 ${hits.length} 处，格式 文件:行号:内容）：\n${hits.join('\n')}${truncated ? `\n…（其余 ${allHits.length - GREP_MAX_HITS} 处已在界面完整展示；若要模型继续查看，请缩小 path/include 或换更精确的关键词）` : ''}`
-          : `工作区里没有找到 /${pattern}/。可以换个关键词或放宽正则再试。`,
+        summary: `已搜索 ${pattern.slice(0, 60)}（${totalMatches} 处）`,
+        for_model: modelHits.length
+          ? `在工作区搜索 /${pattern}/ 的结果（共 ${totalMatches} 处，以下为前 ${modelHits.length} 处，格式 文件:行号:内容）：\n${modelHits.join('\n')}${truncated ? (bounded.truncated ? `\n…（其余 ${totalMatches - modelHits.length} 处界面明细仅展示部分行；请缩小 path/include 或换更精确的关键词查看）` : `\n…（其余 ${totalMatches - modelHits.length} 处已在界面完整展示；若要模型继续查看，请缩小 path/include 或换更精确的关键词）`) : ''}`
+          : `工作区里没有找到 /${pattern}/。可以换个关键词或放宽正则再试（默认已跳过 *.min.js 压缩文件，可用 include 指定或单文件搜索）。`,
         label: '工作区 › 搜索 ' + pattern.slice(0, 30),
         detail,
       }
@@ -2095,28 +2465,32 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
 
       beginInternalCommandWrites(base)
       const proc = startProc()
-      const t: BgTask = { id: '', proc, cmd: command, buf: '', done: false, exit: null, ts: Date.now(), conv_id: convId, waiters: [], consumed: false }
+      // 前台命令也预分配 tid 与落盘文件：若超时转后台直接沿用同一文件与句柄，不丢已输出字节
+      const tid = randomBytes(4).toString('hex')
+      const t: BgTask = { id: '', proc, cmd: command, buf: '', done: false, exit: null, ts: Date.now(), conv_id: convId, waiters: [], consumed: false, outputPath: bgOutputPath(cfgStore, tid) }
       bgReader(t)
-      // 构建/测试可传 timeout_ms 一次等完（默认 60s，上限 180s），省去转后台再轮询的额外模型轮次
+      // 构建/测试可传 timeout_ms 一次等完（默认 60s，上限 180s）；子进程 exit 后由 bgReader 在管道收尾窗口内结算，不等孙进程管道关闭
       const waitMs = Math.max(5_000, Math.min(180_000, Number(args.timeout_ms) || 60_000))
       const finished = await new Promise<boolean>((res) => {
-        const timer = setTimeout(() => res(false), waitMs)
-        proc.on('close', () => {
+        let settled = false
+        const finish = (ok: boolean) => {
+          if (settled) return
+          settled = true
           clearTimeout(timer)
-          res(true)
-        })
-        proc.on('error', () => {
-          clearTimeout(timer)
-          res(true)
-        })
+          const i = t.waiters.indexOf(onDone)
+          if (i >= 0) t.waiters.splice(i, 1)
+          res(ok)
+        }
+        const onDone = () => finish(true)
+        t.waiters.push(onDone)
+        const timer = setTimeout(() => finish(false), waitMs)
+        if (t.done) finish(true)
       })
       if (!finished) {
         endInternalCommandWrites(base)
         if (scopeSnapDir) { try { rmSync(scopeSnapDir, { recursive: true, force: true }) } catch { /* ignore */ } scopeSnapDir = '' }
         // Kimi Code 同款：前台超时不杀进程，转后台继续跑；完成后系统自动送回结果
-        const tid = randomBytes(4).toString('hex')
         t.id = tid
-        t.outputPath = bgOutputPath(cfgStore, tid)
         BG_TASKS.set(tid, t)
         bgGc()
         notifyBtask(t)
@@ -2131,7 +2505,8 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
           running: true,
         }
       }
-      let textOut = t.buf.trim()
+      const outPair = commandOutputForModel(t)
+      let textOut = outPair.text
       const failed = t.exit !== 0
       // 成功命令输出压到 4000 字符（进度条/编译刷屏没必要全喂给模型）；失败保留 6000 方便定位报错
       const cap = failed ? 6000 : 4000
@@ -2237,7 +2612,7 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
         summary: syntaxWarn ? `命令退出码 0，但改动文件有语法错误` : failed ? `命令失败：${command.slice(0, 36)}（退出码 ${t.exit}）` : `已执行 ${kind}：${command.slice(0, 36)}（退出码 ${t.exit}）`,
         for_model: forModel,
         label: '工作区 › 命令',
-        output: t.buf.trim(), // UI 明细全量（子进程 maxBuffer 8MB 兜底）；for_model 仍按 cap 精简
+        output: outPair.uiText, // UI 明细取落盘完整输出（≤2MB 原样；超大日志取有界尾部），for_model 仍按 cap 精简
         exit: t.exit,
         cmd: command,
         changedFiles,
@@ -3258,7 +3633,7 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
     case 'ws_agent': {
       const task = String(args.task || '').trim()
       if (!task) return { summary: '缺少任务', for_model: 'ws_agent 需要 task（子代理要独立完成的任务）。', ok: false }
-      const kind = String(args.kind || args.role || 'coder')
+      const kind = String(args.kind || args.role || 'explore')
       const norm = normalizeRole(kind)
       const role = body._plan_active && AGENT_ROLES[norm]?.write ? 'explore' : norm
       const resume = String(args.resume || '').trim()
@@ -3266,11 +3641,13 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
       const slotModels: Cfg = (body as Cfg).agent_models && typeof (body as Cfg).agent_models === 'object' ? (body as Cfg).agent_models : {}
       const model = String(args.model || slotModels[String(args.slot || 1)] || '')
       const think = String(args.thinking || args.think_level || '')
+      const reqPaths = normalizeSubPaths(args.paths)
       if (!aid || !AGENT_SESSIONS.has(aid)) {
         aid = 'ag_' + randomBytes(6).toString('hex')
         AGENT_SESSIONS.set(aid, {
           role, task, parent: String(body.conv_id || ''), status: 'running', done: false, report: '', ts: Date.now(),
           readonly: !AGENT_ROLES[role]!.write, model, thinking: think, steps: [], startedAt: Date.now(), ctx,
+          write_scopes: reqPaths,
         })
         if (AGENT_SESSIONS.size > AGENT_SESSIONS_MAX) {
           const oldest = [...AGENT_SESSIONS.entries()].sort((a, b) => a[1].ts - b[1].ts)[0]
@@ -3281,9 +3658,11 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
       sess.task = task; sess.role = role; sess.status = 'running'; sess.done = false; sess.err = ''
       if (model) sess.model = model
       if (think) sess.thinking = think
+      if (reqPaths.length) sess.write_scopes = reqPaths
       sess.ts = Date.now(); sess.ctx = ctx
-      const { report, err, history } = await runSubAgent(task, role, ctx, 8, {
-        sessionId: aid, model: sess.model, thinking: sess.thinking || undefined, history: sess.history,
+      const { report, err, history, wirePath } = await runSubAgent(task, role, ctx, SUBAGENT_POLICY.maxRoundsSingle, {
+        sessionId: aid, model: sess.model || undefined, thinking: sess.thinking || undefined,
+        paths: reqPaths.length ? reqPaths : sess.write_scopes, history: sess.history,
       })
       sess.report = report.slice(0, 4000)
       sess.done = !err
@@ -3291,10 +3670,15 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
       sess.err = err
       if (history) sess.history = history
       sess.ts = Date.now()
+      const preview = report.length > SUBAGENT_POLICY.parentReportMaxChars
+        ? `${report.slice(0, SUBAGENT_POLICY.parentReportMaxChars)}\n…（汇报超长已截断；完整内容在子代理会话 ${aid} 详情，可用 ws_agent(resume="${aid}", task="追问具体某点") 精确追问）`
+        : report
       return {
-        summary: err ? `子代理失败：${err}` : `子代理完成（${role}）`,
-        for_model: err ? `子代理执行失败：${err}。请改用主流程直接完成。` : `【子代理汇报 · ${role}】\n${report}\n\n以上是子代理的原始材料，不是给用户的正文。请综合结论后自己给用户回答，不要照搬汇报原文。`,
-        label: `子代理 › ${role}`, agent_id: aid, report, ok: !err,
+        summary: err ? `子代理失败：${err.slice(0, 80)}` : `子代理完成（${role}）`,
+        for_model: err
+          ? `子代理未完整完成：${err}。${preview ? `已获得的中间结论：\n${preview}\n` : ''}请改用主流程直接完成或调整任务拆分，不要原样重派同一失败任务。`
+          : `【子代理汇报 · ${role}】\n${preview}\n\n以上是子代理的原始材料，不是给用户的正文。请综合结论后自己给用户回答，不要照搬汇报原文。`,
+        label: `子代理 › ${role}`, agent_id: aid, report, wire_path: wirePath || undefined, ok: !err,
       }
     }
 
@@ -3316,6 +3700,22 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
       const valid = tasks.filter((t) => String(t?.task || t?.prompt || '').trim())
       if (!valid.length) return { summary: '没有有效任务', for_model: 'tasks 里没有有效的 task。', ok: false }
 
+      // 并行可写子任务写入范围硬约束（对齐工具描述原先只口头要求「paths 不重叠」却未实现的缺口）：
+      // coder 必须显式给 paths，且两两不重叠；只读 explore/review/plan 不受限。
+      const coderItems = valid
+        .map((t, idx) => ({ idx, role: normalizeRole(String(t?.kind || t?.role || args.role || 'explore')), paths: normalizeSubPaths(t?.paths) }))
+        .filter((x) => AGENT_ROLES[x.role]?.write)
+      if (coderItems.some((c) => !c.paths.length)) {
+        const badNo = coderItems.filter((c) => !c.paths.length).map((c) => c.idx + 1).join('、')
+        return { summary: '并行写任务缺少 paths', for_model: `第 ${badNo} 个子任务是并行写实现（coder），但未给 paths。请给每个 coder 子任务指定互不重叠的文件/目录前缀（如 ["src/auth"]），或改用只读 explore 调研后由主代理统一写。`, ok: false }
+      }
+      for (let a = 0; a < coderItems.length; a++) {
+        for (let b = a + 1; b < coderItems.length; b++) {
+          const ov = writeScopesOverlap(coderItems[a]!.paths, coderItems[b]!.paths)
+          if (ov) return { summary: '并行写任务 paths 重叠', for_model: `第 ${coderItems[a]!.idx + 1} 与第 ${coderItems[b]!.idx + 1} 个 coder 子任务的 paths 重叠（冲突路径：${ov}）。请把各子任务负责范围改成互不重叠后重发。`, ok: false }
+        }
+      }
+
       // 并发闸门：默认最多 8 路并发，且单批硬顶 8 防模型传 max_concurrency=128 打爆上游与 Key
       const maxC = Math.max(1, Math.min(8, Math.trunc(Number(args.max_concurrency) || 8)))
       const results: Array<{ i: number; role: string; aid: string; report: string; err: string }> = []
@@ -3333,12 +3733,14 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
           const slotModels: Cfg = (body as Cfg).agent_models && typeof (body as Cfg).agent_models === 'object' ? (body as Cfg).agent_models : {}
           const slotModel = String(t.model || slotModels[String((i % 5) + 1)] || args.model || '')
           const slotThink = String(t.thinking || args.thinking || '')
+          const tPaths = normalizeSubPaths(t.paths)
           AGENT_SESSIONS.set(aid, {
             role, task, parent: String(body.conv_id || ''), status: 'running', done: false, report: '', ts: Date.now(),
             readonly: !AGENT_ROLES[role]!.write, model: slotModel, thinking: slotThink, steps: [], startedAt: Date.now(), ctx,
+            write_scopes: tPaths,
           })
-          const { report, err, history } = await runSubAgent(task, role, ctx, 6, {
-            sessionId: aid, model: slotModel || undefined, thinking: slotThink || undefined,
+          const { report, err, history } = await runSubAgent(task, role, ctx, SUBAGENT_POLICY.maxRoundsSwarm, {
+            sessionId: aid, model: slotModel || undefined, thinking: slotThink || undefined, paths: tPaths,
           })
           const rec = AGENT_SESSIONS.get(aid)!
           rec.report = report.slice(0, 4000)

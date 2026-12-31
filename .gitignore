@@ -134,3 +134,8 @@ ios/office_outbox/
 ios/wire/
 ios/bg_output/
 ios/ws_trash/
+
+# OpenCode 免费模型本地中转运行期隔离工作目录
+opencode-work/
+
+ios/tool_shots/

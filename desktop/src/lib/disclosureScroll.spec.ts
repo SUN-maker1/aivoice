@@ -162,9 +162,8 @@ describe('disclosureScroll 点击展开/收起联动视口', () => {
     const sumTop = 100 + (2000 - s.sc.scrollTop)
     expect(sumTop).toBeGreaterThanOrEqual(100)
     expect(sumTop).toBeLessThan(700)
-    // 下方能看到计划露出的详情区域（revealMax=360px 或全部较短详情）
-    const revealedH = Math.min(476, 360)
-    expect(sumTop + 24 + revealedH).toBeLessThanOrEqual(700)
+    // 下方能看到计划露出的详情区域（展开体底边收进视口底之上）
+    expect(sumTop + 500).toBeLessThanOrEqual(700)
 
     // 模拟流式 delta 调非 force scrollToBottom：绝不被拉回全篇底部
     const pos = s.sc.scrollTop
@@ -209,6 +208,49 @@ describe('disclosureScroll 点击展开/收起联动视口', () => {
     s.setDetHeight(284)
     await stepFrames(30, 16)
     expect(s.sc.scrollTop).toBe(posAfterTwo)
+  })
+
+  it.each(['fast-open', 'cg-item'])('无 CSS 高度动画的 %s 行：视角多帧平滑滑行到完整露出详情底，滑行帧不逐帧量容器几何', async (cls) => {
+    const s = setup({ detH: 24, belowExtra: 1200, stick: true })
+    s.det.className = cls === 'fast-open' ? 'op-row fast-open' : 'cg-item'
+    s.sc.scrollTop = 1540 // summary 屏幕 top = 560，位于视口 100..700 偏下处
+    clickSummary(s, true)
+    await flushMicro()
+    s.setDetHeight(480) // 高度一次性到位（无 block-size 过渡）
+
+    // 推进到 startTrack 已执行、滑行刚起步但远未结束（220ms 窗口前段）
+    await stepFrames(5, 16)
+    const posEarly = s.sc.scrollTop
+    expect(posEarly).toBeGreaterThan(1540)
+    // 起点 1540，完整露出目标 > 1850：起步位置应明显小于终值（不是 1 帧瞬移到位）
+    expect(posEarly).toBeLessThan(1800)
+
+    const origRect = s.det.getBoundingClientRect.bind(s.det)
+    let rectCalls = 0
+    s.det.getBoundingClientRect = () => { rectCalls++; return origRect() }
+    await stepFrames(5, 16) // 仍在 220ms 滑行窗口内
+    expect(rectCalls).toBe(0) // 纯 scrollTop 插值，不逐帧量 DOM
+    expect(s.sc.scrollTop).toBeGreaterThan(posEarly)
+    await stepFrames(25, 16)
+
+    expect(ui.stick).toBe(false)
+    const sumTop = 100 + (2000 - s.sc.scrollTop)
+    expect(sumTop).toBeGreaterThanOrEqual(100)
+    expect(sumTop + 480).toBeLessThanOrEqual(700)
+  })
+
+  it('fast-open 行视角滑行中用户滚轮上滚：立即停止自动滑行，不与用户抢滚动条', async () => {
+    const s = setup({ detH: 24, belowExtra: 1200, stick: true })
+    s.det.className = 'op-row fast-open'
+    s.sc.scrollTop = 1540
+    clickSummary(s, true)
+    await flushMicro()
+    s.setDetHeight(480)
+    await stepFrames(3, 16)
+    const posBeforeWheel = s.sc.scrollTop
+    s.sc.dispatchEvent(new WheelEvent('wheel', { deltaY: -60, bubbles: true }))
+    await stepFrames(25, 16)
+    expect(s.sc.scrollTop).toBe(posBeforeWheel)
   })
 
   it('非 summary 按钮：底部「还有 N 个文件」展开滚到底，「显示更早」前插保持按钮屏幕位置不动', async () => {

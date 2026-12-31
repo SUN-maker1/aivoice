@@ -1,15 +1,17 @@
 <script setup lang="ts">
 import { computed, ref, watch, onMounted, onUnmounted, onBeforeUpdate, onUpdated, nextTick } from 'vue'
-import { mdToHtml, createStreamMarkdownRenderer, dedupeRepeatedParagraphs, escapeHtml, extractCodeBlocks, type StreamRenderParts } from '../lib/md'
+import { mdToHtml, createStreamMarkdownRenderer, escapeHtml, extractCodeBlocks, type StreamRenderParts } from '../lib/md'
 import { snapshotScroll, restoreScroll } from '../lib/codeScroll'
 import type { ScrollSnap } from '../lib/codeScroll'
 import { speak } from '../lib/tts'
 import { toast, activeConv, ui, type Source, type Usage } from '../lib/state'
+import { withToken } from '../lib/api'
 import { setPanelTab } from '../lib/shell'
-import { humanizeToolNames, stripNarration } from '../lib/toolText'
+import { humanizeToolNames } from '../lib/toolText'
 import { fileBadge } from '../lib/files'
 import ToolDetail from './ToolDetail.vue'
 import CommandCard from './CommandCard.vue'
+import PrepStreamBody from './PrepStreamBody.vue'
 import DiffLines from './DiffLines.vue'
 import {
   groupConsecutiveCommands,
@@ -46,7 +48,7 @@ const props = withDefaults(
   /** AI 干活时维护的任务清单 */
   todo?: { text: string; done: boolean }[] | null
   /** 工具活动历史（已完成的一次调用一条） */
-  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetailT | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; images?: string[]; detail?: ToolDetailT | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
   actions?: boolean
   index?: number
   /** 多版本回答分支：数量/当前指针/各版本预览文本 */
@@ -137,12 +139,7 @@ function cleanReasoning(s: string) {
     .join('\n')
     .replace(/<\|?\/?\s*DSML[^>]*>/gi, '')
 }
-const cleanContent = computed(() => {
-  const raw = humanize(stripFakeToolText(props.content || ''))
-  if (props.streaming) return raw
-  const cleaned = stripNarration(raw)
-  return cleaned.trim() ? cleaned : raw
-})
+const cleanContent = computed(() => humanize(stripFakeToolText(props.content || '')))
 const renderStream = createStreamMarkdownRenderer()
 const hasText = computed(() => !!cleanContent.value.trim())
 
@@ -267,12 +264,16 @@ watch(
 /* 运行中的写入行：第一次出现时自动展开看实时内容；用户手动收起后就不再自动顶开
    （每次 prep 更新都重设 open=true 的话，用户刚收起又被弹开，也是一种「跳」） */
 function rowOpenAttr(row: OpsRow): Record<string, boolean> {
-  const prepMatch = row.kind === '命令' ? props.prep?.kind === 'cmd' : props.prep?.kind !== 'cmd'
+  // 运行中/后台命令卡默认收起，用户点开再挂载，不被后续参数流顶开
+  if (row.kind === '命令' || props.prep?.kind === 'cmd') return {}
+  const prepMatch = props.prep?.kind !== 'cmd'
   if (!(row.running && props.prep && props.prep.tail && prepMatch)) return {}
   return { open: true }
 }
 
 function hasDetail(row: OpsRow): boolean {
+  if (row.running && row.kind === '命令') return true
+  if (row.images && row.images.length) return true
   if (row.commandGroup && row.commandGroup.length) return true
   const prepMatch = row.kind === '命令' ? props.prep?.kind === 'cmd' : props.prep?.kind !== 'cmd'
   if (row.running && props.prep && props.prep.tail && prepMatch) return true
@@ -301,6 +302,7 @@ type OpsRow = {
   cmd?: string
   out?: string
   exit?: number
+  images?: string[]
   diff?: { t: string; s: string; a?: number; b?: number }[]
   diffFull?: { t: string; s: string; a?: number; b?: number }[]
   diffTruncated?: boolean
@@ -369,6 +371,7 @@ const opsRows = computed<OpsRow[]>(() => {
       at: a.ts || 0,
       cmd: a.cmd,
       out: a.out,
+      images: Array.isArray(a.images) && a.images.length ? a.images.slice(0, 4) : undefined,
       segText: a.kind === '进展' ? String(a.out || '') : undefined,
       exit: a.exit,
       diff: hardFail ? undefined : (a.diff?.length ? a.diff : wf?.diff),
@@ -473,6 +476,7 @@ function mergeAdjacent(rows: OpsRow[]): OpsRow[] {
 
 /** 相邻的「思考」永远合并；工具则要求同类+同目标才合并，免得把不同文件揉成一行 */
 function sameKind(a: OpsRow, b: OpsRow): boolean {
+  if (a.images?.length || b.images?.length) return false
   // 命令不在 mergeAdjacent 压行（会丢前几次 cmd/out），统一由 groupConsecutiveCommands 成组
   if (a.kind === '命令' || b.kind === '命令' || a.kind === '修改' || b.kind === '修改') return false
   // 失败/警告行单独成行：不和成功行合并（否则成功会掩盖失败状态，恢复折叠也无从判断）
@@ -529,12 +533,10 @@ function renderChunk(text: string, key: string): string {
   // 抽样哈希进键：多版本回答切换时同位置不同内容不会串缓存
   let h = 0
   for (let i = 0; i < text.length; i += 97) h = (h * 31 + text.charCodeAt(i)) | 0
-  const k = `${props.streaming ? 's' : 'f'}:${key}:${text.length}:${h}`
+  const k = `${key}:${text.length}:${h}`
   let html = chunkCache.get(k)
   if (html === undefined) {
-    const base = humanize(stripFakeToolText(text))
-    const cleaned = props.streaming ? base : dedupeRepeatedParagraphs(stripNarration(base))
-    html = mdToHtml(cleaned.trim() ? cleaned : (props.streaming ? base : dedupeRepeatedParagraphs(base)))
+    html = mdToHtml(humanize(stripFakeToolText(text)))
     chunkCache.set(k, html)
   }
   return html
@@ -598,7 +600,7 @@ const blocks = computed<MsgBlock[]>(() => {
   }
   const tail = raw.slice(prev)
   const tailBase = humanize(stripFakeToolText(tail))
-  const tailCleaned = props.streaming ? tailBase : stripNarration(tailBase)
+  const tailCleaned = tailBase
   const tailShow = tailCleaned.trim() ? tailCleaned : tailBase
   if (tailShow.trim()) {
     if (props.streaming) {
@@ -671,7 +673,7 @@ const blocks = computed<MsgBlock[]>(() => {
   if (!props.streaming && rows.length) {
     const outFinal: MsgBlock[] = [{ kind: 'ops', rows, summary: summarize(rows) }]
     const rawBase = humanize(stripFakeToolText(raw))
-    const rawClean = stripNarration(rawBase)
+    const rawClean = rawBase
     const rawShow = rawClean.trim() ? rawClean : rawBase
     if (rawShow.trim()) outFinal.push({ kind: 'text', html: renderChunk(raw, '0:end'), raw })
     return outFinal
@@ -869,20 +871,7 @@ const showWorkLive = computed(() => {
 /* ===== 长文件写入的实时预览 =====
    模型生成 ws_write_file 的 content 参数时，内容一段段流过来，可能持续几十秒。
    把已生成的部分实时滚出来，文件肉眼可见地长出来（行数/字数/速度同时在跳）。 */
-const prepBody = ref<HTMLElement | null>(null)
-const PREP_LINES = 14
-const prepTail = computed(() => {
-  const raw = (props.prep?.tail || '').replace(/\r\n/g, '\n')
-  if (!raw) return ''
-  return raw.split('\n').slice(-PREP_LINES).join('\n')
-})
-watch(
-  () => props.prep?.chars,
-  () => {
-    const el = prepBody.value
-    if (el) el.scrollTop = el.scrollHeight
-  },
-)
+
 
 
 
@@ -906,6 +895,7 @@ function kindIcon(kind: string) {
 const ACT_PREFIXES = [
   '已查看',
   '已读取网页',
+  '已读取图片',
   '已创建提醒',
   '任务清单已更新',
   '已读取',
@@ -1273,6 +1263,7 @@ watch(railExpanded, (v) => {
 })
 
 const sourcesHtml = computed(() => {
+  if (props.streaming) return ''
   const list = props.sources || []
   if (!list.length) return ''
   const items = list
@@ -1429,7 +1420,12 @@ const usageTitle = computed(() => {
                 </details>
               </div>
               <div v-else-if="hasDetail(row) && isRowBodyMounted(row, opRowKey(row))" class="op-detail" @scroll.passive="onThinkBoxScroll" @wheel.passive="onThinkBoxWheel">
-                <template v-if="row.kind === '进展'">
+                <template v-if="row.images && row.images.length">
+                  <div class="od-imgs">
+                    <img v-for="(u, ii) in row.images" :key="ii" :src="withToken(u)" :alt="row.target || '工具图片'" title="点击放大" @click.stop="openImgPreview(withToken(u))" />
+                  </div>
+                </template>
+                <template v-else-if="row.kind === '进展'">
                   <div v-for="(ln, li) in thinkSegLines(row)" :key="li" class="progress-line">{{ ln }}</div>
                 </template>
                 <template v-else-if="row.running && prep && prep.tail && prep.kind === 'cmd'">
@@ -1437,7 +1433,7 @@ const usageTitle = computed(() => {
                     <div class="ac-diff-head">
                       <span class="ac-path">命令</span>
                     </div>
-                    <pre ref="prepBody" class="wp-body"><code>{{ prepTail }}</code></pre>
+                    <PrepStreamBody :tail="prep.tail" :chars="prep.chars" field-key="cmd" :max-lines="14" />
                   </div>
                 </template>
                 <template v-else-if="row.kind === '命令'">
@@ -1457,7 +1453,7 @@ const usageTitle = computed(() => {
                       <span v-if="prep.field === 'old'" class="op-meta">· 正在读取原文</span>
                       <span v-else class="op-diff"><i class="d-add">+{{ prep.lines || 0 }}</i><i class="d-rem">-0</i></span>
                     </div>
-                    <pre ref="prepBody" class="wp-body"><code>{{ prepTail }}</code></pre>
+                    <PrepStreamBody :tail="prep.tail" :chars="prep.chars" :field-key="`${prep.path || ''}|${prep.field || ''}|${prep.editIndex || 0}`" :max-lines="14" />
                   </div>
                 </template>
                 <template v-else-if="row.kind === '修改' && row.diff && row.diff.length">
@@ -2029,6 +2025,24 @@ const usageTitle = computed(() => {
   background-image: repeating-linear-gradient(to bottom, var(--line) 0 2px, transparent 2px 4px);
 }
 /* 失败行展开后的原因文本（填充块、无边框） */
+.od-imgs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 4px 0 8px;
+}
+.od-imgs img {
+  display: block;
+  max-width: min(100%, 560px);
+  max-height: 320px;
+  width: auto;
+  height: auto;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #111;
+  cursor: zoom-in;
+  object-fit: contain;
+}
 .op-row .od-err {
   padding: 8px 10px;
   border-radius: 8px;

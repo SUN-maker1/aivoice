@@ -9,9 +9,10 @@ export const QUOTA_COOLDOWN_S = 1800 // 余额耗尽：原地重试无意义
 
 const _failoverCooldown = new Map<string, [number, number]>() // provider_id -> [失败时间戳, 冷却秒数]
 const _modelBroken = new Map<string, number>() // "pid|model" -> 标记时间戳
+const MODEL_BROKEN_TTL_S = 30 * 60 // 404 可能来自上游临时路由/未上架完成，30 分钟后允许重试
 
 const QUOTA_ERR_RE =
-  /exceeded_current_quota_error|insufficient_quota|quota_exceeded|credit balance|balance is running low|insufficient[ _-]?balance|wallet[ _-]?balance[ _-]?insufficient|insufficient[ _-]?user(?:[ _-]?balance)?|预扣费|钱包余额|余额不足|额度不足|额度已用尽|欠费/i
+  /exceeded_current_quota_error|insufficient_quota|quota_exceeded|credit balance|balance is running low|insufficient[ _-]?balance|wallet[ _-]?balance[ _-]?insufficient|insufficient[ _-]?user(?:[ _-]?balance)?|free[ _-]?usage[ _-]?limit|freeusagelimiterror|预扣费|钱包余额|余额不足|额度不足|额度已用尽|欠费/i
 
 /**
  * 区分「额度耗尽」与「瞬时限流」：有些上游余额不足也返回 429。
@@ -30,11 +31,20 @@ export function failoverMark(provId: string, secs = FAILOVER_COOLDOWN_S): void {
 }
 
 export function markModelBroken(provId: string, model: string): void {
-  if (provId && model) _modelBroken.set(`${provId}|${model}`, Date.now() / 1000)
+  if (!provId || !model) return
+  _modelBroken.set(`${provId}|${model}`, Date.now() / 1000)
+  if (_modelBroken.size > 500) {
+    const now = Date.now() / 1000
+    for (const [k, ts] of _modelBroken) if (now - ts > MODEL_BROKEN_TTL_S) _modelBroken.delete(k)
+  }
 }
 
 export function modelIsBroken(provId: string, model: string): boolean {
-  return _modelBroken.has(`${provId || ''}|${model || ''}`)
+  const key = `${provId || ''}|${model || ''}`
+  const ts = _modelBroken.get(key)
+  if (ts == null) return false
+  if (Date.now() / 1000 - ts > MODEL_BROKEN_TTL_S) { _modelBroken.delete(key); return false }
+  return true
 }
 
 export function failoverBanned(provId: string): boolean {
@@ -164,26 +174,29 @@ export function registerProviderRequest(provId: string): void {
 
 /** 等一个请求窗口位；返回排队秒数（>0.5 时调用方应发 rate_limited 事件）。窗口满且等待超 20s 直接放行（撞 429 由 failover 兜底） */
 export async function awaitProviderSlot(provId: string, rpm: number, shouldAbort?: () => boolean): Promise<number> {
-  const now = Date.now() / 1000
-  const win = (_providerReqs.get(provId) || []).filter((t) => now - t < 60)
-  const waitNeeded = rpm - win.length // 窗口还能容纳的请求数
-  let queued = 0
-  if (waitNeeded <= 0) {
-    const oldest = win[0]!
-    queued = Math.max(0, 60 - (now - oldest))
-    if (queued > MAX_QUEUE_WAIT_S) queued = 0 // 不干等，撞 429 走 Retry-After + failover
-    else if (queued > 0) {
-      const deadline = Date.now() + queued * 1000
-      while (Date.now() < deadline) {
-        if (shouldAbort?.()) return queued
-        await new Promise((r) => setTimeout(r, Math.min(150, Math.max(10, deadline - Date.now()))))
-      }
-      if (shouldAbort?.()) return queued
+  const startMs = Date.now()
+  const maxQueueMs = MAX_QUEUE_WAIT_S * 1000
+  const cap = Math.max(1, Number(rpm) || DEFAULT_PROVIDER_RPM)
+  while (true) {
+    const now = Date.now() / 1000
+    const elapsedMs = Date.now() - startMs
+    if (shouldAbort?.()) return Number((elapsedMs / 1000).toFixed(2))
+    const win = (_providerReqs.get(provId) || []).filter((t) => now - t < 60)
+    if (win.length < cap) {
+      // 检查与占位在同一同步 tick 完成，并发调用不会同时看到空位后一起放行
+      win.push(now)
+      _providerReqs.set(provId, win)
+      return Number((elapsedMs / 1000).toFixed(2))
     }
+    const untilFreeMs = Math.max(0, (win[0]! + 60 - now) * 1000)
+    // 保留原契约：下一个空位本身要排 >20s 时立即放行（返回 0 不触发假限流等待事件），撞 429 由上层 Retry-After 兜底；
+    // 累计排队满 20s 同样放行。只有 <20s 内能腾出位时才睡一小段再复核（避免并发惊群同时挤占同一空位）。
+    if (untilFreeMs > maxQueueMs || elapsedMs >= maxQueueMs) {
+      win.push(now)
+      _providerReqs.set(provId, win)
+      return 0
+    }
+    const sleepMs = Math.min(150, Math.max(20, untilFreeMs + 20), maxQueueMs - elapsedMs)
+    await new Promise((r) => setTimeout(r, sleepMs))
   }
-  const t2 = Date.now() / 1000
-  const win2 = (_providerReqs.get(provId) || []).filter((t) => t2 - t < 60)
-  win2.push(t2)
-  _providerReqs.set(provId, win2)
-  return queued
 }

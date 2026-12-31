@@ -183,12 +183,34 @@ describe('disclosure (expand/collapse) scroll rules', () => {
     })!
     expect(plan.stick).toBe(false)
     expect(plan.top).toBeGreaterThan(2000)
-    // 计划露出的详情部分应落在视口底之上（≤ viewBottom - 边距）
-    const revealMax = 600 * 0.6
-    const newRevealedBottom = 584 - (plan.top - 2000) + Math.min(500, revealMax)
-    expect(newRevealedBottom).toBeLessThanOrEqual(700 - 14)
+    // 展开容器底边整体落在视口底之上（≤ viewBottom - 边距）
+    const newContentBottom = 1084 - (plan.top - 2000)
+    expect(newContentBottom).toBeLessThanOrEqual(700 - 14)
     // 且标题行仍完整可见（不被顶出视口顶）
     expect(560 - (plan.top - 2000)).toBeGreaterThanOrEqual(100 + 8)
+  })
+
+  it('middle expand reveals full command card bottom even when summary sits above the old revealMax cutoff', () => {
+    for (const sumTop of [460, 360, 240]) {
+      const anchorTop = sumTop
+      const anchorBottom = anchorTop + 22
+      const contentBottom = anchorTop + 480
+      const plan = planToggleScroll({
+        ...base,
+        scrollTop: 1500,
+        anchorTop,
+        anchorBottom,
+        contentBottom,
+        heightBefore: 22,
+        heightAfter: 480,
+        scrollHeight: 5000,
+      })!
+      expect(plan.top).toBeGreaterThan(1500)
+      const delta = plan.top - 1500
+      expect(contentBottom - delta).toBeLessThanOrEqual(700 - 14)
+      expect(anchorTop - delta).toBeGreaterThanOrEqual(100 + 8)
+      expect(plan.stick).toBe(false)
+    }
   })
 
   it('middle expand that already fits in view does not scroll, but detaches stick so streaming cannot pull away', () => {

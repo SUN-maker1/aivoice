@@ -162,9 +162,8 @@ describe('disclosureScroll 点击展开/收起联动视口', () => {
     const sumTop = 100 + (2000 - s.sc.scrollTop)
     expect(sumTop).toBeGreaterThanOrEqual(100)
     expect(sumTop).toBeLessThan(700)
-    // 下方能看到计划露出的详情区域（revealMax=360px 或全部较短详情）
-    const revealedH = Math.min(476, 360)
-    expect(sumTop + 24 + revealedH).toBeLessThanOrEqual(700)
+    // 下方能看到计划露出的详情区域（展开体底边收进视口底之上）
+    expect(sumTop + 500).toBeLessThanOrEqual(700)
 
     // 模拟流式 delta 调非 force scrollToBottom：绝不被拉回全篇底部
     const pos = s.sc.scrollTop

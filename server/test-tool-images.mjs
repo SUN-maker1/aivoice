@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { startServer } from './src/index.ts'
 import { SessionStore } from './src/store.ts'
+import { persistToolImagesForUi, gcToolShots } from './src/lib/tools/toolImageCache.ts'
 
 let pass = 0, fail = 0
 const check = (label, cond, detail = '') => {
@@ -72,6 +73,32 @@ async function main() {
   check('第二轮包含对应工具文字结果', /pixel\.png/.test(toolMsg?.content || ''), String(toolMsg?.content || ''))
   check('第二轮包含真实图片视觉输入', imageUrl.startsWith('data:image/png;base64,'), imageUrl.slice(0, 60))
   check('模型最终回答经 SSE 返回', res.status === 200 && text.includes('图片是红色像素'), text.slice(-500))
+
+  const toolShotUrls = [...text.matchAll(/\/api\/tool-shots\/[a-f0-9]{32}\.png/g)].map((m) => m[0])
+  const toolShotUrl = toolShotUrls[0] || ''
+  check('SSE tool 事件下发磁盘缓存短 URL 而非 base64 原图', !!toolShotUrl && !text.includes('"images":["data:image/png;base64'), text.slice(0, 300))
+  const shotRes = await fetch(`http://127.0.0.1:${srv.port}${toolShotUrl}?token=${token}`)
+  const shotBuf = Buffer.from(await shotRes.arrayBuffer())
+  check('缓存原图接口凭 token 返回 200 与原始 PNG 字节', shotRes.status === 200 && shotRes.headers.get('content-type') === 'image/png' && shotBuf.equals(Buffer.from(pixel, 'base64')))
+  const badTokenRes = await fetch(`http://127.0.0.1:${srv.port}${toolShotUrl}?token=wrong_token`)
+  check('缓存原图接口拒绝错误口令（401）', badTokenRes.status === 401, String(badTokenRes.status))
+  const badNameRes = await fetch(`http://127.0.0.1:${srv.port}/api/tool-shots/not-a-hash.png?token=${token}`)
+  check('缓存原图接口拒绝非哈希文件名防路径穿越', badNameRes.status === 400, String(badNameRes.status))
+
+  const rawRes = await fetch(`http://127.0.0.1:${srv.port}/api/ws/wsimg/file/raw?path=pixel.png`, { headers: { 'X-Access-Token': token } })
+  const rawBuf = Buffer.from(await rawRes.arrayBuffer())
+  check('工作区原图接口返回 PNG 二进制且不走文本截断', rawRes.status === 200 && rawRes.headers.get('content-type') === 'image/png' && rawBuf.equals(Buffer.from(pixel, 'base64')))
+  writeFileSync(join(root, 'note.txt'), 'plain text')
+  const rawJson = await fetch(`http://127.0.0.1:${srv.port}/api/ws/wsimg/file/raw?path=note.txt`, { headers: { 'X-Access-Token': token } })
+  check('工作区原图接口拒绝非图片扩展名（415）', rawJson.status === 415, String(rawJson.status))
+
+  const dataUrl = `data:image/png;base64,${pixel}`
+  const u1 = persistToolImagesForUi(root, { model_images: [{ url: dataUrl }, { url: dataUrl }], images: undefined })
+  const u2 = persistToolImagesForUi(root, { model_images: [{ url: dataUrl }] })
+  check('同一图片内容寻址去重且多调用复用同一缓存 URL', u1.length === 1 && u1[0] === u2[0])
+  await gcToolShots(join(root, 'tool_shots'), { maxBytes: 0, maxAgeMs: 0 })
+  const afterGc = await fetch(`http://127.0.0.1:${srv.port}${toolShotUrl}?token=${token}`)
+  check('GC 清理缓存后原图接口返回 404', afterGc.status === 404, String(afterGc.status))
 
   await srv.close()
   await new Promise((resolve) => upstream.close(resolve))

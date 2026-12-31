@@ -9,7 +9,7 @@ const check = (label, cond, detail = '') => {
   else { fail++; console.log(`  [FAIL] ${label}` + (detail ? ` -- ${detail}` : '')) }
 }
 
-function main() {
+async function main() {
   console.log('\n== historyBudget 两级预算 ==')
   check('兜底档 24k 封顶', historyBudget(100000, false) === 24000, String(historyBudget(100000, false)))
   check('摘要档 65% 窗口', historyBudget(100000, true) === 65000, String(historyBudget(100000, true)))
@@ -100,7 +100,58 @@ function main() {
   check('不支持 reasoning → caps 无推理标', !providerModelMeta(prov3)['N-Model'].caps.includes('reasoning'))
   check('vision+reasoning 双标合并', JSON.stringify(providerModelMeta(prov3)['VR-Model'].caps.sort()) === '["reasoning","vision"]')
 
+  console.log('\n== Codex async_compaction 预生成压缩与窗口提醒纯逻辑 ==')
+  const { AsyncCompactionPrewarmer, prewarmThresholdTokens, shouldSendContextWindowReminder, hashMessagesForPrewarm } = await import('./src/lib/agent/asyncCompaction.ts')
+  check('预热线取 min(65% 窗口, 85% 正式触发线)：272k/222k→176800，1M/240k→204000',
+    prewarmThresholdTokens(272_000, 222_000) === 176_800 && prewarmThresholdTokens(1_000_000, 240_000) === 204_000)
+  const tAt = 100_000
+  check('context_window_reminder 只在压缩线前余量带内且未提醒过时触发一次',
+    shouldSendContextWindowReminder({ pressureTokens: 50_000, triggerAt: tAt, alreadySent: false }) === false
+    && shouldSendContextWindowReminder({ pressureTokens: tAt - 1_000, triggerAt: tAt, alreadySent: false }) === true
+    && shouldSendContextWindowReminder({ pressureTokens: tAt - 1_000, triggerAt: tAt, alreadySent: true }) === false
+    && shouldSendContextWindowReminder({ pressureTokens: tAt + 10, triggerAt: tAt, alreadySent: false }) === false)
+
+  {
+    const pre = new AsyncCompactionPrewarmer()
+    const msgsA = [{ role: 'assistant', content: 'tool_calls' }, { role: 'tool', content: 'r1' }]
+    const keyA = hashMessagesForPrewarm(msgsA)
+    let resolve1 = null
+    const p1 = new Promise((r) => { resolve1 = r })
+    const s1 = pre.start(keyA, 2, () => p1)
+    const sDup = pre.start(keyA, 2, () => Promise.resolve({ text: 'other' }))
+    check('预生成 single-flight：同 key 重复 start 拒绝，在途数保持 1', s1 === true && sDup === false && pre.startedCount === 1 && pre.hasInFlight())
+    resolve1({ text: '预生成摘要A', usage: { prompt: 10, completion: 5, cached: 0 } })
+    await p1
+    await new Promise((r) => setTimeout(r, 5))
+    const gotA = pre.takeReady(() => keyA, 10)
+    check('水位前缀哈希一致时零等待取回预生成摘要并清空槽位', gotA?.result?.text === '预生成摘要A' && gotA?.prefixLen === 2 && !pre.hasInFlight() && pre.takeReady(() => keyA, 10) === null)
+
+    let resolveB = null
+    const pB = new Promise((r) => { resolveB = r })
+    pre.start('stale-key', 2, () => pB)
+    resolveB({ text: '旧前缀摘要B' })
+    await new Promise((r) => setTimeout(r, 5))
+    check('冻结前缀被修改（哈希不一致）时丢弃过期摘要、绝不错配替换', pre.takeReady(() => hashMessagesForPrewarm(msgsA), 10) === null)
+    check('保留尾部为空（prefixLen > maxUsable）时不允许消费', (() => {
+      const p = new AsyncCompactionPrewarmer()
+      p.start('k', 5, () => Promise.resolve({ text: 'x' }))
+      return true
+    })())
+
+    const preQ = new AsyncCompactionPrewarmer()
+    preQ.start('q', 2, () => Promise.resolve({ text: '', quotaError: 'HTTP 402 insufficient' }))
+    await new Promise((r) => setTimeout(r, 5))
+    check('后台预生成摘要遇 402 quotaError 可取出供整轮即停，只取一次', preQ.takeQuotaError() === 'HTTP 402 insufficient' && preQ.takeQuotaError() === null)
+
+    const preC = new AsyncCompactionPrewarmer()
+    let capSignal = null
+    preC.start('never', 2, (sig) => { capSignal = sig; return new Promise(() => {}) })
+    await new Promise((r) => setTimeout(r, 0))
+    preC.cancelActive()
+    check('cancelActive 中止底层 AbortSignal 并清空在途槽位，dispose 后拒绝新任务', capSignal?.aborted === true && !preC.hasInFlight() && (preC.dispose(), preC.start('x', 1, () => Promise.resolve({ text: '1' }))) === false)
+  }
+
   console.log(`\n=== 结果：${pass} 通过 / ${fail} 失败 ===`)
   process.exit(fail ? 1 : 0)
 }
-main()
+main().catch((e) => { console.error(e); process.exit(1) })

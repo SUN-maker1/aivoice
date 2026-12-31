@@ -149,6 +149,26 @@ export async function getWorkbuddyStatus() {
   return body
 }
 
+export async function getOpencodeStatus() {
+  const { res, body } = await jsonFetch('/api/opencode/status')
+  if (!res.ok || !body?.ok) throw new Error(body?.error || 'OpenCode 状态查询失败')
+  return body
+}
+
+export async function enableOpencodeProvider(activate = false) {
+  const { res, body } = await jsonFetch('/api/opencode/enable', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ activate }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '接入 OpenCode 免费模型失败')
+  await loadProviders()
+  const cfg = await jsonFetch('/api/config')
+  if (cfg.body) state.cfg = cfg.body
+  if (body.provider?.id) state.openGroups.add(body.provider.id)
+  return body
+}
+
 export async function enableWorkbuddyProvider(activate = false) {
   const { res, body } = await jsonFetch('/api/workbuddy/enable', {
     method: 'POST',

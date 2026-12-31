@@ -64,4 +64,110 @@ describe('MessageRow 摘要行对齐与流式正文稳定性', () => {
     })
     expect(w.text()).toContain('正在读取目录并检查文件，请稍等')
   })
+
+  it('收流定稿不删旁白句、不重建正文 DOM；引用资料只在结束后出现', async () => {
+    const w = mount(MessageRow, {
+      props: {
+        role: 'assistant',
+        content: '方案定了，直接改这里\n\n正在读取目录并检查文件，请稍等',
+        ts: 5000,
+        streaming: true,
+        sources: [{ index: 1, title: '参考资料', url: 'https://example.com' }] as never[],
+        activity: [{ kind: '命令', label: '已执行：node -v', ok: true, ts: 5100, tl: 0, cmd: 'node -v' }],
+      },
+    })
+    expect(w.text()).toContain('方案定了，直接改这里')
+    expect(w.text()).toContain('正在读取目录并检查文件，请稍等')
+    expect(w.find('.src-holder').exists()).toBe(false)
+    const mdBefore = w.find('.md').element
+    await w.setProps({ streaming: false })
+    expect(w.text()).toContain('方案定了，直接改这里')
+    expect(w.text()).toContain('正在读取目录并检查文件，请稍等')
+    expect(w.find('.md').element).toBe(mdBefore)
+    expect(w.find('.src-holder').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('只读组第 1→3 条原位扩容复用同一 DOM（不增删顶层行）；命令行不折叠成组；过程文本段用 .md-proc', async () => {
+    const w = mount(MessageRow, {
+      props: {
+        role: 'assistant',
+        content: '先看一下手部结构\n\n已确认根因',
+        ts: 1000,
+        streaming: true,
+        activity: [
+          { kind: '查阅', label: '已读取 js/a.js', ok: true, ts: 1100, tl: 7 },
+          { kind: '命令', label: '已执行：echo 1', ok: true, ts: 1200, tl: 7, cmd: 'echo 1' },
+          { kind: '命令', label: '已执行：echo 2', ok: true, ts: 1300, tl: 7, cmd: 'echo 2' },
+          { kind: '命令', label: '已执行：echo 3', ok: true, ts: 1400, tl: 7, cmd: 'echo 3' },
+        ],
+      },
+    })
+    await w.setProps({})
+    const groupEl = w.find('.op-row.k-查阅').element
+    expect(groupEl).toBeTruthy()
+    expect(w.findAll('.op-row.k-命令').length).toBe(3)
+    expect(w.find('.op-row.k-命令').exists()).toBe(true)
+    // 命令不会被折叠成 1 行汇总
+    expect(w.text()).not.toContain('运行了 3 条命令')
+    // 工具间过程段为 md-proc 轻量块，尾部正文保留正文样式
+    expect(w.findAll('.md.md-proc').length).toBeGreaterThanOrEqual(1)
+
+    await w.setProps({
+      activity: [
+        { kind: '查阅', label: '已读取 js/a.js', ok: true, ts: 1100, tl: 7 },
+        { kind: '查阅', label: '已读取 js/b.js', ok: true, ts: 1150, tl: 7 },
+        { kind: '查阅', label: '已读取 js/c.js', ok: true, ts: 1180, tl: 7 },
+        { kind: '命令', label: '已执行：echo 1', ok: true, ts: 1200, tl: 7, cmd: 'echo 1' },
+        { kind: '命令', label: '已执行：echo 2', ok: true, ts: 1300, tl: 7, cmd: 'echo 2' },
+        { kind: '命令', label: '已执行：echo 3', ok: true, ts: 1400, tl: 7, cmd: 'echo 3' },
+      ],
+    })
+    expect(w.findAll('.op-row.k-查阅').length).toBe(1)
+    expect(w.find('.op-row.k-查阅').element).toBe(groupEl)
+    expect(w.find('.op-row.k-查阅').text()).toContain('3')
+    expect(w.findAll('.op-row.k-命令').length).toBe(3)
+    w.unmount()
+  })
+
+  it('Codex Explored 预览：连续 Read 合并一行文件名、预览最多 3 行；命令严格单行无附加预览行、点开才看输出', async () => {
+    setLang('zh')
+    const w = mount(MessageRow, {
+      props: {
+        role: 'assistant',
+        content: '完成',
+        ts: 5000,
+        streaming: false,
+        activity: [
+          { kind: '查阅', label: '已读取 js/a.js', ok: true, ts: 1000, secs: 1, tl: 0 },
+          { kind: '查阅', label: '已读取 js/b.js', ok: true, ts: 1100, secs: 1, tl: 0 },
+          { kind: '搜索', label: '已搜索 grip（5 处）', ok: true, ts: 1200, secs: 1, tl: 0 },
+          { kind: '查阅', label: '已列出 js', ok: true, ts: 1300, secs: 1, tl: 0 },
+          { kind: '查阅', label: '已读取 js/d.js', ok: true, ts: 1400, secs: 1, tl: 0 },
+          { kind: '命令', label: '已执行：node test.js（退出码 0）', ok: true, ts: 1500, secs: 1, tl: 0, cmd: 'node test.js', out: 'L1\nL2\nL3\nL4\nL5\n' },
+        ],
+      },
+    })
+    const readPv = w.find('.op-col-pv.read-pv')
+    expect(readPv.exists()).toBe(true)
+    const readLines = readPv.findAll('.op-pv-ln')
+    expect(readLines.length).toBe(3)
+    expect(readLines[0].text()).toContain('js/a.js, js/b.js')
+    expect(readLines[1].text()).toContain('grip')
+    expect(readLines[2].text()).toContain('js')
+    expect(readPv.text()).not.toContain('js/d.js')
+
+    expect(w.find('.op-col-pv.cmd-pv').exists()).toBe(false)
+    const cmdDetails = w.findAll('details.op-row.k-命令')
+    const cmdDet = cmdDetails[cmdDetails.length - 1]
+    expect(cmdDet.exists()).toBe(true)
+    expect((cmdDet.element as HTMLDetailsElement).open).toBe(false)
+    expect(cmdDet.find('.cmd-card').exists()).toBe(false)
+    ;(cmdDet.element as HTMLDetailsElement).open = true
+    cmdDet.element.dispatchEvent(new Event('toggle'))
+    await w.vm.$nextTick()
+    expect(cmdDet.find('.cmd-card').exists()).toBe(true)
+    expect(cmdDet.text()).toContain('L5')
+    w.unmount()
+  })
 })

@@ -17,7 +17,9 @@ import { setAuxUsageLogger } from './lib/llm/auxUsageLog.js'
 import { estimateCost } from './llm.js'
 import { registerRoutes } from './routes.js'
 import { registerWorkbuddyRoutes } from './routes/workbuddy.js'
+import { registerOpencodeRoutes } from './routes/opencode.js'
 import { setWorkbuddyRelayPort } from './lib/llm/workbuddyRelay.js'
+import { setOpencodeRelayPort } from './lib/llm/opencodeRelay.js'
 import { applyProvidersPreset } from './lib/llm/providerPreset.js'
 import { registerChatRoutes } from './chat.js'
 import { setProtectedDataDir } from './tools.js'
@@ -91,11 +93,13 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
   })
   const holder = { port: opts.port ?? 8080 }
   setWorkbuddyRelayPort(holder.port)
+  setOpencodeRelayPort(holder.port)
   const app = new Hono()
   const ws = createNodeWebSocket({ app })
   app.use('*', createAuthMiddleware(store))
   const fileWatcher = createFileWatchService({ store, sessions, dataDir })
   registerWorkbuddyRoutes(app, store)
+  registerOpencodeRoutes(app, store)
   registerRoutes(app, store, {
     get port() {
       return holder.port
@@ -129,7 +133,7 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
     fileWatcher,
     dataDir,
     cuWarmTimer,
-    setBoundPort: (p: number) => { holder.port = p; setWorkbuddyRelayPort(p) },
+    setBoundPort: (p: number) => { holder.port = p; setWorkbuddyRelayPort(p); setOpencodeRelayPort(p) },
     injectWS: (server: Server) => ws.injectWebSocket(server),
   }
 }

@@ -3,7 +3,7 @@
  *  单条命令行与命令折叠组内的子项共用，预览展开/复制状态各自独立。
  *  大输出：小批首屏即时渲染，其余按 rAF 分批补齐；代码高亮只对已挂载窗口增量计算，
  *  行节点按批次进入 DOM，避免单次挂载几千行卡死主线程。 */
-import { computed, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { buildCommandOutputPreview, termLineSegs } from '../lib/codePreview'
 import { highlightLinesStream, createStreamHLCache } from '../lib/codehl'
 import { cleanCommandText, shellKindLabel } from '../lib/toolGrouping'
@@ -98,6 +98,19 @@ function scheduleFill() {
 }
 
 watch(() => [props.cmd, props.out, info.value.lang, info.value.isCode] as const, scheduleFill, { immediate: true })
+
+/* 运行中输出固定在 120px 终端窗口内滚动：不随输出行数把外层卡片从骨架一路撑到 440px，跑完也不瞬间塌高；
+   窗口内自动贴底看最新输出（用户上滚则停跟，滚回底部恢复）。 */
+const outScrollEl = ref<HTMLElement | null>(null)
+const outStick = ref(true)
+function onOutScroll() {
+  const el = outScrollEl.value
+  if (!el) return
+  outStick.value = el.scrollHeight - el.scrollTop - el.clientHeight <= 16
+}
+const outBoxStyle = computed(() => props.running
+  ? { height: '120px', maxHeight: '120px' }
+  : { maxHeight: lineCount.value ? '440px' : 'none' })
 onUnmounted(cancelPendingBatch)
 
 const viewRows = computed(() => {
@@ -114,6 +127,10 @@ const viewRows = computed(() => {
     })
   }
   return out
+})
+watch([() => props.out, viewRows], () => {
+  if (!props.running || !outStick.value) return
+  nextTick(() => { const el = outScrollEl.value; if (el && props.running && outStick.value) el.scrollTop = el.scrollHeight })
 })
 
 function cmdLines(out?: string): string[] {
@@ -180,7 +197,7 @@ async function copyCmdText(text: string, key: string, ev?: Event) {
       </span>
     </div>
     <div class="cmd-out-box">
-      <div class="cmd-out-scroll code-surface" :class="{ 'is-code': info.isCode, nowrap: effectivePre }" :style="{ maxHeight: lineCount ? '440px' : 'none' }">
+      <div ref="outScrollEl" class="cmd-out-scroll code-surface" :class="{ 'is-code': info.isCode, nowrap: effectivePre }" :style="outBoxStyle" @scroll.passive="onOutScroll" @wheel.passive="(e) => { if (e.deltaY < 0) outStick = false }">
         <template v-if="lineCount">
           <template v-if="info.isCode">
             <div v-for="r in viewRows" :key="r.idx" class="cmd-out-ln has-no"><span class="cmd-out-no">{{ r.no }}</span><span class="cmd-out-code" v-html="r.html ?? ''" v-if="r.html !== null"></span><span class="cmd-out-code" v-else>{{ r.text }}</span></div>

@@ -1,8 +1,10 @@
 <script setup lang="ts">
 import { t } from '../lib/i18n'
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { activeConv, state, toast, saveStore } from '../lib/state'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { activeConv, state, toast, saveStore, ui, codeView } from '../lib/state'
+import { palette } from '../lib/shell'
 import { listCheckpoints, restoreCheckpoint, type Checkpoint } from '../lib/api'
+import { decideCheckpointEsc, anyGlobalSheetOpen, visibleLocalPopoverOpen } from '../lib/escOverlay'
 import Icon from './Icon.vue'
 
 /** 检查点回滚菜单（Claude Code Esc Esc 同款）：双击 Esc 打开，列出每次写入前的代码快照，
@@ -26,21 +28,40 @@ function show() {
   void load()
 }
 
-/* 捕获阶段监听 Esc：350ms 内两次 → 打开检查点菜单并吃掉这次事件 */
+/* 干净界面 350ms 内连按两次 Esc 才开检查点；其它弹层开着时按 Esc 只关那层、绝不算进双击；开着检查点时单击 Esc 即关 */
 let lastEsc = 0
+function localOverlayOpen(): boolean {
+  return anyGlobalSheetOpen(ui as unknown as Record<string, any>) || !!palette.open || !!codeView.open || !!ui.modelPick || !!state.pendingConfirm || !!state.pendingChoice || visibleLocalPopoverOpen()
+}
 function onKey(e: KeyboardEvent) {
   if (e.key !== 'Escape') return
-  const now = Date.now()
-  if (now - lastEsc < 350) {
+  const d = decideCheckpointEsc({
+    open: open.value,
+    lastEscAt: lastEsc,
+    now: Date.now(),
+    otherOverlayOpen: localOverlayOpen(),
+    composing: e.isComposing,
+  })
+  lastEsc = d.nextLastEsc
+  if (d.action === 'close_self') {
     e.preventDefault()
     e.stopImmediatePropagation()
-    lastEsc = 0
-    if (open.value) open.value = false
-    else show()
-  } else {
-    lastEsc = now
+    open.value = false
+  } else if (d.action === 'open_self') {
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    show()
   }
 }
+watch(
+  () => [ui.modelSheet, ui.settings, ui.toolSheet, ui.kbSheet, ui.fsSheet, ui.wsSheet, palette.open, codeView.open, !!state.pendingConfirm, !!state.pendingChoice],
+  (vals) => {
+    if (vals.some(Boolean)) {
+      if (open.value) open.value = false
+      lastEsc = 0
+    }
+  },
+)
 onMounted(() => window.addEventListener('keydown', onKey, true))
 onUnmounted(() => window.removeEventListener('keydown', onKey, true))
 
@@ -76,8 +97,7 @@ async function restore(cp: Checkpoint) {
 </script>
 
 <template>
-  <Transition name="cpal">
-    <div v-if="open" class="ck-backdrop" @click="open = false">
+  <div v-if="open" class="ck-backdrop" @click="open = false">
       <div class="ck" role="dialog" :aria-label="t('检查点')" @click.stop>
         <div class="ck-head">
           <Icon name="clock" :size="15" />
@@ -105,8 +125,7 @@ async function restore(cp: Checkpoint) {
         </label>
         <div class="ck-foot">{{ t('按 AI 工作轮次记录快照（含新建文件清理）。单条对话回退可用消息下方的「回退到这里」。') }}</div>
       </div>
-    </div>
-  </Transition>
+  </div>
 </template>
 
 <style scoped>

@@ -14,6 +14,7 @@ export type ToolLabelParts = { verb: string; target: string; tail: string }
 const ACT_PREFIXES = [
   '已查看',
   '已读取网页',
+  '已读取图片',
   '已创建提醒',
   '任务清单已更新',
   '已读取',
@@ -104,6 +105,7 @@ const SHORT_EN: Record<string, string> = {
   '缺少搜索词': 'Missing query',
   '搜索词无效': 'Invalid query',
   '正则无效': 'Invalid regex',
+  '搜索词过长': 'Query too long',
   '文件太大': 'File too large',
   '缺少命令': 'Missing command',
   '命令已拦截': 'Command blocked',

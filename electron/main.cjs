@@ -211,15 +211,30 @@ const tsMarketDir = isPackaged
 // 这里把快照落到数据目录：preload 启动时同步取回注入（早于页面脚本），
 // 页面运行期间由 preload 轮询变更回写（contextIsolation 下无法 monkey-patch 页面的 localStorage）。
 const lsFile = path.join(dataDir, 'desktop-localstorage.json');
+const slimSnapshotObj = (obj) => {
+  const out = {};
+  for (const k of Object.keys(obj || {})) {
+    if (k === 'aivoice.convs.v1' || k === 'aivoice.sync.rev' || k === 'aivoice.sync.ts') continue;
+    const v = String(obj[k]);
+    if (v.length > 131072) continue;
+    out[k] = v;
+  }
+  return out;
+};
 try {
-  const savedLs = JSON.parse(fs.readFileSync(lsFile, 'utf8'));
+  const rawLs = fs.readFileSync(lsFile, 'utf8');
+  const savedLs = JSON.parse(rawLs);
   buildAppMenu(savedLs && savedLs['aivoice.lang'] === 'en' ? 'en' : 'zh');
+  if (rawLs.length > 262144) {
+    // 历史快照曾带 11MB 会话正文：首次启动立即重写成小快照文件，后续读写都在毫秒级
+    fs.writeFileSync(lsFile, JSON.stringify(slimSnapshotObj(savedLs)));
+  }
 } catch {
   buildAppMenu('zh');
 }
 ipcMain.on('aivoice:ls-load', (e) => {
   try {
-    e.returnValue = JSON.parse(fs.readFileSync(lsFile, 'utf8'));
+    e.returnValue = slimSnapshotObj(JSON.parse(fs.readFileSync(lsFile, 'utf8')));
   } catch {
     e.returnValue = {};
   }
@@ -227,7 +242,10 @@ ipcMain.on('aivoice:ls-load', (e) => {
 ipcMain.on('aivoice:ls-save', (_e, obj) => {
   try {
     fs.mkdirSync(dataDir, { recursive: true });
-    fs.writeFileSync(lsFile, JSON.stringify(obj || {}));
+    // 快照已限容到几十 KB 小偏好：原子写 tmp+rename 不到 1ms，保证 pagehide sendSync 可靠落盘
+    const tmpFile = lsFile + '.tmp';
+    fs.writeFileSync(tmpFile, JSON.stringify(slimSnapshotObj(obj)));
+    fs.renameSync(tmpFile, lsFile);
   } catch {
     /* 写不进去不影响使用，下次再存 */
   }

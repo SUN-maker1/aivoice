@@ -11,7 +11,7 @@ import { addImageFiles } from '../lib/images'
 import { openVoice, startVoiceTurn } from '../lib/recorder'
 import { uiSound } from '../lib/sound'
 import { stopSpeaking } from '../lib/tts'
-import { fmtTokens, messagesTokens } from '../lib/context'
+import { estimateTokens, fmtTokens, fullContextTokens } from '../lib/context'
 import { activeModel, activeModelMeta, allProviders, fmtCtx, THINK_INFO } from '../lib/models'
 import { t } from '../lib/i18n'
 import { localizeToolLabel } from '../lib/toolLabel'
@@ -108,8 +108,10 @@ const thinkBadge = ref<HTMLElement | null>(null)
 const thinkAnchor = computed(() => thinkBadge.value)
 function toggleThink(e: Event) {
   e.stopPropagation()
+  const opening = !thinkOpen.value
   modelOpen.value = false
-  thinkOpen.value = !thinkOpen.value
+  thinkOpen.value = opening
+  if (opening) { closeToolPops('think'); setFocus('pop:think') }
 }
 /** 上下文圆环：弹层贴着它向上展开 */
 const ctxBtn = ref<InstanceType<typeof UiIconButton> | null>(null)
@@ -149,18 +151,20 @@ const lastUsage = computed(() => {
   }
   return null
 })
-const ctxBreakdown = computed(() => (live.value.active ? null : lastUsage.value?.breakdown || null))
+const ctxBreakdown = computed(() =>
+  (live.value.active && live.value.ctxBreakdown ? live.value.ctxBreakdown : lastUsage.value?.breakdown || null))
 const ctxUsed = computed(() => {
   const draft = text.value.trim()
   const conv = activeConv()
-  const msgs = conv ? [...conv.messages] : []
-  if (draft) msgs.push({ role: 'user', content: draft, ts: 0 })
-  const local = messagesTokens(msgs, state.cfg.system_prompt || '')
-  // 窗口占用优先用末次请求 last_prompt（多轮工具任务里 prompt 是累计计费口径，不能当窗口大小）；
-  // 本地历史估算作兜底，防止压缩轮等异常小请求把圆环打成 185 token。
-  const server = lastUsage.value?.last_prompt || lastUsage.value?.prompt || 0
-  if (!live.value.active) return Math.max(server, local)
-  return local
+  const on = live.value.active
+  // 本地兜底把工具输出/参数与思考链也计入（此前只算 m.content，几十次读文件后仍显示 97 tokens）
+  const local = fullContextTokens(conv ? conv.messages : [], state.cfg.system_prompt || '', on ? live.value.reasoning || '' : '', on ? live.value.text || '' : '')
+  // 窗口占用优先用最近一次请求的完整上下文 tokens（生成中由 context_usage 每轮实时推送，结束后用 last_prompt），
+  // 多轮工具任务的累计计费 prompt 不当窗口大小；输入框草稿预估追加在末尾。
+  const livePrompt = on ? Number(live.value.ctxPrompt || 0) : 0
+  const server = livePrompt > 0 ? livePrompt : (lastUsage.value?.last_prompt || lastUsage.value?.prompt || 0)
+  const base = server > 0 ? server : local
+  return base + (draft ? estimateTokens(draft) : 0)
 })
 /** 上限只认三种可信来源：上游 /models、用户手填、模型名推断。都没有就是「未知」，
  *  不再用 128k 冒充——否则上游真实窗口 355k 时会显示「剩余 0」这种假进度。 */
@@ -250,10 +254,11 @@ const thinkIsHigh = computed(() => thinkShow.value === 'high' || thinkShow.value
 const thinkIsPersistent = computed(() => thinkShow.value === 'persistent')
 
 /** 工具行弹层统一互斥：上下文/授权/模型三个入口共用这里，避免两个弹层叠加。 */
-function closeToolPops(except?: 'ctx' | 'mode' | 'model') {
+function closeToolPops(except?: 'ctx' | 'mode' | 'model' | 'think') {
   if (except !== 'ctx') ctxOpen.value = false
   if (except !== 'mode') modeOpen.value = false
   if (except !== 'model') modelOpen.value = false
+  if (except !== 'think') thinkOpen.value = false
 }
 function toggleCtx() {
   const opening = !ctxOpen.value
@@ -273,6 +278,19 @@ function toggleModel() {
   modelOpen.value = opening
   if (opening) { closeToolPops('model'); setFocus('pop:model') }
 }
+function openModelPop() {
+  thinkOpen.value = false
+  closeToolPops('model')
+  modelOpen.value = true
+  setFocus('pop:model')
+}
+watch([() => ui.modelSheet, () => ui.settings], ([modelOpenNow, settingsOpenNow]) => {
+  if (modelOpenNow || settingsOpenNow) {
+    modelOpen.value = false
+    thinkOpen.value = false
+    plusOpen.value = false
+  }
+})
 
 /* ---------------- ＋ 菜单（Codex 式贴卡下拉）：从输入卡下方展开的连接块 ---------------- */
 const plusOpen = ref(false)
@@ -756,7 +774,7 @@ const slashCmds = computed<SlashCmd[]>(() => [
   { id: 'agents', label: '/agents', hint: t('打开子代理面板（含模型分配）'), run: () => setPanelTab('agents') },
   { id: 'verify', label: '/verify', hint: t('出带截图的验收报告'), run: () => window.dispatchEvent(new CustomEvent('aivoice-verify-ask', { detail: {} })) },
   { id: 'inbox', label: '/inbox', hint: t('看待审批与后台任务'), run: () => window.dispatchEvent(new CustomEvent('aivoice-inbox')) },
-  { id: 'model', label: '/model', hint: t('切换模型'), run: () => { modelOpen.value = true } },
+  { id: 'model', label: '/model', hint: t('切换模型'), run: () => { openModelPop() } },
   { id: 'perm', label: '/perm', hint: t('展开权限选择器（默认权限 / 只读询问 / 完全访问）'), run: () => { toggleMode() } },
   { id: 'clear', label: '/clear', hint: t('清空当前输入'), run: () => { text.value = '' } },
   { id: 'btw', label: '/btw', hint: t('旁问：问完就走，不写进对话、不占上下文'), run: () => btwSheet.value?.show() },
@@ -1236,6 +1254,7 @@ watch(
     if (key.startsWith('pill:') || key.startsWith('pop:')) return
     closePills('' as 'plan')
     closeToolPops()
+    plusOpen.value = false
   },
 )
 </script>

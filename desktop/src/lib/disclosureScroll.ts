@@ -5,8 +5,10 @@ import { isScrollUpKey, planAnchorKeepScroll, planToggleScroll } from './scrollF
 
 /** 非 <summary> 的展开/收起按钮：同样走展开视口规则 */
 const DISCLOSURE_BTN_SEL = '.wf-agg-sum, .wc-more, .dl-expand, .op-earlier-btn'
-/** 覆盖 ::details-content 高度过渡（桌面 --dur-3 / 手机 280ms）的跟踪窗口 */
+/** 覆盖 ::details-content 高度过渡（桌面 --dur-3 320ms）的跟踪窗口 */
 const TRACK_MS = 360
+/** fast-open / 命令子项卡片本体瞬时展开时，视角滑向预计算目标的时长（不逐帧量 DOM） */
+const FAST_GLIDE_MS = 220
 
 let activeRaf: number | null = null
 let detachCancel: (() => void) | null = null
@@ -47,8 +49,8 @@ function estimateFinalDetailsHeight(det: HTMLDetailsElement, currentHeight: numb
 
 /**
  * 处理 #messages 内的展开/收起点击（summary、.wf-agg-sum、.wc-more、.dl-expand、.op-earlier-btn）。
- * 规则：底部展开滚到底并保持贴底；中部展开只露出详情且不被流式拽到全篇底部；
- * 不可展开行 / summary 内按钮不介入；高度过渡期间平滑跟滚，用户一滚轮/触摸立即停。
+ * 规则：底部展开滚到底并保持贴底；中部展开露出详情容器底边（标题不被顶出视口）且不被流式拽到全篇底部；
+ * 不可展开行 / summary 内按钮不介入；展开时视角平滑跟滚，用户一滚轮/触摸立即停。
  */
 export function handleDisclosureClick(e: MouseEvent): boolean {
   const target = e.target as HTMLElement | null
@@ -148,9 +150,10 @@ export function handleDisclosureClick(e: MouseEvent): boolean {
     const estFinal = estimateFinalDetailsHeight(det, cEl.getBoundingClientRect().height)
     const firstPlan = measurePlan(estFinal)
     if (!firstPlan) return
-    // 非动画环境（reduced motion / 不支持 ::details-content / jsdom）或本身无高度动画的重卡（fast-open / 命令子项）直接落终值，不跑 360ms rAF 测量
+    // 非动画环境（reduced motion / 不支持 ::details-content）直接落终值；
+    // fast-open / 命令子项自身无 CSS 高度动画：不跑逐帧量 DOM 的测量循环，只对预计算目标做 220ms 纯 scrollTop 滑行，避免「盒子弹开但视角不动或瞬移」
     const noHeightAnim = det.classList.contains('fast-open') || det.classList.contains('cg-item')
-    const dur = reduced || !hasDetailsAnim || noHeightAnim ? 0 : TRACK_MS
+    const dur = reduced || !hasDetailsAnim ? 0 : noHeightAnim ? FAST_GLIDE_MS : TRACK_MS
     if (dur === 0) {
       applyScrollPlan(firstPlan.top, firstPlan.stick)
       return
@@ -200,7 +203,7 @@ export function handleDisclosureClick(e: MouseEvent): boolean {
         const maxNow = Math.max(0, sc.scrollHeight - sc.clientHeight)
         applyIfNeeded(maxNow, true)
       } else {
-        // 中部展开型：在过渡前 ~220ms 平滑插值到目标露出位置
+        // 中部展开型：在过渡窗口内平滑插值到目标露出位置（不重算目标，避免逐帧强制同步布局）
         const t = Math.min(1, elapsed / 220)
         const eased = 1 - Math.pow(1 - t, 3)
         const want = startTop + (firstPlan.top - startTop) * eased

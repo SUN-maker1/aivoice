@@ -56,7 +56,7 @@ export interface Msg {
   /** AI 干活时维护的任务清单（todo_write 工具同步） */
   todo?: { text: string; done: boolean }[]
   /** 工具活动历史（聚合摘要用） */
-  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
+  activity?: { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; images?: string[]; detail?: ToolDetail | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[]
   /** 思考分段（两次工具调用之间的思考各一段） */
   thinkSegs?: { sec: number; at: number; text?: string; tl?: number; commentary?: boolean }[]
   usage?: Usage
@@ -399,9 +399,12 @@ export const live = reactive({
   /** AI 干活时维护的任务清单 */
   todo: null as { text: string; done: boolean }[] | null,
   /** 工具活动历史（不覆盖，逐条追加；ts=发生时间，命令类带 cmd/out/exit 供时间线展开） */
-  activity: [] as { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; detail?: ToolDetail | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[],
+  activity: [] as { kind: string; label: string; ok: boolean; ts?: number; cmd?: string; out?: string; exit?: number; added?: number; removed?: number; tl?: number; images?: string[]; detail?: ToolDetail | null; diff?: { t: string; s: string; a?: number; b?: number }[]; diffFull?: { t: string; s: string; a?: number; b?: number }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[],
   /** 思考分段：两次工具调用之间的思考各算一段（时间线里的「思考过程 · Ns」行） */
   thinkSegs: [] as { sec: number; at: number; text?: string; tl?: number; commentary?: boolean }[],
+  /** 当前请求的完整上下文输入 tokens（服务端 context_usage / round_usage 下发） */
+  ctxPrompt: 0,
+  ctxBreakdown: null as { system?: number; history?: number; tools?: number; cached?: number; other?: number } | null,
   /** 本轮已读/写的工作区文件（含 diff 行级数据，时间线里的修改行靠它下拉展开） */
   wsFiles: null as { path: string; written?: boolean; added?: number; removed?: number; diff?: { t: string; s: string }[]; diffFull?: { t: string; s: string }[]; diffTruncated?: boolean; diffFullTruncated?: boolean }[] | null,
   /** 有 bash 命令正在执行（后台 Bash 芯片的「运行中」态） */
@@ -515,6 +518,10 @@ function storedConvs(): Conv[] {
         activity: m.activity.map((a) => {
           const { diff, diffFull, ...rest } = a
           void diff; void diffFull
+          if (Array.isArray(rest.images)) {
+            const imgs = rest.images.filter((u) => typeof u === 'string' && u.length <= 4096).slice(0, 4)
+            return { ...rest, images: imgs }
+          }
           return rest
         }),
       }

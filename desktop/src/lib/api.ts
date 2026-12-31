@@ -247,6 +247,26 @@ export async function getWorkbuddyStatus() {
   return body
 }
 
+export async function getOpencodeStatus() {
+  const { res, body } = await jsonFetch('/api/opencode/status')
+  if (!res.ok || !body?.ok) throw new Error(body?.error || `OpenCode 状态查询失败 (${res.status})`)
+  return body
+}
+
+export async function enableOpencodeProvider(activate = false) {
+  const { res, body } = await jsonFetch('/api/opencode/enable', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ activate }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '接入 OpenCode 免费模型失败')
+  await loadProviders()
+  const cfg = await jsonFetch('/api/config')
+  if (cfg.body) state.cfg = cfg.body
+  if (body.provider?.id) state.openGroups.add(body.provider.id)
+  return body
+}
+
 export async function enableWorkbuddyProvider(activate = false) {
   const { res, body } = await jsonFetch('/api/workbuddy/enable', {
     method: 'POST',
@@ -287,6 +307,7 @@ export function closeDrawer() {
 }
 
 export function openSettings(fresh = false, tab?: string) {
+  setFocus('sheet:settings')
   ui.settings = true
   ui.scrim = true
   if (tab) ui.settingsTab = tab
@@ -327,6 +348,8 @@ export function closeSettings() {
 export function openModelSheet(intent: 'list' | 'add' = 'list') {
   state.editingProvider = null
   ui.modelSheetAddForm = intent === 'add'
+  // 登记互斥焦点：收起其它全局浮层与输入栏本地弹层（ModelPickPop 等），防止透明背板盖在本弹窗上吞点击
+  setFocus('sheet:modelSheet')
   ui.modelSheet = true
   ui.scrim = true
   loadProviders()
@@ -336,6 +359,7 @@ export function closeModelSheet() {
   ui.modelSheet = false
   ui.modelSheetAddForm = false
   state.editingProvider = null
+  if (ui.focus === 'sheet:modelSheet') ui.focus = ''
   if (!ui.settings && !ui.toolSheet && !ui.kbSheet && !ui.fsSheet) ui.scrim = false
 }
 
@@ -810,6 +834,16 @@ export async function wsFile(wsid: string, path: string) {
   return body as { path: string; name: string; size: number; truncated: boolean; text: string; mtime?: number }
 }
 
+const IMAGE_FILE_RE = /\.(png|jpe?g|gif|webp|bmp|ico|avif|svg)$/i
+export function isImageFileName(name: string): boolean {
+  return IMAGE_FILE_RE.test(String(name || ''))
+}
+
+export function wsFileRawUrl(wsid: string, path: string, bust = false): string {
+  const u = '/api/ws/' + encodeURIComponent(wsid) + '/file/raw?path=' + encodeURIComponent(path) + (bust ? `&_t=${Date.now()}` : '')
+  return withToken(u)
+}
+
 /** 编辑器手动保存 / 内联接受后落盘（带 mtime 冲突保护与自动备份） */
 export async function wsSaveFile(wsid: string, path: string, content: string, baseMtime: number, opts: { force?: boolean; source?: string } = {}) {
   const { res, body } = await jsonFetch('/api/ws/' + encodeURIComponent(wsid) + '/file', {
@@ -859,10 +893,16 @@ export async function openCodeViewer(wsid: string, path: string, withTree = fals
   codeView.tree = withTree
   codeView.name = path.split('/').pop() || path
   codeView.text = ''
+  codeView.image = ''
   codeView.error = ''
   codeView.truncated = false
   if (!path) {
     // 浏览模式：不取文件，编辑区显示欢迎页
+    codeView.loading = false
+    return
+  }
+  if (isImageFileName(path)) {
+    codeView.image = wsFileRawUrl(wsid, path, true)
     codeView.loading = false
     return
   }

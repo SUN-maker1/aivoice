@@ -6,7 +6,7 @@ import { openToolSheet, openModelSheet, openWsSheet, saveModelMeta, setWsPerm, c
 import { openVoice, startVoiceTurn } from '../lib/recorder'
 import { isTouch } from '../lib/state'
 import { stopSpeaking } from '../lib/tts'
-import { fmtTokens, messagesTokens } from '../lib/context'
+import { estimateTokens, fmtTokens, fullContextTokens } from '../lib/context'
 import { activeModelMeta, activeModel, allProviders, fmtCtx, THINK_INFO, THINK_LEVELS } from '../lib/models'
 import { addFiles, isDocFile, fileBadge } from '../lib/files'
 import { addImageFiles } from '../lib/images'
@@ -30,17 +30,17 @@ const runtime = computed(() => {
 const modelName = computed(() => runtime.value?.model || selectedModel.value)
 const modelSwitched = computed(() => !!runtime.value && runtime.value.model !== (runtime.value.requested || live.requestedModel || selectedModel.value))
 
-/* 上下文用量：优先末次请求真实 last_prompt（含工具/系统开销），本地历史估算兜底 */
+/* 上下文用量：优先服务端实时下发的当前请求输入 tokens / 末次请求 last_prompt，本地全量估算（含工具输出）兜底 */
 const ctxUsed = computed(() => {
   const conv = activeConv()
-  const msgs = conv ? [...conv.messages] : []
   const draft = text.value.trim()
-  if (draft) msgs.push({ role: 'user', content: draft, ts: 0 })
-  const local = messagesTokens(msgs, state.cfg.system_prompt || '')
+  const on = live.active
+  const local = fullContextTokens(conv ? conv.messages : [], state.cfg.system_prompt || '', on ? live.reasoning || '' : '', on ? live.text || '' : '')
+  const livePrompt = on ? Number(live.ctxPrompt || 0) : 0
   const u = lastUsageOfConv.value
-  const server = u?.last_prompt || u?.prompt || 0
-  if (!live.active && server > 0) return Math.max(server, local)
-  return local
+  const server = livePrompt > 0 ? livePrompt : (u?.last_prompt || u?.prompt || 0)
+  const base = server > 0 ? server : local
+  return base + (draft ? estimateTokens(draft) : 0)
 })
 /* 上限只认上游返回 / 用户手填 / 名称推断；都没有就是未知，不用 128k 冒充 */
 const ctxMeta = computed(() => activeModelMeta())

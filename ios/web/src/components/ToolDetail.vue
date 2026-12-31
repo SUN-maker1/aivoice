@@ -30,7 +30,7 @@ const readSnippet = computed(() => (
 const grepRows = computed(() => {
   if (d.value.t !== 'grep') return [] as { path: string; n: number; text: string }[]
   const out: { path: string; n: number; text: string }[] = []
-  for (const f of d.value.files) for (const ln of f.lines) out.push({ path: f.path, n: ln.n, text: ln.text })
+  for (const f of d.value.files) for (const ln of f.lines) out.push({ path: f.path, n: ln.n, text: ln.text.length > 500 ? ln.text.slice(0, 500) + ' …' : ln.text })
   return out
 })
 
@@ -259,6 +259,9 @@ async function copy(s: string, ev: MouseEvent) {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  max-height: 320px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .td-match {
   display: flex;

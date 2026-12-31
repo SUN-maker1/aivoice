@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { t } from '../lib/i18n'
-import { ref } from 'vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { ui } from '../lib/state'
 import { doctor, type DoctorCheck } from '../lib/api'
 import { localizeDoctorName, localizeDoctorDetail, localizeServerMessage } from '../lib/serverText'
 import Icon from './Icon.vue'
@@ -20,11 +21,24 @@ async function run() {
   error.value = r.error || ''
 }
 defineExpose({ run })
+
+function onEscKey(e: KeyboardEvent) {
+  if (e.key === 'Escape' && open.value && !e.isComposing) {
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    open.value = false
+  }
+}
+watch(
+  () => [ui.modelSheet, ui.settings, ui.toolSheet, ui.kbSheet, ui.fsSheet, ui.wsSheet],
+  (vals) => { if (vals.some(Boolean)) open.value = false },
+)
+onMounted(() => window.addEventListener('keydown', onEscKey, true))
+onUnmounted(() => window.removeEventListener('keydown', onEscKey, true))
 </script>
 
 <template>
-  <Transition name="cpal">
-    <div v-if="open" class="doc-backdrop" @click="open = false">
+  <div v-if="open" class="doc-backdrop" @click="open = false">
       <div class="doc" @click.stop>
         <div class="doc-head">
           <Icon name="wrench" :size="15" />
@@ -42,8 +56,7 @@ defineExpose({ run })
         </div>
         <div class="doc-foot">{{ t('红色项需要处理后 AI 才能正常干活') }}</div>
       </div>
-    </div>
-  </Transition>
+  </div>
 </template>
 
 <style scoped>

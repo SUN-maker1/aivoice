@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { loadConfig, type ConfigStore } from '../../config.js'
 import { estimateCost, providerForModel } from '../../llm.js'
 import type { SessionStore } from '../../store.js'
-import { llmOnce, lastLlmError } from '../llm/llmonce.js'
+import { llmOnce } from '../llm/llmonce.js'
 import { buildThinkingWire } from '../llm/thinkingWire.js'
 import { isQuotaExhausted } from '../../failover.js'
 import { parseJsonObject } from '../common/jsonmode.js'
@@ -45,11 +45,13 @@ async function callJson(store: ConfigStore, sessions: SessionStore, cfg: any, me
   // JSON 结构化提取属机械小任务：单次调用显式关思考（不改用户思考档），避免思考吃掉小 maxTokens 预算导致空正文重试
   const offWire = buildThinkingWire(targetProv, model, 'off')
   let usage = { prompt: 0, completion: 0, cached: 0 }
+  let callErr = ''
   const answer = await llmOnce(store, cfg, messages, {
     model, maxTokens, timeoutMs: 120_000,
     provider: providerForModel(cfg, model) || undefined,
     extraBody: offWire.params,
     onUsage: (u) => { usage = u },
+    onError: (m) => { callErr = m },
   })
   if (usage.prompt || usage.completion) {
     const prov = providerForModel(cfg, model) || cfg
@@ -60,7 +62,7 @@ async function callJson(store: ConfigStore, sessions: SessionStore, cfg: any, me
       cost, rounds: 0, conv_id: '', kind: 'memory',
     })
   }
-  if (!answer) throw new Error(lastLlmError || '记忆模型返回为空')
+  if (!answer) throw new Error(callErr || '记忆模型返回为空')
   const obj = parseJsonObject(redactMemorySecrets(answer))
   if (!obj) throw new Error('记忆模型返回的 JSON 无法解析')
   return obj

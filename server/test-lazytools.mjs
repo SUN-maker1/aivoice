@@ -17,12 +17,15 @@ async function main() {
   const lean = selectToolSpec({ tools: true, ws_id: 'w' })
   const full = selectToolSpec({ tools: true, ws_id: 'w', tool_full: true })
   check('核心工具全部下发', [...CORE_TOOL_NAMES].every((n) => lean.some((t) => t.function.name === n)))
-  check('长尾工具收进目录而非空壳 schema', !lean.some((t) => t.function.name === 'ws_agent') && full.some((t) => t.function.name === 'ws_agent'))
-  check('ws_tool_search 描述列出可检索扩展工具', /ws_agent/.test(lean.find((t) => t.function.name === 'ws_tool_search').function.description))
+  check('ws_agent 精简常驻 schema 可直接委派（ws_agents 仍走检索激活）', (() => {
+    const t = lean.find((x) => x.function.name === 'ws_agent')
+    return !!t && !!t.function.parameters.properties?.task && !t.function.description.includes('ws_tool_search(ws_agent)')
+  })())
+  check('ws_tool_search 描述列出可检索延迟扩展工具（含 ws_agents）', /ws_agents/.test(lean.find((t) => t.function.name === 'ws_tool_search').function.description))
 
   const core = lean.find((t) => t.function.name === 'ws_read_file')
   check('核心工具完整参数', Object.keys(core.function.parameters.properties || {}).length > 0)
-  check('核心集不含长尾', !CORE_TOOL_NAMES.has('ws_agent'))
+  check('核心集不含长尾（ws_agent 用独立精简常驻 schema）', !CORE_TOOL_NAMES.has('ws_agent'))
   check('工作区视觉自检工具 ws_preview / ws_browser 常驻完整 schema', ['ws_preview', 'ws_browser'].every((n) => {
     const t = lean.find((x) => x.function.name === n)
     return !!t && Object.keys(t.function.parameters?.properties || {}).length > 0

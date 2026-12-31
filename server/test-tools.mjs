@@ -126,8 +126,38 @@ async function main() {
   console.log('\n== ws_grep / ws_glob ==')
   r = await runTool('ws_grep', { pattern: 'gamma', path: '' }, ctx())
   check('grep 命中', /gamma/.test(r.for_model || ''), JSON.stringify(r))
+  {
+    writeFileSync(join(root, 'many-alts.txt'), 'alpha beta gamma makeMats buildModel hand glove sleeve\n', 'utf-8')
+    const manyAlts = Array.from({ length: 24 }, (_, i) => `term${i}`).join('|') + '|gamma|makeMats|buildModel'
+    const mr = await runTool('ws_grep', { pattern: manyAlts }, ctx())
+    check('ws_grep 支持超过 12 个 | 分支的多关键词组合（不误判搜索词无效）',
+      mr.ok !== false && !mr.summary.includes('0 处') && !String(mr.summary).includes('搜索词无效'), JSON.stringify(mr).slice(0, 200))
+    const chPat = await runTool('ws_grep', { pattern: '手(掌|腕|臂)处' }, ctx())
+    check('ws_grep 含「处」的正则不被误判', chPat.ok !== false && chPat.summary !== '搜索词无效', JSON.stringify(chPat).slice(0, 200))
+    const badRx = await runTool('ws_grep', { pattern: 'foo[bar' }, ctx())
+    check('ws_grep 非法正则 quiet 自恢复（不弹红色失败行）', badRx.ok === false && badRx.quiet === true && badRx.summary === '正则无效', JSON.stringify(badRx))
+  }
   r = await runTool('ws_glob', { pattern: '*.py', path: '' }, ctx())
   check('glob 命中嵌套文件', /nested\.py/.test(r.for_model || ''), JSON.stringify(r))
+
+  {
+    const { capUiCommandOutput, boundReadDetailSnippet } = await import('./src/lib/tools/detailFormat.ts')
+    const minLine = 'const x=' + 'a'.repeat(603_000) + ' needleMinBundle '
+    mkdirSync(join(root, 'vendor'), { recursive: true })
+    writeFileSync(join(root, 'vendor', 'three.min.js'), minLine, 'utf-8')
+    writeFileSync(join(root, 'normal-min-test.txt'), 'normalLine needleMinBundle here\n', 'utf-8')
+    const rg = await runTool('ws_grep', { pattern: 'needleMinBundle' }, ctx())
+    check('ws_grep 默认跳过 *.min.js 压缩文件，不给模型和 UI 塞 60 万字符行',
+      rg.ok !== false && rg.summary.includes('（1 处）') && rg.detail.files.every((f) => !f.path.endsWith('three.min.js')), JSON.stringify(rg).slice(0, 300))
+    const rgSingle = await runTool('ws_grep', { pattern: 'needleMinBundle', path: 'vendor/three.min.js' }, ctx())
+    const maxDetailLine = Math.max(0, ...(rgSingle.detail?.files || []).flatMap((f) => f.lines.map((l) => l.text.length)))
+    check('ws_grep 显式单文件搜压缩行：模型单行≤320字、UI明细单行≤500字，for_model总长有界',
+      rgSingle.ok !== false && maxDetailLine <= 500 && rgSingle.for_model.length < 1200, `maxLine=${maxDetailLine} fm=${rgSingle.for_model.length}`)
+    const cappedOut = capUiCommandOutput('x'.repeat(50_000))
+    const rdBig = boundReadDetailSnippet(Array.from({ length: 500 }, (_, i) => `${i + 1}\t` + 'y'.repeat(2_000)).join('\n'))
+    check('Codex 式源头限容：命令 UI 输出封顶 20K 尾留带前缀，read 明细行数/单行/总字符有界',
+      cappedOut.startsWith('[output truncated] ') && cappedOut.length === 20_000 + 19 && rdBig.emittedLines <= 200 && rdBig.snippet.length <= 40_000)
+  }
 
   console.log('\n== ws_git（真实 git 命令，临时仓库）==')
   const { spawnSync } = await import('node:child_process')

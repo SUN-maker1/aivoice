@@ -20,6 +20,8 @@ const props = withDefaults(
     align?: PopAlign
     /** 固定宽度（px）；'anchor' = 与锚点等宽；不填 = 内容自然宽 */
     width?: number | 'anchor'
+    /** 固定高度（px）：内层列表滚动，结果多少变化不撑缩弹层、不让顶部输入框移位 */
+    height?: number
     gap?: number
     maxHeight?: number
     /** 顶部额外让出的高度（标题栏） */
@@ -47,6 +49,7 @@ const { style } = useFloat(popEl, {
   placement: () => props.placement,
   align: () => props.align,
   width: () => props.width,
+  height: () => props.height,
   gap: () => props.gap,
   maxHeight: () => props.maxHeight,
   topReserve: () => props.topReserve,

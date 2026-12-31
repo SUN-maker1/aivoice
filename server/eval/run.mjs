@@ -340,13 +340,13 @@ const md = [
   '',
   `- 模型：${report.model}`,
   `- 通过：${pass}/${n}（${report.summary.pass_rate}%）`,
-  `- 平均轮次：${report.summary.avg_rounds}，平均耗时：${(report.summary.avg_dur_ms / 1000).toFixed(1)}s（首字 ${(report.summary.avg_ttft_ms / 1000).toFixed(1)}s / 生成 ${(report.summary.avg_gen_ms / 1000).toFixed(1)}s / 其余工具与等待 ${(Math.max(0, report.summary.avg_dur_ms - report.summary.avg_ttft_ms - report.summary.avg_gen_ms) / 1000).toFixed(1)}s）`,
+  `- 平均轮次：${report.summary.avg_rounds}，平均耗时：${(report.summary.avg_dur_ms / 1000).toFixed(1)}s（首字 ${(report.summary.avg_ttft_ms / 1000).toFixed(1)}s / 模型流总耗时(含首字) ${(report.summary.avg_gen_ms / 1000).toFixed(1)}s / 工具与重试等待 ${(Math.max(0, report.summary.avg_dur_ms - report.summary.avg_gen_ms) / 1000).toFixed(1)}s）`,
   `- 总输入 ${report.summary.total_prompt} / 输出 ${report.summary.total_completion} / 缓存 ${report.summary.total_cached}`,
   '',
   '| case | 结果 | 轮次 | 输入 | 输出 | 耗时 | 首字 | 生成 | 工具/等待 | 失败项 |',
   '|---|---|---|---|---|---|---|---|---|---|',
   ...report.cases.map((c) => {
-    const rest = Math.max(0, c.dur_ms - (c.ttft_ms || 0) - (c.gen_ms || 0))
+    const rest = Math.max(0, c.dur_ms - (c.gen_ms || 0))
     return `| ${c.id} | ${c.passed ? 'PASS' : 'FAIL'} | ${c.rounds} | ${c.prompt} | ${c.completion} | ${(c.dur_ms / 1000).toFixed(1)}s | ${((c.ttft_ms || 0) / 1000).toFixed(1)}s | ${((c.gen_ms || 0) / 1000).toFixed(1)}s | ${(rest / 1000).toFixed(1)}s | ${c.checks.filter((x) => !x.ok).map((x) => x.label).join('；') || '-'} |`
   }),
   '',

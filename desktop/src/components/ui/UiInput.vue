@@ -45,6 +45,13 @@ function onCompEnd(e: CompositionEvent) {
   composing = false
   if (!props.modelModifiers?.lazy) emitValue(e)
 }
+function onBlur(e: FocusEvent) {
+  // 组字途中切走/失焦时 compositionend 不一定回到本元素，必须复位否则后续 input 全被吞
+  if (composing) {
+    composing = false
+    emitValue(e)
+  }
+}
 </script>
 
 <template>
@@ -55,6 +62,7 @@ function onCompEnd(e: CompositionEvent) {
     :value="modelValue"
     @input="onInput"
     @change="onChange"
+    @blur="onBlur"
     @compositionstart="composing = true"
     @compositionend="onCompEnd"
   />

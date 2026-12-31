@@ -140,6 +140,8 @@ export class SessionStore {
     addCol('usage_log', 'status', "TEXT DEFAULT 'ok'")
     addCol('usage_log', 'reasoning_tokens', 'INTEGER DEFAULT 0')
     db.prepare('INSERT OR IGNORE INTO sync_state(id, rev) VALUES(1, 0)').run()
+    // 进程崩溃/强杀会留下未正常删除的 running 断点；超过 1 小时（与断点恢复路由有效期一致）自动清理，防旧断点复活
+    try { db.prepare('DELETE FROM turn_checkpoints WHERE updated < ?').run(Date.now() / 1000 - 3600) } catch { /* ignore */ }
   }
 
   /** 全新空库：登记当前工作区根，行为对齐 Python 初始化 */
@@ -363,6 +365,15 @@ export class SessionStore {
   }
   turnCheckpointDelete(taskId: string): void {
     try { this.open().prepare('DELETE FROM turn_checkpoints WHERE task_id=?').run(taskId) } catch { /* ignore */ }
+  }
+  turnCheckpointLatestForConv(convId: string, maxAgeSec = 3600): { body: string } | null {
+    if (!convId) return null
+    try {
+      const r = this.open().prepare("SELECT body FROM turn_checkpoints WHERE conv_id=? AND status='running' AND updated>=? ORDER BY updated DESC LIMIT 1")
+        .get(convId, Date.now() / 1000 - maxAgeSec) as any
+      if (!r?.body) return null
+      return { body: String(r.body) }
+    } catch { return null }
   }
 
   /** 跨用户回合持久化的完整工具消息序列（含 assistant.tool_calls 与 tool 结果），供下一轮恢复而非只回传正文 */

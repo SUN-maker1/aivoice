@@ -89,10 +89,10 @@ async function main() {
   console.log('\n== budgetToolResult 工具结果预算 ==')
   check('短结果原样返回', budgetToolResult('short') === 'short')
   const big = 'A'.repeat(3000) + 'B'.repeat(6000) + 'C'.repeat(3000)
-  const budgeted = budgetToolResult(big, TOOL_RESULT_MAX_CHARS)
-  check('超长结果被截断到上限附近', budgeted.length <= TOOL_RESULT_MAX_CHARS + 200, `len=${budgeted.length}`)
+  const budgeted = budgetToolResult(big, 5_000)
+  check('超长结果被截断到指定上限附近', budgeted.length <= 5_200, `len=${budgeted.length}`)
   check('保留头尾并给出重新调用指引', budgeted.startsWith('AAA') && budgeted.endsWith('CCC') && /重新调用/.test(budgeted))
-  check('默认上限 ≤ 5000 字符', TOOL_RESULT_MAX_CHARS <= 5000)
+  check('默认上限 20,000 字符（对齐 Codex 10K tokens 预算量级）', TOOL_RESULT_MAX_CHARS === 20_000)
 
   console.log('\n== 进度提醒收编 ==')
   check('15/30 轮才提醒', buildProgressNudge(15, ['a.ts']) !== '' && buildProgressNudge(30, ['a.ts']) !== '' && buildProgressNudge(10, ['a.ts']) === '' && buildProgressNudge(28, ['a.ts']) === '')
@@ -102,7 +102,7 @@ async function main() {
   const search = lean.find((t) => t.function.name === 'ws_tool_search')
   check('核心常驻集为 24 个（含 show_widget、视觉自检 ws_preview/ws_browser 与精简 cu_desktop 等）', CORE_TOOL_NAMES.size === 24, String(CORE_TOOL_NAMES.size))
   check('半成品工具不进默认目录', !/ws_worktree|ws_team|ws_workflow|ws_channel|ws_notify/.test(search.function.description), search.function.description)
-  check('常用扩展工具仍可检索', /ws_agent/.test(search.function.description) && /ws_git/.test(search.function.description))
+  check('精简 ws_agent 常驻且扩展目录仍含 ws_agents/ws_git', /ws_agents/.test(search.function.description) && /ws_git/.test(search.function.description) && lean.some((t) => t.function.name === 'ws_agent' && t.function.parameters.properties?.task))
   check('全量模式仍包含被隐藏工具', selectToolSpec({ tools: true, ws_id: 'wsm', tool_full: true }).some((t) => t.function.name === 'ws_team'))
 
   console.log('\n== 核心工具诊断：edit / grep / run_command ==')

@@ -15,8 +15,13 @@ try {
     const saved = JSON.parse(xhr.responseText);
     if (saved && typeof saved === 'object') {
       for (const k of Object.keys(saved)) {
+        // 会话正文不进快照：新 origin 启动时 App.vue 会 await syncToServer()（rev=0）从服务端 SQLite 拉全量，
+        // 避免把几 MB～十几 MB 的旧 convs.v1 再灌进 localStorage；同步游标也不恢复，确保拿到全量而非增量残片。
+        if (k === 'aivoice.convs.v1' || k === 'aivoice.sync.rev' || k === 'aivoice.sync.ts') continue;
         // 当前 origin 已有的值优先（同端口重启时以现状为准），只补缺
-        if (localStorage.getItem(k) === null) localStorage.setItem(k, String(saved[k]));
+        const sv = String(saved[k]);
+        if (sv.length > 131072) continue;
+        if (localStorage.getItem(k) === null) localStorage.setItem(k, sv);
       }
     }
   }
@@ -31,7 +36,10 @@ const dumpLocalStorage = () => {
   const out = {};
   for (let i = 0; i < localStorage.length; i++) {
     const k = localStorage.key(i);
-    if (k != null) out[k] = localStorage.getItem(k);
+    if (k == null || k === 'aivoice.convs.v1') continue;
+    const v = localStorage.getItem(k);
+    if (v != null && v.length > 131072) continue;
+    if (v != null) out[k] = v;
   }
   return out;
 };

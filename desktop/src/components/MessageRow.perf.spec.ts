@@ -145,7 +145,7 @@ describe('MessageRow 展开详情滚动性能保护', () => {
     w.unmount()
   })
 
-  it('运行中的命令走 X 式骨架预处理：没拿到命令文本就先出骨架卡，拿到后同一卡片流式补齐且不误出「无输出」', async () => {
+  it('运行中的命令默认收起：用户点开才出骨架卡并流式补齐，手动收起不被后续参数流顶开', async () => {
     const baseProps = {
       role: 'assistant' as const,
       content: '',
@@ -158,9 +158,23 @@ describe('MessageRow 展开详情滚动性能保护', () => {
     const skelRow = w.find('details.op-row.k-命令')
     expect(skelRow.exists()).toBe(true)
     expect(skelRow.find('.op-target').text()).toBe('正在生成命令')
+    expect((skelRow.element as HTMLDetailsElement).open).toBe(false)
+    expect(skelRow.find('.cmd-card.running').exists()).toBe(false)
+
+    ;(skelRow.element as HTMLDetailsElement).open = true
+    skelRow.element.dispatchEvent(new Event('toggle'))
+    await w.vm.$nextTick()
     expect(skelRow.find('.cmd-card.running').exists()).toBe(true)
     expect(skelRow.find('.cmd-out-skel').exists()).toBe(true)
     expect(skelRow.find('.cmd-out-empty').exists()).toBe(false)
+
+    ;(skelRow.element as HTMLDetailsElement).open = false
+    skelRow.element.dispatchEvent(new Event('toggle'))
+    await w.setProps({
+      runningTool: { kind: '命令', label: '正在执行', at: 1000, phase: 'composing' },
+      prep: { kind: 'cmd', path: '', lines: 0, chars: 20, tail: 'npm run build', cps: 30, at: 1100 },
+    })
+    expect((skelRow.element as HTMLDetailsElement).open).toBe(false)
     w.unmount()
 
     const w2 = mount(MessageRow, {
@@ -171,6 +185,9 @@ describe('MessageRow 展开详情滚动性能保护', () => {
     })
     const row = w2.find('details.op-row.k-命令')
     expect(row.exists()).toBe(true)
+    expect((row.element as HTMLDetailsElement).open).toBe(false)
+    ;(row.element as HTMLDetailsElement).open = true
+    row.element.dispatchEvent(new Event('toggle'))
     await w2.vm.$nextTick()
     expect(row.find('.cmd-card.running').exists()).toBe(true)
     expect(row.find('.cmd-text').text()).toContain('node scripts/check.mjs --all')

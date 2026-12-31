@@ -40,6 +40,8 @@ import { wsBackup } from '../lib/tools/wsbackup.js'
 import * as gitpanel from '../lib/tools/gitpanel.js'
 import { tokenOk, extractToken, isMasterRequest } from '../auth.js'
 import { previewTicketOk, decoratePreviewHtml } from '../lib/tools/previewPage.js'
+import { TOOL_SHOT_DIR, TOOL_SHOT_NAME_RE, imageMimeForExt } from '../lib/tools/toolImageCache.js'
+import { sniffMime } from '../lib/tools/vision_image.js'
 import type { NodeWebSocket } from '@hono/node-ws'
 
 type Opts = { store: ConfigStore; sessions: SessionStore; port: number; marketDir?: string; ws?: NodeWebSocket }
@@ -982,12 +984,13 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     messages.push({ role: 'user', content: question })
     const model = String(b.model || cfg.model || '')
     let uAcc = { prompt: 0, completion: 0, cached: 0 }
-    const answer = await llmOnce(store, cfg, messages, { maxTokens: 600, model, timeoutMs: 60000, onUsage: (u) => { uAcc = u } })
+    let btwErr = ''
+    const answer = await llmOnce(store, cfg, messages, { maxTokens: 600, model, timeoutMs: 60000, onUsage: (u) => { uAcc = u }, onError: (m) => { btwErr = m } })
     if (uAcc.prompt || uAcc.completion) {
       const [cost] = estimateCost(cfg, model, uAcc.prompt, uAcc.completion, uAcc.cached)
       try { sessions.logUsage({ provider: String(providerForModel(cfg, model)?.name || ''), model, ...uAcc, cost, kind: 'btw' }) } catch { /* ignore */ }
     }
-    if (!answer) return c.json({ ok: false, error: lastLlmError || '模型调用失败' }, 502, NO_STORE)
+    if (!answer) return c.json({ ok: false, error: btwErr || lastLlmError || '模型调用失败' }, 502, NO_STORE)
     return c.json({ ok: true, answer, model }, 200, NO_STORE)
   })
   app.get('/api/doctor', (c) => {
@@ -1265,6 +1268,46 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
       }
     }
     return c.json({ ok: true, path: prefix, entries: out }, 200, NO_STORE)
+  })
+
+  // 工具截图/读图的磁盘缓存原图（内容哈希文件名，无路径参数；鉴权走全局 /api 中间件，支持 ?token=）
+  app.get('/api/tool-shots/:name', (c) => {
+    const name = String(c.req.param('name') || '')
+    if (!TOOL_SHOT_NAME_RE.test(name)) return c.json({ ok: false, error: '无效的图片名' }, 400, NO_STORE)
+    const dataDir = String(sessions.getDataDir() || '')
+    if (!dataDir) return c.json({ ok: false, error: '数据目录不可用' }, 500, NO_STORE)
+    const p = join(dataDir, TOOL_SHOT_DIR, name)
+    if (!existsSync(p) || !statSync(p).isFile()) return c.json({ ok: false, error: '图片不存在或已清理' }, 404, NO_STORE)
+    const ext = extname(name).slice(1)
+    c.header('Content-Type', imageMimeForExt(ext) || 'application/octet-stream')
+    c.header('Cache-Control', 'private, max-age=86400, immutable')
+    c.header('X-Content-Type-Options', 'nosniff')
+    c.header('Referrer-Policy', 'no-referrer')
+    return c.body(new Uint8Array(readFileSync(p)))
+  })
+
+  // 工作区图片原图（右面板/代码阅读器内联预览 PNG/JPEG/GIF/WebP/BMP/SVG/ICO/AVIF）
+  app.get('/api/ws/:wsid/file/raw', (c) => {
+    const wsrow = wsGet(sessions, c.req.param('wsid'))
+    if (!wsrow) return c.json({ ok: false, error: '工作区不存在' }, 404, NO_STORE)
+    const rel = String(c.req.query('path') || '').trim()
+    const { target, err } = wsResolve(wsrow, rel)
+    if (err || !target) return c.json({ ok: false, error: err || '路径无效' }, 400, NO_STORE)
+    if (!existsSync(target) || !statSync(target).isFile()) return c.json({ ok: false, error: '文件不存在：' + rel }, 404, NO_STORE)
+    const ext = extname(target).toLowerCase()
+    const mime = imageMimeForExt(ext)
+    if (!mime) return c.json({ ok: false, error: '不支持的图片格式' }, 415, NO_STORE)
+    const size = statSync(target).size
+    if (size > 32 * 1024 * 1024) return c.json({ ok: false, error: '图片超过 32MB，无法在面板内预览' }, 413, NO_STORE)
+    const raw = readFileSync(target)
+    if (ext !== '.svg' && ext !== '.ico' && ext !== '.avif') {
+      if (!sniffMime(raw) && ext !== '.bmp') return c.json({ ok: false, error: '文件内容不是有效图片' }, 415, NO_STORE)
+    }
+    c.header('Content-Type', mime)
+    c.header('Cache-Control', 'no-store')
+    c.header('X-Content-Type-Options', 'nosniff')
+    if (ext === '.svg') c.header('Content-Security-Policy', "script-src 'none'; object-src 'none'")
+    return c.body(new Uint8Array(raw))
   })
 
   // 读工作区里的文本/代码文件给前端阅读（只读，与模型的 ws_read_file 无关）
@@ -1730,6 +1773,7 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
     }
     const cfg = loadConfig(store)
     let uAcc = { prompt: 0, completion: 0, cached: 0 }
+    let docErr = ''
     const content = await llmOnce(
       store,
       cfg,
@@ -1742,13 +1786,13 @@ export function registerMiscRoutes(app: Hono, opts: Opts): void {
             `【目录结构】\n${lines.join('\n')}\n\n【关键文件节选】\n${snippets.join('\n\n') || '（无）'}`,
         },
       ],
-      { maxTokens: 1200, timeoutMs: 90_000, onUsage: (u) => { uAcc = u } },
+      { maxTokens: 1200, timeoutMs: 90_000, onUsage: (u) => { uAcc = u }, onError: (m) => { docErr = m } },
     )
     if (uAcc.prompt || uAcc.completion) {
       const [cost] = estimateCost(cfg, String(cfg.model || ''), uAcc.prompt, uAcc.completion, uAcc.cached)
       try { sessions.logUsage({ provider: String(providerForModel(cfg, String(cfg.model || ''))?.name || ''), model: String(cfg.model || ''), ...uAcc, cost, kind: 'agents_doc' }) } catch { /* ignore */ }
     }
-    if (!content) return c.json({ ok: false, error: '生成失败：' + (lastLlmError || '模型没有返回内容') }, 500, NO_STORE)
+    if (!content) return c.json({ ok: false, error: '生成失败：' + (docErr || lastLlmError || '模型没有返回内容') }, 500, NO_STORE)
     if (b.force) {
       try {
         writeFileSync(guidePath, content, 'utf8')

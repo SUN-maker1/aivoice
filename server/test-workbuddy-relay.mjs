@@ -281,6 +281,39 @@ async function main() {
     invalidateWorkbuddyTokenCache()
   }
 
+  console.log('\n== WorkBuddy 目录 supportedEfforts / defaultEffort 收敛（Codex supported_reasoning_levels 对齐）==')
+  const { resolveWorkbuddyEffortForModel } = await import('./src/lib/llm/workbuddyEffort.ts')
+  const { buildThinkingWire } = await import('./src/lib/llm/thinkingWire.ts')
+  const hyMeta = { supportedEfforts: ['high'], defaultEffort: 'high', canDisableThinking: false }
+  const hyOff = resolveWorkbuddyEffortForModel({ level: 'off', meta: hyMeta })
+  const hyPers = resolveWorkbuddyEffortForModel({ level: 'persistent', meta: hyMeta })
+  check('hy4flash-free 仅支持 high：off 收敛为 high 并带 note，persistent 也收敛 high（不发不存在的 max）且保留长任务档标签',
+    hyOff.effort === 'high' && hyOff.clamped && /不支持关闭思考/.test(hyOff.note)
+    && hyPers.effort === 'high' && hyPers.appliedLevel === 'persistent' && hyPers.clamped)
+  const dsMeta = { supportedEfforts: ['low', 'high', 'max'], defaultEffort: 'high', canDisableThinking: true }
+  const dsMed = resolveWorkbuddyEffortForModel({ level: 'medium', meta: dsMeta })
+  const dsXh = resolveWorkbuddyEffortForModel({ level: 'xhigh', meta: dsMeta })
+  const dsOff = resolveWorkbuddyEffortForModel({ level: 'off', meta: dsMeta })
+  check('deepseek-v4.1-flash 支持 low/high/max：medium 收敛默认 high，xhigh→max，canDisableThinking 允许 off→none',
+    dsMed.effort === 'high' && dsMed.clamped && dsXh.effort === 'max' && !dsXh.clamped && dsOff.effort === 'none' && dsOff.appliedLevel === 'off')
+  const kMeta = { supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', canDisableThinking: false }
+  check('kimi-k3.2-flash 目录声明支持 xhigh/medium 时原档透传；minimax defaultEffort=max 时 auto 取模型默认 max 而非强制 low',
+    resolveWorkbuddyEffortForModel({ level: 'xhigh', meta: kMeta }).effort === 'xhigh'
+    && resolveWorkbuddyEffortForModel({ level: 'medium', meta: kMeta }).effort === 'medium'
+    && resolveWorkbuddyEffortForModel({ level: 'auto', meta: { supportedEfforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'max' } }).effort === 'max')
+  const relBody = buildWorkbuddyUpstreamBody(
+    { model: 'hy4flash-free', messages: [{ role: 'user', content: 'hi' }], max_tokens: 1000, reasoning_effort: 'max' },
+    [{ id: 'hy4flash-free', name: 'hy', ctx: 960000, maxOutputTokens: 64000, vision: true, tools: true, credits: '', paywall: false, supportedEfforts: ['high'], defaultEffort: 'high', canDisableThinking: false }],
+  )
+  check('buildWorkbuddyUpstreamBody 末公里兜底：给 hy4flash-free 传 max 也按目录收敛为 high', relBody.reasoning_effort === 'high')
+  const localCatHy = loadWorkbuddyCatalog(true).models.find((m) => m.id === 'hy4flash-free')
+  if (localCatHy?.supportedEfforts?.length) {
+    const wOff = buildThinkingWire({ id: 'workbuddy-ai', workbuddy: 'ai', protocol: 'openai' }, 'hy4flash-free', 'off')
+    check('buildThinkingWire 接本机真实目录：hy4flash-free off 实际下发 high 并标 clamped/note', wOff.params.reasoning_effort === 'high' && wOff.clamped && !!wOff.note)
+  } else {
+    check('本机无 WorkBuddy 目录文件（CI 无该目录属预期跳过）', true)
+  }
+
   console.log(`\nworkbuddy-relay tests: ${pass} passed, ${fail} failed`)
   setTimeout(() => {
     try { rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }) } catch { /* ignore */ }

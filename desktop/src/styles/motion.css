@@ -91,6 +91,12 @@
 .ui-fade-leave-to {
   opacity: 0;
 }
+/* 离场中的背板/弹层立即放弃鼠标命中：避免淡出途中盖住刚打开的弹窗或吞掉第一次点击 */
+.ui-fade-leave-active,
+.ui-pop-leave-active,
+.ui-modal-leave-active {
+  pointer-events: none;
+}
 /* toast 栈：新的一条从下方弹起；旧的一条淡出后，剩下的整体滑上去 */
 .ui-toast-enter-active {
   transition:

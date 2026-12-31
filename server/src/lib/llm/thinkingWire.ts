@@ -1,5 +1,7 @@
 import type { Cfg, ConfigStore } from '../../config.js'
 import { providerProtocol, thinkingWireSave } from '../../config.js'
+import { isWorkbuddyProvider, loadWorkbuddyCatalog } from './workbuddyRelay.js'
+import { resolveWorkbuddyEffortForModel } from './workbuddyEffort.js'
 
 export type ThinkLevelName = 'auto' | 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'persistent'
 export type WireStyle = 'effort' | 'thinking_type' | 'enable_thinking' | 'anthropic' | 'none'
@@ -333,6 +335,23 @@ export function buildThinkingWire(prov: Cfg, model: string, levelInput: string):
         maxEffortNotSupported: !!learned.maxEffortNotSupported,
       })
     }
+  }
+  if (isWorkbuddyProvider(prov)) {
+    try {
+      const meta = loadWorkbuddyCatalog().models.find((m) => m.id === model)
+      if (meta && Array.isArray(meta.supportedEfforts) && meta.supportedEfforts.length) {
+        // 对齐 Codex ModelInfo.supported_reasoning_levels：按 WorkBuddy 目录声明的档位收敛并明示 note，不回写用户设置
+        const r = resolveWorkbuddyEffortForModel({ level, meta })
+        return {
+          params: { reasoning_effort: r.effort },
+          style: 'effort',
+          requestedLevel: level,
+          appliedLevel: r.appliedLevel,
+          clamped: r.clamped,
+          note: r.note,
+        }
+      }
+    } catch { /* 目录读取异常退回原推断 */ }
   }
   return makeWire(prov, model, level, inferDefaultStyle(prov, model))
 }

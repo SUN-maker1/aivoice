@@ -5,6 +5,8 @@ import { state, activeConv, toast } from '../lib/state'
 import {
   wsTreeChildren,
   wsFile,
+  wsFileRawUrl,
+  isImageFileName,
   openCodeViewer,
   openWsSheet,
   wsMkdir,
@@ -157,10 +159,22 @@ const fileLoading = ref(false)
 const fileErr = ref('')
 const truncated = ref(false)
 const MAX_LINES = 1200
-const lang = computed(() => langOf(sel.value))
-const lines = computed(() => (fileText.value ? highlightLines(fileText.value, lang.value).slice(0, MAX_LINES) : []))
-const lineTotal = computed(() => (fileText.value ? fileText.value.split('\n').length : 0))
+const isImg = computed(() => isImageFileName(sel.value))
+const imgUrl = ref('')
+const imgSize = ref(0)
+const imgDim = ref('')
+const imgRaw = ref(false)
+const imgZoomOpen = ref(false)
+const lang = computed(() => (isImg.value ? (selName.value.split('.').pop() || 'img') : langOf(sel.value)))
+const lines = computed(() => (fileText.value && !isImg.value ? highlightLines(fileText.value, lang.value).slice(0, MAX_LINES) : []))
+const lineTotal = computed(() => (fileText.value && !isImg.value ? fileText.value.split('\n').length : 0))
 const selName = computed(() => sel.value.split('/').pop() || sel.value)
+const fmtImgSize = (b: number) => (!b ? '' : b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB')
+
+function onImgLoaded(e: Event) {
+  const el = e.target as HTMLImageElement | null
+  if (el?.naturalWidth) imgDim.value = `${el.naturalWidth}×${el.naturalHeight}`
+}
 
 async function openFile(n: Node) {
   if (n.dir) {
@@ -170,8 +184,19 @@ async function openFile(n: Node) {
   const w = ws.value
   if (!w || !n.p) return
   sel.value = n.p
+  fileText.value = ''
   fileLoading.value = true
   fileErr.value = ''
+  imgDim.value = ''
+  imgRaw.value = false
+  if (isImageFileName(n.name)) {
+    imgSize.value = n.size || 0
+    imgUrl.value = wsFileRawUrl(w.id, n.p, true)
+    fileLoading.value = false
+    return
+  }
+  imgUrl.value = ''
+  imgSize.value = 0
   try {
     const f = await wsFile(w.id, n.p)
     fileText.value = f.text || ''
@@ -189,6 +214,12 @@ async function reloadFile() {
   if (!w || !sel.value) return
   fileLoading.value = true
   fileErr.value = ''
+  if (isImg.value) {
+    imgDim.value = ''
+    imgUrl.value = wsFileRawUrl(w.id, sel.value, true)
+    fileLoading.value = false
+    return
+  }
   try {
     const f = await wsFile(w.id, sel.value)
     fileText.value = f.text || ''
@@ -203,6 +234,8 @@ async function reloadFile() {
 function backToList() {
   sel.value = ''
   fileText.value = ''
+  imgUrl.value = ''
+  imgZoomOpen.value = false
 }
 
 function openInViewer() {
@@ -261,6 +294,8 @@ watch(
   () => {
     sel.value = ''
     fileText.value = ''
+    imgUrl.value = ''
+    imgZoomOpen.value = false
     void loadTree()
   },
 )
@@ -418,7 +453,8 @@ function collapseAll() {
 /* 行内输入框的全局收尾：Esc 取消（菜单 / 删除确认由 UiMenu / UiModal 自己收） */
 function onKey(e: KeyboardEvent) {
   if (e.key !== 'Escape') return
-  if (renaming.value) renaming.value = null
+  if (imgZoomOpen.value) imgZoomOpen.value = false
+  else if (renaming.value) renaming.value = null
   else if (creating.value) creating.value = null
 }
 onMounted(() => {
@@ -532,13 +568,22 @@ onMounted(() => {
           <button class="pf-mini" :title="t('返回文件列表')" @click="backToList"><Icon name="back" :size="14" /></button>
           <FileIcon :name="selName" :size="16" />
           <span class="pf-name" :title="sel">{{ sel }}</span>
-          <span v-if="!fileLoading && !fileErr" class="pf-meta">{{ lang === 'txt' ? t('纯文本') : lang.toUpperCase() }} · {{ lineTotal }} {{ t('行') }}</span>
+          <span v-if="!fileLoading && !fileErr && isImg" class="pf-meta">{{ lang.toUpperCase() }}<template v-if="imgDim"> · {{ imgDim }}</template><template v-if="imgSize"> · {{ fmtImgSize(imgSize) }}</template></span>
+          <span v-else-if="!fileLoading && !fileErr" class="pf-meta">{{ lang === 'txt' ? t('纯文本') : lang.toUpperCase() }} · {{ lineTotal }} {{ t('行') }}</span>
+          <button v-if="isImg && imgUrl" class="pf-mini" :title="t('全屏大图查看（Esc 关闭）')" @click="imgZoomOpen = true"><Icon name="external" :size="13" /></button>
           <button v-if="previewable(selName)" class="pf-mini" :title="t('在右视图预览（渲染效果）')" @click="previewInPanel(sel)"><Icon name="globe" :size="13" /></button>
-          <button class="pf-mini" :class="{ on: wrap }" :title="wrap ? t('关闭软换行（改横向滚动）') : t('开启软换行（长行自动折行）')" @click="toggleWrap"><Icon name="wrap" :size="13" /></button>
+          <button v-if="!isImg" class="pf-mini" :class="{ on: wrap }" :title="wrap ? t('关闭软换行（改横向滚动）') : t('开启软换行（长行自动折行）')" @click="toggleWrap"><Icon name="wrap" :size="13" /></button>
           <button class="pf-mini" :title="t('刷新')" @click="reloadFile"><Icon name="refresh" :size="13" /></button>
-          <button class="pf-mini" :title="t('在代码阅读器中打开')" @click="openInViewer"><Icon name="external" :size="13" /></button>
+          <button v-if="!isImg" class="pf-mini" :title="t('在代码阅读器中打开')" @click="openInViewer"><Icon name="external" :size="13" /></button>
         </div>
-        <div class="pf-code">
+        <div v-if="isImg" class="pf-img-body" :class="{ raw: imgRaw }">
+          <div v-if="fileLoading" class="pf-note">{{ t('读取文件…') }}</div>
+          <div v-else-if="fileErr" class="pf-note err">{{ fileErr }}</div>
+          <div v-else class="pf-img-stage" @click="imgRaw = !imgRaw">
+            <img :src="imgUrl" :alt="selName" :class="{ raw: imgRaw }" :title="imgRaw ? t('点击适应面板宽度') : t('点击按原始尺寸查看（右上角可全屏看图）')" @load="onImgLoaded" />
+          </div>
+        </div>
+        <div v-else class="pf-code">
           <div v-if="fileLoading" class="pf-note">{{ t('读取文件…') }}</div>
           <div v-else-if="fileErr" class="pf-note err">{{ fileErr }}</div>
           <template v-else>
@@ -558,6 +603,13 @@ onMounted(() => {
       <p>{{ t('添加一个文件夹作为工作区，这里会显示它的文件树，AI 也能读写里面的文件。') }}</p>
       <button class="pf-btn" @click="openWsSheet(true)">{{ t('添加工作区') }}</button>
     </div>
+
+    <Teleport to="body">
+      <div v-if="imgZoomOpen" class="pf-lb" @click.self="imgZoomOpen = false">
+        <img :src="imgUrl" :alt="selName" @click.self="imgZoomOpen = false" />
+        <button class="pf-lb-close" :title="t('关闭（Esc）')" @click="imgZoomOpen = false">×</button>
+      </div>
+    </Teleport>
 
     <!-- 右键菜单 / 删除确认（各自 Teleport 到 body） -->
     <UiMenu :open="!!menu" :point="menu" :label="t('文件操作')" @close="closeMenu">
@@ -897,6 +949,68 @@ onMounted(() => {
 }
 .pf-note.err {
   color: var(--danger);
+}
+.pf-img-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--panel);
+}
+.pf-img-stage {
+  min-height: 100%;
+  min-width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  box-sizing: border-box;
+  cursor: zoom-in;
+  background-image: linear-gradient(45deg, rgba(var(--w-rgb), 0.035) 25%, transparent 25%),
+    linear-gradient(-45deg, rgba(var(--w-rgb), 0.035) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, rgba(var(--w-rgb), 0.035) 75%),
+    linear-gradient(-45deg, transparent 75%, rgba(var(--w-rgb), 0.035) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+.pf-img-body.raw .pf-img-stage {
+  align-items: flex-start;
+  justify-content: flex-start;
+  cursor: zoom-out;
+}
+.pf-img-stage img {
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+.pf-img-stage img.raw {
+  max-width: none;
+}
+.pf-lb {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-lightbox, 9999);
+  background: rgba(0, 0, 0, 0.82);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 28px;
+  cursor: zoom-out;
+}
+.pf-lb img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+.pf-lb-close {
+  position: fixed;
+  top: 16px;
+  right: 20px;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  font-size: 22px;
+  color: #fff;
+  background: rgba(255, 255, 255, 0.14);
 }
 
 /* 无工作区 */

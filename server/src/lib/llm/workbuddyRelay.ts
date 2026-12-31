@@ -3,6 +3,7 @@ import crypto from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
+import { resolveWorkbuddyEffortForModel } from './workbuddyEffort.js'
 
 export const WORKBUDDY_PROVIDER_ID = 'workbuddy-ai'
 export const WORKBUDDY_BASE_URL_MARKER = 'http://workbuddy-ai.local/v1'
@@ -19,6 +20,10 @@ export type WbCatalogModel = {
   tools: boolean
   credits: string
   paywall: boolean
+  supportedEfforts?: string[]
+  defaultEffort?: string
+  canDisableThinking?: boolean
+  supportsReasoning?: boolean
 }
 
 export function isWorkbuddyProvider(prov: Record<string, any> | null | undefined): boolean {
@@ -399,6 +404,10 @@ export function loadWorkbuddyCatalog(force = false): { models: WbCatalogModel[];
           tools: m.supportsToolCall !== false,
           credits: typeof m.credits === 'string' ? m.credits : '',
           paywall: paywallSet.has(id),
+          supportedEfforts: Array.isArray(m.reasoning?.supportedEfforts) ? m.reasoning.supportedEfforts.map((x: any) => String(x).toLowerCase()).filter(Boolean) : undefined,
+          defaultEffort: typeof (m.reasoning?.defaultEffort || m.reasoning?.effort) === 'string' ? String(m.reasoning.defaultEffort || m.reasoning.effort).toLowerCase() : undefined,
+          canDisableThinking: typeof m.reasoning?.canDisableThinking === 'boolean' ? m.reasoning.canDisableThinking : undefined,
+          supportsReasoning: m.supportsReasoning !== false,
         })
       }
       if (out.length) {
@@ -429,6 +438,9 @@ export function buildWorkbuddyOpenAIModels(): { object: string; data: Array<Reco
         modalities,
         architecture: { input_modalities: modalities },
         supported_parameters: supported,
+        supported_reasoning_levels: m.supportedEfforts || [],
+        default_reasoning_level: m.defaultEffort || null,
+        can_disable_thinking: m.canDisableThinking ?? null,
         credits: m.credits,
       }
     }),
@@ -444,15 +456,6 @@ function textFromContent(content: any): string {
       .join('\n')
   }
   return content == null ? '' : String(content)
-}
-
-function normalizeEffort(val: any): string {
-  const s = String(val || '').trim().toLowerCase()
-  if (s === 'none' || s === 'off' || s === 'disabled') return 'none'
-  if (s === 'minimal' || s === 'low') return 'low'
-  if (s === 'medium') return 'medium'
-  if (s === 'max' || s === 'xhigh' || s === 'persistent') return 'max'
-  return 'high'
 }
 
 export function buildWorkbuddyUpstreamBody(payload: Record<string, any>, catalog?: WbCatalogModel[]): Record<string, any> {
@@ -475,18 +478,21 @@ export function buildWorkbuddyUpstreamBody(payload: Record<string, any>, catalog
   maxTokens = Math.max(64, maxTokens)
   if (meta && meta.maxOutputTokens > 0) maxTokens = Math.min(maxTokens, meta.maxOutputTokens)
 
-  let effort = ''
-  if (payload.reasoning_effort) effort = normalizeEffort(payload.reasoning_effort)
-  else if (payload.thinking && typeof payload.thinking === 'object' && payload.thinking.type === 'disabled') effort = 'none'
-  else if (payload.enable_thinking === false) effort = 'none'
-  else if (payload.enable_thinking === true || payload.thinking?.type === 'enabled') effort = 'low'
+  const rawEffParam = payload.reasoning_effort ? String(payload.reasoning_effort).trim().toLowerCase() : ''
+  const reqLevel = rawEffParam === 'minimal' ? 'low' : rawEffParam === 'disabled' ? 'off' : rawEffParam
+    ? rawEffParam
+    : payload.thinking?.type === 'disabled' || payload.enable_thinking === false
+      ? 'off'
+      : payload.enable_thinking === true || payload.thinking?.type === 'enabled' ? 'low' : 'auto'
+  const effortRes = resolveWorkbuddyEffortForModel({ level: reqLevel, rawEffort: rawEffParam || undefined, meta })
+  const effort = effortRes.effort || 'low'
 
   const out: Record<string, any> = {
     model,
     messages,
     stream: true,
     max_tokens: maxTokens,
-    reasoning_effort: effort || 'low',
+    reasoning_effort: effort,
   }
   if (typeof payload.temperature === 'number' && Number.isFinite(payload.temperature)) out.temperature = payload.temperature
   if (typeof payload.top_p === 'number' && Number.isFinite(payload.top_p)) out.top_p = payload.top_p

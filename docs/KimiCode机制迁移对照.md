@@ -61,7 +61,7 @@
 | `select_tools` 渐进披露 | 部分 | 已有 `ws_tool_search` + 内置/ MCP 延迟加载，但没有"schema 存历史消息 + 压缩后需重选"的耦合 |
 | 压缩结果落盘恢复指针（行号级） | **已迁移（2026-12-15）** | 被裁原文按消息一行一条追加进 `compact_archive/<conv>.jsonl`（幂等、增量、20MB 上限）；摘要脚注给行号范围，`ws_recall(index,count)` 按行取回（原 ws_recall 错接 MemorySystem，已纠正对齐 tools.json 描述） |
 | Completion gate（声明 vs 本地证据对账） | **已做（2026-12-15）** | `longtask.completionGateCheck`：收尾正文检出「测试/构建通过」声明（否定句免疫）→ 与改动后跑过的验证类别（test/build/check，`verifyCommandKind` 分级）+ 最近退出码对账；缺证据或红验证拦截回炉，最多 2 次防死循环；事件 `completion_gate` |
-| 子代理独立 wire 文件 | 未做 | 当前子代理上下文在主会话内存里 |
+| 子代理独立 wire 文件与上下文隔离 | **已迁移** | 每个子代理不继承主对话历史（独立 `readState`/`ruleScope`/`body` 作用域），写独立 sidechain wire `<conv>-<sessionId>.jsonl`；主对话只收回精简汇报（≤3000 字预览），`ws_agent` 精简 schema 常驻可直接委派 |
 
 ---
 

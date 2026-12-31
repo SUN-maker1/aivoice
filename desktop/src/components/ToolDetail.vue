@@ -31,7 +31,14 @@ const readSnippet = computed(() => (
 const grepRows = computed(() => {
   if (d.value.t !== 'grep') return [] as { path: string; n: number; text: string }[]
   const out: { path: string; n: number; text: string }[] = []
-  for (const f of d.value.files) for (const ln of f.lines) out.push({ path: f.path, n: ln.n, text: ln.text })
+  // 防御性单行截断（Codex 式 UI 状态限容）：即便历史旧数据里残留未截断的超长行，也不会折行撑出十几万像素 DOM
+  for (const f of d.value.files) {
+    for (const ln of f.lines) {
+      if (out.length >= 400) return out
+      const raw = String(ln.text || '')
+      out.push({ path: f.path, n: ln.n, text: raw.length > 500 ? raw.slice(0, 500) + ' …' : raw })
+    }
+  }
   return out
 })
 
@@ -328,6 +335,9 @@ async function copy(s: string, ev: MouseEvent) {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  max-height: 360px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .td-match {
   display: flex;
@@ -373,6 +383,9 @@ async function copy(s: string, ev: MouseEvent) {
 .td-lines {
   display: flex;
   flex-direction: column;
+  max-height: 320px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 .td-line {
   display: flex;

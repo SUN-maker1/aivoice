@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue'
 import { state, ui, toast } from '../lib/state'
 import {
   closeModelSheet,
@@ -14,6 +14,8 @@ import {
   saveModelMeta,
   getWorkbuddyStatus,
   enableWorkbuddyProvider,
+  getOpencodeStatus,
+  enableOpencodeProvider,
 } from '../lib/api'
 import { CAP_INFO, CAP_KEYS, CAP_LEGEND, THINK_LEVELS, fmtCtx, modelMeta } from '../lib/models'
 import { t } from '../lib/i18n'
@@ -24,7 +26,14 @@ import UiField from './ui/UiField.vue'
 import UiInput from './ui/UiInput.vue'
 import UiListRow from './ui/UiListRow.vue'
 
+const filterInput = ref('')
 const filter = ref('')
+let filterTimer: ReturnType<typeof setTimeout> | undefined
+watch(filterInput, (v) => {
+  if (filterTimer) clearTimeout(filterTimer)
+  filterTimer = setTimeout(() => { filter.value = v }, 80)
+})
+onUnmounted(() => { if (filterTimer) clearTimeout(filterTimer) })
 const showForm = ref(false)
 const addBoxFor = ref<string | null>(null)
 const addModelName = ref('')
@@ -33,6 +42,9 @@ const saving = ref(false)
 const wbStatus = ref<any>(null)
 const wbEnabling = ref(false)
 const wbHasProvider = computed(() => state.providers.some((p: any) => p.workbuddy === 'ai' || p.id === 'workbuddy-ai'))
+const ocStatus = ref<any>(null)
+const ocEnabling = ref(false)
+const ocHasProvider = computed(() => state.providers.some((p: any) => p.opencode === 'ai' || p.id === 'opencode-free'))
 const keyVisible = ref(false)
 // 正在展开“能力与参数”的模型（providerId|model）
 const metaFor = ref<string | null>(null)
@@ -72,7 +84,8 @@ const visible = computed(() => {
       const all = prov.models || []
       const nameHit = (prov.name || '').toLowerCase().includes(f)
       const matched = !f || nameHit ? all : all.filter((m) => m.toLowerCase().includes(f))
-      const models = (f ? matched : showAllGroups.has(prov.id) ? matched : matched.slice(0, MODEL_PAGE_SIZE)).map((m) => ({
+      const shown = showAllGroups.has(prov.id) ? matched : matched.slice(0, MODEL_PAGE_SIZE)
+      const models = shown.map((m) => ({
         m,
         meta: modelMeta(prov.id, m),
       }))
@@ -93,12 +106,15 @@ watch(
   () => ui.modelSheet,
   (open) => {
     if (open) {
+      filterInput.value = ''
       filter.value = ''
       loadProviders()
       void loadWbStatus()
+      void loadOcStatus()
       // 从模型浮层「添加运营商」入口进来时直达表单，省去再点一次
       if (ui.modelSheetAddForm) startAdd()
       else showForm.value = false
+      resetModelScroll()
     }
   },
 )
@@ -112,6 +128,13 @@ function toggleGroup(id: string) {
   else state.openGroups.add(id)
 }
 
+function resetModelScroll() {
+  nextTick(() => {
+    const body = document.getElementById('modelSheet')?.querySelector('.model-sheet-body')
+    if (body) body.scrollTop = 0
+  })
+}
+
 function startAdd() {
   state.editingProvider = null
   form.name = ''
@@ -121,6 +144,7 @@ function startAdd() {
   form.initialModel = ''
   keyVisible.value = false
   showForm.value = true
+  resetModelScroll()
 }
 
 function startEdit(prov: any) {
@@ -132,6 +156,7 @@ function startEdit(prov: any) {
   form.initialModel = ''
   keyVisible.value = false
   showForm.value = true
+  resetModelScroll()
 }
 
 async function loadWbStatus() {
@@ -154,6 +179,29 @@ async function doEnableWorkbuddy() {
     toast(t('接入失败：') + (e?.message || String(e)), 5000)
   } finally {
     wbEnabling.value = false
+  }
+}
+
+async function loadOcStatus() {
+  try {
+    ocStatus.value = await getOpencodeStatus()
+  } catch {
+    ocStatus.value = null
+  }
+}
+
+async function doEnableOpencode() {
+  if (ocEnabling.value) return
+  ocEnabling.value = true
+  try {
+    const j = await enableOpencodeProvider(false)
+    const fm = j.freeModels?.length ? j.freeModels : j.models || []
+    toast(t('已接入 OpenCode：') + fm.slice(0, 3).join('、') + t(' 等模型，返回列表点选即可使用'), 4200)
+    await loadOcStatus()
+  } catch (e: any) {
+    toast(t('接入失败：') + (e?.message || String(e)), 5000)
+  } finally {
+    ocEnabling.value = false
   }
 }
 
@@ -263,6 +311,18 @@ async function commitCtx(prov: any, m: string) {
   await patchMeta(prov, m, { ctx: k * 1000 })
 }
 
+function onCtxEnter(e: KeyboardEvent, prov: any, m: string) {
+  if (e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  void commitCtx(prov, m)
+}
+
+function onAddModelEnter(e: KeyboardEvent, prov: any) {
+  if (e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  void submitAddModel(prov)
+}
+
 async function setThinking(prov: any, m: string, level: string) {
   await patchMeta(prov, m, { thinking: level })
 }
@@ -330,6 +390,7 @@ async function submitForm() {
 function backToList() {
   showForm.value = false
   state.editingProvider = null
+  resetModelScroll()
 }
 
 </script>
@@ -345,8 +406,8 @@ function backToList() {
       <section v-show="!showForm" id="modelBrowser">
         <div class="model-search">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7" /><path d="M20 20l-4-4" /></svg>
-          <input v-model="filter" type="text" :placeholder="t('搜索运营商或模型')" autocapitalize="off" autocorrect="off" spellcheck="false" />
-          <button v-show="!!filter" type="button" :aria-label="t('清空搜索')" @click="filter = ''">×</button>
+          <input v-model="filterInput" type="text" :placeholder="t('搜索运营商或模型')" autocapitalize="off" autocorrect="off" spellcheck="false" />
+          <button v-show="!!filterInput" type="button" :aria-label="t('清空搜索')" @click="filterInput = ''; filter = ''">×</button>
         </div>
         <div class="model-list-caption">
           <span>{{ t('运营商与模型') }}</span>
@@ -451,7 +512,7 @@ function backToList() {
                   <div class="meta-line">
                     <span class="meta-label">{{ t('上下文') }}</span>
                     <div class="ctx-input">
-                      <input v-model="ctxDraft" type="number" inputmode="numeric" min="1" @blur="commitCtx(prov, m)" @keydown.enter.prevent="commitCtx(prov, m)" />
+                      <input v-model="ctxDraft" type="number" inputmode="numeric" min="1" @blur="commitCtx(prov, m)" @keydown.enter="onCtxEnter($event, prov, m)" />
                       <span>k tokens</span>
                     </div>
                   </div>
@@ -487,7 +548,7 @@ function backToList() {
             </div>
 
             <div v-if="addBoxFor === prov.id" class="add-model-box">
-              <input v-model="addModelName" type="text" :placeholder="t('输入完整模型 ID')" autocapitalize="off" autocorrect="off" spellcheck="false" @keydown.enter.prevent="submitAddModel(prov)" />
+              <input v-model="addModelName" type="text" :placeholder="t('输入完整模型 ID')" autocapitalize="off" autocorrect="off" spellcheck="false" @keydown.enter="onAddModelEnter($event, prov)" />
               <button type="button" @click="submitAddModel(prov)">{{ t('添加') }}</button>
             </div>
           </div>
@@ -521,6 +582,22 @@ function backToList() {
               {{ wbEnabling ? t('正在接入…') : wbHasProvider ? t('更新 WorkBuddy 模型') : t('一键接入免费模型') }}
             </button>
             <span v-if="wbHasProvider" class="wb-free-added">{{ t('已添加，可在列表中直接选用') }}</span>
+          </div>
+        </div>
+
+        <div class="wb-free-card">
+          <div class="wb-free-head">
+            <b>{{ t('OpenCode 免费模型') }}</b>
+            <span class="wb-free-tag">{{ t('本机登录免 Key') }}</span>
+          </div>
+          <p class="wb-free-desc">{{ t('复用本机 OpenCode 免费模型（DeepSeek V4.1 Flash Free、Hy4 flash Free 等零成本模型），支持工具调用、思考与看图。需保持 OpenCode 桌面版在本机运行，经本地中转自动转换。') }}</p>
+          <div v-if="ocStatus?.freeModels?.length" class="wb-free-models">{{ ocStatus.freeModels.join(' · ') }}</div>
+          <div v-if="ocStatus && !ocStatus.running" class="wb-free-warn">{{ t('未检测到运行中的 OpenCode 本地服务，请先打开 OpenCode 桌面版后重试。') }}</div>
+          <div class="wb-free-actions">
+            <button type="button" class="wb-free-btn" :disabled="ocEnabling || (ocStatus && !ocStatus.running)" @click="doEnableOpencode">
+              {{ ocEnabling ? t('正在接入…') : ocHasProvider ? t('更新 OpenCode 模型') : t('一键接入免费模型') }}
+            </button>
+            <span v-if="ocHasProvider" class="wb-free-added">{{ t('已添加，可在列表中直接选用') }}</span>
           </div>
         </div>
 

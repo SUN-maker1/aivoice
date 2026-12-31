@@ -3,6 +3,7 @@
 import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { isWorkbuddyProvider, workbuddyRelayBaseUrl } from './lib/llm/workbuddyRelay.js'
+import { isOpencodeProvider, opencodeRelayBaseUrl } from './lib/llm/opencodeRelay.js'
 
 export type Cfg = Record<string, any>
 
@@ -133,6 +134,7 @@ export function publicConfig(cfg: Cfg, includeMasterSecrets = true): Cfg {
     if (!['api_key', 'github_token', 'providers', 'mcp_servers', 'skills'].includes(k)) out[k] = v
   }
   out.api_key = maskKey(key)
+  out.temperature_mode = cfg.temperature_mode === 'manual' ? 'manual' : 'auto'
   out.has_key = !!key
   // GitHub token 只回显掩码，避免明文泄露到前端；agent_search 用它给公开 API 提额并解锁代码搜索
   out.github_token = maskKey(String(cfg.github_token || ''))
@@ -180,12 +182,14 @@ export function anthropicApiRoot(baseUrl: string): string {
 
 export function chatCompletionsUrl(prov: Cfg): string {
   if (isWorkbuddyProvider(prov)) return `${workbuddyRelayBaseUrl()}/chat/completions`
+  if (isOpencodeProvider(prov)) return `${opencodeRelayBaseUrl()}/chat/completions`
   if (providerProtocol(prov) === 'anthropic') return `${anthropicApiRoot(prov.base_url || '')}/messages`
   return `${apiRoot(prov)}/chat/completions`
 }
 
 export function modelsUrlFor(prov: Cfg): string {
   if (isWorkbuddyProvider(prov)) return `${workbuddyRelayBaseUrl()}/models`
+  if (isOpencodeProvider(prov)) return `${opencodeRelayBaseUrl()}/models`
   if (providerProtocol(prov) === 'anthropic') return `${anthropicApiRoot(prov.base_url || '')}/models`
   return `${apiRoot(prov)}/models`
 }
@@ -267,6 +271,37 @@ export function thinkingWireSave(store: ConfigStore, pid: string, model: string,
     saveConfig(store, fresh)
   } catch {
     /* 学习缓存落盘失败不影响对话 */
+  }
+}
+
+/** 读取已学习验证成功的模型级参数偏好（省略 temperature、max_completion_tokens 等），只读不触发写盘 */
+export function modelParamPrefsOf(prov: Cfg, model: string): Cfg {
+  const raw = prov?.model_meta?.[model]?.param_prefs
+  return raw && typeof raw === 'object' ? { ...raw } : {}
+}
+
+/** 只把经上游 200 验证通过的参数偏好合并写进 model_meta[model].param_prefs；重读最新 config，不碰用户 thinking 或其它字段。 */
+export function saveModelParamPrefs(store: ConfigStore, pid: string, model: string, patch: Cfg): boolean {
+  if (!pid || !model || !patch || typeof patch !== 'object') return false
+  try {
+    const fresh = loadConfig(store)
+    const p = (fresh.providers || []).find((x: Cfg) => String(x.id || '') === String(pid))
+    if (!p) return false
+    p.model_meta = p.model_meta && typeof p.model_meta === 'object' ? p.model_meta : {}
+    const prevMeta = p.model_meta[model] && typeof p.model_meta[model] === 'object' ? p.model_meta[model] : {}
+    const prevPrefs = prevMeta.param_prefs && typeof prevMeta.param_prefs === 'object' ? prevMeta.param_prefs : {}
+    const nextPrefs: Cfg = { ...prevPrefs }
+    if (patch.omitTemperature) nextPrefs.omitTemperature = true
+    if (patch.omitStreamOptions) nextPrefs.omitStreamOptions = true
+    if (patch.omitPromptCacheKey) nextPrefs.omitPromptCacheKey = true
+    if (patch.maxTokensKey === 'max_completion_tokens') nextPrefs.maxTokensKey = 'max_completion_tokens'
+    if (JSON.stringify(prevPrefs) === JSON.stringify(nextPrefs)) return false
+    nextPrefs.at = Math.floor(Date.now() / 1000)
+    p.model_meta[model] = { ...prevMeta, param_prefs: nextPrefs }
+    saveConfig(store, fresh)
+    return true
+  } catch {
+    return false
   }
 }
 

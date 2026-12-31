@@ -296,13 +296,13 @@ async function main() {
     writeCfgSafe({ routing: { model_locked: true }, model_locked: true })
     evs = await collectChat(base, H, { conv_id: 'c_lock500', model: 'm-lock', thinking: 'off', messages: [{ role: 'user', content: '测试' }] })
     check('model_locked=true 时 500 原地重试耗尽后停止，不请求备用站',
-      calls.p1 === 3 && calls.p2 === 0 && evs.some((e) => e.error && e.error.includes('锁定模型')), JSON.stringify({ p1: calls.p1, p2: calls.p2, errs: evs.filter((e) => e.error) }))
+      calls.p1 === 5 && calls.p2 === 0 && evs.some((e) => e.error && e.error.includes('锁定模型')), JSON.stringify({ p1: calls.p1, p2: calls.p2, errs: evs.filter((e) => e.error) }))
 
     console.log('\n== E2E 未锁定 500 可 failover 且跳过非对话模型 ==')
     writeCfgSafe({ routing: { model_locked: false }, model_locked: false })
     evs = await collectChat(base, H, { conv_id: 'c_unl500', model: 'm-p3', thinking: 'off', messages: [{ role: 'user', content: '测试' }] })
     check('未锁定 500 允许 failover，且自动跳过 image/realtime 坏模型选到 good-flash',
-      calls.p3 === 3 && calls.p4 === 1 && evs.some((e) => e.delta && e.delta.includes('good-flash')), JSON.stringify({ p3: calls.p3, p4: calls.p4 }))
+      calls.p3 === 5 && calls.p4 === 1 && evs.some((e) => e.delta && e.delta.includes('good-flash')), JSON.stringify({ p3: calls.p3, p4: calls.p4 }))
 
     console.log('\n== E2E 思考档保持当前设置不被暗改 ==')
     evs = await collectChat(base, H, { conv_id: 'c_think', model: 'm-think', thinking: 'high', messages: [{ role: 'user', content: '纯聊天不绑工作区' }] })
