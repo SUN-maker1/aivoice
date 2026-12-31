@@ -1,6 +1,6 @@
 {
   "name": "aivoice-shell",
-  "version": "1.2.53",
+  "version": "1.2.54",
   "description": "SCODE · Electron 壳（进程内 TS 后端 + 桌面窗口）",
   "main": "main.cjs",
   "author": "GT029604",
