@@ -466,12 +466,15 @@ export function createFileWatchService(deps: FileWatchServiceDeps, options: File
       for (const files of filesByWs.values()) jobs.push({ hook: h, files })
     }
 
+    // 并行钩子仍并发跑，但回注统一收集到本批次局部队列，整批跑完后一次性原子并入 pendingNotes：
+    // 防止「先完成的钩子先把文件提醒带走、后完成的钩子晚一步又生成第二条外部变动提醒」的拆批竞态。
+    const batchNotes: Array<{ wsId: string; relPath: string; ctxText: string }> = []
     await runPool(jobs, maxConcurrentHooks, async ({ hook, files }) => {
       const hid = String(hook.id || hook.name || '')
       const now = Date.now()
       const lastRun = lastHookRun.get(hid) || 0
       if (now - lastRun < hookCooldownMs) {
-        for (const f of files) addNote(f.wsId, f.relPath, '')
+        for (const f of files) batchNotes.push({ wsId: f.wsId, relPath: f.relPath, ctxText: '' })
         pushRecent({ ws_id: files[0]!.wsId, files: files.map((f) => f.relPath).slice(0, 10), total_files: files.length, hook: String(hook.name || ''), skipped: 'cooldown' })
         return
       }
@@ -501,11 +504,11 @@ export function createFileWatchService(deps: FileWatchServiceDeps, options: File
         const out = await runHookEntriesAsync([hook], 'file_changed', first.relPath, context)
         const ctxText = String(out.additionalContext || '').trim()
         if (ctxText) {
-          for (const f of files) addNote(f.wsId, f.relPath, ctxText)
+          for (const f of files) batchNotes.push({ wsId: f.wsId, relPath: f.relPath, ctxText })
         }
         const logs = Array.isArray(out.logs) ? out.logs : []
         pushRecent({
-          ws_id: first.wsId,
+          ws_id: files[0]!.wsId,
           files: files.map((f) => f.relPath).slice(0, 10),
           total_files: files.length,
           hook: String(hook.name || hid),
@@ -517,6 +520,7 @@ export function createFileWatchService(deps: FileWatchServiceDeps, options: File
         pushRecent({ ws_id: first.wsId, files: [first.relPath], hook: String(hook.name || hid), ok: false, error: String(err?.message || err) })
       }
     })
+    for (const n of batchNotes) addNote(n.wsId, n.relPath, n.ctxText)
   }
 
   function flushNow(): Promise<void> {

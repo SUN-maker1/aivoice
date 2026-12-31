@@ -88,7 +88,7 @@ describe('MessageRow 摘要行对齐与流式正文稳定性', () => {
     w.unmount()
   })
 
-  it('只读组第 1→3 条原位扩容复用同一 DOM（不增删顶层行）；命令行不折叠成组；过程文本段用 .md-proc', async () => {
+  it('只读组第 1→3 条原位扩容复用同一 DOM（不增删顶层行）；命令行不折叠成组；穿插正文段保持正常 .md 正文样式不降格隐藏', async () => {
     const w = mount(MessageRow, {
       props: {
         role: 'assistant',
@@ -96,10 +96,10 @@ describe('MessageRow 摘要行对齐与流式正文稳定性', () => {
         ts: 1000,
         streaming: true,
         activity: [
-          { kind: '查阅', label: '已读取 js/a.js', ok: true, ts: 1100, tl: 7 },
-          { kind: '命令', label: '已执行：echo 1', ok: true, ts: 1200, tl: 7, cmd: 'echo 1' },
-          { kind: '命令', label: '已执行：echo 2', ok: true, ts: 1300, tl: 7, cmd: 'echo 2' },
-          { kind: '命令', label: '已执行：echo 3', ok: true, ts: 1400, tl: 7, cmd: 'echo 3' },
+          { kind: '查阅', label: '已读取 js/a.js', ok: true, ts: 1100, tl: 8 },
+          { kind: '命令', label: '已执行：echo 1', ok: true, ts: 1200, tl: 8, cmd: 'echo 1' },
+          { kind: '命令', label: '已执行：echo 2', ok: true, ts: 1300, tl: 8, cmd: 'echo 2' },
+          { kind: '命令', label: '已执行：echo 3', ok: true, ts: 1400, tl: 8, cmd: 'echo 3' },
         ],
       },
     })
@@ -110,17 +110,19 @@ describe('MessageRow 摘要行对齐与流式正文稳定性', () => {
     expect(w.find('.op-row.k-命令').exists()).toBe(true)
     // 命令不会被折叠成 1 行汇总
     expect(w.text()).not.toContain('运行了 3 条命令')
-    // 工具间过程段为 md-proc 轻量块，尾部正文保留正文样式
-    expect(w.findAll('.md.md-proc').length).toBeGreaterThanOrEqual(1)
+    // 工具间穿插正文段与尾部正文一样保持正常 .md 正文样式，不出现 .md-proc 灰字限高块
+    expect(w.findAll('.md.md-proc').length).toBe(0)
+    expect(w.findAll('.assistant-body > .md').length).toBeGreaterThanOrEqual(2)
+    expect(w.find('.assistant-body > .md').text()).toContain('先看一下手部结构')
 
     await w.setProps({
       activity: [
-        { kind: '查阅', label: '已读取 js/a.js', ok: true, ts: 1100, tl: 7 },
-        { kind: '查阅', label: '已读取 js/b.js', ok: true, ts: 1150, tl: 7 },
-        { kind: '查阅', label: '已读取 js/c.js', ok: true, ts: 1180, tl: 7 },
-        { kind: '命令', label: '已执行：echo 1', ok: true, ts: 1200, tl: 7, cmd: 'echo 1' },
-        { kind: '命令', label: '已执行：echo 2', ok: true, ts: 1300, tl: 7, cmd: 'echo 2' },
-        { kind: '命令', label: '已执行：echo 3', ok: true, ts: 1400, tl: 7, cmd: 'echo 3' },
+        { kind: '查阅', label: '已读取 js/a.js', ok: true, ts: 1100, tl: 8 },
+        { kind: '查阅', label: '已读取 js/b.js', ok: true, ts: 1150, tl: 8 },
+        { kind: '查阅', label: '已读取 js/c.js', ok: true, ts: 1180, tl: 8 },
+        { kind: '命令', label: '已执行：echo 1', ok: true, ts: 1200, tl: 8, cmd: 'echo 1' },
+        { kind: '命令', label: '已执行：echo 2', ok: true, ts: 1300, tl: 8, cmd: 'echo 2' },
+        { kind: '命令', label: '已执行：echo 3', ok: true, ts: 1400, tl: 8, cmd: 'echo 3' },
       ],
     })
     expect(w.findAll('.op-row.k-查阅').length).toBe(1)

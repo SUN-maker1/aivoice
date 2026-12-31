@@ -601,7 +601,7 @@ function summarize(rows: OpsRow[]): string {
    文本块 → 操作组（一行汇总，可展开）→ 文本块 → …… 流式时逐条出现，不再一次性全堆在顶部 */
 type WidgetItem = { title: string; code: string; loading?: string[]; at?: number; tl?: number }
 type MsgBlock =
-  | { kind: 'text'; html: string; raw: string; bid: string; stream?: StreamRenderParts; proc?: boolean }
+  | { kind: 'text'; html: string; raw: string; bid: string; stream?: StreamRenderParts }
   | { kind: 'ops'; rows: OpsRow[]; summary: string; active?: boolean; key: string }
   | { kind: 'widget'; wg: WidgetItem; key: string }
 /* show_widget 卡片插入位置（WorkBuddy 式）：
@@ -671,8 +671,8 @@ const blocks = computed<MsgBlock[]>(() => {
     const segRaw = raw.slice(prev, tl)
     const head = cleanBodyForView(segRaw)
     if (head.trim()) {
-      // 工具之间的过程文本标 proc=true（轻量小字限高过程块），避免正文大字在工具流中间折行撑跳或跨阈值突然冒出
-      out.push({ kind: 'text', html: renderChunk(segRaw, `${prev}:${tl}`), raw: segRaw, bid: prev === 0 ? 't-main' : `t-seg-${prev}`, proc: true })
+      // 正文段（含工具之间的过渡正文）一律用正常正文样式原样穿插，绝不降格成小字限高块或隐藏
+      out.push({ kind: 'text', html: renderChunk(segRaw, `${prev}:${tl}`), raw: segRaw, bid: prev === 0 ? 't-main' : `t-seg-${prev}` })
     }
     const grp: OpsRow[] = [rows[i]]
     i++
@@ -766,20 +766,20 @@ const textBlocks = computed<TextBlock[]>(() => blocks.value.filter((b): b is Tex
    collapsed（旧版）= 动作全部并进一个「过程」折叠、正文另列。
    两种风格共用同一套 op-row 模板，靠 CSS/折叠状态切换。 */
 type TimelineItem =
-  | { t: 'text'; html: string; stream?: StreamRenderParts; key: string; proc?: boolean }
+  | { t: 'text'; html: string; stream?: StreamRenderParts; key: string }
   | { t: 'ops'; rows: OpsRow[]; key: string }
   | { t: 'widget'; wg: WidgetItem; key: string }
 const timeline = computed<TimelineItem[]>(() => {
   const wItems = blocks.value.filter((b): b is Extract<MsgBlock, { kind: 'widget' }> => b.kind === 'widget')
   // hidden：只显示正文，工具/思考/过程记录一律不暴露给用户（界面保持干净，像普通对话）
   if (processStyle.value === 'hidden') {
-    const tx = textBlocks.value.map((b): TimelineItem => ({ t: 'text', html: b.html, key: b.bid, proc: b.proc }))
+    const tx = textBlocks.value.map((b): TimelineItem => ({ t: 'text', html: b.html, stream: b.stream, key: b.bid }))
     return [...tx, ...wItems.map((b): TimelineItem => ({ t: 'widget', wg: b.wg, key: b.key }))]
   }
   if (processStyle.value === 'flat') {
     // append-only：直接使用 opsRows 已排好序的行，不在渲染层再折叠/合并删除行
     return blocks.value.map((b): TimelineItem => {
-      if (b.kind === 'text') return { t: 'text', html: b.html, stream: b.stream, key: b.bid, proc: b.proc }
+      if (b.kind === 'text') return { t: 'text', html: b.html, stream: b.stream, key: b.bid }
       if (b.kind === 'ops') return { t: 'ops', rows: b.rows, key: `o-${b.key}` }
       return { t: 'widget', wg: b.wg, key: b.key }
     })
@@ -795,7 +795,7 @@ const timeline = computed<TimelineItem[]>(() => {
       if (b.kind === 'ops') pending.push(...b.rows)
       else if (b.kind === 'text') {
         flush(`g${i}`)
-        out.push({ t: 'text', html: b.html, stream: b.stream, key: b.bid, proc: b.proc })
+        out.push({ t: 'text', html: b.html, stream: b.stream, key: b.bid })
       } else {
         flush(`g${i}`)
         out.push({ t: 'widget', wg: b.wg, key: b.key })
@@ -808,7 +808,7 @@ const timeline = computed<TimelineItem[]>(() => {
   const rows = opsBlocks.value.flatMap((b) => b.rows)
   if (rows.length) out.push({ t: 'ops', rows, key: 'ops-all' })
   wItems.forEach((b) => out.push({ t: 'widget', wg: b.wg, key: b.key }))
-  textBlocks.value.forEach((b) => out.push({ t: 'text', html: b.html, stream: b.stream, key: b.bid, proc: b.proc }))
+  textBlocks.value.forEach((b) => out.push({ t: 'text', html: b.html, stream: b.stream, key: b.bid }))
   return out
 })
 /** grouped 卡片的一句话摘要：查了 N 项 → 改了 M 处 → 构建通过/命令 N 次 */
@@ -877,21 +877,10 @@ const lastTextItem = computed(() => {
   const t = timeline.value
   for (let i = t.length - 1; i >= 0; i--) {
     const item = t[i]
-    if (item.t === 'text' && !item.proc) return item
+    if (item.t === 'text') return item
   }
   return null
 })
-const procOpenKeys = ref(new Set<string>())
-function onTextItemClick(e: MouseEvent, item: Extract<TimelineItem, { t: 'text' }>) {
-  onMdClick(e)
-  if (!item.proc) return
-  const el = e.target as HTMLElement | null
-  if (el?.closest('a, button, pre, .code-preview')) return
-  const next = new Set(procOpenKeys.value)
-  if (next.has(item.key)) next.delete(item.key)
-  else next.add(item.key)
-  procOpenKeys.value = next
-}
 const showCaret = computed(() => props.streaming && hasText.value && !textPaused.value)
 /* 「已处理」计时：生成中按从本轮开始应答到现在的墙钟秒数每秒跳动（liveSec = elapsedSec），结束后用定格的 elapsed；旧消息缺 elapsed 才退回行间隔和 */
 const processedSec = computed(() => {
@@ -1741,7 +1730,7 @@ const usageTitle = computed(() => {
       <!-- 总耗时只在顶部显示一次（WorkBuddy 式「已处理 1m46s」），各操作行不再重复带耗时 -->
       <div v-if="processedText" class="ops-total-dur">{{ t('act.processed', { t: processedText }) }}</div>
       <template v-for="item in timeline" :key="item.key">
-        <div v-if="item.t === 'text'" class="md" :class="{ 'md-proc': item.proc, 'md-proc-open': item.proc && procOpenKeys.has(item.key), 'ui-stream-tail': showCaret && item === lastTextItem }" @click="onTextItemClick($event, item)" @contextmenu="onMdMenu" @mouseup="onSelectText">
+        <div v-if="item.t === 'text'" class="md" :class="{ 'ui-stream-tail': showCaret && item === lastTextItem }" @click="onMdClick" @contextmenu="onMdMenu" @mouseup="onSelectText">
           <div class="md-stable" v-memo="[item.stream ? item.stream.stableHtml : item.html]" v-html="item.stream ? item.stream.stableHtml : item.html"></div>
           <div class="md-tail" v-html="item.stream ? item.stream.tailHtml : ''"></div>
         </div>
@@ -3319,26 +3308,6 @@ const usageTitle = computed(() => {
   height: 24px;
   align-items: center;
   padding: 0;
-}
-/* 工具之间的过程说明段：小字灰字、默认限高 2 行（约 46px），点击展开/收起，不用正文大字挤在工具流里反复折行撑跳 */
-.md.md-proc {
-  font-size: 12.5px;
-  line-height: 1.6;
-  color: var(--txt-dim);
-  margin: 3px 0;
-  padding: 2px 0 2px 8px;
-  border-left: 2px solid var(--line);
-  cursor: pointer;
-  max-height: 46px;
-  overflow: hidden;
-}
-.md.md-proc.md-proc-open {
-  max-height: none;
-}
-.md.md-proc :deep(p) {
-  margin: 0;
-  font-size: inherit;
-  color: inherit;
 }
 /* 展开的子项列表限高内滚，防几十条子项把页面拉长 */
 .op-row .op-detail:has(> .od-child) {
