@@ -7,6 +7,7 @@ import {
   cleanCommandText,
   shellKindLabel,
   opRowStableKey,
+  buildOpRowKeys,
 } from './toolGrouping'
 
 type Row = {
@@ -163,5 +164,22 @@ describe('命令文本与稳定 key 辅助函数', () => {
     const tailIdx = withGroup.indexOf(tail)
     expect(tail.commandGroup).toBeUndefined()
     expect(opRowStableKey(withGroup, tail, tailIdx)).toBe(opRowStableKey(mixed, mixed[4], 4))
+  })
+})
+
+describe('buildOpRowKeys 批量生成行 key', () => {
+  it('与逐行 opRowStableKey 结果完全一致（含同时间戳命令组与普通行混合）', () => {
+    const mixed: Row[] = [
+      cmd(10, 'a'), cmd(10, 'b'), cmd(10, 'c'),
+      { kind: '命令', verb: '命令', target: 'd', at: 10, dur: 1 } as Row,
+      cmd(20, 'e'), cmd(21, 'f'),
+      { kind: '查阅', dur: 1, at: 20 },
+    ]
+    const grouped = groupConsecutiveCommands(mixed)
+    const batch = buildOpRowKeys(grouped)
+    expect(batch.size).toBe(grouped.length)
+    grouped.forEach((r, i) => {
+      expect(batch.get(r)).toBe(opRowStableKey(grouped, r, i))
+    })
   })
 })

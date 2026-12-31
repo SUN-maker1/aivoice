@@ -26,7 +26,7 @@ import {
   isCommandFailed,
   commandGroupFailCount,
   cleanCommandText,
-  opRowStableKey,
+  buildOpRowKeys,
   windowToolRows,
 } from '../lib/toolGrouping'
 import DotMatrix16 from './DotMatrix16.vue'
@@ -332,6 +332,10 @@ function isHeavyDetailRow(row: OpsRow): boolean {
 function isDetailActive(row: OpsRow, key: string): boolean {
   return !isHeavyDetailRow(row) || rowOpenAttr(row).open === true || activatedOpKeys.value.has(key)
 }
+/** 未展开过的 <details> 内部列表（命令组子项、合并行 children）不挂 DOM；打开过一次后保留实例由原生 <details> 隐藏 */
+function isRowBodyMounted(row: OpsRow, key: string): boolean {
+  return rowOpenAttr(row).open === true || activatedOpKeys.value.has(key)
+}
 function cgItemKey(row: OpsRow, c: OpsRow, ci: number): string {
   return `${row.at || 0}:${ci}:${c.at || 0}`
 }
@@ -346,13 +350,11 @@ function onCgToggle(e: Event, ck: string) {
     activeCgKeys.value = next
   }
 }
-const rowKeyWeakCache = new WeakMap<OpsRow[], WeakMap<OpsRow, string>>()
+const rowKeyMapCache = new WeakMap<OpsRow[], Map<OpsRow, string>>()
 function cachedRowKey(rows: OpsRow[], row: OpsRow): string {
-  let m = rowKeyWeakCache.get(rows)
-  if (!m) { m = new WeakMap(); rowKeyWeakCache.set(rows, m) }
-  let k = m.get(row)
-  if (!k) { k = opRowStableKey(rows, row, Math.max(0, rows.indexOf(row))); m.set(row, k) }
-  return k
+  let m = rowKeyMapCache.get(rows)
+  if (!m) { m = buildOpRowKeys(rows); rowKeyMapCache.set(rows, m) }
+  return m.get(row) || ''
 }
 function onOpToggle(e: Event, key?: string) {
   const det = e.target as HTMLDetailsElement
@@ -1813,7 +1815,7 @@ const usageTitle = computed(() => {
                 <span v-else-if="row.warn" class="op-status warn" :title="row.meta" aria-hidden="true"><i></i></span>
               </summary>
               <!-- 命令组：点开先出 N 条命令清单（各自默认收起），再点某一条才展开它的命令/输出卡 -->
-              <div v-if="row.commandGroup && row.commandGroup.length" class="cg-group-detail">
+              <div v-if="row.commandGroup && row.commandGroup.length && isRowBodyMounted(row, cachedRowKey(item.rows, row))" class="cg-group-detail">
                 <details
                   v-for="(c, ci) in row.commandGroup"
                   :key="(c.at || 0) + ':' + ci"
@@ -1833,7 +1835,7 @@ const usageTitle = computed(() => {
                   </div>
                 </details>
               </div>
-              <div v-else-if="hasDetail(row)" class="op-detail" @scroll.passive="onThinkBoxScroll" @wheel.passive="onThinkBoxWheel">
+              <div v-else-if="hasDetail(row) && (row.kind === '思考' || row.kind === '过程' || isRowBodyMounted(row, cachedRowKey(item.rows, row)))" class="op-detail" @scroll.passive="onThinkBoxScroll" @wheel.passive="onThinkBoxWheel">
                 <template v-if="row.children && row.children.length">
                   <div v-for="(ch, j) in row.children" :key="j" class="od-child" :class="{ fail: ch.ok === false }">
                     <span class="od-child-t" :class="{ 'od-child-q': ch.verb === 'Searched' }" :title="ch.target">{{ ch.target }}</span>

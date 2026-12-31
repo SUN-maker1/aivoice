@@ -16,7 +16,8 @@ import {
   isCommandFailed,
   commandGroupFailCount,
   cleanCommandText,
-  opRowStableKey,
+  buildOpRowKeys,
+  windowToolRows,
 } from '../lib/toolGrouping'
 import FileIcon from './FileIcon.vue'
 import DotMatrix16 from './DotMatrix16.vue'
@@ -223,11 +224,35 @@ function pinThinkBox(el: HTMLElement | null | undefined, force = false) {
   el.scrollTop = el.scrollHeight
   thinkLastTop.set(el, el.scrollTop)
 }
-function onThinkDetailToggle(e: Event) {
+const activatedOpKeys = ref(new Set<string>())
+const activeCgKeys = ref(new Set<string>())
+function onThinkDetailToggle(e: Event, key?: string) {
   const det = e.target as HTMLDetailsElement
   if (det?.open && det.classList.contains('think')) {
     const box = det.querySelector<HTMLElement>('.op-detail')
     nextTick(() => pinThinkBox(box, true))
+  }
+  if (key && det?.open && !activatedOpKeys.value.has(key)) {
+    const next = new Set(activatedOpKeys.value)
+    next.add(key)
+    activatedOpKeys.value = next
+  }
+}
+function isRowBodyMounted(row: OpsRow, key: string): boolean {
+  return rowOpenAttr(row).open === true || activatedOpKeys.value.has(key)
+}
+function cgItemKey(row: OpsRow, c: OpsRow, ci: number): string {
+  return `${row.at || 0}:${ci}:${c.at || 0}`
+}
+function isCgActive(ck: string): boolean {
+  return activeCgKeys.value.has(ck)
+}
+function onCgToggle(e: Event, ck: string) {
+  const det = e.target as HTMLDetailsElement
+  if (det?.open && !activeCgKeys.value.has(ck)) {
+    const next = new Set(activeCgKeys.value)
+    next.add(ck)
+    activeCgKeys.value = next
   }
 }
 watch(
@@ -698,6 +723,21 @@ const flatRows = computed<OpsRow[]>(() => {
   }
   return groupConsecutiveCommands(out)
 })
+
+const MOBILE_OPS_WINDOW = 50
+const expandAllFlatRows = ref(false)
+const visibleFlatRows = computed(() => windowToolRows(flatRows.value, MOBILE_OPS_WINDOW, expandAllFlatRows.value).rows)
+const hiddenFlatRowCount = computed(() => windowToolRows(flatRows.value, MOBILE_OPS_WINDOW, expandAllFlatRows.value).hidden)
+const flatRowKeysCache = new WeakMap<OpsRow[], Map<OpsRow, string>>()
+function opRowKey(row: OpsRow): string {
+  const list = flatRows.value
+  let m = flatRowKeysCache.get(list)
+  if (!m) { m = buildOpRowKeys(list); flatRowKeysCache.set(list, m) }
+  return m.get(row) || ''
+}
+function toggleAllFlatRows(): void {
+  expandAllFlatRows.value = !expandAllFlatRows.value
+}
 
 function cmdItemFailed(r: { ok?: boolean; exit?: number }): boolean {
   return isCommandFailed(r)
@@ -1322,10 +1362,16 @@ const usageTitle = computed(() => {
           <span v-if="streaming && stepAgg.active" class="wf-agg-live">进行中</span>
           <svg class="wf-agg-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
         </summary>
-        <div class="wf-agg-body">
+        <div v-if="wfAggOpen" class="wf-agg-body">
+          <button
+            v-if="flatRows.length > MOBILE_OPS_WINDOW"
+            type="button"
+            class="op-earlier-btn"
+            @click="toggleAllFlatRows"
+          >{{ hiddenFlatRowCount > 0 ? `显示更早 ${hiddenFlatRowCount} 条操作（已折叠）` : '收起较早的操作' }}</button>
           <details
-            v-for="(row, i) in flatRows"
-            :key="opRowStableKey(flatRows, row, i)"
+            v-for="row in visibleFlatRows"
+            :key="opRowKey(row)"
             v-bind="rowOpenAttr(row)"
             class="op-row"
             :class="[
@@ -1336,11 +1382,11 @@ const usageTitle = computed(() => {
                 warn: row.warn === true,
                 'cmd-group-row': !!row.commandGroup?.length,
                 'no-detail': !hasDetail(row),
-                live: streaming && i === flatRows.length - 1,
+                live: streaming && row === flatRows[flatRows.length - 1],
                 doing: rowDoing(row),
               },
             ]"
-            @toggle="onThinkDetailToggle"
+            @toggle="onThinkDetailToggle($event, opRowKey(row))"
           >
               <summary @click="!hasDetail(row) && $event.preventDefault()">
                 <span class="act-ico" aria-hidden="true">
@@ -1362,12 +1408,13 @@ const usageTitle = computed(() => {
                 <span v-else-if="row.warn" class="op-status warn" :title="row.meta" aria-hidden="true"><i></i></span>
               </summary>
               <!-- 命令组：点开先出 N 条命令清单（各自默认收起），再点某一条才展开它的命令/输出卡 -->
-              <div v-if="row.commandGroup && row.commandGroup.length" class="cg-group-detail">
+              <div v-if="row.commandGroup && row.commandGroup.length && isRowBodyMounted(row, opRowKey(row))" class="cg-group-detail">
                 <details
                   v-for="(c, ci) in row.commandGroup"
                   :key="(c.at || 0) + ':' + ci"
                   class="cg-item"
                   :class="{ fail: cmdItemFailed(c) }"
+                  @toggle="onCgToggle($event, cgItemKey(row, c, ci))"
                 >
                   <summary class="cg-item-sum">
                     <span class="cg-item-prompt" aria-hidden="true">›</span>
@@ -1377,11 +1424,11 @@ const usageTitle = computed(() => {
                     <svg class="cg-item-chev" width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6" /></svg>
                   </summary>
                   <div class="cg-item-body">
-                    <CommandCard :cmd="c.cmd || c.target" :out="c.out" :ok="!cmdItemFailed(c)" />
+                    <CommandCard v-if="isCgActive(cgItemKey(row, c, ci))" :cmd="c.cmd || c.target" :out="c.out" :ok="!cmdItemFailed(c)" />
                   </div>
                 </details>
               </div>
-              <div v-else-if="hasDetail(row)" class="op-detail" @scroll.passive="onThinkBoxScroll" @wheel.passive="onThinkBoxWheel">
+              <div v-else-if="hasDetail(row) && isRowBodyMounted(row, opRowKey(row))" class="op-detail" @scroll.passive="onThinkBoxScroll" @wheel.passive="onThinkBoxWheel">
                 <template v-if="row.kind === '进展'">
                   <div v-for="(ln, li) in thinkSegLines(row)" :key="li" class="progress-line">{{ ln }}</div>
                 </template>

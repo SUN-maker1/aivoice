@@ -112,6 +112,19 @@ export function opRowStableKey(
   return `${base}|${dup}`
 }
 
+/** 一次性 O(N) 生成全数组行 key，结果与逐行 opRowStableKey 完全一致（避免渲染期逐行 O(N²) 回溯）。 */
+export function buildOpRowKeys<T extends { kind: string; at?: number; commandGroup?: readonly unknown[] }>(rows: readonly T[]): Map<T, string> {
+  const out = new Map<T, string>()
+  const dup = new Map<string, number>()
+  for (const row of rows) {
+    const base = `${row.kind}|${row.at ?? 0}`
+    const n = dup.get(base) || 0
+    dup.set(base, n + 1)
+    out.set(row, row.commandGroup?.length ? `cg|${row.at ?? 0}` : `${base}|${n}`)
+  }
+  return out
+}
+
 /** 过程行窗口切片：长任务几百步工具调用时默认只挂载最后 limit 行，hidden 为已折叠行数。 */
 export function windowToolRows<T>(rows: readonly T[], limit = 50, expanded = false): { rows: T[]; hidden: number } {
   if (limit <= 0 || expanded || rows.length <= limit) return { rows: [...rows], hidden: 0 }

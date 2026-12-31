@@ -41,9 +41,17 @@ describe('MessageRow 运行中命令行展示（手机端）', () => {
       }],
     })
     await w.vm.$nextTick()
+    // 手机端「过程」汇总默认收起且不挂载内部操作树；打开后再展开命令行看输出
+    const agg = w.find('details.wf-agg')
+    expect(agg.exists()).toBe(true)
+    ;(agg.element as HTMLDetailsElement).open = true
+    agg.element.dispatchEvent(new Event('toggle'))
+    await w.vm.$nextTick()
     const det = w.find('details.op-row.k-命令')
     expect(det.exists()).toBe(true)
     ;(det.element as HTMLDetailsElement).open = true
+    det.element.dispatchEvent(new Event('toggle'))
+    await w.vm.$nextTick()
     expect(w.find('details.op-row.k-命令 .cmd-strip').text()).toBe('npm run build')
     expect(w.text()).toContain('built ok')
     w.unmount()

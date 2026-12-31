@@ -352,28 +352,23 @@ function continueGeneration() {
 
 /** 第 i 条（助手）消息的分支信息：数量/当前指针/预览文本；没有分支返回 null（不显示切换器） */
 
+const NO_BRANCH_PREVIEWS: string[] = []
+const branchInfoCache = new WeakMap<object, { branches: any; active: any; info: { count: number; active: number; previews: string[] } }>()
 function branchInfo(i: number) {
-
   const um = messages.value[i - 1]
-
   if (!um || um.role !== 'user' || !um.branches || !um.branches.length) return null
-
-  return {
-
+  const hit = branchInfoCache.get(um)
+  if (hit && hit.branches === um.branches && hit.active === um.activeBranch) return hit.info
+  const info = {
     count: um.branches.length,
-
     active: um.activeBranch ?? um.branches.length - 1,
-
-    previews: um.branches.map((b) => {
-
-      const t = (b.content || '').replace(/\s+/g, ' ').trim()
-
-      return t ? t.slice(0, 46) : b.images?.length ? '（图片）' : '（空）'
-
+    previews: um.branches.map((b: any) => {
+      const txt = (b.content || '').replace(/\s+/g, ' ').trim()
+      return txt ? txt.slice(0, 46) : b.images?.length ? '（图片）' : '（空）'
     }),
-
   }
-
+  branchInfoCache.set(um, { branches: um.branches, active: um.activeBranch, info })
+  return info
 }
 
 
@@ -941,7 +936,7 @@ onUnmounted(() => {
 
         :branch-active="branchInfo(realIndex(i))?.active ?? -1"
 
-        :branch-previews="branchInfo(realIndex(i))?.previews || []"
+        :branch-previews="branchInfo(realIndex(i))?.previews || NO_BRANCH_PREVIEWS"
 
         :can-regen="m.role === 'assistant' && realIndex(i) === messages.length - 1 && !state.streaming"
 

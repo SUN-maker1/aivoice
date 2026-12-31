@@ -590,39 +590,24 @@ function continueGeneration(index: number) {
 
 
 
+const NO_BRANCH_PREVIEWS: string[] = []
+const branchInfoCache = new WeakMap<object, { branches: any; active: any; salt: string; info: { count: number; active: number; previews: string[] } }>()
 function branchInfo(i: number) {
-
-
   const um = messages.value[i - 1]
-
-
   if (!um || um.role !== 'user' || !um.branches || !um.branches.length) return null
-
-
-  return {
-
-
+  const salt = t('（空）')
+  const hit = branchInfoCache.get(um)
+  if (hit && hit.branches === um.branches && hit.active === um.activeBranch && hit.salt === salt) return hit.info
+  const info = {
     count: um.branches.length,
-
-
     active: um.activeBranch ?? um.branches.length - 1,
-
-
-    previews: um.branches.map((b) => {
-
-
+    previews: um.branches.map((b: any) => {
       const txt = (b.content || '').replace(/\s+/g, ' ').trim()
-
-
-      return txt ? txt.slice(0, 46) : b.images?.length ? t('（图片）') : t('（空）')
-
-
+      return txt ? txt.slice(0, 46) : b.images?.length ? t('（图片）') : salt
     }),
-
-
   }
-
-
+  branchInfoCache.set(um, { branches: um.branches, active: um.activeBranch, salt, info })
+  return info
 }
 
 
@@ -1241,7 +1226,7 @@ onUnmounted(() => {
           :index="it.isLive ? undefined : it.realIndex"
           :branch-count="it.isLive ? 0 : branchInfo(it.realIndex)?.count || 0"
           :branch-active="it.isLive ? -1 : (branchInfo(it.realIndex)?.active ?? -1)"
-          :branch-previews="it.isLive ? [] : (branchInfo(it.realIndex)?.previews || [])"
+          :branch-previews="it.isLive ? NO_BRANCH_PREVIEWS : (branchInfo(it.realIndex)?.previews || NO_BRANCH_PREVIEWS)"
           :can-regen="!it.isLive && it.m.role === 'assistant' && it.realIndex === messages.length - 1 && !state.streaming"
           :note="it.isLive ? live.note : undefined"
           :thinking="it.isLive ? live.thinking : undefined"

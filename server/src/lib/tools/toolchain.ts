@@ -2,7 +2,7 @@
 // 核心 API 与 Python 一致：detect / format_report / which_tool / search_disk / probe /
 // remembered_path / remember_path / env_with_path / scan_stale_paths / relocate_build_paths。
 import { spawnSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync, mkdirSync, copyFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync, mkdirSync, copyFileSync } from 'node:fs'
 import { join, dirname, basename, relative, resolve, extname } from 'node:path'
 
 const TOOL_SUFFIX = 'gcc|g\\+\\+|cc|c\\+\\+|cpp|ld|ar|objcopy|objdump|as|strip|nm|size|ranlib|readelf|gdb|addr2line|elfedit|windres|dlltool'
@@ -254,7 +254,9 @@ const wsPath = new Map<string, string[]>()
 function normKey(wsRoot: string): string {
   const p = String(wsRoot || '')
   if (!p) return ''
-  try { return resolve(p).toLowerCase() } catch { return p.replace(/\//g, '\\').toLowerCase() }
+  try { return resolve(realpathSync(p)).toLowerCase() } catch {
+    try { return resolve(p).toLowerCase() } catch { return p.replace(/\//g, '\\').toLowerCase() }
+  }
 }
 export function rememberPath(wsRoot: string, dirs: string[]): void {
   if (!wsRoot) return
@@ -270,8 +272,15 @@ export function envWithPath(wsRoot: string, baseEnv?: Record<string, string>): R
   const env = { ...(baseEnv || (process.env as Record<string, string>)) }
   const extra = rememberedPath(wsRoot)
   if (!extra.length) return env
-  const cur = env.PATH || ''
-  env.PATH = [...extra, ...(cur ? [cur] : [])].join(process.platform === 'win32' ? ';' : ':')
+  // Windows 进程环境键常为 Path（GUI/Electron 启动）；若再写 env.PATH 会并存两个键并在 spawn 时互相覆盖
+  const pathKey = process.platform === 'win32'
+    ? (Object.keys(env).find((k) => k.toUpperCase() === 'PATH') || 'PATH')
+    : 'PATH'
+  if (process.platform === 'win32') {
+    for (const k of Object.keys(env)) if (k !== pathKey && k.toUpperCase() === 'PATH') delete env[k]
+  }
+  const cur = env[pathKey] || ''
+  env[pathKey] = [...extra, ...(cur ? [cur] : [])].join(process.platform === 'win32' ? ';' : ':')
   return env
 }
 

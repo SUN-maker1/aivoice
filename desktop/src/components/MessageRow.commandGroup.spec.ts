@@ -51,7 +51,7 @@ function mountAssistant(activity: any[], streaming = false) {
 describe('MessageRow 连续命令折叠组（Kimi 式默认收起）', () => {
   beforeEach(() => setLang('zh'))
 
-  it('2 条连续命令不折叠；≥3 条收成一行，默认关上', () => {
+  it('2 条连续命令不折叠；≥3 条收成一行，默认关上且内部清单懒挂载', async () => {
     const two = mountAssistant([act('ls'), act('pwd')])
     expect(two.findAll('.op-row.cmd-group-row')).toHaveLength(0)
     expect(two.findAll('.op-row.k-命令')).toHaveLength(2)
@@ -61,7 +61,11 @@ describe('MessageRow 连续命令折叠组（Kimi 式默认收起）', () => {
     expect(group.exists()).toBe(true)
     expect((group.element as HTMLDetailsElement).open).toBe(false)
     expect(group.find('summary .op-verb').text()).toBe('运行了 4 条命令')
-    // 组内 4 条命令各占一行清单，且每条子项也默认收起
+    expect(group.findAll('.cg-item')).toHaveLength(0)
+
+    ;(group.element as HTMLDetailsElement).open = true
+    group.element.dispatchEvent(new Event('toggle'))
+    await four.vm.$nextTick()
     expect(group.findAll('.cg-item')).toHaveLength(4)
     expect(group.findAll('.cg-item').every((d) => !(d.element as HTMLDetailsElement).open)).toBe(true)
     expect(group.findAll('.cg-item-cmd')[0].text()).toBe('Get-ChildItem .')
@@ -71,6 +75,7 @@ describe('MessageRow 连续命令折叠组（Kimi 式默认收起）', () => {
     const w = mountAssistant([act('echo one', 'out-one'), act('echo two', 'out-two'), act('echo three', 'out-three')])
     const group = w.find('details.cmd-group-row')
     ;(group.element as HTMLDetailsElement).open = true
+    group.element.dispatchEvent(new Event('toggle'))
     await w.vm.$nextTick()
 
     const items = group.findAll('details.cg-item')
@@ -91,6 +96,7 @@ describe('MessageRow 连续命令折叠组（Kimi 式默认收起）', () => {
     const w = mountAssistant(list, true)
     const group = w.find('details.cmd-group-row')
     ;(group.element as HTMLDetailsElement).open = true
+    group.element.dispatchEvent(new Event('toggle'))
     await w.vm.$nextTick()
 
     // 第 4 条命令完成进来
@@ -121,6 +127,10 @@ describe('MessageRow 连续命令折叠组（Kimi 式默认收起）', () => {
     expect((group.element as HTMLDetailsElement).open).toBe(false)
     expect(group.find('summary .op-verb').text()).toBe('运行了 3 条命令')
     expect(group.find('.cg-fail-meta').text()).toContain('1 条失败')
+    expect(group.findAll('.cg-item')).toHaveLength(0)
+    ;(group.element as HTMLDetailsElement).open = true
+    group.element.dispatchEvent(new Event('toggle'))
+    await w.vm.$nextTick()
     expect(group.findAll('.cg-item')[1].classes()).toContain('fail')
   })
 

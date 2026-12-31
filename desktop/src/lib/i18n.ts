@@ -2425,6 +2425,7 @@ const dict: Record<Lang, Record<string, string>> = {
     'SCODE 小助手（{state}）': 'SCODE mascot ({state})',
     '耗时 {n}s': 'Time {n}s',
     '还有 {n} 个文件': '{n} more files',
+    '显示其余 {n} 个模型': 'Show remaining {n} models',
     '{p} 个运营商 · {m} 个模型': '{p} providers · {m} models',
     '从「{name}」中移除模型 {model}？': 'Remove model {model} from "{name}"?',
     '删除运营商「{name}」及其模型配置？': 'Delete provider "{name}" and its model config?',

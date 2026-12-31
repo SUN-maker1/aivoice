@@ -52,17 +52,32 @@ const totalModels = computed(() => state.providers.reduce((n, p) => n + (p.model
 const activePid = computed(() => (state.cfg.active && state.cfg.active.provider) || '')
 const currentModel = computed(() => state.cfg.model || '')
 
+const MODEL_PAGE_SIZE = 80
+const showAllGroups = reactive(new Set<string>())
+
 const visible = computed(() => {
   const f = filter.value.trim().toLowerCase()
   return state.providers
     .map((prov) => {
       const all = prov.models || []
       const nameHit = (prov.name || '').toLowerCase().includes(f)
-      const models = !f || nameHit ? all : all.filter((m) => m.toLowerCase().includes(f))
-      return { prov, models, nameHit }
+      const matched = !f || nameHit ? all : all.filter((m) => m.toLowerCase().includes(f))
+      const models = (f ? matched : showAllGroups.has(prov.id) ? matched : matched.slice(0, MODEL_PAGE_SIZE)).map((m) => ({
+        m,
+        meta: modelMeta(prov.id, m),
+      }))
+      return { prov, models, totalMatched: matched.length, nameHit }
     })
-    .filter((x) => !filter.value || x.models.length || x.nameHit)
+    .filter((x) => !filter.value || x.totalMatched || x.nameHit)
 })
+
+function hiddenModelsCount(provId: string, totalMatched: number): number {
+  return Math.max(0, totalMatched - (showAllGroups.has(provId) ? totalMatched : MODEL_PAGE_SIZE))
+}
+
+function expandAllGroupModels(provId: string) {
+  showAllGroups.add(provId)
+}
 
 watch(
   () => ui.modelSheet,
@@ -352,7 +367,7 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeModelSheet)
         <div v-else-if="!visible.length" class="model-empty">没有找到匹配的运营商或模型</div>
 
         <div
-          v-for="{ prov, models } in visible"
+          v-for="{ prov, models, totalMatched } in visible"
           :key="prov.id"
           class="prov-group"
           :class="{ open: isOpen(prov.id), 'active-provider': prov.id === activePid }"
@@ -370,7 +385,7 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeModelSheet)
             </button>
           </div>
 
-          <div class="prov-body">
+          <div v-if="isOpen(prov.id)" class="prov-body">
             <div class="prov-actions">
               <button type="button" class="prov-act" @click="openAddBox(prov.id)">＋ 添加模型</button>
               <button type="button" class="prov-act" :disabled="refreshing === prov.id" @click="doRefresh(prov)">
@@ -381,19 +396,19 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeModelSheet)
             </div>
 
             <div class="prov-models">
-              <template v-for="m in models" :key="m">
+              <template v-for="{ m, meta } in models" :key="m">
                 <div class="model-row" :class="{ cur: prov.id === activePid && m === currentModel, expanded: metaFor === metaKey(prov, m) }">
                   <button type="button" class="model-select" :title="m" @click="pick(prov, m)">
                     <span class="n">{{ m }}</span>
                     <span
-                      v-for="c in metaOf(prov, m).caps.slice(0, 2)"
+                      v-for="c in meta.caps.slice(0, 2)"
                       :key="c"
                       class="tag"
                       :class="['cap-' + c, { needs: c === 'image' || c === 'video' }]"
                       :title="CAP_INFO[c]?.hint"
                     >{{ CAP_INFO[c]?.short || c }}</span>
-                    <span v-if="metaOf(prov, m).caps.length > 2" class="tag more" :title="metaOf(prov, m).caps.map((c) => CAP_INFO[c]?.short).join('、')">+{{ metaOf(prov, m).caps.length - 2 }}</span>
-                    <span class="ctx-mini">{{ fmtCtx(metaOf(prov, m).ctx) }}</span>
+                    <span v-if="meta.caps.length > 2" class="tag more" :title="meta.caps.map((c) => CAP_INFO[c]?.short).join('、')">+{{ meta.caps.length - 2 }}</span>
+                    <span class="ctx-mini">{{ fmtCtx(meta.ctx) }}</span>
                     <svg v-if="prov.id === activePid && m === currentModel" class="check" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12l5 5L20 6" /></svg>
                   </button>
                   <button type="button" class="model-more" :class="{ on: metaFor === metaKey(prov, m) }" :aria-label="'设置 ' + m" @click.stop="toggleMeta(prov, m)">
@@ -449,9 +464,15 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeModelSheet)
                   </div>
                 </div>
               </template>
-              <div v-if="!models.length" class="model-empty">
+              <div v-if="!totalMatched" class="model-empty">
                 {{ filter ? '没有匹配的模型' : '还没有模型，点上方「添加模型」或「获取列表」' }}
               </div>
+              <button
+                v-if="hiddenModelsCount(prov.id, totalMatched) > 0"
+                type="button"
+                class="model-more-btn"
+                @click="expandAllGroupModels(prov.id)"
+              >显示其余 {{ hiddenModelsCount(prov.id, totalMatched) }} 个模型</button>
             </div>
 
             <div v-if="addBoxFor === prov.id" class="add-model-box">
