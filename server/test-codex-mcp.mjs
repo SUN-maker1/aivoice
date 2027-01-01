@@ -281,7 +281,7 @@ console.log('== B. 内置 MCP HTTP 协议、鉴权隔离、工具白名单与活
 
   const srv = await startServer({ port: 0, host: '127.0.0.1', dataDir: dir, _testHooks: { createCodexClient: fakeFactory } })
   const base = `http://127.0.0.1:${srv.port}`
-  const masterHeaders = { 'Content-Type': 'application/json', Authorization: 'Bearer master-token-b' }
+  const masterHeaders = { 'Content-Type': 'application/json', 'X-Access-Token': 'master-token-b' }
   const mcpToken = srv.getCodexMcpInfo().token
   const mcpHeaders = { 'Content-Type': 'application/json', Authorization: `Bearer ${mcpToken}` }
   const mcpUrl = `${base}/internal/codex/mcp`
@@ -556,7 +556,7 @@ if (isCI || !realCodexBin) {
 
   const srv = await startServer({ port: 0, host: '127.0.0.1', dataDir: dir })
   const base = `http://127.0.0.1:${srv.port}`
-  const headers = { 'Content-Type': 'application/json', Authorization: 'Bearer real-mcp-token' }
+  const headers = { 'Content-Type': 'application/json', 'X-Access-Token': 'real-mcp-token' }
   try {
     // 场景 A：普通 HTTP /api/chat/start（agent_engine='codex-rs'）→ 官方 codex.exe 连内置 MCP → 调 current_time → 模型收 role:tool → 最终答复
     const rA = await fetch(`${base}/api/chat/start`, {

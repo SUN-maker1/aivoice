@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue'
 import { state, ui, toast, theme, setTheme, type ThemeMode } from '../lib/state'
 import {
   postConfig, closeSettings, withToken, apiHeaders, loadProviders, saveToken, openModelSheet,
@@ -10,6 +10,7 @@ import {
 import { enablePush, disablePush, pushReady } from '../lib/push'
 import { stopSpeaking } from '../lib/tts'
 import { useSheetDrag } from '../lib/sheetDrag'
+import { type CodexStatusInfo, normalizeEngineChoice, extractEngineChoice, isCodexRuntimeBusy, shouldPollCodexStatus, codexProgressPercent, formatRuntimeProgressText } from '../lib/codexEngine'
 
 const form = reactive({
   cu_free_mode: false,
@@ -66,13 +67,100 @@ watch(
       mcpPollLeft = 20
       loadPresets()
       refreshMcp()
+      cxEngineChoice.value = normalizeEngineChoice((state.cfg as any).agent_engine)
+      refreshCodexStatus()
       nextTick(() => { if (bodyEl.value) bodyEl.value.scrollTop = 0 })
-    } else if (mcpPollTimer) {
-      clearTimeout(mcpPollTimer)
-      mcpPollTimer = null
+    } else {
+      if (mcpPollTimer) {
+        clearTimeout(mcpPollTimer)
+        mcpPollTimer = null
+      }
+      clearCxTimer()
     }
   },
 )
+
+/* ---- 执行内核（Codex Rust 引擎灰度开关）：独立于大表单保存，只提交 agent_engine 单字段（与桌面端一致） ---- */
+const cxStatus = ref<CodexStatusInfo | null>(null)
+const cxEngineChoice = ref<'legacy' | 'codex-rs'>('legacy')
+const cxSwitching = ref(false)
+const cxMsg = ref('')
+let cxTimer: ReturnType<typeof setTimeout> | null = null
+let cxWasBusy = false
+
+function clearCxTimer() {
+  if (cxTimer) {
+    clearTimeout(cxTimer)
+    cxTimer = null
+  }
+}
+
+async function refreshCodexStatus() {
+  clearCxTimer()
+  try {
+    const r = await fetch(withToken('/api/codex/status'), { headers: apiHeaders() })
+    if (!r.ok) return
+    const j = (await r.json()) as CodexStatusInfo
+    const prevBusy = cxWasBusy
+    cxStatus.value = j
+    const busyNow = isCodexRuntimeBusy(j)
+    cxWasBusy = busyNow
+    if (!cxSwitching.value) cxEngineChoice.value = normalizeEngineChoice(j.engine)
+    if (prevBusy && !busyNow) {
+      if (j.binaryAvailable) toast('Codex 运行时已就绪，下一次对话启用')
+      else if (j.runtime?.phase === 'error') toast('Codex 运行时下载未完成，对话继续使用默认引擎', 3600)
+    }
+    if (shouldPollCodexStatus(j)) {
+      cxTimer = setTimeout(() => { void refreshCodexStatus() }, 1500)
+    }
+  } catch { /* 状态查询失败不影响设置页其它功能 */ }
+}
+
+async function onChangeCodexEngine(evOrVal: unknown) {
+  const next = extractEngineChoice(evOrVal)
+  cxEngineChoice.value = next
+  if (cxSwitching.value) return
+  if (cxStatus.value && !cxStatus.value.canSwitch) {
+    toast('仅主口令设备可切换执行内核', 3600)
+    cxEngineChoice.value = normalizeEngineChoice(cxStatus.value.engine)
+    return
+  }
+  cxSwitching.value = true
+  try {
+    if (next === 'codex-rs' && !cxStatus.value?.binaryAvailable && cxStatus.value?.autoDownloadSupported !== false) {
+      try {
+        const r = await fetch(withToken('/api/codex/runtime/install'), {
+          method: 'POST',
+          headers: apiHeaders({ 'Content-Type': 'application/json' }),
+          body: '{}',
+        })
+        const j = await r.json().catch(() => ({} as any))
+        if (!r.ok || !j?.ok) cxMsg.value = String(j?.error || '运行时下载触发未成功')
+      } catch { /* 下载触发失败也不阻断开关 */ }
+    }
+    const res = await postConfig({ agent_engine: next })
+    if (!res.ok) {
+      cxEngineChoice.value = normalizeEngineChoice(cxStatus.value?.engine)
+      cxMsg.value = res.error || '切换失败'
+      toast('切换失败：' + (res.error || '').slice(0, 60), 3600)
+      return
+    }
+    cxMsg.value = next === 'codex-rs'
+      ? (cxStatus.value?.binaryAvailable
+          ? '已开启 Codex 内核，下一次对话生效（桌面操控与语音仍走原引擎）'
+          : '已开启；官方运行时在后台下载中，完成前对话自动走默认引擎')
+      : '已恢复默认引擎，下一次对话生效'
+    toast(cxMsg.value, 3600)
+    await refreshCodexStatus()
+  } catch (e: any) {
+    cxMsg.value = String(e?.message || e)
+    toast(cxMsg.value, 3600)
+  } finally {
+    cxSwitching.value = false
+  }
+}
+
+onUnmounted(() => clearCxTimer())
 
 // Custom instructions 自动保存（600ms 防抖）
 let ciAutoTimer: ReturnType<typeof setTimeout> | null = null
@@ -940,6 +1028,21 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeSettings)
           <option value="bypass">完全放行（谨慎）</option>
         </select>
         <div class="hint">plan=只能读文件不能改；auto=新建文件自动放行；bypass=全部不确认。也可以让模型用 ws_plan 控制。</div>
+      </div>
+      <div class="section-title">执行内核（实验）</div>
+      <div class="field">
+        <label>对话执行内核</label>
+        <select :value="cxEngineChoice" :disabled="cxSwitching || (cxStatus !== null && !cxStatus.canSwitch)" @change="onChangeCodexEngine($event)">
+          <option value="legacy">默认引擎（稳定兼容，所有现有功能）</option>
+          <option value="codex-rs">Codex 内核（原版 Rust 引擎，实验灰度）</option>
+        </select>
+        <div class="hint">默认引擎完全不变；选 Codex 内核时桌面操控与语音仍走原引擎。开启后若本机无运行时会后台自动下载官方组件（安装包体积不变），下载期间对话自动用默认引擎。</div>
+        <div v-if="cxStatus && !cxStatus.canSwitch" class="hint" style="color: #d97706">当前设备不是主口令身份，仅可查看，不能修改执行内核。</div>
+        <div v-if="cxStatus" class="hint" style="margin-top: 4px">{{ formatRuntimeProgressText(cxStatus) }}</div>
+        <div v-if="cxStatus && isCodexRuntimeBusy(cxStatus)" style="height: 4px; border-radius: 2px; background: rgba(128,128,128,0.22); overflow: hidden; margin-top: 6px">
+          <div :style="{ width: codexProgressPercent(cxStatus) + '%', height: '100%', background: 'var(--accent, #4f8cff)', transition: 'width .25s' }"></div>
+        </div>
+        <div v-if="cxMsg" class="hint">{{ cxMsg }}</div>
       </div>
       <div class="section-title">模型路由</div>
       <div class="field">

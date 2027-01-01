@@ -343,7 +343,7 @@ export class CodexLegacyBridge {
   async ensureClient(): Promise<CodexAppServerClient> {
     if (this.client && this.client.isRunning()) return this.client
     if (this.clientInit) return this.clientInit
-    const bin = this.deps.createClient ? (this.deps.binaryPath || '') : findCodexBinary(this.deps.binaryPath || process.env.AIVOICE_CODEX_BIN || '')
+    const bin = this.deps.createClient ? (this.deps.binaryPath || '') : findCodexBinary(this.deps.binaryPath || process.env.AIVOICE_CODEX_BIN || '', { dataDir: this.deps.dataDir })
     if (!bin && !this.deps.createClient) throw new Error('未找到官方 codex 二进制（可设置 AIVOICE_CODEX_BIN 指向官方 codex.exe）')
 
     this.clientInit = (async () => {

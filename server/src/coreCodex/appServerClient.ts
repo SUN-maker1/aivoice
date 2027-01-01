@@ -6,9 +6,8 @@
 //   - 服务端会主动发反向请求（id + method 同时存在），如 item/commandExecution/requestApproval；必须回 { id, result }，否则轮次永久挂起。
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync, mkdirSync } from 'node:fs'
-import { join, dirname } from 'node:path'
-import { createRequire } from 'node:module'
+import { existsSync, mkdirSync, statSync } from 'node:fs'
+import { join, dirname, resolve } from 'node:path'
 import type { Cfg } from '../config.js'
 
 export type NotificationHandler = (method: string, params: Cfg) => void
@@ -41,7 +40,7 @@ interface PendingReq {
 }
 
 /** 按优先级探测官方 codex 二进制路径（显式参数 > AIVOICE_CODEX_BIN > npm @openai/codex-win32-x64 vendor 目录 > 本机 D 盘开发目录兜底） */
-export function findCodexBinary(explicit?: string): string {
+export function findCodexBinary(explicit?: string, opts?: { dataDir?: string }): string {
   const candidates: string[] = []
   const direct = String(explicit || '').trim() || String(process.env.AIVOICE_CODEX_BIN || '').trim()
   if (direct) candidates.push(direct)
@@ -59,21 +58,51 @@ export function findCodexBinary(explicit?: string): string {
       ? (process.arch === 'arm64' ? '@openai/codex-darwin-arm64' : '@openai/codex-darwin-x64')
       : (process.arch === 'arm64' ? '@openai/codex-linux-arm64' : '@openai/codex-linux-x64')
 
-  // 标准 npm 包路径解析（生产 Electron 打包后 require.resolve 指向 asar.unpacked/node_modules）
-  try {
-    const req = createRequire(import.meta.url)
-    const pkgJson = req.resolve(`${pkgName}/package.json`)
-    candidates.push(join(dirname(pkgJson), 'vendor', triple, 'bin', exeName))
-    candidates.push(join(dirname(pkgJson), 'node_modules', pkgName, 'vendor', triple, 'bin', exeName))
-  } catch { /* 本地未装 npm codex 包 */ }
+  // 1) 用户数据目录下已安装的官方运行时（按需下载安装器的落点）
+  const dataDir = String(opts?.dataDir || process.env.AIVOICE_DATA || '').trim()
+  if (dataDir) candidates.push(join(dataDir, 'codex_runtime', 'vendor', triple, 'bin', exeName))
 
-  // 开发机 D 盘隔离安装目录（我们当前下载官方二进制的目录；仅存在时采用，不写死进运行时必需路径）
+  // 2) 环境变量显式指定的运行时 vendor 根目录（例如放在非系统盘）
+  const runtimeRootEnv = String(process.env.AIVOICE_CODEX_RUNTIME_DIR || '').trim()
+  if (runtimeRootEnv) {
+    candidates.push(join(runtimeRootEnv, 'vendor', triple, 'bin', exeName))
+    candidates.push(join(runtimeRootEnv, triple, 'bin', exeName))
+    candidates.push(join(runtimeRootEnv, 'bin', exeName))
+  }
+
+  // 3) 纯路径 node_modules 查找（不用 createRequire(import.meta.url)：esbuild 打 CJS 包时 import_meta.url 为 undefined 会抛错被吞！）
+  const bases: string[] = [process.cwd()]
+  if (typeof __dirname === 'string' && __dirname) bases.push(__dirname)
+  const resPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath
+  if (resPath) {
+    bases.push(resPath)
+    bases.push(join(resPath, 'app.asar.unpacked'))
+  }
+  bases.push(resolve(process.cwd(), 'server'), resolve(process.cwd(), 'electron'))
+
+  const seenBase = new Set<string>()
+  for (const b of bases) {
+    let cur = resolve(b)
+    for (let depth = 0; depth < 5; depth++) {
+      if (seenBase.has(cur)) break
+      seenBase.add(cur)
+      candidates.push(join(cur, 'node_modules', pkgName, 'vendor', triple, 'bin', exeName))
+      candidates.push(join(cur, 'node_modules', pkgName, 'node_modules', pkgName, 'vendor', triple, 'bin', exeName))
+      const parent = dirname(cur)
+      if (parent === cur) break
+      cur = parent
+    }
+  }
+
+  // 4) 开发机 D 盘隔离安装目录（仅本机存在时采用，不写死进生产必需路径）
   if (isWin) {
     candidates.push(`D:\\aivoice-codex\\npm-codex\\node_modules\\${pkgName}\\vendor\\${triple}\\bin\\${exeName}`)
   }
 
   for (const p of candidates) {
-    if (p && existsSync(p)) return p
+    try {
+      if (p && existsSync(p) && statSync(p).isFile() && statSync(p).size > 0) return p
+    } catch { /* 下一个候选 */ }
   }
   return ''
 }
@@ -107,7 +136,7 @@ export class CodexAppServerClient {
 
   async start(): Promise<void> {
     if (this.started && this.isRunning()) return
-    const bin = findCodexBinary(this.opts.binaryPath)
+    const bin = findCodexBinary(this.opts.binaryPath, { dataDir: this.opts.codexHome ? dirname(this.opts.codexHome) : '' })
     if (!bin) throw new Error('找不到官方 codex 二进制（请安装 @openai/codex 或设置环境变量 AIVOICE_CODEX_BIN）')
     this.closed = false
     this.stdoutBuf = ''

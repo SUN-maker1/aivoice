@@ -30,6 +30,9 @@ import {
   ChatToResponsesTranslator,
   type ResponsesSseEvent,
 } from './responsesBridge.js'
+import { isMasterRequest } from '../auth.js'
+import { findCodexBinary } from './appServerClient.js'
+import { CODEX_RUNTIME_VERSION, ensureCodexRuntimeInstalled, getCodexRuntimeState } from './runtimeInstaller.js'
 
 export interface CodexGatewayDeps {
   store: ConfigStore
@@ -381,18 +384,40 @@ export function registerCodexGatewayRoutes(app: Hono, deps: CodexGatewayDeps): v
 
   // 只读诊断状态：走 /api/ 全局鉴权中间件；不暴露 internalToken，只给指纹与二进制可用性
   app.get('/api/codex/status', (c) => {
+    const cfg = loadConfig(deps.store)
+    const dataDir = String(deps.store.dataDir || '')
     let bin = ''
-    try {
-      // 延迟 require 避免静态依赖；appServerClient 内部用 ESM import
-      bin = deps.codexBinPath || process.env.AIVOICE_CODEX_BIN || ''
-    } catch { bin = '' }
+    try { bin = deps.codexBinPath || findCodexBinary('', { dataDir }) } catch { bin = '' }
+    let canSwitch = false
+    try { canSwitch = isMasterRequest(deps.store, c) } catch { canSwitch = false }
     return c.json({
       ok: true,
-      engine: loadConfig(deps.store).agent_engine === 'codex-rs' ? 'codex-rs' : 'legacy',
+      engine: cfg.agent_engine === 'codex-rs' ? 'codex-rs' : 'legacy',
+      canSwitch,
+      binaryAvailable: !!bin,
+      runtimeVersion: CODEX_RUNTIME_VERSION,
+      runtime: dataDir ? getCodexRuntimeState(dataDir) : null,
+      autoDownloadSupported: process.platform === 'win32' && process.arch === 'x64',
       gatewayPath: '/internal/codex/v1',
       gatewayTokenDigest: tokenDigest,
-      codexBinEnv: bin ? 'set' : '',
     })
+  })
+
+  // 触发后台下载安装官方 Codex 运行时（锁版本 + 硬编码 SHA512 校验）；绝不返回 token，必须主口令身份
+  app.post('/api/codex/runtime/install', (c) => {
+    let master = false
+    try { master = isMasterRequest(deps.store, c) } catch { master = false }
+    if (!master) return c.json({ ok: false, error: '仅主口令设备可安装 Codex 运行时' }, 403)
+    const dataDir = String(deps.store.dataDir || '')
+    if (!dataDir) return c.json({ ok: false, error: '缺少数据目录' }, 400)
+
+    if (deps.codexBinPath || findCodexBinary('', { dataDir })) {
+      return c.json({ ok: true, alreadyAvailable: true, runtime: getCodexRuntimeState(dataDir) })
+    }
+    ensureCodexRuntimeInstalled({ dataDir }).catch((e: any) => {
+      try { deps.log?.(`[codex-runtime] 安装失败：${String(e?.message || e).slice(0, 200)}`) } catch { /* ignore */ }
+    })
+    return c.json({ ok: true, started: true, runtime: getCodexRuntimeState(dataDir) })
   })
 }
 
