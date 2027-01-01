@@ -1,107 +1,28 @@
 // 对话主链路 + 任务机 + 工具循环 + 多运营商 failover（main.py:7807-11328 对齐）。
-// 本层是「接什么烂 API 都能跑」的护城河：
-//   · failover 降级链：429 等 Retry-After 重试同一家一次 → 仍失败切备用（一轮最多 2 家）
-//   · 冷却记忆：额度耗尽 30min / 限流 1min / 其它 10min，冷却期内不再选它
-//   · 坏模型黑名单：404「model not found」记 (provider,model)，降级挑选时跳过
-//   · caps 记忆：400 拒绝 tools 记 tools:false 落盘，以后不再浪费 400 往返
-//   · RPM 闸门：60s 滑动窗口排队（kimi/moonshot 试用档 RPM=3），窗口满且等待>20s 放行撞 429 兜底
-//   · 上下文预算：usable 窗口的 40%（上限 24k token）喂历史，超出的裁掉；
-//     超预算部分自动压成 LLM 摘要进系统前缀（增量 <8k 复用，回合末后台预生成），行号级存档可 ws_recall 取回
-// 已实现：compaction 摘要 / failover 文本工具协议回退 / MCP / 子代理 / 计划卡 / 技能（use_skill + 目录渐进披露）。
 import { createHash, randomBytes } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import type { Hono } from 'hono'
 import { stream } from 'hono/streaming'
-import type { ConfigStore } from './config.js'
-import {
-  capsOf,
-  capsSave,
-  chatCompletionsUrl,
-  learnContextWindowSave,
-  llmHeaders,
-  loadConfig,
-  modelParamPrefsOf,
-  saveModelParamPrefs,
-  normalizeConfig,
-  providerModelMeta,
-  providerProtocol,
-} from './config.js'
-import { llmOnceDetailed } from './lib/llm/llmonce.js'
+import { capsOf, capsSave, chatCompletionsUrl, learnContextWindowSave, llmHeaders, loadConfig, modelParamPrefsOf, saveModelParamPrefs, normalizeConfig, providerModelMeta, providerProtocol } from './config.js'
 import { nextGenericParamCandidate, shouldOmitTemperatureForSend, isTemperatureLockedReasoning, type GenericParamStep, type ModelParamPrefs } from './lib/llm/paramAdapt.js'
-import {
-  FAILOVER_COOLDOWN_S,
-  FAILOVER_MAX_PER_TURN,
-  QUOTA_COOLDOWN_S,
-  RATE_LIMIT_COOLDOWN_S,
-  awaitProviderSlot,
-  failoverBanned,
-  failoverCandidates,
-  failoverMark,
-  failoverModelScore,
-  isQuotaExhausted,
-  markModelBroken,
-  modelIsBroken,
-  pickFailoverModel,
-  providerRpm,
-} from './failover.js'
-import {
-  estTokens,
-  estimateCost,
-  inferCtx,
-  modelCanSee,
-  providerForModel,
-  resolveTemperature,
-  resolveThinking,
-  usageOf,
-} from './llm.js'
-import type { SessionStore } from './store.js'
+import { FAILOVER_COOLDOWN_S, FAILOVER_MAX_PER_TURN, QUOTA_COOLDOWN_S, RATE_LIMIT_COOLDOWN_S, awaitProviderSlot, failoverBanned, failoverCandidates, failoverMark, failoverModelScore, isQuotaExhausted, markModelBroken, modelIsBroken, pickFailoverModel, providerRpm } from './failover.js'
+import { estTokens, estimateCost, inferCtx, modelCanSee, providerForModel, resolveTemperature, resolveThinking, usageOf } from './llm.js'
 import { AGENT_SYSTEM } from './lib/agent/agentPrompt.js'
-import { taskRhythmCard, classifyTaskRhythm, visualEvidenceGateCheck, wantsExplicitFullFile, persistentRhythmCard, resolveContextTaskRhythm, type TaskRhythmKind } from './lib/agent/taskRhythm.js'
-import { resolveTurnPolicy, delegationHintText, checkLargeFullRewrite, searchCallsLimitForPolicy, SUBAGENT_POLICY, type TurnPolicy } from './lib/agent/turnPolicy.js'
+import { taskRhythmCard, visualEvidenceGateCheck, wantsExplicitFullFile, persistentRhythmCard, resolveContextTaskRhythm, type TaskRhythmKind } from './lib/agent/taskRhythm.js'
+import { resolveTurnPolicy, delegationHintText, checkLargeFullRewrite, searchCallsLimitForPolicy, type TurnPolicy } from './lib/agent/turnPolicy.js'
 import { skillTracker } from './lib/agent/skillauto.js'
 import { discoverProjectSkills, discoverUserSkills, findSkill, mergeSkills, metaPrompt, refPrompt } from './lib/agent/skills.js'
-import { workspaceOverview, rootGuideForSystem, alwaysRulesForSystem } from './lib/agent/workspaceContext.js'
+import { workspaceOverview, rootGuideForSystem, alwaysRulesForSystem, workspacePathBaseRule } from './lib/agent/workspaceContext.js'
 import { setBackupTurn } from './lib/tools/wsbackup.js'
 import { capUiCommandOutput } from './lib/tools/detailFormat.js'
 import { persistToolImagesForUi } from './lib/tools/toolImageCache.js'
 import { AsyncCompactionPrewarmer, hashMessagesForPrewarm, prewarmThresholdTokens, shouldSendContextWindowReminder } from './lib/agent/asyncCompaction.js'
-import {
-  fullToolSpec,
-  isCardResolved,
-  isComputerUseDangerous,
-  consumeBtasksForConv,
-  getBgTask,
-  listBtasks,
-  onBtaskChange,
-  onBgChoiceAnswered,
-  registerBgChoice,
-  readBgTaskResult,
-  takeUnconsumedBtasksForConv,
-  waitBgTaskDone,
-  waitAnyBgTaskDone,
-  type BgTaskView,
-  computerUseStatus,
-  onComputerUseAbort,
-  onComputerUseLive,
-  resetComputerUseAbort,
-  resumeAfterHumanGate,
-  tryCuInstantCommand,
-  registerToolRoutes,
-  runTool,
-  selectToolSpec,
-  sessionApproved,
-  waitChoice,
-  waitConfirm,
-  wsApplyEdits,
-  wsGet,
-  wsPerm,
-  wsResolve,
-} from './tools.js'
-import { allows, commandRisk, needConfirmCommand, needConfirmWrite, permMode } from './lib/agent/permissions.js'
+import { fullToolSpec, isCardResolved, isComputerUseDangerous, consumeBtasksForConv, listBtasks, onBtaskChange, onBgChoiceAnswered, readBgTaskResult, takeUnconsumedBtasksForConv, waitBgTaskDone, waitAnyBgTaskDone, onComputerUseAbort, onComputerUseLive, resetComputerUseAbort, tryCuInstantCommand, registerToolRoutes, runTool, selectToolSpec, wsGet, wsResolve } from './tools.js'
+import { allows, permMode } from './lib/agent/permissions.js'
 import { resolveCuInitialThinkLevel, resolveCuNextThinkLevel, CU_MODE_DIRECTIVE } from './lib/agent/cuThinkRoute.js'
-import { CuLoopBreaker, buildCuProgressAnchor, buildCuShortTermTraceNote } from './lib/tools/cuLoopBreaker.js'
+import { CuLoopBreaker, buildCuProgressAnchor } from './lib/tools/cuLoopBreaker.js'
 import { CuStreamBatchRunner, CuStreamSingleRunner } from './lib/tools/cuStreamBatch.js'
-import { checkCuEarlyDone, detectHumanGate, isCuFreeMode, beginComputerUseTurn, checkCuSegmentWindowChange, buildCuSegmentOutcome, captureCuSegmentFrame, checkCuStepExpect, grabCuFilmFrame, attachCuFilmstripToOutcome, callCuDaemonRaw, type CuSegmentStopKind } from './lib/tools/computerUse.js'
+import { checkCuEarlyDone, isCuFreeMode, beginComputerUseTurn, checkCuSegmentWindowChange, checkCuStepExpect, grabCuFilmFrame, callCuDaemonRaw } from './lib/tools/computerUse.js'
 import { initCuLedgerForTurn, buildCuLedgerText } from './lib/tools/cuLedger.js'
 import { actionNeedsFrameFence, fenceMatches, readLiveForegroundFence, type CuFenceFrame } from './lib/tools/cuFrameFence.js'
 import { isFileOrSendGoal, claimsDoneSuccess, buildOutcomeVerifyQuestion, runOutcomeEvidenceCheck, buildCuDualOutcomeQuestion } from './lib/tools/cuOutcomeGate.js'
@@ -109,49 +30,17 @@ import { isRealtimeModelName, runCuRealtimeTurn, cuRealtimeDownInfo } from './li
 import { runCuDualLoop, formatCuCustomInstructionsBlock } from './lib/tools/cuDualLoop.js'
 import { recordLatency } from './lib/tools/cuLatency.js'
 import { cuDecide, isDecideConfirmed } from './lib/llm/cuDecide.js'
-import {
-  isPlanApprove, isPlanExit, isPlanIntent, isPlanReject, planApprovedText,
-  planFromSnapshot, planRejectedText, planSystemPrompt, READ_ONLY_TOOLS,
-} from './lib/agent/planmode.js'
+import { isPlanApprove, isPlanExit, isPlanIntent, isPlanReject, planApprovedText, planFromSnapshot, planRejectedText, planSystemPrompt, READ_ONLY_TOOLS } from './lib/agent/planmode.js'
 import { callMcpTool, getChatMcpSpecs, parseMcpToolName, resolveMcpToolTarget, mcpSafeServerName } from './lib/integrations/mcpClient.js'
-import {
-  buildThinkingWire,
-  isThinkingParamError,
-  nextThinkingCandidates,
-  learnThinkingSuccess,
-  isOpenAiOfficialReasoningModel,
-  effortMinMaxTokensForLevel,
-  resolveTurnBaseMaxTokens,
-  resolveStreamBudgetMs,
-  type ThinkingWire,
-} from './lib/llm/thinkingWire.js'
+import { buildThinkingWire, isThinkingParamError, nextThinkingCandidates, learnThinkingSuccess, isOpenAiOfficialReasoningModel, effortMinMaxTokensForLevel, resolveTurnBaseMaxTokens, resolveStreamBudgetMs, type ThinkingWire } from './lib/llm/thinkingWire.js'
 import { buildToolPrepInfo } from './lib/agent/toolPrep.js'
 import { buildChatRequestBody, parseNonStreamChatResponse, AnthropicStreamTranslator } from './lib/llm/transport.js'
-import { applyCacheControl, useExplicitCache } from './lib/llm/promptcache.js'
-import { requestBrowserState, noteLocalServerHost, markPreviewDirty, getConvPreviewSnapshot, notePreviewOpened } from './lib/tools/browserbridge.js'
-import { runCdpBrowserAction } from './lib/tools/cdpBrowser.js'
-import { previewTicketFor } from './lib/tools/previewPage.js'
-import {
-  buildProgressNudge,
-  budgetToolResult,
-  buildResumeContext,
-  clipHeadTail,
-  foldOldAttachmentText,
-  foldSupersededWriteArgs,
-  foldStaleToolCallArgs,
-  foldStaleToolImages,
-  foldStaleToolOutputs,
-  isDocOnlyPath,
-  isWriteTool,
-  needsVerificationNudge,
-  userExplicitlyForbidsTestRun,
-  repairDanglingToolCalls,
-  serializeForSummary,
-  shrinkMessagesToTokenBudget,
-  detectVerifyClaims,
-  verifyCommandKind,
-  completionGateCheck,
-} from './lib/agent/longtask.js'
+import { applyCacheControl, stablePrefixReport, useExplicitCache } from './lib/llm/promptcache.js'
+
+// 每会话上一轮 tools 序列化哈希：用于诊断中途工具列表变化导致的 prompt 缓存前缀失配（Codex 缓存不变量对齐）
+const CACHE_TOOLS_SHA = new Map<string, string>()
+import { noteLocalServerHost, markPreviewDirty } from './lib/tools/browserbridge.js'
+import { buildProgressNudge, budgetToolResult, buildResumeContext, foldOldAttachmentText, foldSupersededWriteArgs, foldStaleToolCallArgs, foldStaleToolImages, foldStaleToolOutputs, isDocOnlyPath, isWriteTool, needsVerificationNudge, userExplicitlyForbidsTestRun, repairDanglingToolCalls, shrinkMessagesToTokenBudget, detectVerifyClaims, verifyCommandKind, completionGateCheck } from './lib/agent/longtask.js'
 import { isScratchWritePath, extractReadContentLines, isNovelReadProgress, isScratchShellWrite, isFileSliceShellCommand, hashText } from './lib/agent/loopProgress.js'
 import { eventsBroadcast } from './routes/misc.js'
 import { runHooksAsync, emitHookAsync } from './lib/integrations/extensions.js'
@@ -159,28 +48,34 @@ import { discoverAgentFiles, applyAgentTools, type AgentFile } from './lib/agent
 import { archiveAppend, archiveAppendLoop } from './lib/agent/histarchive.js'
 import { appendWire, recordWireToolResult, lookupWireToolResult } from './lib/agent/wireLog.js'
 import { TurnPhaseMachine, type TurnPhase } from './lib/agent/turnMachine.js'
-import { ToolLoopGuard, NoGainGuard } from './lib/agent/loopguard.js'
-import {
-  KIMI_COMPACT_SYSTEM_PROMPT, SUMMARY_SHRINK_RATIOS, computeCompactThresholds,
-  sliceHistoryForShrink, classifySummaryAttempt, partitionForMidTurnCompact, type SummaryVerdictKind,
-} from './lib/agent/compactionPlan.js'
+import { ToolLoopGuard, NoGainGuard, detect as detectTextLoop, detectHashLoop, detectThinkStall, loopNudge, trimTail } from './lib/agent/loopguard.js'
+import { SUMMARY_SHRINK_RATIOS, buildThreadHint, computeCompactThresholds, partitionForMidTurnCompact } from './lib/agent/compactionPlan.js'
 import { buildEditorContextBlock, drainEditorFileEdits } from './lib/agent/editorContext.js'
 import { drainFileWatchNotes } from './lib/integrations/fileWatcher.js'
 import { MemorySystem } from './lib/agent/memory.js'
 import { scheduleMemoryPipeline } from './lib/agent/memoryPipeline.js'
 import { buildTurnTrace, emptyWorkMemory, mergeWorkMemory, recordWorkMemory, renderTurnTrace, renderWorkMemory } from './lib/agent/workMemory.js'
 import { filterOfficeToolSpecs, officePermMode, officeToolGate } from './lib/office/policy.js'
-import {
-  resolvePersistentPolicy, planPersistentCompaction, evaluatePersistentBoundary,
-  buildPersistentTaskBoard, buildPersistentCheckpointMessage, evaluatePersistentEarlyStop, refreshPersistentDeadlineIfDue,
-} from './lib/agent/persistentPolicy.js'
+import { resolvePersistentPolicy, planPersistentCompaction, evaluatePersistentBoundary, buildPersistentTaskBoard, buildPersistentCheckpointMessage, evaluatePersistentEarlyStop, refreshPersistentDeadlineIfDue } from './lib/agent/persistentPolicy.js'
+import { Cfg, ChatStores, ChatTask, AccumulatedCall, sse, SSE_HEADERS, DEFAULT_CTX, parseToolCalls } from './lib/agent/chatShared.js'
+import { SUMMARY_MIN_TOKENS, SUMMARY_REFRESH_MIN, COMPACT_MEMO, contentText, droppedText, digestLite, emergencyShrinkMessages, pickSummaryTarget, precompactNextTurn, generateSummary, messageTokens, estimateOpenAiRequestTokens, isToolsUnsupportedError, isContextWindowError, historyBudget, toolSignature } from './lib/agent/chatCompact.js'
+import { wantsVisual, appendToTail, appendLoopTail, foldStaleHistoryImages, stripImagesForBlindModel, THINKING_KEYS, CU_FREE_SKYDIVE_HINT, explicitSendReminder, computeReportedTps, formatCuTakeoverPauseText, freeCuToolResultText, buildToolImagesText, filterFreeModeCuTool, reasoningCapForLevel, appendUserHintPreservingRoles, LEARNED_MAX_TOKENS, TOOL_CHOICE_NONE_UNSUPPORTED, textOfAny, isInternalContextUser, mergePersistedWithClient, fitTurnGroupsToBudget, independentToolBatch } from './lib/agent/chatContext.js'
+import { handleWriteTool, handleApplyPatchTool, handleRunCommand, desktopNeedsConfirm, finalizeStreamedCuBatch, handleDesktopTool, handleBrowserTool, handleAskChoice } from './lib/agent/chatToolHandlers.js'
 
-const SSE_HEADERS = {
-  'Content-Type': 'text/event-stream; charset=utf-8',
-  'Cache-Control': 'no-cache, no-transform',
-  'X-Accel-Buffering': 'no',
-  Connection: 'keep-alive',
-}
+// —— 拆分子模块（纯搬移，导出面与拆分前完全一致）——
+
+export {
+  contentText, droppedText, digestLite, emergencyShrinkMessages,
+  precompactNextTurn, generateSummary, messageTokens, estimateOpenAiRequestTokens,
+  isToolsUnsupportedError, isContextWindowError, historyBudget, toolSignature,
+} from './lib/agent/chatCompact.js'
+export {
+  explicitSendReminder, computeReportedTps, formatCuTakeoverPauseText,
+  freeCuToolResultText, buildToolImagesText, filterFreeModeCuTool,
+  _resetLearnedMaxTokensForTest,
+} from './lib/agent/chatContext.js'
+export { handleBrowserTool } from './lib/agent/chatToolHandlers.js'
+
 const FIRST_TOKEN_TIMEOUT = 120_000
 // 流式空闲看门狗：拿到响应头后，超过 60s 没有任何 SSE 分片（中转站/上游常见的中途卡死）就断开重试/切换。
 // 正常高思考模型会以 30~60 tok/s 持续吐 reasoning 分片，不会触发；完全静默 60s 基本是连接已死。
@@ -208,87 +103,19 @@ const STALL_ROUNDS = 5
 // 算作「有进展」的工具：写盘类 + 交互类。只读工具（读文件/grep/列目录）不计，
 // 否则模型「换个参数读同一个文件」永远算有进展，正是 119 轮那种死循环的成因。
 const PROGRESS_TOOLS = new Set([
-  'ws_write_file', 'ws_edit_file', 'ws_replace_in_files', 'ws_notebook_edit',
+  'ws_write_file', 'ws_edit_file', 'apply_patch', 'ws_replace_in_files', 'ws_notebook_edit',
   'ws_artifact', 'generate_image', 'ask_choice',
   // 注意：ws_run_command 不在此列——同一条命令反复跑出相同输出不算进展，由下方输出变化判定。
-])
-const PARALLEL_READ_TOOLS = new Set([
-  'ws_list_dir', 'ws_read_file', 'ws_read_media', 'ws_grep', 'ws_glob',
-  'ws_symbols', 'ws_find', 'ws_definition', 'ws_references', 'ws_diagnostics',
-  'ws_tool_search', 'ws_task_output', 'ws_task_list', 'ws_usage',
-  'web_search', 'agent_search', 'read_url', 'search_knowledge', 'ws_sheet_query', 'ws_pdf_page', 'weather', 'unit_convert', 'translate', 'ip_lookup', 'whois', 'market', 'deep_research',
 ])
 // 单轮联网检索默认上限（普通任务 4 次；persistent/reasoning 深度研究档由 searchCallsLimitForPolicy 放宽到 8 次）：
 // 模型会为「搜到更好结果」反复换词重搜，到上限后不再执行搜索，直接要求基于已有结果作答。
 const SEARCH_TOOL_NAMES = new Set(['agent_search', 'web_search', 'deep_research'])
-const HISTORY_TOKEN_CAP = 24000 // main.py:8019 硬上限（无摘要时的兑底档）
-const DEFAULT_CTX = 128000
-// —— 自动 compaction（对齐 Claude Code / Gemini CLI 的上下文压缩）——
-// 历史超预算时不再直接丢弃：被裁出的早期历史压成结构化摘要放进系统前缀，任务不断线；
-// 有摘要时原文预算升到可用窗口的 65%（上限 80k），模型能看到多得多的近期上下文。
-const SUMMARY_BUDGET_CAP = 80_000  // 摘要模式下原文历史预算上限
-const SUMMARY_MIN_TOKENS = 3000    // 被裁历史少于这个 token 不调 LLM（不值得，轻量拼接即可）
-const SUMMARY_INPUT_CHARS = 48_000 // 喂给摘要模型的输入截断
-const SUMMARY_REFRESH_MIN = 8_000  // 被裁历史增长超过这么多 token 才重新调 LLM 摘要（省成本 + 缓存前缀少失效）
 
-type Cfg = Record<string, any>
 
-const sse = (obj: any) => `data: ${JSON.stringify(obj)}\n\n`
 
 // —— 任务机（main.py:11194-11249 对齐）——
-interface ChatTask {
-  id: string
-  events: any[]
-  subs: Set<{ notify: () => void }>
-  listeners: Set<(ev: any) => void>
-  done: boolean
-  cancelled: boolean
-  controller: AbortController | null
-  created: number
-  body: Cfg | null
-  /** 用户在流式期间注入当前轮的消息（Ctrl+S / Enter 插队），每轮开头取出并 appendToTail */
-  injectQueue: string[]
-}
 
 const CHAT_TASKS = new Map<string, ChatTask>()
-
-/** 用户是否明确要求可视化（对齐 main.py _wants_visual 的口径，含交互演示卡片） */
-function wantsVisual(text: string): boolean {
-  const s = String(text || '')
-  return /(画图|画个图|流程图|图解|画图说明|画一张|画个示意|可视化|出图|绘制|画出来|卡片|交互|可点击|可操作|演示|动画|动效|状态切换|界面效果|组件|widget|svg|draw|diagram|interactive|card|demo)/i.test(s)
-}
-
-/**
- * 把易变上下文（目录树 / 工程画像 / repo map）拼到最后一条用户消息尾部。
- * 不放系统消息：系统提示 + 工具 schema 是整条请求里最该稳定的前缀，前缀变一个字，
- * 运营商的提示缓存就整段失效。放尾部则只重发末尾这一小段。
- */
-function appendToTail(messages: any[], text: string): void {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]
-    if (!m || m.role !== 'user') continue
-    if (Array.isArray(m.content)) {
-      m.content = [...m.content, { type: 'text', text: `\n\n${text}` }]
-    } else {
-      m.content = `${m.content || ''}\n\n${text}`
-    }
-    return
-  }
-  messages.push({ role: 'user', content: text })
-}
-
-/** 工具循环内部追加新尾注：若末尾是 tool/assistant 消息则新增一条 user（不回改前面的历史 user 击穿缓存），
- *  协议转换层会把连续 user 合并并保证 tool_result 在前，OpenAI/Anthropic 均合法。 */
-function appendLoopTail(messages: any[], text: string): void {
-  const last = messages[messages.length - 1]
-  if (last?.role === 'user') {
-    if (typeof last.content === 'string') last.content = `${last.content}\n\n${text}`
-    else if (Array.isArray(last.content)) last.content = [...last.content, { type: 'text', text: `\n\n${text}` }]
-    else last.content = text
-  } else {
-    messages.push({ role: 'user', content: text })
-  }
-}
 
 function newTask(id: string): ChatTask {
   return { id, events: [], subs: new Set(), listeners: new Set(), done: false, cancelled: false, controller: null, created: Date.now(), body: null, injectQueue: [] }
@@ -421,41 +248,6 @@ export function wireBtaskAutoContinuation(stores: ChatStores): void {
 
 /** 旧图折叠：只保留最近 keepLast 条带图消息的原图，更早消息里的 image_url 换成文字占位。
  *  图片是 base64 data URL，留在历史里每轮请求都会重传（长任务后提问变慢的主因之一）。 */
-function foldStaleHistoryImages(valid: any[], keepLast: number): void {
-  const idxs: number[] = []
-  for (let i = 0; i < valid.length; i++) {
-    const c = valid[i]?.content
-    if (Array.isArray(c) && c.some((p: any) => p && p.type === 'image_url')) idxs.push(i)
-  }
-  if (idxs.length <= keepLast) return
-  const keep = new Set(idxs.slice(-keepLast))
-  for (const i of idxs) {
-    if (keep.has(i)) continue
-    const c = valid[i].content as any[]
-    const n = c.filter((p: any) => p && p.type === 'image_url').length
-    if (!n) continue
-    valid[i].content = [
-      ...c.filter((p: any) => p && p.type !== 'image_url'),
-      { type: 'text', text: `【这条消息里原有 ${n} 张图片，为节省传输已从历史中折叠；当前问题与那些图片强相关时请让用户重新发一下。】` },
-    ]
-  }
-}
-
-/** 当前模型不支持看图时的剥图兜底：图片部件全部换成文字占位，纯文本模型照常回答。
- *  与 foldStaleHistoryImages 不同——这是「模型看不见」而非「为省流量」，占位里明说原因与出路。 */
-function stripImagesForBlindModel(valid: any[], model: string): void {
-  for (const m of valid) {
-    const c = m?.content
-    if (!Array.isArray(c)) continue
-    const n = c.filter((p: any) => p && p.type === 'image_url').length
-    if (!n) continue
-    m.content = [
-      { type: 'text', text: `【图片已省略】这条消息包含 ${n} 张图片，但当前模型 ${model} 不支持图片识别，已省略。请基于文字部分继续；如必须看图，让用户换支持视觉的模型后重新发送。` },
-      ...c.filter((p: any) => p && p.type !== 'image_url'),
-    ]
-  }
-}
-
 function publish(task: ChatTask, event: any): void {
   task.events.push(event)
   for (const fn of task.listeners) {
@@ -659,6 +451,9 @@ async function runChatTask(taskId: string, body: Cfg, stores: ChatStores, resume
     offCuLive()
     cuActiveTasks.delete(task)
     task.done = true
+    if (task.cancelled) {
+      try { emitHookAsync(loadConfig(stores.cfg), 'interrupt', 'chat', { conv_id: convIdStr, task_id: taskId }) } catch { /* fail-open */ }
+    }
     // 正常收尾/停止后清理运行中断点；若进程崩溃则 finally 不执行，SQLite 里保留 running 供重启续跑。
     stores.sessions.turnCheckpointDelete(taskId)
     for (const sub of task.subs) {
@@ -675,42 +470,9 @@ async function runChatTask(taskId: string, body: Cfg, stores: ChatStores, resume
   }
 }
 
-interface ChatStores {
-  cfg: ConfigStore
-  sessions: SessionStore
-}
 
-function loadsLenient(text: string): any {
-  try {
-    return JSON.parse(text)
-  } catch {
-    return null
-  }
-}
 
-interface AccumulatedCall {
-  id: string
-  name: string
-  argsText: string
-}
 
-function parseToolCalls(raw: AccumulatedCall[]): { id: string; name: string; args: Cfg; argInvalid?: boolean }[] {
-  const out: { id: string; name: string; args: Cfg; argInvalid?: boolean }[] = []
-  for (const slot of raw) {
-    const name = String(slot.name || '')
-    if (!name) continue
-    let args: Cfg = {}
-    const rawText = String(slot.argsText || '').trim()
-    let argInvalid = false
-    if (rawText) {
-      const parsed = loadsLenient(rawText)
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed
-      else argInvalid = true
-    }
-    out.push({ id: String(slot.id || `call_${randomBytes(8).toString('hex')}`), name, args, ...(argInvalid ? { argInvalid: true } : {}) })
-  }
-  return out
-}
 
 // 输出格式硬约束（main.py:8046-8056 原样移植）：围栏代码块 + 禁伪工具标记 + 无工作区时直接给可预览 HTML
 const FMT_RULE = `
@@ -723,463 +485,6 @@ const FMT_RULE_NO_WS = `
 
 【未绑定工作区时的代码/网站任务】当前会话没有绑定工作区时，禁止调用任何文件写入工具——那些工具会失败并浪费多轮重试。正确做法：直接在正文里输出完整的 \`\`\`html 代码块（单个自包含 HTML 文件，内联 CSS/JS）。界面会自动识别 HTML 代码块并提供「▶ 预览」按钮，用户可直接看效果，无需手动存文件。不要让用户去点工作区、手动保存文件或双击打开——直接给可预览的代码块就是最好的交付。`
 
-// —— 自动 compaction 辅助 ——
-/** 消息文本抽取（多模态 content 数组取 text 块，图片记占位符）。 */
-export function contentText(m: any): string {
-  const c = m?.content
-  if (Array.isArray(c)) {
-    return c
-      .map((p: any) => (p?.type === 'text' ? String(p.text || '') : p?.type === 'image_url' ? '[图片]' : ''))
-      .filter(Boolean)
-      .join('\n')
-  }
-  return String(c || '')
-}
-
-/** 被裁历史序列化（旧→新，含工具轨迹），喂给摘要模型。 */
-export function droppedText(dropped: any[]): string {
-  return serializeForSummary(dropped)
-}
-
-/** 零成本轻量摘要兑底：每条截 200 字拼接，总长 4000 字符封顶。 */
-export function digestLite(dropped: any[]): string {
-  const parts: string[] = []
-  for (const m of dropped) {
-    const c = contentText(m).replace(/\s+/g, ' ').trim()
-    const act = Array.isArray(m?.activity)
-      ? m.activity.slice(-4).map((a: any) => `工具:${String(a.label || '').slice(0, 60)}${a.cmd ? '(' + String(a.cmd).slice(0, 80) + ')' : ''}`).join('；')
-      : ''
-    const line = `${m.role}: ${c.slice(0, 360)}${act ? ' | ' + act : ''}`
-    if (line.length > `${m.role}: `.length + 3) parts.push(line)
-  }
-  const txt = parts.join('\n').slice(0, 3900)
-  return txt ? `（早期对话要点·轻量压缩）\n${txt}` : ''
-}
-
-/** 单轮内紧急瘦身（Codex context_length_exceeded 兜底）：保住系统前缀、最近用户指令与最近 1~2 条折叠工具结果，
- *  裁剪点落在非 tool 消息上，绝不留下孤立 tool_call_id 引发二次 400。 */
-export function emergencyShrinkMessages(msgs: any[]): any[] {
-  return shrinkMessagesToTokenBudget(msgs, 2400, messageTokens).messages
-}
-
-/** 摘要模型选择：config.summary_model 可指定小模型专做压缩摘要（Codex compact_model_fallback 对齐），
- *  配置无效或缺省时回落主模型。 */
-function pickSummaryTarget(cfg: Cfg, chatCfg: Cfg, modelName: string): { cfg: Cfg; model: string } {
-  const sm = String(cfg.summary_model || '').trim()
-  if (sm && sm !== modelName) {
-    const pc = providerForModel(cfg, sm)
-    if (pc) return { cfg: pc, model: sm }
-  }
-  return { cfg: chatCfg, model: modelName }
-}
-
-/** 回合末压缩（对齐 Codex model_post_turn_compact_threshold_percent）：回答已交付、连接还热，
- *  用「本轮历史 + 刚交出的正文」预演下一轮的预算裁剪——有裁剪且值得调 LLM 时后台预生成摘要，
- *  下一个回合开头命中 memo 复用，用户提问零等待。任何失败静默吞掉，绝不影响主流程。 */
-async function precompactNextTurn(args: { convId: string; valid: any[]; finalText: string; chatCfg: Cfg; modelName: string; stores: ChatStores; cfg: Cfg }): Promise<void> {
-  try {
-    const { convId, valid, finalText, chatCfg, modelName, stores, cfg } = args
-    const hist = [...valid]
-    if (finalText.trim()) hist.push({ role: 'assistant', content: finalText })
-    const ctxTokens = (providerModelMeta(chatCfg)[modelName] || {}).ctx || inferCtx(modelName) || DEFAULT_CTX
-    const usable = Math.max(8000, ctxTokens - 16384 - 22000)
-    const budgetWide = historyBudget(usable, true)
-    const keptRev: any[] = []
-    let acc = 0
-    for (const item of [...hist].reverse()) {
-      const t = estTokens(item.content)
-      if (keptRev.length && acc + t > budgetWide) break
-      keptRev.push(item)
-      acc += t
-    }
-    const dropped = hist.slice(0, hist.length - keptRev.length)
-    if (!dropped.length) return
-    const digestInput = droppedText(dropped)
-    const digestTokens = estTokens(digestInput)
-    if (digestTokens < SUMMARY_MIN_TOKENS) return
-    // 现有 memo 还新鲜（增量未到刷新线）就不重复调
-    const memo = COMPACT_MEMO.get(convId)
-    if (memo && memo.summary && digestTokens >= memo.droppedTokens && digestTokens - memo.droppedTokens < SUMMARY_REFRESH_MIN) return
-    const md5 = createHash('md5').update(`${convId}|${digestInput}`).digest('hex')
-    const cached = stores.sessions.summaryGet(convId, md5)
-    if (cached) {
-      COMPACT_MEMO.set(convId, { md5, droppedTokens: digestTokens, droppedCount: dropped.length, summary: cached })
-      return
-    }
-    const target = pickSummaryTarget(cfg, chatCfg, modelName)
-    const r = await generateSummary(target.cfg, target.model, dropped, stores.cfg)
-    if (!r || !r.text) return
-    const summaryText = r.text.slice(0, 4000)
-    stores.sessions.summarySave(convId, md5, summaryText)
-    COMPACT_MEMO.set(convId, { md5, droppedTokens: digestTokens, droppedCount: dropped.length, summary: summaryText })
-    const u = r.usage
-    if (u && (u.prompt || u.completion)) {
-      const [scost] = estimateCost(cfg, target.model, u.prompt, u.completion, u.cached, String(target.cfg.id || target.cfg.name || ''))
-      stores.sessions.logUsage({
-        ts: Date.now() / 1000,
-        provider: String(target.cfg.name || target.cfg.id || ''),
-        model: target.model,
-        prompt: u.prompt, completion: u.completion, cached: u.cached,
-        cost: scost, rounds: 0, conv_id: convId, kind: 'summary',
-      })
-    }
-  } catch {
-    /* 后台优化失败就算了 */
-  }
-}
-
-/** 用当前会话模型生成结构化摘要。任何失败返回 null（调用方降级到轻量拼接），绝不让对话失败。 */
-/** Kimi Code 式摘要生成：五类交接提示 + [1.0,0.7,0.5,0.35] 按消息段收缩重试（最多 4 次调用）+
- *  截断(length/半句)/空/过短分类处理；额度失败立即返回 quotaError 由调用方停止整个回合。 */
-async function generateSummary(
-  chatCfg: Cfg,
-  model: string,
-  input: string | any[],
-  store?: ConfigStore,
-  extra: { goalHint?: string; verificationNote?: string; signal?: AbortSignal } = {},
-): Promise<{ text: string; usage: { prompt: number; completion: number; cached: number } | null; quotaError?: string; attempts?: number } | null> {
-  const usageAcc = { prompt: 0, completion: 0, cached: 0 }
-  const onUsage = (u: { prompt: number; completion: number; cached: number }) => {
-    usageAcc.prompt += u.prompt
-    usageAcc.completion += u.completion
-    usageAcc.cached += u.cached
-  }
-  const usageObj = () => (usageAcc.prompt || usageAcc.completion ? { ...usageAcc } : null)
-  const wire = buildThinkingWire(chatCfg, model, 'low')
-  let prevKind: SummaryVerdictKind | '' = ''
-
-  for (let ai = 0; ai < SUMMARY_SHRINK_RATIOS.length; ai++) {
-    const ratio = SUMMARY_SHRINK_RATIOS[ai]!
-    const slice = sliceHistoryForShrink(input, ratio)
-    const rawBody = typeof slice === 'string' ? slice : droppedText(slice)
-    const charCap = Math.floor(SUMMARY_INPUT_CHARS * (ai === 0 ? 1 : Math.max(0.3, ratio)))
-    const clipped = clipHeadTail(rawBody, Math.max(4000, charCap))
-    const goalBlock = extra.goalHint ? `\n\n【本轮用户目标参考（仅供判断重要性，原话目标会在交接尾部另附）】\n${extra.goalHint}` : ''
-    const verifyBlock = extra.verificationNote ? `\n\n【验证状态真值参考】\n${extra.verificationNote}` : ''
-    const retryNote = prevKind === 'truncated'
-      ? '\n\n（重要：上一次摘要输出被长度截断，本次请务必精炼，全文严格控制在 800 字以内，五节先写全再补细节。）'
-      : prevKind === 'short'
-        ? '\n\n（注意：上一次摘要过短丢失了关键细节，请补全精确文件路径、命令、报错原文与下一步。）'
-        : ''
-    const messages: any[] = [
-      { role: 'system', content: KIMI_COMPACT_SYSTEM_PROMPT },
-      { role: 'user', content: `【对话与工具历史（旧→新）】\n${clipped}${goalBlock}${verifyBlock}${retryNote}` },
-    ]
-    // 第 1 次沿用模型 low 思考编码；失败后一律去掉思考参数直接要正文（防思考吃光预算）
-    const extraBody: Cfg = ai === 0 ? { temperature: 0.2, ...wire.params } : { temperature: 0.2 }
-    const maxTokens = ai === 0 ? Math.max(2600, wire.minMaxTokens || 0) : 2400
-
-    try {
-      if (store) {
-        const r = await llmOnceDetailed(store, chatCfg, messages, {
-          model,
-          provider: chatCfg,
-          maxTokens,
-          timeoutMs: 45_000,
-          extraBody,
-          onUsage,
-          signal: extra.signal,
-        })
-        const verdict = classifySummaryAttempt({ status: r.status, error: r.error, text: r.text, finishReason: r.finishReason, inputChars: clipped.length })
-        if (verdict.kind === 'quota') return { text: '', usage: usageObj(), quotaError: verdict.detail, attempts: ai + 1 }
-        if (verdict.kind === 'ok') return { text: String(r.text).trim().slice(0, 4000), usage: usageObj(), attempts: ai + 1 }
-        // 5xx / 429 / 网络错误重试缩小输入也没用，立即返回交给调用方降级收缩，避免 4×45s 白等
-        if (verdict.kind === 'http') {
-          const st = Number(r.status || 0)
-          if (st === 0 || st === 429 || st >= 500) return { text: '', usage: usageObj(), attempts: ai + 1 }
-        }
-        prevKind = verdict.kind
-        continue
-      }
-      // 无 store 的旧单测直调路径
-      const body = buildChatRequestBody(chatCfg, model, { model, stream: false, max_tokens: maxTokens, ...extraBody, messages }, { anthropicCache: false })
-      const res = await fetch(chatCompletionsUrl(chatCfg), { method: 'POST', headers: llmHeaders(chatCfg, false), body: JSON.stringify(body), signal: AbortSignal.timeout(45_000) })
-      const raw = await res.json().catch(() => null) as Cfg | null
-      const data: Cfg | null = raw ? parseNonStreamChatResponse(chatCfg, raw) : null
-      const text = String(data?.choices?.[0]?.message?.content || '').trim()
-      const finishReason = String(data?.choices?.[0]?.finish_reason || '')
-      const u = data ? usageOf(data) : null
-      if (u) { usageAcc.prompt += u.prompt; usageAcc.completion += u.completion; usageAcc.cached += u.cached }
-      const errMsg = res.ok ? '' : `HTTP ${res.status}`
-      const verdict = classifySummaryAttempt({ status: res.status, error: errMsg, text: text || null, finishReason, inputChars: clipped.length })
-      if (verdict.kind === 'quota') return { text: '', usage: usageObj(), quotaError: verdict.detail, attempts: ai + 1 }
-      if (verdict.kind === 'ok') return { text: text.slice(0, 4000), usage: usageObj(), attempts: ai + 1 }
-      if (verdict.kind === 'http' && (res.status === 429 || res.status >= 500)) return { text: '', usage: usageObj(), attempts: ai + 1 }
-      prevKind = verdict.kind
-    } catch (e: any) {
-      void e
-      return { text: '', usage: usageObj(), attempts: ai + 1 }
-    }
-  }
-  // 4 次收缩重试全败也带回已累计的真实 token 用量，避免失败摘要重试在 usage_log / 本轮成本里漏记。
-  return { text: '', usage: usageObj(), attempts: SUMMARY_SHRINK_RATIOS.length }
-}
-
-/** 含 tool_calls 参数的消息 token 估算：写文件/长命令参数都在 tool_calls 里，只算 content 会漏掉大头 */
-export function messageTokens(m: any): number {
-  if (!m || typeof m !== 'object') return 0
-  const content = typeof m.content === 'string'
-    ? estTokens(m.content)
-    : estTokens(m.content)
-  const tc = Array.isArray(m.tool_calls) && m.tool_calls.length ? estTokens(JSON.stringify(m.tool_calls)) : 0
-  return content + tc
-}
-
-export function estimateOpenAiRequestTokens(messages: any[], tools?: any): number {
-  let n = 0
-  for (const m of messages || []) n += messageTokens(m)
-  if (Array.isArray(tools) && tools.length) n += estTokens(JSON.stringify(tools))
-  return Math.max(0, n)
-}
-
-/** 严格判定「工具能力本身不被上游支持」的 400：禁止裸匹配 invalid_request / unsupported 误删工具 */
-export function isToolsUnsupportedError(status: number, detail: string): boolean {
-  if (status !== 400) return false
-  const s = String(detail || '')
-  if (!s) return false
-  if (/prompt_cache_key|cache_control|stream_options|include_usage|max_tokens|max_completion_tokens|temperature|reasoning_effort|thinking|enable_thinking|response_format|image_url|image content|tool[_ ]?choice/i.test(s)) return false
-  return /\btools?\b[^.;。\n]{0,50}(?:not supported|unsupported|not allowed|unavailable|disabled|invalid)|(?:does not|do not|doesn't|not)\s+support\s+(?:tool|tools|function calling|functions)|(?:unsupported|invalid)\s+(?:tools?|tool\s+schema|tool\s+use)|tool[_ ]?choice\s+(?:is\s+)?not\s+supported|function[_ ]calling\s+(?:is\s+)?not\s+supported|no endpoints?\s+found\s+that\s+support\s+tool|不支持工具|不支持函数调用|工具调用不支持|工具参数(?:非法|无效)|tools?\s*参数不支持/i.test(s)
-}
-
-export function isContextWindowError(status: number, detail: string): boolean {
-  if (status !== 400 && status !== 413) return false
-  const s = String(detail || '')
-  return /context_length_exceeded|context\s+(?:length|window|limit)|maximum\s+context|prompt\s+is\s+too\s+long|input\s+(?:is\s+)?too\s+long|too\s+many\s+(?:input\s+)?tokens|max_context_tokens|exceed\w*\s+(?:the\s+)?(?:model'?s?\s+)?context|context\w*[^.\n]{0,24}exceed|上下文.{0,10}(?:超限|超长|过长|上限)|超出.{0,6}上下文|超过.{0,6}上下文/i.test(s)
-}
-
-// 跨用户消息的摘要备忘（进程内）：被裁集合增长不大时复用旧摘要——省一次 LLM 调用，也让缓存前缀更稳定。
-const COMPACT_MEMO = new Map<string, { md5: string; droppedTokens: number; droppedCount: number; summary: string }>()
-
-/** 历史预算（纯函数，供测试）：摘要档 = max(24k, min(usable*65%, 80k))；兑底档 = max(4k, min(usable*40%, 24k))。 */
-export function historyBudget(usable: number, withSummary: boolean): number {
-  return withSummary
-    ? Math.max(24000, Math.min(Math.floor(usable * 0.65), SUMMARY_BUDGET_CAP))
-    : Math.max(4000, Math.min(Math.floor(usable * 0.4), HISTORY_TOKEN_CAP))
-}
-
-/** 工具调用签名（纯函数，供测试）：名字 + 排序后的参数。自由文本字段不参与，避免模型改措辞就制造「新探索」。 */
-export function toolSignature(name: string, args: any): string {
-  const a = args && typeof args === 'object' ? args : {}
-  const SKIP = new Set(['note', 'reason', 'why', 'hint', 'description', 'comment', 'context'])
-  const norm = Object.keys(a)
-    .sort()
-    .filter((k) => !SKIP.has(k))
-    .map((k) => `${k}=${JSON.stringify(a[k] ?? null)}`)
-    .join('&')
-  return `${name}|${norm}`
-}
-
-// 工具/温度等可变请求字段的键（failover 换模型时先清掉旧的思考参数再注入新的）
-const THINKING_KEYS = ['thinking', 'reasoning_effort', 'enable_thinking', 'thinking_budget']
-
-// 纯模型模式（对齐 GPT Skydive 自主路线）：剥离脚本技能与条件状态机工具后的最小软件无关提示
-const CU_FREE_SKYDIVE_HINT = `【纯模型自主操控】你直接看最新画面用基础动作自主完成，不用预设技能模板。对陌生软件和界面也按同一套观察→小段执行→看图核对循环推进。
-【节奏与 batch 段原则】① 调 cu_desktop 的工具轮 content 留空、只发工具调用，不写过程旁白；任务彻底完成后的最终回复才写结论（看具体内容类请求直接给看到的结果）。② 任务开始已附当前屏幕起始画面，动作与 batch 返回也已附最新画面，禁止再调 screenshot；起始帧或动作附图里目标已可见就直接执行动作或 batch，禁止先调 tree 试探或连续调 wait 空等（明确在等界面加载时才调一次 wait）。③ 鼓励用 batch 一次提交「同一张当前截图里位置已确定、不会中途换窗口坐标系」的连续动作段（通常 2~6 步，如 点输入框→type(clear:true)→key enter），本地会边生成边连跑并在段尾统一回一张最新画面。④ 「打开新窗口/新页面/新面板」的跳转点击只能作为 batch 的最后一步（点后本段结束看新窗口画面）；绝不要把还没出现的界面里的按钮坐标猜出来写进同一批——本地护栏检测到前台窗口切换会立即取消后续步骤。只有下一步必须先看到新截图才能定位置时，才单发一个动作。
-【段内检查点】跳转新窗口/新标题的步骤可在该步加可选字段 expect:"窗口标题应包含的关键词"（如 {"action":"click","x":120,"y":200,"relative":true,"expect":"朋友圈"}），本地毫秒级核对窗口标题，不符立即停段并取消后续坐标步骤；同窗口内普通输入/按键不用写 expect。batch.steps 里也可放 {"action":"wait_for","text":"要出现的文字","timeout_ms":4000}、{"action":"assert_text","text":"必须存在的文字"} 检查点（自绘界面 wait_for 读不到文字时会正常暂停交回画面看图，不是报错）。多步 batch 返回若附「过程胶片拼图」（格号 1→N 是中间各步之后的样子），用它理解先后过程；点击坐标一律按最后那张当前单窗口原图估，严禁按拼接图估坐标。
-【坐标与点击】按最新附图的图内像素填 click(x,y) 并传 relative=true（按图内左上角为(0,0)，不要按物理分辨率或其它图估算）。大而清晰、间距明确的文字项/列表项/按钮直接按当前图坐标 click 直点；文字小密或怕点串用 click(target="精确文字")；无文字小图标或自绘窄栏图标优先一次 vision_click(query="外观特征+所在位置")。特别注意：计算器数字键盘、拨号键盘、规则小方格矩阵这类密集小按钮极易目测错一列——不要按手估坐标连成串点，优先 click(target="数字/按钮名") 走 UIA 按名点击（如 target="2" 或 "+"）或直接键盘 type/key 输入运算符与数字；目标窗口太窄太小导致内容显示不全时，先 window(op="maximize") 最大化再操作。起始帧或 focus_app 结果已是目标窗口在前台就直接操作，不要重复 focus_app。
-【目标边界与防漂移】先核对每次返回的「当前窗口」与附图属于原目标的哪一步。「打开编辑/发表页」≠添加图片/附件；「编辑/撰写/填写文案」≠「发表/发送」：用户没明确要求发表、发布或发送时，把内容填进编辑区域并在最新截图里核对到即算完成，绝不擅自点「发表/发布/发送」按钮。type 的 enter:true 只用于确定「回车即发送」的聊天输入框，文案编辑器/表单里不要传 enter:true（回车可能只是换行）。若弹出非预期窗口或系统对话框，优先 key Esc 或 click(target="取消") 退出；任务复杂步骤多时可用 vfs(op="append", path="notes.md", content="已确认的入口/子目标进度") 记一句笔记防遗忘。发消息前核对会话标题、发后看气泡，已发勿重发；未确认就如实说未确认。`
-
-export function explicitSendReminder(userText: string): string {
-  const t = String(userText || '').trim()
-  if (!t) return ''
-  if (/(不要|别|禁止)(发送|发|重发)|有没有发|是否已发|是否发送|有没有收到|查一下.*发|检查.*是否/.test(t)) return ''
-  if (!/(发送|发给|发到|发条|发一条|发个|重发|再发|发表|发布|发朋友圈|发.{0,3}朋友圈|发.{0,2}动态|发.{0,2}微博|发.{0,2}作品)/.test(t)) return ''
-  return '【本轮是用户新的发送请求】用户这一轮明确命令执行发送/发表（含发朋友圈、发表动态等）：历史或画面里相同内容的旧气泡/旧动态只是之前回合的发送记录，不代表本轮已完成。请按最新画面正常定位目标、补齐前置条件（如发表所需图片素材）并实际发送一次或发表成功，在最新画面核验到结果后再汇报；只填好编辑框不算完成。只有用户明确说「不要发/只是检查是否已发」时才可不发送。'
-}
-
-export function computeReportedTps(opts: { textTokens: number; textDecodeMs: number; totalTokens: number; totalGenMs: number }): number {
-  if (opts.textTokens > 0 && opts.textDecodeMs >= 50) return Number((opts.textTokens / (opts.textDecodeMs / 1000)).toFixed(1))
-  if (opts.totalTokens > 0 && opts.totalGenMs > 0) return Number((opts.totalTokens / (opts.totalGenMs / 1000)).toFixed(1))
-  return 0
-}
-
-export function formatCuTakeoverPauseText(result: { window_line?: unknown } | null | undefined, fallbackWindowLine = ''): string {
-  const wTitle = (/「([^」]+)」/.exec(String(result?.window_line || fallbackWindowLine || ''))?.[1] || '当前窗口').slice(0, 30)
-  return `已在「${wTitle}」处暂停（检测到你手动操作了鼠标或键盘，已自动让出控制权）。已完成的步骤不会重做，处理好后回复「继续」即可接着执行。`
-}
-
-export function freeCuToolResultText(result: { summary?: unknown; for_model?: unknown }): string {
-  const summary = String(result.summary || '').trim()
-  const detail = String(result.for_model || '').trim()
-  const combined = detail ? (summary && !detail.includes(summary) ? `${summary}：${detail}` : detail) : summary
-  return combined.slice(0, 900)
-}
-
-export function buildToolImagesText(images: Array<{ path?: string; coord?: string }>, cuMode = false): string {
-  const lines = images.map((img, i) => {
-    const tag = `图${i + 1}${i === images.length - 1 ? '（当前最新帧）' : ''}`
-    const coord = img.coord || '图内像素坐标以本图左上角为(0,0)，按本图估坐标点击时传 relative=true'
-    return `${tag}：${coord}`
-  })
-  const tail = cuMode
-    ? '请直接据此决定下一步；已附当前画面的工具轮不要再重复调 screenshot。'
-    : '请结合这些图片继续回答或操作。'
-  return `【工具图片结果】本轮共 ${images.length} 张工具画面，下面图片与下列图号一一对应：\n${lines.join('\n')}\n${tail}`
-}
-
-const CU_FREE_EXCLUDE_ACTIONS = new Set(['wechat_send', 'send_message', 'until', 'wait_for', 'assert_text'])
-export function filterFreeModeCuTool(t: any, modelCanViewImages: boolean): any {
-  if (t?.function?.name !== 'cu_desktop') return t
-  const drop = new Set([...CU_FREE_EXCLUDE_ACTIONS, ...(modelCanViewImages ? ['tree'] : [])])
-  const props = { ...(t.function.parameters?.properties || {}) }
-  if (Array.isArray(props.action?.enum)) {
-    const enumList = props.action.enum.filter((a: string) => !drop.has(a))
-    props.action = {
-      ...props.action,
-      enum: enumList,
-      description: `focus_app=聚焦应用；click/type/key/scroll=基础键鼠（密集小键盘/小按钮矩阵优先 click(target="按钮名") 或键盘输入）；window(op="maximize")=最大化当前窗口；vision_click=视觉定位；batch=同一张图内确定动作的连续执行段（steps 内支持 wait_for/assert_text 检查点）；vfs=读写任务笔记 notes.md（长任务记进度/入口线索）；find_file=本地查文件路径。已附画面时直接看图操作。可选：${enumList.join('/')}`,
-    }
-  }
-  props.steps = {
-    ...(props.steps || {}),
-    type: 'array',
-    description: 'batch 步骤数组（建议 2~6 步，只装当前截图上位置已确定的动作；打开新窗口/新界面的点击放最后一步，勿把新界面里未见按钮的坐标写进来）。步骤示例：{"action":"click","x":120,"y":340,"relative":true}、{"action":"click","x":300,"y":50,"relative":true,"expect":"窗口标题关键词"}、{"action":"type","text":"正文","clear":true}、{"action":"wait_for","text":"目标文字","timeout_ms":4000}、{"action":"assert_text","text":"校验文字"}。可选 expect 填本步后前台窗口标题应包含的关键词，不符即停段；任一步失败、检查点未过或窗口切换也会自动停止后续并附最新画面与过程胶片图。',
-  }
-  return {
-    ...t,
-    function: {
-      ...t.function,
-      description: '纯模型桌面自主操控原语：focus_app 聚焦应用；click/type/key/scroll 基础动作；batch 本地连续执行同一画面内确定的一段动作（含 wait_for/assert_text 检查点），遇到窗口切换或检查点暂停自动回图；vfs 记任务笔记 notes.md；vision_click 视觉定位兜底。动作默认附最新画面，禁止重复 screenshot。用户只说编辑/填写时不要点发表或发送。',
-      parameters: { ...t.function.parameters, properties: props },
-    },
-  }
-}
-
-// 内部思考档位路由（对齐 Kimi Code 的 secondary_model / WorkBuddy 的子代理 effort）：
-// 非 CU 工具循环不暗改用户思考档（已取消「只读消化轮自动降 low」：DeepSeek low 仍会思考上万字，反而撞 12k 思考闸）。
-// 推理硬闸：reasoning 累计字符超过此值仍未吐出正文 → 掐断本次流、降档续答。
-// 高思考模型（Hy4-flash high 实测烧 2900+ token / 245s 仍空正文）会把输出额度全花在思考上，
-// 靠上游自己收尾太慢；这里在客户端提前截断，省时间也省 token。
-const REASONING_HARD_CAP = 48_000
-// 思考硬闸只作防失控保险丝：DeepSeek low/medium 实测常态思考可达 1.5 万~3 万字符，旧 12k 会把正常思考中途掐掉重烧一遍。
-// low/medium 默认 48k 字符才触发纯失控兜底，high/xhigh 保持 8 万/16 万，persistent 走策略层无限/自定义；body.reasoning_hard_cap 仍可显式覆盖。
-const REASONING_CAP_BY_LEVEL: Record<string, number> = {
-  auto: 48_000, off: 48_000, low: 48_000, medium: 48_000, high: 80_000, xhigh: 160_000,
-}
-function reasoningCapForLevel(level: string): number {
-  return REASONING_CAP_BY_LEVEL[level] ?? REASONING_HARD_CAP
-}
-// 空正文重试提示合入末尾已有 user 消息（避免 user→user 连续两条破坏严格角色交替，或 tool 后直接悬空 assistant）
-function appendUserHintPreservingRoles(messages: any[], hint: string): void {
-  const last = messages[messages.length - 1]
-  if (last && last.role === 'user') {
-    if (typeof last.content === 'string') last.content = `${last.content}\n\n${hint}`
-    else if (Array.isArray(last.content)) last.content = [...last.content, { type: 'text', text: hint }]
-    else last.content = hint
-  } else {
-    messages.push({ role: 'user', content: hint })
-  }
-}
-// 学习到的上游 max_tokens 上限（按 运营商|模型 记忆）：高/超高/持续档会把输出上限抬高到能容纳思考预算，
-// 若上游 400 报上限更低，自适配后记住该上限，后续轮次不再每轮先撞一次 400。
-const LEARNED_MAX_TOKENS = new Map<string, number>()
-const TOOL_CHOICE_NONE_UNSUPPORTED = new Set<string>()
-export function _resetLearnedMaxTokensForTest(): void {
-  LEARNED_MAX_TOKENS.clear()
-  TOOL_CHOICE_NONE_UNSUPPORTED.clear()
-}
-
-// —— 跨轮完整工具上下文工具函数 ——
-function textOfAny(m: any): string {
-  const c = m?.content
-  if (typeof c === 'string') return c
-  if (Array.isArray(c)) return c.map((p: any) => p?.type === 'text' ? String(p.text || '') : p?.type === 'image_url' ? '[图片]' : '').filter(Boolean).join('\n')
-  return c == null ? '' : String(c)
-}
-function isInternalContextUser(m: any): boolean {
-  if (m?.role !== 'user') return false
-  const t = textOfAny(m).trim()
-  if (Array.isArray(m.content) && m.content.some((p: any) => p?.type === 'text' && String(p.text || '').startsWith('【工具图片结果】'))) return true
-  return t.startsWith('【工具图片结果】') || t.startsWith('（系统提示：') || t.startsWith('【轮内上下文交接摘要') || t.startsWith('【单轮上下文自动收缩') || t.startsWith('【手动压缩前情提要') || t.startsWith('【前情提要（') || t.startsWith('【前情提要】') || t.startsWith('【用户在本轮进行中补充】')
-}
-/** 按真实用户回合切组：一个真实 user 消息起到下一个真实 user 之前的所有 assistant.tool_calls / tool / 工具图片 都属于同一组 */
-function groupByRealUserTurns(msgs: any[]): any[][] {
-  const groups: any[][] = []
-  for (const m of msgs || []) {
-    if (m?.role === 'system') continue
-    const newTurn = !groups.length || (m?.role === 'user' && !isInternalContextUser(m))
-    if (newTurn) groups.push([m])
-    else groups[groups.length - 1]!.push(m)
-  }
-  return groups
-}
-/** 用服务端上一轮持久化的完整工具历史做基底，校验与客户端 user 序列一致后接上新增 user 消息；用户删改历史时回落客户端重建 */
-function stableUserTextForMatch(m: any): string {
-  const c = m?.content
-  if (typeof c === 'string') return c.trim()
-  if (Array.isArray(c)) {
-    return c.map((p: any) => String(p?.text || ''))
-      .filter((t) => t && !t.startsWith('【这条消息里原有') && t.trim() !== '[图片]')
-      .join('\n').trim()
-  }
-  return ''
-}
-function mergePersistedWithClient(persisted: any[] | null, valid: any[]): any[] | null {
-  if (!Array.isArray(persisted) || !persisted.length) return null
-  // 深拷贝 content 数组/块，避免后续折叠函数修改持久化缓存引用
-  const base = repairDanglingToolCalls(persisted.filter((m) => m && m.role && m.role !== 'system').map((m) => ({
-    ...m,
-    content: Array.isArray(m.content) ? m.content.map((p: any) => ({ ...p })) : m.content,
-  })))
-  const baseUserMsgs = base.filter((m) => m.role === 'user' && !isInternalContextUser(m))
-  const validUserMsgs = valid.filter((m) => m.role === 'user' && !isInternalContextUser(m))
-  if (!validUserMsgs.length || baseUserMsgs.length !== validUserMsgs.length - 1) return null
-  for (let i = 0; i < baseUserMsgs.length; i++) {
-    const pv = stableUserTextForMatch(baseUserMsgs[i]).replace(/\s+/g, ' ')
-    const cv = stableUserTextForMatch(validUserMsgs[i]).replace(/\s+/g, ' ')
-    if (!cv || !pv.startsWith(cv.slice(0, Math.min(160, cv.length)))) return null
-  }
-  const lastUserPos = valid.map((m, i) => (m.role === 'user' && !isInternalContextUser(m)) ? i : -1).filter((i) => i >= 0).pop()!
-  const newItems = valid.slice(lastUserPos).map((m) => ({ role: m.role, content: m.content }))
-  const out = [...base, ...newItems]
-  return repairDanglingToolCalls(out)
-}
-function fitTurnGroupsToBudget(historyMsgs: any[], budgetTokens: number, measure: (m: any) => number): { kept: any[]; dropped: any[] } {
-  const groups = groupByRealUserTurns(historyMsgs)
-  if (!groups.length) return { kept: [], dropped: [] }
-  let startIdx = groups.length - 1
-  let acc = 0
-  for (let i = groups.length - 1; i >= 0; i--) {
-    const gt = groups[i]!.reduce((n, m) => n + measure(m), 0)
-    // 严格连续后缀：一旦加入这一组会超预算且已有一组保底，立即停止向更早组扩展，绝不跳组拼接
-    if (i < groups.length - 1 && acc + gt > budgetTokens) break
-    acc += gt
-    startIdx = i
-  }
-  const kept = groups.slice(startIdx).flat()
-  const dropped = groups.slice(0, startIdx).flat()
-  return { kept, dropped }
-}
-function canParallelToolWrites(cfg: Cfg): boolean {
-  return !needConfirmWrite(permMode(cfg))
-}
-function independentToolBatch(toolCalls: any[], cfg: Cfg): boolean {
-  if (toolCalls.length <= 1 || toolCalls.length > 8) return false
-  if (toolCalls.every((c) => PARALLEL_READ_TOOLS.has(c.name))) return true
-  // Codex 式并行只读委派：同一批多个 explore/review/plan 子代理互不写盘，可并行跑完再汇总
-  const isRoAgent = (c: any) => c.name === 'ws_agent' && !c.args?.resume && ['explore', 'review', 'plan'].includes(String(c.args?.kind || c.args?.role || 'explore'))
-  if (toolCalls.some((c) => c.name === 'ws_agent') && toolCalls.length <= SUBAGENT_POLICY.parallelReadOnlyMax && toolCalls.every((c) => PARALLEL_READ_TOOLS.has(c.name) || isRoAgent(c))) return true
-  if (!canParallelToolWrites(cfg)) return false
-  const normP = (raw: string) => raw.replace(/\\/g, '/').split('/').reduce((parts: string[], seg) => {
-    if (!seg || seg === '.') return parts
-    if (seg === '..') { if (parts.length && parts[parts.length - 1] !== '..') parts.pop(); else parts.push('..'); return parts }
-    parts.push(seg)
-    return parts
-  }, []).join('/').toLowerCase()
-  const writePaths: string[] = []
-  const readPaths = new Set<string>()
-  for (const c of toolCalls) {
-    if (c.name === 'ws_read_file' && c.args?.path) readPaths.add(normP(String(c.args.path)))
-    if (PARALLEL_READ_TOOLS.has(c.name)) continue
-    if (c.name !== 'ws_write_file' && c.name !== 'ws_edit_file') return false
-    const p = c.args?.path ? normP(String(c.args.path)) : ''
-    if (!p || writePaths.includes(p)) return false
-    writePaths.push(p)
-  }
-  // 同批不允许对同一路径既读又写（防止读到并发未写完的中间态）
-  if (writePaths.some((p) => readPaths.has(p))) return false
-  return writePaths.length > 0
-}
 
 // —— 对话核心（工具循环 + failover）——
 async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resumeState?: Cfg): AsyncGenerator<any> {
@@ -1369,9 +674,17 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
         summaryMode = 'cache'
       } else if (digestTokens >= SUMMARY_MIN_TOKENS) {
         publish(task, { status: 'compacting', dropped: dropped.length, dropped_tokens: digestTokens })
-        emitHookAsync(cfg, 'pre_compact', 'compact', { conv_id: convId, scope: 'turn_boundary', droppedCount: dropped.length })
+        // pre_compact 钩子可阻断（对齐 Codex PreCompact 可拦截）：拦截时跳过 LLM 摘要，落到下方零成本拼接兜底
+        let preCompactBlocked = ''
+        try {
+          const preHk = await runHooksAsync(cfg, 'pre_compact', 'compact', { conv_id: convId, scope: 'turn_boundary', droppedCount: dropped.length })
+          if (preHk.block) preCompactBlocked = String(preHk.reason || '钩子拦截了压缩').slice(0, 200)
+        } catch { /* 钩子异常 fail-open */ }
+        if (preCompactBlocked) publish(task, { status: 'compact_hook_blocked', reason: preCompactBlocked })
         const target = pickSummaryTarget(cfg, chatCfg, modelName)
-        const r = await generateSummary(target.cfg, target.model, dropped, stores.cfg, { goalHint: String(lastUserTextForCu || '').slice(0, 600) })
+        const r = preCompactBlocked
+          ? null
+          : await generateSummary(target.cfg, target.model, dropped, stores.cfg, { goalHint: String(lastUserTextForCu || '').slice(0, 600) })
         if (r?.quotaError) {
           yield {
             error: `账户余额 / 额度不足（生成压缩摘要时返回）：${r.quotaError.slice(0, 160)}。已按「没额度就停止」终止本轮，未继续调用主模型扣费。`,
@@ -1412,6 +725,13 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
     }
   }
   if (summaryMode === 'llm') publish(task, { status: 'compacted', dropped: dropped.length, source: 'llm', summary_chars: summaryText.length })
+  // post_compact 钩子（对齐 Codex PostCompact）：观察压缩结果，可返回 block/additionalContext 供诊断与下一轮提示
+  if (summaryMode) {
+    try {
+      const postHk = await runHooksAsync(cfg, 'post_compact', 'compact', { conv_id: convId, scope: 'turn_boundary', mode: summaryMode, summary_chars: summaryText.length }).catch(() => null)
+      if (postHk?.block) publish(task, { status: 'compact_hook_blocked', reason: String(postHk.reason || 'post_compact 钩子拦截').slice(0, 200) })
+    } catch { /* 钩子异常 fail-open */ }
+  }
 
   // 行号级恢复指针（Kimi wire.jsonl 机制）：被裁原文追加进 compact_archive/<conv>.jsonl，
   // 脚注给出行号范围；模型缺精确细节时用 ws_recall 按行号取回，不重跑昂贵命令。
@@ -1518,7 +838,8 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
   // 未绑定工作区的交付规则只在无 ws_id 时注入：避免与 AGENT_SYSTEM 的工作区优先规则同场打架（模型曾明确在思考里纠结这个矛盾）
   const wsRootGuide = body.ws_id && wsPathForSkills ? rootGuideForSystem(wsPathForSkills) : ''
   const wsAlwaysRules = body.ws_id && wsPathForSkills ? alwaysRulesForSystem(wsPathForSkills) : ''
-  const systemPrompt = (agentPrefix + wsRootGuide + wsAlwaysRules + String(cfg.system_prompt || '').trim() + FMT_RULE + (body.ws_id ? '' : FMT_RULE_NO_WS)).trim()
+  const wsPathRule = body.ws_id && wsPathForSkills ? workspacePathBaseRule(wsPathForSkills) : ''
+  const systemPrompt = (agentPrefix + wsRootGuide + wsAlwaysRules + wsPathRule + String(cfg.system_prompt || '').trim() + FMT_RULE + (body.ws_id ? '' : FMT_RULE_NO_WS)).trim()
   let messages: any[] = []
   if (systemPrompt) messages.push({ role: 'system', content: systemPrompt })
   // 会话级易变上下文：按固定顺序拼成一块，appendToTail 到当前用户消息尾部。
@@ -1851,6 +1172,8 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
   // 非 CU 流空闲默认对齐 Codex DEFAULT_STREAM_IDLE_TIMEOUT_MS=300s（允许模型深度思考 5 分钟无新 chunk 不判死连接）；CU 保持 60s 快抓卡死；显式环境变量覆盖两者
   const streamIdleMs = process.env.AIVOICE_STREAM_IDLE_MS ? STREAM_IDLE_TIMEOUT : cuRequested ? STREAM_IDLE_TIMEOUT : 300_000
   let pseudoToolRetried = false // 弱模型把 <function> 工具标记当正文输出（没真走工具通道）：纠正一次
+  let textLoopRetried = 0 // 正文同句/段/哈希块死循环（loopguard detect/detectHashLoop）：截尾+纠正提示重试，最多 2 次后 fail-open 放行
+  let thinkStallRetried = 0 // 思考链原地打转（loopguard detectThinkStall 流中检测）：截断本轮 + 纠正提示重试，最多 2 次后 fail-open 放行
   // 拒过缓存参数的运营商 id（同一家不再重试带参；failover 换家后允许重新带上——
   // 用户多家中转站混用时，被严格站剥参一次不该连累支持缓存的备用站）。
   // 个别严格校验的中转站不认 prompt_cache_key / cache_control，收到 400 后对该站剥离重试。
@@ -2731,6 +2054,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
         return r
       },
       captureFrame: async () => {
+        if (stores._testCaptureCuDualFrame) return await stores._testCaptureCuDualFrame()
         if (dualMonitorIdx == null) dualMonitorIdx = await pickDualMonitorIndex()
         let shot = await callCuDaemonRaw({ action: 'screen', model_only: true, monitor: dualMonitorIdx, modelw: 1470, modelq: 70 }, { timeoutMs: 8000 }).catch(() => null)
         if (!shot || shot.ok === false || !shot.model_b64) {
@@ -2978,7 +2302,8 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
                   : ''
                 const goalAnchor = String(lastUserText || '').trim().slice(0, 1500)
                 const boardNote = persistentLongTask ? `\n\n${buildLiveTaskBoard(inTurnCompactCount)}` : ''
-                const compactMsg = `【轮内上下文交接摘要（上下文接近安全线自动压缩，对齐 Codex async_compaction / Kimi compaction）】\n${sr.text}\n\n【Goal Anchor · 原始目标锚点（压缩后必须继续对齐此目标）】\n${goalAnchor || '继续完成用户本轮最初目标'}${loopNote}${boardNote}`
+                const threadHint = buildThreadHint({ goalHint: goalAnchor, compactCount: inTurnCompactCount + 1 })
+                const compactMsg = `【轮内上下文交接摘要（上下文接近安全线自动压缩，对齐 Codex async_compaction / Kimi compaction）】\n${sr.text}\n\n【Goal Anchor · 原始目标锚点（压缩后必须继续对齐此目标）】\n${goalAnchor || '继续完成用户本轮最初目标'}${loopNote}${boardNote}\n\n${threadHint}`
                 payload.messages = repairDanglingToolCalls([
                   ...sysPart,
                   { role: 'user', content: compactMsg },
@@ -3298,6 +2623,17 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
               sendPayload.tools = sendPayload.tools.map((t: any, i: number, arr: any[]) => (i === arr.length - 1 ? { ...t } : t))
             }
             applyCacheControl(sendPayload.messages, sendPayload.tools)
+            const cdiag = stablePrefixReport(sendPayload.messages, sendPayload.tools, convId ? CACHE_TOOLS_SHA.get(convId) || '' : '')
+            if (cdiag.tools_sha && convId) {
+              CACHE_TOOLS_SHA.set(convId, cdiag.tools_sha)
+              if (CACHE_TOOLS_SHA.size > 200) for (const k of [...CACHE_TOOLS_SHA.keys()].slice(0, 40)) CACHE_TOOLS_SHA.delete(k)
+            }
+            if (cdiag.issues.length && wireDataDir && wireConvId) {
+              appendWire(wireDataDir, wireConvId, 'cache_diag', {
+                turn: wireTurnId, issues: cdiag.issues, system_chars: cdiag.system_chars,
+                tools_chars: cdiag.tools_chars, tools_sha: cdiag.tools_sha,
+              })
+            }
           } else if (convId && !pPrefs.omitPromptCacheKey) {
             sendPayload.prompt_cache_key = `aivoice-${convId}-${usedModel}`
           }
@@ -3459,6 +2795,10 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
       let reasoningStarted = false
       let reasoningChars = 0 // 本轮累计思考字符，硬闸用（防高思考模型把正文额度全烧在 reasoning）
       let reasoningCapped = false
+      let thinkStallHit = false // 思考链原地打转被流中熔断（detectThinkStall），命中后中止本轮并带纠正提示重试
+      let thinkStallChecked = 0
+      let thinkStallReason = ''
+      let thinkStallUnit = ''
       let gotFirstToken = false
       let stalledByIdle = false
       let finishReason = ''
@@ -3593,6 +2933,20 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
             roundReasoning += String(reasonPiece)
             reasoningBuf += String(reasonPiece)
             if (reasoningBuf.length > 4000) reasoningBuf = reasoningBuf.slice(-3600)
+            // 思考链原地打转流中熔断：还没有任何正文产出、已累积足够思考时，每 1200 字复查一次
+            if (!thinkStallHit && !roundContent.length && thinkStallRetried < 2 && roundReasoning.length - thinkStallChecked >= 1200) {
+              thinkStallChecked = roundReasoning.length
+              const ts = detectThinkStall(roundReasoning)
+              // 长度兜底统一交给上方分档 reasoningCapChars（48k/80k/160k/persistent 豁免/显式覆盖）判 reasoning_capped；
+              // 这里只熔断「意图句+动作词反复堆叠」的打转，不把 1~2 万字正常深思考按 loopguard 内置 10k 长度阈值误掐。
+              if (ts && ts.reason !== '思考链过长') {
+                thinkStallHit = true
+                thinkStallReason = String(ts.reason || '')
+                thinkStallUnit = String(ts.unit || '').slice(0, 80)
+                pushEvent({ status: 'think_stall', chars: roundReasoning.length, reason: thinkStallReason })
+                try { controller2.abort() } catch { /* 已断开 */ }
+              }
+            }
           }
         }
         const piece = delta.content
@@ -3698,7 +3052,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
       let roundUsage: { prompt: number; completion: number; cached: number; reasoning?: number; cacheCreate?: number } | null = null
       try {
         while (true) {
-          if (task.cancelled || reasoningCapped) break
+          if (task.cancelled || reasoningCapped || thinkStallHit) break
           const { value, done } = await readChunk()
           if (done) break
           buf += decoder.decode(value, { stream: true })
@@ -3709,7 +3063,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
             const block = buf.slice(0, idx)
             buf = buf.slice(idx + 2)
             consumeSseText(block)
-            if (reasoningCapped || task.cancelled) break
+            if (reasoningCapped || task.cancelled || thinkStallHit) break
           }
         }
         if (!isJsonWholeBody && buf.trim()) consumeSseText(buf)
@@ -3732,7 +3086,9 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
         }
       } catch (e: any) {
         if (firstTokenTimer2) clearTimeout(firstTokenTimer2)
-        if (reasoningCapped && !task.cancelled) {
+        if (thinkStallHit && !task.cancelled) {
+          streamFailed = { status: 0, detail: 'think_stall' }
+        } else if (reasoningCapped && !task.cancelled) {
           streamFailed = { status: 0, detail: 'reasoning_cap' }
         } else if (stalledByIdle && !task.cancelled) {
           pushEvent({
@@ -3783,7 +3139,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
       // 已显式收到 [DONE] 只是 quirky 网关省略 finish_reason 字段时，半截判定不误伤正常结束。
       const emptyThinkEof = !rawToolCalls.length && !roundContent.join('').trim() && reasoningChars > 0
       const partialEofNoFinish = !sawDoneMarker && (roundContent.join('').trim().length > 0 || rawToolCalls.length > 0)
-      if (!streamFailed && !task.cancelled && !reasoningCapped && !finishReason && (emptyThinkEof || partialEofNoFinish)) {
+      if (!streamFailed && !task.cancelled && !reasoningCapped && !thinkStallHit && !finishReason && (emptyThinkEof || partialEofNoFinish)) {
         pushEvent({ status: 'stream_disconnected', detail: 'stream_eof_no_finish', reasoning_chars: reasoningChars, partial: partialEofNoFinish })
         streamFailed = { status: 0, detail: 'stream_eof_no_finish' }
       }
@@ -3795,6 +3151,15 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
       }
       if (streamFailed) {
         accountCurrentAttempt(false)
+        // 思考链原地打转：中止本轮、清屏、注入纠正提示重试（最多 2 次；之后 fail-open 按原错误路径处理）
+        if (streamFailed.detail === 'think_stall' && thinkStallRetried < 2) {
+          thinkStallRetried++
+          pushEvent({ status: 'turn_reset', reset: true })
+          pushEvent({ status: 'think_stall_retry', model: usedModel, reason: thinkStallReason })
+          appendUserHintPreservingRoles(payload.messages, loopNudge(thinkStallUnit, 'reasoning'))
+          noteRetry('think_stall')
+          continue
+        }
         // 思考硬闸命中：同一家、一次性关思考(off)续答一次，不走 failover（DeepSeek low 实测仍会想 1.5 万字烧光预算）。
         if (streamFailed.detail === 'reasoning_cap' && !emptyReplyRetried) {
           emptyReplyRetried = true
@@ -3893,6 +3258,46 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
           finalAnswerText = tip
           turnStatus = 'error'
           break
+        }
+        // 文本级死循环熔断（对齐 ios/loopguard.py；此前 TS 迁移漏接线，检测函数一直是死代码）。
+        // 只拦截「退化尾段」：正常正文头 + 尾部同句/行段/哈希块周期性反复 → 截掉重复尾、回灌纠正提示重试（最多 2 次）。
+        // 从头到尾的纯周期重复（无实质正文头）可能是合法的大段规律性内容（长表格/批量清单/批量填充），
+        // 绝不截断——原样交付仅记 wire，真正的原地打转由 ToolLoopGuard / STALL_ROUNDS 在轮间兜底。
+        if (!forcedFinal && roundText.trim() && textLoopRetried < 2) {
+          const loopHit = detectTextLoop(roundText) || detectHashLoop(roundText)
+          if (loopHit) {
+            const loopUnit = String(loopHit.unit || '')
+            const loopCount = Number(loopHit.count || 1)
+            // detect 只扫尾部 6000 字符窗口：真实重复段必须按 unit 周期从文本末尾向后实测延伸，
+            // 否则 4 万字的纯周期长文会被误判成「正文头 35600 + 重复尾 6000」走重试路径截掉正文。
+            let repChars = Math.min(roundText.length, loopUnit.length * loopCount)
+            if (loopUnit) {
+              const plen = loopUnit.length
+              let i = roundText.length - repChars
+              while (i - plen >= 0 && roundText.slice(i - plen, i) === loopUnit) { repChars += plen; i -= plen }
+            }
+            repChars = Math.min(roundText.length, repChars)
+            const headLen = roundText.length - repChars
+            const isPureRepeat = headLen < 400 || repChars / Math.max(1, roundText.length) > 0.9
+            if (isPureRepeat) {
+              pushEvent({ status: 'text_loop_pass', kind: String(loopHit.kind || ''), count: loopCount, rep_chars: repChars })
+              appendWire(wireDataDir, wireConvId, 'text_loop_pass', { turn: wireTurnId, toolRounds, kind: String(loopHit.kind || ''), count: loopCount, repChars })
+            } else {
+              textLoopRetried++
+              const trimmed = trimTail(roundText, loopUnit, loopCount)
+              const trimmedText = (trimmed || roundText).trim()
+              if (trimmedText && trimmedText !== roundText.trim()) {
+                pushEvent({ status: 'turn_reset', reset: true })
+                pushEvent({ delta: trimmedText })
+                payload.messages.push({ role: 'assistant', content: trimmedText })
+              }
+              payload.messages.push({ role: 'user', content: loopNudge(loopUnit, String(loopHit.kind || '')) })
+              pushEvent({ status: 'text_loop_retry', kind: String(loopHit.kind || ''), count: loopCount, model: usedModel })
+              noteRetry('text_loop')
+              appendWire(wireDataDir, wireConvId, 'text_loop', { turn: wireTurnId, toolRounds, kind: String(loopHit.kind || ''), count: loopCount })
+              continue
+            }
+          }
         }
         // 高思考模型常见翻车：reasoning 把 max_tokens 烧光（finish_reason=length），正文一个字没出就结束。
         // 像 ChatGPT 那样先保持 high/xhigh 原档、临时抬高 max_tokens 续答一次；仍空才一次性关思考(off)兜底，绝不静默交白卷。
@@ -4239,7 +3644,7 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
           traceEntries.push({ name: 'ws_progress', args: call.args || {}, result: `${title}：${message}`.slice(0, 300) })
           return { ok: true, summary: title || message.slice(0, 40), for_model: `进展已展示给用户：${title || message.slice(0, 40)}。继续当前任务。`, label: '进展播报' }
         }
-        if (call.name === 'ask_choice') return handleAskChoice(call.args, convId, pushEvent)
+        if (call.name === 'ask_choice') return handleAskChoice(call.args, convId, pushEvent, toolCtx)
         if (call.name === 'ws_browser') return handleBrowserTool(call.args, convId, pushEvent, { wsId: String(execBody.ws_id || ''), cfgStore: (runCtx || toolCtx).cfgStore })
         if (call.name === 'cu_desktop') {
           if (!cuTurnActive) {
@@ -4290,6 +3695,9 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
           }
           return cuRes
         }
+        if (call.name === 'apply_patch') {
+          return handleApplyPatchTool(call.name, call.args || {}, convId, runCtx || toolCtx, pushEvent)
+        }
         if (call.name === 'ws_write_file' || call.name === 'ws_edit_file') {
           const isAppendWrite = call.name === 'ws_write_file' && (call.args?.append === true || String(call.args?.append || '').toLowerCase() === 'true')
           if (call.name === 'ws_write_file' && !isAppendWrite) {
@@ -4311,7 +3719,10 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
                 existedCharsBeforeTurn: preChars,
                 alreadyFullWrittenThisTurn: fullWritePaths.has(relNorm),
                 alreadyNudgedThisTurn: rewriteNudgedPaths.has(relNorm),
-                userWantsFullFile: wantsExplicitFullFile(String(lastUserTextForCu || '')),
+                // 兑现 rewrite_guard 拦截文案承诺的 full_rewrite=true 放行通道（同路径本轮首次生效，重复整写仍拦）；
+                // 用户显式说「重写/全文」时照旧无条件放行。
+                userWantsFullFile: wantsExplicitFullFile(String(lastUserTextForCu || ''))
+                  || (!!call.args?.full_rewrite && !fullWritePaths.has(relNorm)),
               })
               if (decision.block) {
                 rewriteNudgedPaths.add(relNorm)
@@ -4519,7 +3930,9 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
         }
         // 长任务状态追踪：写盘成功记文件与轮次；跑过构建/测试/语法检查记验证轮次。
         if ((result.ok !== false || result.syntax_error) && isWriteTool(call.name)) {
-          const paths = [call.args?.path, ...(Array.isArray(call.args?.paths) ? call.args.paths : [])].filter((x) => typeof x === 'string' && x.trim())
+          const paths: string[] = Array.isArray((result as any).touchedPaths) && (result as any).touchedPaths.length
+            ? (result as any).touchedPaths.map(String)
+            : [call.args?.path, ...(Array.isArray(call.args?.paths) ? call.args.paths : [])].filter((x) => typeof x === 'string' && x.trim())
           for (const p of paths) {
             if (!modifiedSet.has(p)) {
               modifiedSet.add(p)
@@ -4677,6 +4090,25 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
           doneEv.exit = result.exit
         }
         pushEvent({ tool: doneEv })
+        // 多文件 apply_patch 的其余文件：按现有工具完成事件逐个下发，让双端时间线与底部文件改动卡收齐每个文件
+        if (Array.isArray((result as any).uiExtraTools)) {
+          ((result as any).uiExtraTools as any[]).forEach((t, i) => {
+            if (!t || typeof t !== 'object') return
+            pushEvent({
+              tool: {
+                id: `${String(call.id || '')}_x${i}`,
+                path: typeof t.path === 'string' ? t.path : undefined,
+                ok: t.ok !== false,
+                name: String(t.name || 'ws_edit_file'),
+                label: String(t.label || ''),
+                status: 'done',
+                summary: String(t.summary || ''),
+                ...(t.diff ? { diff: t.diff } : {}),
+                ...(t.syntax_error ? { syntax_error: t.syntax_error } : {}),
+              },
+            })
+          })
+        }
         if (result.preview) pushEvent({ preview: result.preview })
         if (result.todo) {
           pushEvent({ todo: result.todo })
@@ -5069,408 +4501,6 @@ async function* chatEvents(body: Cfg, stores: ChatStores, task: ChatTask, resume
   if (!task.cancelled && convId && finalAnswerText.trim() && !resumeState?.messages?.length) {
     void precompactNextTurn({ convId, valid, finalText: finalAnswerText, chatCfg, modelName, stores, cfg })
   }
-}
-
-// 写工具确认闸门（main.py:9909-9994 对齐：perm ask/auto+exists/会话放行）
-async function handleWriteTool(name: string, args: Cfg, convId: string, ctx: any, emit: (ev: any) => void): Promise<Cfg> {
-  const wsrow = wsGet(ctx.store, String(ctx.body.ws_id || ''))
-  if (!wsrow) {
-    return {
-      summary: '没有工作区',
-      for_model: '当前会话没有绑定工作区，写入中止。请告诉用户：点输入栏的「工作区」按钮，选择或新建一个工作区（从已开放的文件夹里挑），然后再试。',
-    }
-  }
-  let rel = String(args.path || '')
-  let content: string | null = null
-  if (name === 'ws_write_file') {
-    if (!rel || typeof args.content !== 'string') {
-      return { summary: '参数不全', for_model: 'ws_write_file 需要 path（相对路径）和 content（append=true 时为追加片段，否则为完整新内容）。', ok: false }
-    }
-    content = args.content
-  } else {
-    const r = wsApplyEdits(wsrow, args)
-    if (r.err || r.content === null) {
-      return { summary: '编辑未生效', for_model: r.err || '编辑失败。', label: '工作区 › 编辑 ' + (r.rel || '?'), ok: false, quiet: true }
-    }
-    content = r.content
-    rel = rel || r.rel
-  }
-
-  const { target } = wsResolve(wsrow, rel)
-  const exists = !!target && existsSync(target)
-  /* 授权只认「一个旋钮」：显式设过 perm_mode 就完全以它为准，工作区 perm 不再插一脚。
-     判定表在 lib/permissions.ts 的 needConfirmWrite（plan 已在 allows() 拦掉，走不到这里）。
-     没设过 perm_mode 的老配置仍走工作区 perm，行为不变。
-     mode 每次工具调用时实时重读配置：用户中途切到「完全访问」立即生效，
-     不用等下一轮——恢复旧任务（resume）时也不会拿着发起那会的旧档位弹卡。 */
-  const freshCfg = loadConfig(ctx.cfgStore)
-  const mode = officePermMode(ctx.body) || permMode(freshCfg)
-  const perm = wsPerm(wsrow)
-  const explicit = !!ctx.body?.office_perm_mode || !!String(freshCfg?.perm_mode || '').trim()
-  let needConfirm = explicit ? needConfirmWrite(mode as any) : perm === 'ask' || (perm === 'auto' && exists)
-  if (needConfirm && sessionApproved(convId, name)) needConfirm = false
-
-  if (!needConfirm) {
-    const result = await runTool(name, args, ctx)
-    if (!explicit && perm === 'auto') {
-      result.for_model = (result.for_model || '') + '\n（自动审核模式：新建文件已直接写入；之后覆盖已有文件仍会先请用户确认。）'
-    }
-    return result
-  }
-
-  const card: Cfg = {
-    conv_id: convId,
-    tool: name,
-    ws: wsrow.name,
-    path: rel,
-    exists,
-    chars: content.length,
-    preview: String(content).slice(0, 1500),
-  }
-  const approved = await waitConfirm(card, convId, name, emit)
-  if (!approved) {
-    return {
-      summary: '用户未批准写入',
-      for_model: '用户拒绝（或超时未确认）了这次文件写入。不要重复尝试同样的写入；先问清楚用户想怎么改。',
-      ok: false,
-    }
-  }
-  return runTool(name, args, ctx)
-}
-
-// 命令执行确认闸门（main.py:10058+ 对齐：perm ask=弹确认卡展示命令全文；auto/full=放行）
-async function handleRunCommand(args: Cfg, convId: string, ctx: any, emit: (ev: any) => void): Promise<Cfg> {
-  const wsrow = wsGet(ctx.store, String(ctx.body.ws_id || ''))
-  if (!wsrow) {
-    return {
-      summary: '没有工作区',
-      for_model: '当前会话没有绑定工作区，命令执行中止。请告诉用户先点输入栏的「工作区」按钮绑定一个文件夹。',
-    }
-  }
-  const command = String(args.command || '').trim()
-  if (!command) {
-    return { summary: '缺少命令', for_model: 'ws_run_command 需要 command 参数（要执行的命令文本）。', ok: false }
-  }
-  /* 命令闸门按风险分级判定（needConfirmCommand）：
-     auto 只放只读/普通命令，危险与碰密钥的仍弹卡——之前 auto 等于 bypass，rm -rf 都不问，
-     和界面上写的「危险操作才问」对不上。acceptEdits 只放只读命令。
-     档位实时重读配置，中途切换立即生效（与写文件闸门一致）。 */
-  const freshCfg = loadConfig(ctx.cfgStore)
-  const mode = officePermMode(ctx.body) || permMode(freshCfg)
-  const perm = wsPerm(wsrow)
-  const explicit = !!ctx.body?.office_perm_mode || !!String(freshCfg?.perm_mode || '').trim()
-  const risk = commandRisk(command, String(args.kind || 'cmd')).level
-  let needConfirm = explicit ? needConfirmCommand(mode as any, risk) : perm === 'ask'
-  if (needConfirm && sessionApproved(convId, 'ws_run_command')) needConfirm = false
-  if (!needConfirm) return runTool('ws_run_command', args, ctx)
-  const card: Cfg = {
-    conv_id: convId,
-    tool: 'ws_run_command',
-    ws: wsrow.name,
-    path: command.slice(0, 200),
-    preview: command.slice(0, 1500),
-  }
-  const approved = await waitConfirm(card, convId, 'ws_run_command', emit)
-  if (!approved) {
-    return {
-      summary: '用户未批准执行',
-      for_model: '用户拒绝（或超时未确认）了这条命令的执行。不要重复尝试同样的命令；先问清楚用户想怎么做。',
-      ok: false,
-    }
-  }
-  return runTool('ws_run_command', args, ctx)
-}
-
-// persistent 档专属「人工闸门守候」：遇到登录/扫码/验证码时，不碰键鼠，用本地 UIA 控件表与窗口状态检测，
-// 用户完成验证后自动清除接管冷却并续跑；90s 超时或非 persistent 档则立即交还人类。
-async function execDesktopWithGateWatch(args: Cfg, convId: string, toolCtx: any, emit: (ev: any) => void, thinkLevel: string): Promise<Cfg> {
-  // 纯模型模式：不做本地词表判定的自动闸门守候——是否等待人工环节由模型看帧自主决策（对齐 freefall/Skydive）
-  if (isCuFreeMode()) return runTool('cu_desktop', args, toolCtx)
-  const res = await runTool('cu_desktop', args, toolCtx)
-  if (res?.ok === false) return res
-  const action = String(args.action || '').toLowerCase()
-  const procName = /process=([^\s。]+)/.exec(String(res?.for_model || ''))?.[1] || ''
-  let gateHit = String(res?.for_model || '').includes('【人工闸门')
-  // focus_app / launch / activate 内部已做闸门词表探测并在 for_model 带【人工闸门】标记（上方已检查）；不再重复跑 UIA tree 探针拖慢焦点切换
-  if (!gateHit) return res
-
-  emit({ cu: { phase: 'waiting_human', conv_id: convId, action: 'gate_watch', detail: '检测到需要登录/验证，请在电脑上操作（最长守候 90 秒），完成后自动继续…', ts: Date.now() } })
-  const deadline = Date.now() + 90_000
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 800))
-    if (toolCtx?.body?.cancelled || computerUseStatus().aborted_until > Date.now()) break
-    const probe = await runTool('cu_desktop', { action: 'tree', ...(procName ? { match: procName } : {}) }, toolCtx)
-    if (!String(probe?.for_model || '').includes('【人工闸门') && detectHumanGate(String(probe?.for_model || '')) === '') {
-      await resumeAfterHumanGate()
-      emit({ cu: { phase: 'resumed', conv_id: convId, action: 'gate_watch', detail: '人工验证已完成，自动继续任务', ts: Date.now() } })
-      return {
-        ok: true, summary: '人工验证已完成',
-        for_model: '用户已在电脑上完成登录/验证，主界面已就绪。请立即基于当前窗口继续执行原任务（如发送消息），不要重复启动应用或再次等待。',
-      }
-    }
-  }
-  emit({ cu: { phase: 'paused', conv_id: convId, action: 'gate_watch', reason: 'gate_timeout', summary: '已暂停：等待人工登录超时', ts: Date.now() } })
-  return {
-    ok: false, summary: '等待人工登录超时',
-    for_model: '已守候 90 秒仍未完成登录/验证。请明确告知用户需要先手动完成登录，待用户回复“继续”后再接着执行原任务。',
-  }
-}
-
-function desktopNeedsConfirm(cfg: Cfg, convId: string, args: Cfg, dataDir = ''): boolean {
-  if (!isComputerUseDangerous(args, dataDir)) return false
-  const mode = permMode(cfg)
-  const explicit = !!String(cfg?.perm_mode || '').trim()
-  // 完全访问（bypass）档跳过确认；其余档位都确认（桌面操作影响面大，比写文件更该谨慎）
-  const needConfirm = explicit ? mode !== 'bypass' : true
-  return needConfirm && !sessionApproved(convId, 'cu_desktop')
-}
-
-async function finalizeStreamedCuBatch(
-  out: { results: Array<{ step: number; action: string; ok: boolean; detail?: any }>; aborted: string; paused?: string; total: number; elapsed_ms: number },
-  toolCtx: any,
-  convId = '',
-  filmFrames: Array<{ url: string; label: string }> = [],
-): Promise<Cfg> {
-  const { results, aborted, paused, total, elapsed_ms } = out
-  let stopKind: CuSegmentStopKind = ''
-  if (paused) {
-    stopKind = paused === 'visual_checkpoint' || paused === 'dialog_opened' || paused === 'expect_mismatch' ? paused : 'window_changed'
-  } else if (aborted) {
-    const lastExecuted = results.filter((r) => !r.detail?.skipped).slice(-1)[0]
-    stopKind = out.aborted === 'human_takeover' || lastExecuted?.detail?.interrupted === 'human_takeover' ? 'human_takeover' : 'fail'
-  }
-  const dataDir = String(toolCtx?.cfgStore?.dataDir || '')
-  const anyWrite = results.some((r) => r.ok && !r.detail?.skipped && isComputerUseDangerous({ action: r.action }, dataDir))
-  let shot: Cfg | null = null
-  if (anyWrite || stopKind) {
-    try {
-      shot = await captureCuSegmentFrame({ convId, dataDir, cfgStore: toolCtx?.cfgStore, logUsage: (entry: Cfg) => { try { toolCtx?.store?.logUsage?.(entry) } catch { /* 忽略 */ } } })
-    } catch { /* 补帧失败不影响结果 */ }
-  }
-  const failed = results.find((r) => !r.ok && !r.detail?.skipped)
-  const base = buildCuSegmentOutcome({
-    results, total, elapsed: elapsed_ms, stopKind,
-    stopText: aborted && !paused ? `${aborted}${failed?.detail?.summary ? `（${failed.detail.summary}）` : ''}` : '',
-    shot,
-  })
-  return attachCuFilmstripToOutcome(base, filmFrames, shot)
-}
-
-// computer use 桌面操控闸门：截图/列窗口/读控件树/读剪贴板是只读，直接执行；
-// 点击/输入/按键/滚动/拖拽/窗口/启动/批量写操作会改变桌面状态，走确认卡（安全默认值：默认权限也需要用户过目）。
-async function handleDesktopTool(args: Cfg, convId: string, toolCtx: any, emit: (ev: any) => void, thinkLevel = 'auto'): Promise<Cfg> {
-  const action = String(args.action || '').toLowerCase()
-  if (!desktopNeedsConfirm(loadConfig(toolCtx.cfgStore), convId, args, String(toolCtx?.cfgStore?.dataDir || ''))) {
-    return execDesktopWithGateWatch(args, convId, toolCtx, emit, thinkLevel)
-  }
-  const stepBrief = (s: any) => {
-    const sa = String(s?.action || '')
-    if (sa === 'type') return `输入「${String(s.text || '').slice(0, 120)}」`
-    if (sa === 'wechat_send') return `微信发消息给「${s.match || ''}」：「${String(s.text || '').slice(0, 120)}」`
-    if (sa === 'click') return s.target ? `点击控件 ${s.target}` : `点击 (${s.x ?? 0}, ${s.y ?? 0})`
-    if (sa === 'key') return `${Array.isArray(s.files) && s.files.length ? `粘贴 ${s.files.length} 个文件并` : ''}按键 ${[s.ctrl ? 'Ctrl' : '', s.alt ? 'Alt' : '', s.shift ? 'Shift' : '', s.win ? 'Win' : '', s.keys || ''].filter(Boolean).join('+')}`
-    return `${sa} ${s.match || s.target || s.text || ''}`.trim()
-  }
-  const detail = action === 'type' ? String(args.text || '').slice(0, 400)
-    : action === 'key' ? `${Array.isArray(args.files) && args.files.length ? `粘贴 ${args.files.length} 个文件并` : ''}按键 ${[args.ctrl ? 'Ctrl' : '', args.alt ? 'Alt' : '', args.shift ? 'Shift' : '', args.win ? 'Win' : '', String(args.keys || '')].filter(Boolean).join('+')}`
-    : action === 'click' ? (args.target ? `控件 ${args.target}（UIA/坐标）` : `坐标 (${args.x ?? 0}, ${args.y ?? 0}) ${args.button ? '右键' : '左键'}${args.clicks > 1 ? ' ×' + args.clicks : ''}`)
-    : action === 'scroll' ? `在 (${args.x ?? 0}, ${args.y ?? 0}) 滚动 ${args.delta ?? -3} 格`
-    : action === 'drag' ? `从 (${args.x ?? 0}, ${args.y ?? 0}) 拖到 (${args.to_x ?? 0}, ${args.to_y ?? 0})`
-    : action === 'activate' || action === 'window' ? `${args.op || '激活'}「${String(args.match || '')}」`
-    : action === 'launch' ? String(args.path || args.target || '')
-    : action === 'uia' ? `${args.op || 'invoke'} 控件 ${args.target || ''} ${args.text || ''}`
-    : action === 'batch' ? (Array.isArray(args.steps) ? args.steps.slice(0, 8).map((s: any, i: number) => `${i + 1}. ${stepBrief(s)}`).join('\n') : '批量操作')
-    : action === 'clipboard' ? String(args.text || '').slice(0, 400)
-    : JSON.stringify(args).slice(0, 400)
-  const card: Cfg = {
-    conv_id: convId,
-    tool: 'cu_desktop',
-    ws: '真实桌面',
-    path: `桌面操作 · ${action}`,
-    preview: detail,
-  }
-  const approved = await waitConfirm(card, convId, 'cu_desktop', emit)
-  if (!approved) {
-    return {
-      ok: false,
-      summary: '用户未批准桌面操作',
-      for_model: '用户拒绝（或超时未确认）了这次桌面操作。不要重复尝试；先问清楚用户想怎么做。',
-    }
-  }
-  return execDesktopWithGateWatch(args, convId, toolCtx, emit, thinkLevel)
-}
-
-// ws_browser：优先在服务端独立无头 Chrome 的同一页面会话里执行 eval/click/key 与截图（不依赖桌面窗口可见性）；
-// Chrome 不可用时回落桌面右侧「预览」面板 postMessage 桥（动作事件立即经 SSE 推给 PanelPreview，再 POST 回 /api/browser/state）。
-export async function handleBrowserTool(args: Cfg, convId: string, emit: (ev: any) => void, ctx?: { wsId?: string; cfgStore?: any }): Promise<Cfg> {
-  const action = String(args.action || 'status').trim().toLowerCase()
-  const ACT = new Set(['key', 'click', 'eval', 'play', 'stop', 'status', 'screenshot', 'view'])
-  if (!ACT.has(action)) {
-    return { summary: '未知动作', for_model: `ws_browser 动作「${action}」不存在。可用：key / click / eval / play / stop / status / screenshot / view。`, ok: false }
-  }
-  const shotAct = action === 'screenshot' || action === 'view'
-  const evalWantsShot = action === 'eval' && args.screenshot === true
-  const expectShot = shotAct || evalWantsShot
-  const cdpArgs: Cfg = { ...args }
-  const wsId = String(ctx?.wsId || '')
-  const ticket = wsId && ctx?.cfgStore ? previewTicketFor(ctx.cfgStore, wsId) : ''
-  if (!String(cdpArgs.url || '').trim()) {
-    const snap = getConvPreviewSnapshot(convId)
-    if (ticket && snap.lastHtmlRel) {
-      const u = `/api/preview/${ticket}/${wsId}/${snap.lastHtmlRel}`
-      const curPath = (snap.url.startsWith('http') ? (() => { try { return new URL(snap.url).pathname } catch { return '' } })() : snap.url).split('?')[0] || ''
-      if (!curPath.endsWith('/' + snap.lastHtmlRel.replace(/^\/+/, ''))) {
-        notePreviewOpened(convId, u)
-        cdpArgs.url = u
-      }
-    }
-  } else {
-    const raw = String(cdpArgs.url).trim().replace(/\\/g, '/')
-    if (!/^https?:\/\//i.test(raw) && !raw.startsWith('/') && ticket) {
-      cdpArgs.url = `/api/preview/${ticket}/${wsId}/${raw.replace(/^\/+/, '')}`
-    }
-  }
-
-  const snap0 = getConvPreviewSnapshot(convId)
-  const hasKnownPage = !!String(cdpArgs.url || '').trim() || !!snap0.url || !!(ticket && snap0.lastHtmlRel)
-  // 没有已知目标页面时不截 about:blank 空白页：直接回落右侧 UI 预览桥截当前预览面板
-  let st = hasKnownPage ? await runCdpBrowserAction(convId, cdpArgs) : null
-  if (!st) {
-    const runBridge = async (payloadArgs: Cfg, wantShotImg: boolean, ms: number) => {
-      const bridgeId = `br_${randomBytes(8).toString('hex')}`
-      emit({ browser: { ...payloadArgs, conv_id: convId, bridge_id: bridgeId } })
-      return requestBrowserState(convId, ms, bridgeId, wantShotImg)
-    }
-    const shotPreJs = shotAct ? String(args.js || '').trim() : ''
-    if (evalWantsShot || shotPreJs) {
-      const preSt = await runBridge({ ...args, action: 'eval', screenshot: false, ...(shotPreJs ? { js: shotPreJs } : {}) }, false, 8000)
-      if (!preSt) {
-        st = null
-      } else if (preSt.error) {
-        st = preSt
-      } else {
-        const shSt = await runBridge({ ...args, action: 'screenshot' }, true, 15000)
-        st = shSt
-          ? { ...shSt, eval_result: preSt.eval_result !== undefined ? preSt.eval_result : shSt.eval_result, error: shSt.error || '' }
-          : { ...preSt, error: '预览桥截图超时未回执' }
-      }
-    } else {
-      st = await runBridge(args, shotAct, shotAct ? 15000 : 8000)
-    }
-    if (!st) {
-      return {
-        summary: '自检浏览器与预览桥均未回传',
-        page_errors: [],
-        for_model: `本次没有拿到浏览器自检回执（不代表用户看不到页面，右侧预览可能仍在正常展示）。不要连续刷相同失败截图空转；若刚改过代码或页面状态可稍后重试一次 ws_browser ${action}。也不要运行 npm install puppeteer/playwright、探测 Program Files 或自写脚本下载浏览器。若多次环境性失败仍无回执，直接交付当前文件并如实说明截图验证缺口，请用户看右侧预览效果。`,
-        ok: false,
-      }
-    }
-    if (!st.page_errors && Array.isArray(st.log)) {
-      st.page_errors = st.log.filter((l) => /ONERROR|REJECT|^ERROR /.test(String(l))).map(String).slice(-10)
-    }
-  }
-  const lines: string[] = []
-  if (st.control) {
-    lines.push(`操作权：${st.control === 'user' ? '用户已接管（你的动作会被拦下，等用户交还或请他点「交还给 AI」）' : st.control === 'ai' ? 'AI 操作中' : '空闲'}`)
-  }
-  if (st.url) lines.push(`页面：${st.url}`)
-  if (typeof st.score === 'number') lines.push(`分数/状态值：${st.score}`)
-  if (st.title) lines.push(`标题：${st.title}`)
-  if (st.eval_result !== undefined) {
-    const er = String(st.eval_result)
-    lines.push(`eval 结果：${er.length > 4000 ? `${er.slice(0, 4000)}…（已截断，原 ${er.length} 字，请缩小查询范围或只返回关键字段）` : er}`)
-  }
-  if (st.error) lines.push(`动作错误：${st.error}`)
-  if (Array.isArray(st.page_errors) && st.page_errors.length) lines.push(`页面运行报错（需修复）：${st.page_errors.slice(0, 8).join(' | ')}`)
-  if (Array.isArray(st.log) && st.log.length) lines.push(`运行日志（末 20 条）：\n${st.log.slice(-20).join('\n')}`)
-  if (st.text) lines.push(`页面文本：${st.text.slice(0, 800)}`)
-  const out: Cfg = {
-    summary: `浏览器 ${action}${typeof st.score === 'number' ? ' · 分数 ' + st.score : ''}`,
-    for_model: `【自检浏览器】action=${action} ${st.error ? '未完成' : '已执行'}。\n${lines.join('\n')}`,
-    ok: !st.error,
-    page_errors: st.page_errors || [],
-    label: '预览 › ' + action,
-  }
-  if (expectShot) {
-    if (st.screenshot && !st.error) {
-      out.ok = true
-      out.model_images = [{ url: st.screenshot }]
-      out.for_model = `【自检浏览器】已附最新渲染截图（含 Canvas/WebGL 与页面 UI 合成画面，下方附页面文本与报错）。\n${lines.join('\n')}\n请直接对照检查：①主体完整入镜且构图突出（不被边缘切掉或前景遮挡）；②曝光不过曝发白洗平、不死黑；③材质细节清晰有层次；④文字与背景对比度足够且不被裁切。要检查动画其它时刻/机位，下一次直接用 action=screenshot 带 js 参数先改状态再截图（一次调用完成），或用 action=eval 加 screenshot:true。${/正在加载|正在唤醒|加载中/.test(String(st.text || '')) ? '\n注意：页面文本仍含加载中字样，若画面看着像加载层可稍后传 settle_ms=3000 再截一次确认。' : ''}`
-    } else {
-      out.ok = false
-      out.for_model = `预览截图本次未成功（${st.error || '截图通道未返回图像'}）。\n${lines.join('\n')}\n不要连续刷相同失败截图空转；若刚修改了文件（会自动重载最新代码）或刚修复了上方报错，可以再截图复检。不要运行 npm install puppeteer/playwright、探测 Program Files 或自写脚本下载浏览器。若多次尝试仍拿不到截图，直接交付现有文件给用户看右侧预览，并如实说明未拿到自检截图。`
-    }
-  }
-  return out
-}
-
-// ask_choice 方案卡（main.py:10089-10163 对齐）
-async function handleAskChoice(args: Cfg, convId: string, emit: (ev: any) => void): Promise<Cfg> {
-  const rawOpts = Array.isArray(args.options) ? args.options : []
-  const opts: any[] = []
-  for (let i = 0; i < rawOpts.length && opts.length < 6; i++) {
-    const o = rawOpts[i]
-    if (!o || typeof o !== 'object') continue
-    const title = String(o.title || '').trim()
-    if (!title) continue
-    opts.push({
-      id: String(o.id || String.fromCharCode(97 + i)).slice(0, 24),
-      title: title.slice(0, 60),
-      detail: String(o.detail || '').slice(0, 300),
-      recommended: !!o.recommended,
-    })
-  }
-  if (opts.length && !opts.some((o) => o.recommended)) opts[0]!.recommended = true
-  const question = String(args.question || '').trim().slice(0, 300) || '请选择一个方案'
-  if (opts.length < 2) {
-    return {
-      summary: '选项不足',
-      for_model: 'ask_choice 至少需要 2 个有效选项。请改为直接问用户想要什么，不要重复调用。',
-      ok: false,
-    }
-  }
-  const card: Cfg = {
-    conv_id: convId,
-    question,
-    options: opts,
-    context: String(args.context || '').slice(0, 600),
-    allow_custom: args.allow_custom !== false,
-    ws: '',
-  }
-  if (args.background === true) {
-    // 后台提问：立刻返回，卡片留在界面；用户作答后由 onBgChoiceAnswered 自动续跑送回答案
-    const cid = randomBytes(6).toString('hex')
-    card.id = cid
-    card.background = true
-    registerBgChoice({ id: cid, convId, question, options: opts, ts: Date.now() })
-    emit({ choice: card })
-    return {
-      ok: true,
-      summary: `后台提问已发出（${cid}）`,
-      for_model: `问题已作为后台卡片展示给用户（ID=${cid}）。你可以先继续做别的，不必等待；用户作答后答案会自动送回，届时再据此继续。`,
-      label: '后台提问',
-      background_choice_id: cid,
-    }
-  }
-  const chosen = await waitChoice(card, emit)
-  if (chosen === null) {
-    return {
-      summary: '用户未选择',
-      for_model: '用户超时未选择或取消了选择。不要替他拍板；用一句话问他倾向哪个方案，等他回答。',
-      ok: false,
-    }
-  }
-  const custom = String(chosen.custom || '').trim()
-  const pickId = String(chosen.option_id || '')
-  const picked = opts.find((o) => o.id === pickId)
-  let human: string
-  if (custom) human = '用户没有选预设方案，而是自定义回答：' + custom.slice(0, 800)
-  else if (picked) {
-    human = `用户选择了方案「${picked.title}」（id=${picked.id}）。`
-    if (picked.detail) human += `方案说明：${picked.detail}`
-  } else human = '用户取消了选择，没有给出答案。'
-  if (custom || picked) human += ' 这是最终拍板：直接按这个决定继续执行，不要就同一决定再调 ask_choice 追问确认。'
-  return { summary: human.slice(0, 120), for_model: human, ok: true, choice: chosen }
 }
 
 // —— 路由（main.py:11259-11328 + 13563 + 16535 对齐）——

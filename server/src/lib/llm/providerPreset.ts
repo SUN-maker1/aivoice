@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import presetJson from '../../data/providers-preset.json'
 import { loadConfig, normalizeConfig, saveConfig, type Cfg, type ConfigStore } from '../../config.js'
 import { isWorkbuddyProvider, workbuddyRelayBaseUrl } from './workbuddyRelay.js'
+import { isZcodeProvider, zcodeRelayBaseUrl } from './zcodeRelay.js'
 
 type PresetShape = {
   version?: number
@@ -26,7 +27,7 @@ function findLocalProvider(local: Cfg[], target: Record<string, any>): Cfg | und
     if (byName) return byName
   }
   if (tbase) {
-    return local.find((p) => !isWorkbuddyProvider(p) && String(p?.base_url || '').trim().toLowerCase() === tbase)
+    return local.find((p) => !isWorkbuddyProvider(p) && !isZcodeProvider(p) && String(p?.base_url || '').trim().toLowerCase() === tbase)
   }
   return undefined
 }
@@ -52,6 +53,11 @@ export function applyProvidersPreset(store: ConfigStore): boolean {
         fresh.base_url = workbuddyRelayBaseUrl()
         if (!fresh.api_key) fresh.api_key = `wbrelay_${randomBytes(24).toString('hex')}`
       }
+      if (isZcodeProvider(fresh)) {
+        fresh.zcode = 'plan'
+        fresh.base_url = zcodeRelayBaseUrl()
+        if (!fresh.api_key) fresh.api_key = `zcrelay_${randomBytes(24).toString('hex')}`
+      }
       nextProviders.push(fresh)
       continue
     }
@@ -67,6 +73,11 @@ export function applyProvidersPreset(store: ConfigStore): boolean {
       merged.workbuddy = 'ai'
       merged.base_url = workbuddyRelayBaseUrl()
       if (!merged.api_key) merged.api_key = `wbrelay_${randomBytes(24).toString('hex')}`
+    }
+    if (isZcodeProvider(match) || isZcodeProvider(template)) {
+      merged.zcode = 'plan'
+      merged.base_url = zcodeRelayBaseUrl()
+      if (!merged.api_key) merged.api_key = `zcrelay_${randomBytes(24).toString('hex')}`
     }
     nextProviders.push(merged)
   }

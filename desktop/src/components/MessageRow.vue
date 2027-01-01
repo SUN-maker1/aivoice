@@ -111,9 +111,59 @@ const emit = defineEmits<{
 
 /* 图片点击放大：用户发的图/AI 生成的图都能点开看大图（独立于 HTML 预览的 previewSrc） */
 const imgPreview = ref('')
-function openImgPreview(src: string) { imgPreview.value = src }
+/** 打开瞬间被点缩略图的屏幕矩形：大图从它那里「长出来」、关闭时收回它（FLIP），不再是生硬硬切 */
+let lbFromRect: { left: number; top: number; width: number; height: number } | null = null
+function openImgPreview(src: string, e?: Event) {
+  const el = (e?.currentTarget as HTMLElement | null) || null
+  const r = el && typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null
+  lbFromRect = r && r.width > 0 && r.height > 0 ? { left: r.left, top: r.top, width: r.width, height: r.height } : null
+  imgPreview.value = src
+}
 function closeImgPreview() { imgPreview.value = '' }
 function onImgPreviewKey(e: KeyboardEvent) { if (e.key === 'Escape') closeImgPreview() }
+function lbMotionReduced(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+/** 缩略图 ↔ 大图 的 FLIP 关键帧（按当前真实布局算位移/缩放，窗口缩放或图片尺寸不同也准确） */
+function lbFlipFrames(img: HTMLElement | null): { from: Keyframe; to: Keyframe } | null {
+  if (!img || !lbFromRect || typeof img.getBoundingClientRect !== 'function') return null
+  const r = img.getBoundingClientRect()
+  if (!r.width || !r.height) return null
+  const sx = Math.max(0.15, Math.min(1, lbFromRect.width / r.width))
+  const sy = Math.max(0.15, Math.min(1, lbFromRect.height / r.height))
+  const dx = lbFromRect.left + lbFromRect.width / 2 - (r.left + r.width / 2)
+  const dy = lbFromRect.top + lbFromRect.height / 2 - (r.top + r.height / 2)
+  return {
+    from: { transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`, opacity: 0.55 },
+    to: { transform: 'translate(0, 0) scale(1, 1)', opacity: 1 },
+  }
+}
+function onImgLbEnter(el: Element, done: () => void) {
+  const box = el as HTMLElement
+  if (lbMotionReduced() || typeof box.animate !== 'function') { done(); return }
+  const img = box.querySelector('img')
+  box.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 220, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' })
+  const frames = lbFlipFrames(img)
+  const anim = frames
+    ? img?.animate?.([frames.from, frames.to], { duration: 280, easing: 'cubic-bezier(0.2, 0.9, 0.25, 1)' })
+    : img?.animate?.([{ opacity: 0, transform: 'scale(0.92)' }, { opacity: 1, transform: 'scale(1)' }], { duration: 220, easing: 'cubic-bezier(0.2, 0.9, 0.25, 1)' })
+  if (!anim) { done(); return }
+  anim.onfinish = () => done()
+  anim.oncancel = () => done()
+}
+function onImgLbLeave(el: Element, done: () => void) {
+  const box = el as HTMLElement
+  if (lbMotionReduced() || typeof box.animate !== 'function') { done(); return }
+  const img = box.querySelector('img')
+  box.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 180, easing: 'ease-in', fill: 'forwards' })
+  const frames = lbFlipFrames(img)
+  const anim = frames
+    ? img?.animate?.([frames.to, frames.from], { duration: 190, easing: 'cubic-bezier(0.4, 0, 0.2, 1)', fill: 'forwards' })
+    : img?.animate?.([{ opacity: 1, transform: 'scale(1)' }, { opacity: 0, transform: 'scale(0.94)' }], { duration: 160, easing: 'ease-in', fill: 'forwards' })
+  if (!anim) { done(); return }
+  anim.onfinish = () => done()
+  anim.oncancel = () => done()
+}
 watch(imgPreview, (v) => {
   if (v) window.addEventListener('keydown', onImgPreviewKey)
   else window.removeEventListener('keydown', onImgPreviewKey)
@@ -164,7 +214,33 @@ function formatCitationLinks(text: string): string {
 function cleanBodyForView(text: string): string {
   return formatCitationLinks(humanize(stripFakeToolText(text)))
 }
-const cleanContent = computed(() => cleanBodyForView(props.content || ''))
+/** 抽样哈希（隔 97 字取一）：给流式期间的高频缓存键用，避免 O(全文) 逐字符哈希/拼接 */
+function sampledTextHash(s: string): number {
+  let h = 0
+  for (let i = 0; i < s.length; i += 97) h = (h * 31 + s.charCodeAt(i)) | 0
+  return h
+}
+/* 流式期间全文清洗节流（Codex frame queue 同思路：渲染层降频，别把网络节奏 1:1 播放成 CPU 节奏）：
+   cleanBodyForView 是 ~20 条正则 O(全文)，正文每个 reveal 帧都在变，原实现每帧对全文跑一遍，
+   长回答越吐越卡。流式时同一长度+抽样哈希命中缓存且距上次精算 <250ms 就直接返回缓存串
+   （hasText/htmlBlocks 等下游计算连带降频到 4Hz，感知无碍）；收流结束立即精算定稿口径。 */
+const cleanCache = { src: '', len: 0, hash: 0, at: 0, val: '' }
+const cleanContent = computed(() => {
+  const raw = props.content || ''
+  const len = raw.length
+  const hash = sampledTextHash(raw)
+  if (props.streaming && len === cleanCache.len && hash === cleanCache.hash && Date.now() - cleanCache.at < 250) {
+    return cleanCache.val
+  }
+  if (raw === cleanCache.src) return cleanCache.val
+  const val = cleanBodyForView(raw)
+  cleanCache.src = raw
+  cleanCache.len = len
+  cleanCache.hash = hash
+  cleanCache.at = Date.now()
+  cleanCache.val = val
+  return val
+})
 const renderStream = createStreamMarkdownRenderer()
 const hasText = computed(() => !!cleanContent.value.trim())
 /* 思考过程只保留与任务相关的内容；工具清单、工具名和调用过程不进入展示。 */
@@ -173,7 +249,8 @@ function getThinkSeg(row: { segText?: string; kind?: string }): { lines: string[
   const fullRaw = row.segText != null ? row.segText : props.reasoning || ''
   // 不再对实时思考做 16k 字符滑动截尾：窗口起点前移会把第一行裁半、让已读文字不断上推
   const raw = fullRaw
-  const key = `${row.kind || ''}${raw}`
+  // key 不再拼全文：实时思考段每帧都查缓存，O(全文) 字符串拼接本身就是热点；长度+抽样哈希等价替代
+  const key = `${row.kind || ''}|${raw.length}|${sampledTextHash(raw)}`
   const hit = thinkSegCache.get(key)
   if (hit) return hit
   let lines = sanitizeReasoning(raw)
@@ -464,19 +541,33 @@ const rowSegs = computed(() => {
   return []
 })
 /** 空结果探查不进时间线：模型试错路径/关键词得到 0 命中，对用户没有信息量还会显得像出错 */
-const EMPTY_RESULT_RE = /^找到\s*0\s*个(?:文件|工具|处相关片段|条相关资料)|^已搜索.*?[（(]0\s*处[）)]|^已搜索「[^」]*」，0\s*条结果|^按需查找\s*·\s*0\s*个文件/
+const EMPTY_RESULT_RE = /^找到\s*0\s*个(?:文件|工具|处相关片段|条相关资料)|^已搜索.*?[（(]0\s*处[）)]|^已搜索「[^」]*」，0\s*条结果|^按需查找\s*·\s*0\s*个文件|^「[^」]*」没有搜到资料/
+
+/** 列目录（纯探路）：activity.label 存的是工具 summary「已列出 xx（N 项）」而不是「工作区 › 列目录」，
+ *  必须按 summary 的开头判定，否则列目录行会漏进「查阅」组（展开里只剩「.. · 8 项」这种没用的东西）。 */
+function isListDirActivity(a: { kind?: string; label?: string }): boolean {
+  if (a.kind !== '查阅' && a.kind !== '搜索') return false
+  const s = a.label || ''
+  return /^(?:已列出|Listed)(?:\s|$)/.test(s) || s.includes('列目录')
+}
 
 const opsRows = computed<OpsRow[]>(() => {
   // 不订阅秒针 liveSec：工具行只在 activity/thinkSegs/运行态变化时重算，避免每秒整组行对象克隆与 VNode 刷新造成抖动
   const rows: OpsRow[] = []
   for (const a of props.activity || []) {
     if (a.kind === '清单') continue
-    // 列目录是纯探路动作，对用户没有信息量，不进时间线（读取/搜索/修改才值得看）
-    if ((a.label || '').includes('列目录')) continue
-    if (EMPTY_RESULT_RE.test(a.label || '')) continue
     const rawLabel = a.label || ''
+    // 列目录是纯探路动作，对用户没有信息量，不进时间线（读取/搜索/修改才值得看）
+    if (isListDirActivity(a)) continue
+    if (EMPTY_RESULT_RE.test(rawLabel)) continue
+    // 失败的「命令」不进时间线（红叉失败行只是过程噪音，用户只看最终结果）；
+    // 失败的读取/搜索同样没有任何可看信息，一并隐藏（写操作失败仍保留，避免丢关键错误）。
+    if (a.kind === '命令' && (a.ok === false || (typeof a.exit === 'number' && a.exit !== 0))) continue
+    if ((a.kind === '查阅' || a.kind === '搜索') && a.ok === false) continue
     // 先按原始全角括号拆「动作 / 目标 / 尾部」，再按界面语言本地化（见 lib/toolLabel.ts）
     const p = parseToolLabel(rawLabel)
+    // 探索了却拿不到任何信息（无目标、无行数/命中数、无结构化明细）的行不进时间线，免得只剩一个光秃秃的「探索」
+    if ((a.kind === '查阅' || a.kind === '搜索') && !p.target.trim() && !p.tail.trim() && !a.detail) continue
     const label = lang.value === 'en' ? localizeToolLabel(rawLabel) : rawLabel
     // +N -N 计数只挂修改行：读取行同路径匹配到写入记录会错挂计数
     const wf =
@@ -522,8 +613,14 @@ const opsRows = computed<OpsRow[]>(() => {
       rows.push({ kind: '思考', verb: '', target: t('act.deepThink'), label: t('act.deepThink'), meta: '', dur: sg.sec, at: sg.at, segText: sg.text, tl: sg.tl ?? 0, ok: true })
     }
   }
-  if (liveThinkRow.value) rows.push(liveThinkRow.value)
   rows.sort((x, y) => (x.at || 0) - (y.at || 0))
+  // 「正在思考」是此刻正在发生的一行，永远只出现在时间线最尾部（不按 at 排序）：
+  // burst 间隙里 liveThinkRow.at 还停在旧 burst 起点，按 at 排会被插进两段已完成「深度思考」中间；
+  // at 取不早于其它行的最新值，避免上一行耗时按过期 at 算出负数。
+  if (liveThinkRow.value) {
+    const maxAt = rows.reduce((m, r) => Math.max(m, r.at || 0), 0)
+    rows.push({ ...liveThinkRow.value, at: Math.max(liveThinkRow.value.at || 0, maxAt + 1) })
+  }
   // 时长：有服务端实测耗时（realDur）就用实测——「距下一个事件的间隔」会把模型憋大文件的
   // 几分钟记到上一个工具头上（「找到 0 个文件 · 9m」的假象）；没有实测的行才退回间隔估算
   for (let i = 0; i < rows.length; i++) {
@@ -620,17 +717,31 @@ function withWidgetBlocks(base: MsgBlock[]): MsgBlock[] {
   return [...wBlocks, ...base]
 }
 const chunkCache = new Map<string, string>()
-function renderChunk(text: string, key: string): string {
+function renderChunk(text: string, key: string, preCleaned?: string): string {
   // 抽样哈希进键：多版本回答切换时同位置不同内容不会串缓存；流式与定稿同一清洗口径，收流命中缓存零 DOM 重写
-  let h = 0
-  for (let i = 0; i < text.length; i += 97) h = (h * 31 + text.charCodeAt(i)) | 0
+  const h = sampledTextHash(text)
   const k = `${key}:${text.length}:${h}`
   let html = chunkCache.get(k)
   if (html === undefined) {
-    html = mdToHtml(cleanBodyForView(text))
+    html = mdToHtml(preCleaned ?? cleanBodyForView(text))
+    if (chunkCache.size > 400) chunkCache.clear()
     chunkCache.set(k, html)
   }
   return html
+}
+/* 稳定段清洗缓存：blocks 每帧随正文增长重算，但已切出的 head 段内容不再变化——
+   原实现每帧对每个段重跑 cleanBodyForView（~20 条正则），段加起来=全文，长回答每帧都是 O(全文) 正则，
+   是「输出越多越卡」的主因之一。按段位置键控 + 长度/抽样哈希校验，命中即零正则。 */
+const segCleanCache = new Map<string, { rawLen: number; hash: number; clean: string }>()
+function cleanSegCached(segRaw: string, key: string): string {
+  const rawLen = segRaw.length
+  const hash = sampledTextHash(segRaw)
+  const hit = segCleanCache.get(key)
+  if (hit && hit.rawLen === rawLen && hit.hash === hash) return hit.clean
+  const clean = cleanBodyForView(segRaw)
+  if (segCleanCache.size > 300) segCleanCache.clear()
+  segCleanCache.set(key, { rawLen, hash, clean })
+  return clean
 }
 
 /* 命令详情卡抽在 CommandCard.vue；这里只保留命令组/子项展示辅助函数 */
@@ -665,14 +776,17 @@ const blocks = computed<MsgBlock[]>(() => {
   let prev = 0
   let i = 0
   while (i < rows.length) {
-    const rawTl = Math.min(Math.max(rows[i].tl ?? 0, prev), raw.length)
+    const rowTl = rows[i].tl ?? 0
+    // tl 超出正文长度的历史脏数据（旧版 reset 没回退锚点）：收口在上一段位置，绝不把它钳到末尾
+    // （钳到末尾会把整段正文顶到最上面、所有思考/工具行挤到最下面）
+    const rawTl = rowTl > raw.length ? Math.min(prev, raw.length) : Math.min(Math.max(rowTl, prev), raw.length)
     // 把插入点吸附到句子边界，避免正文被工具组从句子中间劈开
     const tl = snapToSentence(raw, prev, rawTl)
     const segRaw = raw.slice(prev, tl)
-    const head = cleanBodyForView(segRaw)
+    const head = cleanSegCached(segRaw, `${prev}:${tl}`)
     if (head.trim()) {
       // 正文段（含工具之间的过渡正文）一律用正常正文样式原样穿插，绝不降格成小字限高块或隐藏
-      out.push({ kind: 'text', html: renderChunk(segRaw, `${prev}:${tl}`), raw: segRaw, bid: prev === 0 ? 't-main' : `t-seg-${prev}` })
+      out.push({ kind: 'text', html: renderChunk(segRaw, `${prev}:${tl}`, head), raw: segRaw, bid: prev === 0 ? 't-main' : `t-seg-${prev}` })
     }
     const grp: OpsRow[] = [rows[i]]
     i++
@@ -897,10 +1011,16 @@ const showInlineThink = computed(
     (props.reasoningLive === true || isThinkNote.value || thinkLive.value || textPaused.value),
 )
 const fallbackThinkAt = ref(0)
-watch(showInlineThink, (on) => {
-  if (on && !fallbackThinkAt.value) fallbackThinkAt.value = Date.now()
-  else if (!on) fallbackThinkAt.value = 0
-}, { immediate: true })
+/* 非 burst 间隙（工具执行完到下一轮思考开始之间）的「正在思考」行：秒数从进入间隙起算。
+   旧版这里回落到 props.reasoningSec（整轮累计思考秒数），间隙里会显示「正在思考 · 118s」这种离谱数字。 */
+watch(
+  [showInlineThink, () => props.reasoningLive === true],
+  ([on, live]) => {
+    if (!on || live) fallbackThinkAt.value = 0
+    else if (!fallbackThinkAt.value) fallbackThinkAt.value = Date.now()
+  },
+  { immediate: true },
+)
 const liveSegReasoning = computed(() => {
   const r = props.reasoning || ''
   const off = props.reasoningSegOffset || 0
@@ -910,12 +1030,18 @@ const liveSegSec = computed(() => {
   if (props.reasoningLive && props.reasoningSegAt && props.reasoningSegAt > 0) {
     return Math.max(0, Math.floor((nowTick.value - props.reasoningSegAt) / 1000))
   }
-  return props.reasoningSec || 0
+  if (!fallbackThinkAt.value) return 0
+  return Math.max(0, Math.floor((nowTick.value - fallbackThinkAt.value) / 1000))
 })
 const liveThinkRow = computed<OpsRow | null>(() => {
   if (!showInlineThink.value) return null
   const isLiveBurst = props.reasoningLive === true
   const at = (isLiveBurst ? props.reasoningSegAt : 0) || fallbackThinkAt.value || props.ts || 1
+  // tl 锚点绝不超出当前可见正文：burst 起点在可见正文之后（收流排水滞后/reset 回退）时，
+  // 一律收到正文末尾——「正在思考」是此刻正在发生的事，只能出现在已显示内容的尾部，
+  // 绝不允许插到已完成思考链/正文段之上（时间线乱序）。
+  const rawLen = (props.content || '').length
+  const tl = Math.min(isLiveBurst ? (props.reasoningSegTl ?? 0) : rawLen, rawLen)
   return {
     kind: '思考',
     verb: '',
@@ -924,7 +1050,7 @@ const liveThinkRow = computed<OpsRow | null>(() => {
     meta: '',
     dur: 0,
     at,
-    tl: isLiveBurst ? (props.reasoningSegTl ?? 0) : (props.content || '').length,
+    tl,
     ok: true,
     running: true,
     liveThink: true,
@@ -1061,59 +1187,47 @@ function kindLabel(kind: string): string {
   const key = map[kind]
   return key ? t(key) : kind
 }
+/** 只读合并组（≥2 条才成组）：成组时才显示「查阅 N 次 / 搜索 N 次」标题；
+ *  单条保持普通工具行（已读取 README.md · 第 1-50 行），不再只剩一个没有任何信息的「探索」 */
+function isExploreGroup(row: OpsRow): boolean {
+  return !!row.readGroup && (row.count || 1) > 1
+}
 /** 思考行的固定目标名「深度思考」跟随界面语言；文件名/路径等动态内容原样显示 */
 function rowVerbText(row: OpsRow): string {
-  if (row.readGroup) {
+  if (isExploreGroup(row)) {
     const n = row.count || 1
-    if (n > 1) return isSearchRow(row) ? t('act.searchTimes', { n: String(n) }) : t('act.readTimes', { n: String(n) })
-    return t('act.explored')
+    return isSearchRow(row) ? t('act.searchTimes', { n: String(n) }) : t('act.readTimes', { n: String(n) })
   }
-  return displayVerb(row.kind, row.verb, rowDoing(row), row.children?.length || 0, isSearchRow(row))
+  return displayVerb(row.kind, row.verb, rowDoing(row), 0, isSearchRow(row))
 }
 
-/* Codex `Explored` 收起态子项预览（对齐 exec_render.rs `exploring_display_lines` + DETAIL_PREVIEW_LINES=3）：
-   连续 Read 合并成一行逗号分隔文件名（保序去重），Search/List 各占一行，最多取前 3 条预览行；
-   每条固定 20px 单行省略——满 3 行后无论再读多少文件，组高度都不再增长。 */
-type PvLine = { tag: string; text: string }
-function readPreviewLines(row: OpsRow): PvLine[] {
-  const items = row.children && row.children.length
-    ? row.children
-    : [{ target: row.target, meta: row.meta, dur: row.dur, ok: row.ok, verb: row.verb }]
-  const readTag = lang.value === 'en' ? 'Read' : '读取'
-  const searchTag = lang.value === 'en' ? 'Search' : '搜索'
-  const listTag = lang.value === 'en' ? 'List' : '列出'
-  const merged: { kind: 'read' | 'other'; tag: string; text: string }[] = []
-  let names: Set<string> | null = null
-  const flushNames = () => {
-    if (names && names.size) merged.push({ kind: 'read', tag: readTag, text: [...names].join(', ') })
-    names = null
-  }
-  for (const it of items) {
-    const v = String(it.verb || '')
-    if (/搜|Searched/i.test(v)) {
-      flushNames()
-      merged.push({ kind: 'other', tag: searchTag, text: `${it.target || ''}${it.meta ? ` · ${it.meta}` : ''}` })
-    } else if (/列|List/i.test(v)) {
-      flushNames()
-      merged.push({ kind: 'other', tag: listTag, text: it.target || '' })
-    } else {
-      if (!names) names = new Set()
-      if (it.target) names.add(it.target)
-    }
-  }
-  flushNames()
-  return merged.slice(0, 3).map((m) => ({ tag: m.tag, text: m.text }))
+/* ===== 查阅组展开子项（Codex Explored 式）：一行一个动作 = 类型图标 + 动作词 + 目标 + 行数/命中数 ===== */
+type ExploreChild = { target: string; meta: string; dur: number; ok?: boolean; verb?: string }
+function exploreChildKind(ch: { verb?: string }): 'search' | 'read' | 'other' {
+  const v = String(ch.verb || '')
+  if (/搜索|Searched|Search|找到|Found|按需查找/.test(v)) return 'search'
+  if (/已读取|已查看|Read|Viewed/.test(v)) return 'read'
+  return 'other'
 }
-function rowPreviewLines(row: OpsRow): PvLine[] {
-  if (row.liveThink || row.running || row.commandGroup?.length) return []
-  if (row.readGroup) return readPreviewLines(row)
-  return []
+const FILE_ICON_PATH = 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6'
+function exploreChildIcon(ch: { verb?: string }): string {
+  const k = exploreChildKind(ch)
+  if (k === 'read') return FILE_ICON_PATH
+  if (k === 'search') return KIND_ICON['搜索'] || KIND_ICON['查阅']
+  return KIND_ICON['查阅']
 }
-function toggleRowPreview(e: MouseEvent, row: OpsRow) {
-  if (!hasDetail(row)) return
-  const wrap = (e.currentTarget as HTMLElement | null)?.parentElement
-  const det = wrap?.querySelector<HTMLDetailsElement>(':scope > details.op-row')
-  if (det) det.open = !det.open
+function exploreChildVerb(ch: { verb?: string }): string {
+  const v = String(ch.verb || '')
+  if (/已读取|已查看|Read|Viewed/.test(v)) return t('act.childRead')
+  if (/已搜索|Searched|Search|按需查找/.test(v)) return t('act.childSearch')
+  return v ? t(v) : ''
+}
+function exploreChildPath(ch: ExploreChild): { dir: string; name: string } | null {
+  if (exploreChildKind(ch) !== 'read') return null
+  const s = ch.target || ''
+  const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'))
+  if (i < 0) return null
+  return { dir: s.slice(0, i + 1), name: s.slice(i + 1) }
 }
 
 function displayTarget(row: { kind: string; target: string; cmd?: string }): string {
@@ -1692,7 +1806,7 @@ const usageTitle = computed(() => {
         </span>
       </div>
       <div v-if="images && images.length" class="ub-imgs">
-        <img v-for="(u, i) in images" :key="i" :src="u" :alt="t('act.clickZoom')" class="zoomable" @click="openImgPreview(u)" />
+        <img v-for="(u, i) in images" :key="i" :src="u" :alt="t('act.clickZoom')" class="zoomable" @click="openImgPreview(u, $event)" />
       </div>
       <template v-if="content">{{ content }}</template>
     </div>
@@ -1730,7 +1844,7 @@ const usageTitle = computed(() => {
       <!-- 总耗时只在顶部显示一次（WorkBuddy 式「已处理 1m46s」），各操作行不再重复带耗时 -->
       <div v-if="processedText" class="ops-total-dur">{{ t('act.processed', { t: processedText }) }}</div>
       <template v-for="item in timeline" :key="item.key">
-        <div v-if="item.t === 'text'" class="md" :class="{ 'ui-stream-tail': showCaret && item === lastTextItem }" @click="onMdClick" @contextmenu="onMdMenu" @mouseup="onSelectText">
+        <div v-if="item.t === 'text'" class="md" :class="{ 'ui-stream-tail': showCaret && item === lastTextItem, 'md-no-tail': !(item.stream && item.stream.tailHtml) }" @click="onMdClick" @contextmenu="onMdMenu" @mouseup="onSelectText">
           <div class="md-stable" v-memo="[item.stream ? item.stream.stableHtml : item.html]" v-html="item.stream ? item.stream.stableHtml : item.html"></div>
           <div class="md-tail" v-html="item.stream ? item.stream.tailHtml : ''"></div>
         </div>
@@ -1819,9 +1933,9 @@ const usageTitle = computed(() => {
                 </span>
                 <span v-if="row.commandGroup?.length" class="op-verb">{{ t('act.ranCommands', { n: String(row.commandGroup.length) }) }}</span>
                 <span v-else-if="rowVerbText(row)" class="op-verb">{{ rowVerbText(row) }}</span>
-                <span v-if="!row.commandGroup?.length && !row.readGroup" class="op-target" :class="{ 'st-shimmer': rowDoing(row), 'op-as-verb': row.kind === '过程' || row.kind === '思考' }" :title="displayTarget(row)">{{ displayTarget(row) }}</span>
+                <span v-if="!row.commandGroup?.length && !isExploreGroup(row)" class="op-target" :class="{ 'st-shimmer': rowDoing(row), 'op-as-verb': row.kind === '过程' || row.kind === '思考' }" :title="displayTarget(row)">{{ displayTarget(row) }}</span>
                 <span v-if="row.running ? (row.added != null || row.removed != null) : (!!row.added || !!row.removed)" class="op-diff"><i v-if="row.running || row.added" class="d-add">+{{ row.added || 0 }}</i><i v-if="row.running || row.removed" class="d-rem">-{{ row.removed || 0 }}</i></span>
-                <span v-if="row.meta && !row.warn && !row.readGroup && !(row.ok === false && row.kind === '修改')" class="op-meta">· {{ row.meta }}</span>
+                <span v-if="row.meta && !row.warn && !isExploreGroup(row) && !(row.ok === false && row.kind === '修改')" class="op-meta">· {{ row.meta }}</span>
                 <span v-if="row.commandGroup?.length && cmdGroupFails(row)" class="op-meta cg-fail-meta">· {{ t('act.cmdFailN', { n: String(cmdGroupFails(row)) }) }}</span>
                 <span v-if="rowDoing(row)" class="op-doing" aria-hidden="true"><i></i></span>
                 <span v-if="row.retries" class="op-retry-chip" :title="t('act.retryTip')">{{ t('act.retryN', { n: String(row.retries) }) }}</span>
@@ -1853,13 +1967,22 @@ const usageTitle = computed(() => {
               <div v-else-if="hasDetail(row) && (row.kind === '思考' || row.kind === '过程' || isRowBodyMounted(row, cachedRowKey(item.rows, row)))" class="op-detail" @scroll.passive="onThinkBoxScroll" @wheel.passive="onThinkBoxWheel">
                 <template v-if="row.images && row.images.length">
                   <div class="od-imgs">
-                    <img v-for="(u, ii) in row.images" :key="ii" :src="withToken(u)" :alt="row.target || t('act.imgPreviewAlt')" :title="t('act.clickZoom')" @click.stop="openImgPreview(withToken(u))" />
+                    <img v-for="(u, ii) in row.images" :key="ii" :src="withToken(u)" :alt="row.target || t('act.imgPreviewAlt')" :title="t('act.clickZoom')" @click.stop="openImgPreview(withToken(u), $event)" />
                   </div>
                 </template>
                 <template v-else-if="row.children && row.children.length && !row.detail">
-                  <div v-for="(ch, j) in row.children" :key="j" class="od-child" :class="{ fail: ch.ok === false }">
-                    <span class="od-child-t" :class="{ 'od-child-q': ch.verb === 'Searched' }" :title="ch.target">{{ ch.target }}</span>
-                    <span v-if="ch.meta" class="od-child-m">· {{ ch.meta }}</span>
+                  <div class="od-explore">
+                    <div v-for="(ch, j) in row.children" :key="j" class="od-x-row" :class="{ fail: ch.ok === false }">
+                      <span class="od-x-ico" aria-hidden="true">
+                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path :d="exploreChildIcon(ch)" /></svg>
+                      </span>
+                      <span v-if="exploreChildVerb(ch)" class="od-x-verb">{{ exploreChildVerb(ch) }}</span>
+                      <span class="od-x-target" :title="ch.target">
+                        <template v-if="exploreChildPath(ch)"><span class="od-x-dir">{{ exploreChildPath(ch)?.dir }}</span><span class="od-x-name">{{ exploreChildPath(ch)?.name }}</span></template>
+                        <template v-else>{{ ch.target }}</template>
+                      </span>
+                      <span v-if="ch.meta" class="od-x-meta">{{ ch.meta }}</span>
+                    </div>
                   </div>
                 </template>
                 <template v-else-if="row.detail">
@@ -1931,16 +2054,6 @@ const usageTitle = computed(() => {
                 <div v-else class="od-cap">{{ row.label ? t(row.label) : row.label }}</div>
               </div>
             </details>
-            <div
-              v-if="rowPreviewLines(row).length"
-              class="op-col-pv read-pv"
-              @click.stop.prevent="toggleRowPreview($event, row)"
-            >
-              <div v-for="(ln, li) in rowPreviewLines(row)" :key="li" class="op-pv-ln">
-                <span class="op-pv-tag">{{ ln.tag }}</span>
-                <span class="op-pv-body" :title="ln.text">{{ ln.text }}</span>
-              </div>
-            </div>
           </div>
           </template>
           </div>
@@ -1962,7 +2075,7 @@ const usageTitle = computed(() => {
       </details>
 
       <div v-if="images && images.length" class="ub-imgs ai-imgs">
-        <img v-for="(u, i) in images" :key="i" :src="u" :alt="t('act.genImgZoom')" class="zoomable" @click="openImgPreview(u)" />
+        <img v-for="(u, i) in images" :key="i" :src="u" :alt="t('act.genImgZoom')" class="zoomable" @click="openImgPreview(u, $event)" />
       </div>
 
       <!-- AI 修改过的工作区文件：最终交付才展示（流式过程中不挂卡，时间线里已有逐条记录） -->
@@ -2117,7 +2230,7 @@ const usageTitle = computed(() => {
       <button :title="t('act.explainTip')" @click="askAboutSelection('explain')">{{ t('act.explain') }}</button>
       <button :title="t('act.fixTip')" @click="askAboutSelection('fix')">{{ t('act.fixHere') }}</button>
     </div>
-    <Transition name="pv">
+    <Transition name="img-lb" @enter="onImgLbEnter" @leave="onImgLbLeave">
       <div v-if="imgPreview" class="img-lb" @click.self="closeImgPreview">
         <img :src="imgPreview" :alt="t('act.imgPreviewAlt')" @click.self="closeImgPreview" />
         <button class="img-lb-close" @click="closeImgPreview" :title="t('关闭（Esc）')">×</button>
@@ -2206,10 +2319,11 @@ const usageTitle = computed(() => {
   font-variant-numeric: tabular-nums;
 }
 /* ===== 工作过程时间线容器 =====
-   flat（WorkBuddy 式）：正文与动作交错平铺，无左边框、无汇总标题；
+   flat（WorkBuddy 式）：正文与动作交错平铺，无左边框、无汇总标题、无上下外边距
+   （正文段后距已清零，工具行 summary 自身 24px 行高居中留白，再叠外边距会显得正文和命令隔太远）；
    collapsed（旧版）：动作并进一个「过程」折叠，带左边框。 */
 .op-group-flat {
-  margin: 2px 0;
+  margin: 0;
 }
 .op-group-flat .wf-agg-body {
   margin: 0 0 0 1px;
@@ -2624,35 +2738,76 @@ const usageTitle = computed(() => {
 .od-imgs img:hover {
   border-color: var(--accent);
 }
-/* 查阅合并组的展开明细：一行一个文件 */
-.od-child {
-  display: flex;
-  align-items: baseline;
-  gap: 5px;
-  padding: 2px 0;
-  font-size: 12px;
-  color: var(--txt-dim);
-  min-width: 0;
+/* 查阅/探索合并组的展开明细（Codex Explored 式）：一张浅底列表卡，一行 = 类型图标 + 动作词 + 目标 + 行数/命中数 */
+.op-row .op-detail:has(> .od-explore) {
+  /* 列表卡自带底色分层，不再挂左侧竖向虚线；起点与动作行文字对齐（21px = 图标 13 + gap 8） */
+  margin: 2px 0 8px 0;
+  padding: 0 0 0 21px;
+  max-height: 240px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
-.od-child-t {
+.op-row .op-detail:has(> .od-explore)::before {
+  display: none;
+}
+.od-explore {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 4px;
+  border-radius: 10px;
+  background: rgba(var(--w-rgb), 0.045);
+}
+.od-x-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 6px;
+  transition: background 0.12s ease;
+}
+.od-x-row:hover {
+  background: rgba(var(--w-rgb), 0.055);
+}
+.od-x-ico {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  color: var(--txt-faint);
+}
+.od-x-verb {
+  flex: none;
+  font-size: 11.5px;
+  color: var(--txt-faint);
+  white-space: nowrap;
+}
+.od-x-target {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--font-mono);
-  color: var(--read-tint);
+  font-size: 12px;
+  color: var(--txt);
 }
-/* 搜索词用正文同款无衬线字（等宽字 + 引号 + 截断看着像代码片段，很怪）；文件路径仍用等宽 */
-.od-child-t.od-child-q {
-  font-family: inherit;
-}
-.od-child-m,
-.od-child-d {
-  flex: none;
+.od-x-dir {
   color: var(--txt-faint);
-  font-size: 11px;
 }
-.od-child.fail .od-child-t {
-  color: var(--read-tint);
+.od-x-meta {
+  flex: none;
+  margin-left: auto;
+  padding-left: 12px;
+  font-size: 11px;
+  color: var(--txt-faint);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.od-x-row.fail .od-x-ico,
+.od-x-row.fail .od-x-target {
+  color: var(--danger-soft);
 }
 /* 思考行的下拉详情限高滚动，长思考流不会把消息撑开 */
 .op-row.think .op-detail {
@@ -3309,12 +3464,6 @@ const usageTitle = computed(() => {
   align-items: center;
   padding: 0;
 }
-/* 展开的子项列表限高内滚，防几十条子项把页面拉长 */
-.op-row .op-detail:has(> .od-child) {
-  max-height: 240px;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
 /* 新行轻量透明淡入（纯 opacity 不改布局/scrollHeight，不引起底部滚动位移，避免横向位移回跳） */
 @keyframes op-row-soft-in {
   from { opacity: 0; }
@@ -3945,6 +4094,9 @@ const usageTitle = computed(() => {
   object-fit: contain;
   border-radius: 8px;
   box-shadow: 0 12px 48px rgba(0, 0, 0, 0.6);
+  transform-origin: center center;
+  will-change: transform, opacity;
+  cursor: zoom-out;
 }
 .img-lb-close {
   position: absolute;
@@ -3959,8 +4111,9 @@ const usageTitle = computed(() => {
   font-size: 26px;
   line-height: 1;
   cursor: pointer;
+  transition: background 0.15s ease, transform 0.15s ease;
 }
-.img-lb-close:hover { background: rgba(255, 255, 255, 0.22); }
+.img-lb-close:hover { background: rgba(255, 255, 255, 0.22); transform: scale(1.06); }
 
 /* 可视化卡片 */
 .wd-card{border:1px solid var(--line);border-radius:12px;background:var(--bg);margin:10px 0;overflow:hidden}

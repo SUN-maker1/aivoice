@@ -281,6 +281,46 @@ export async function enableWorkbuddyProvider(activate = false) {
   return body
 }
 
+export async function getZcodeStatus(refresh = false) {
+  const { res, body } = await jsonFetch(refresh ? '/api/zcode/status?refresh=1' : '/api/zcode/status')
+  if (!res.ok || !body?.ok) throw new Error(body?.error || `ZCode 状态查询失败 (${res.status})`)
+  return body
+}
+
+export async function enableZcodeProvider(activate = false) {
+  const { res, body } = await jsonFetch('/api/zcode/enable', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ activate }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '接入 ZCode 套餐额度失败')
+  await loadProviders()
+  const cfg = await jsonFetch('/api/config')
+  if (cfg.body) state.cfg = cfg.body
+  if (body.provider?.id) state.openGroups.add(body.provider.id)
+  return body
+}
+
+export async function getQuworkStatus() {
+  const { res, body } = await jsonFetch('/api/quwork/status')
+  if (!res.ok || !body?.ok) throw new Error(body?.error || `QuWork 状态查询失败 (${res.status})`)
+  return body
+}
+
+export async function enableQuworkProvider(activate = false) {
+  const { res, body } = await jsonFetch('/api/quwork/enable', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ activate }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '接入 QuWork 模型失败')
+  await loadProviders()
+  const cfg = await jsonFetch('/api/config')
+  if (cfg.body) state.cfg = cfg.body
+  if (body.provider?.id) state.openGroups.add(body.provider.id)
+  return body
+}
+
 export async function deleteProvider(id: string) {
   const { res, body } = await jsonFetch(`/api/providers/${id}`, { method: 'DELETE' })
   if (!res.ok || !body?.ok) {
@@ -1821,4 +1861,58 @@ export async function setPermMode(mode: string): Promise<boolean> {
   } catch {
     return false
   }
+}
+
+/* ---------------- 飞书 BOT ---------------- */
+export interface FeishuBotStatus {
+  ok?: boolean
+  enabled: boolean
+  mode: 'ws' | 'webhook'
+  running: boolean
+  sdk_loaded: boolean
+  last_error: string
+  sessions: number
+  busy: number
+  pending_choices: number
+  setup_hint: string
+}
+export interface FeishuBotConfigView {
+  ok?: boolean
+  enabled: boolean
+  mode: 'ws' | 'webhook'
+  app_id: string
+  has_secret: boolean
+  has_encrypt_key: boolean
+  allow_chats: string[]
+  allow_users: string[]
+  ws_id: string
+  group_require_mention: boolean
+  max_reply_chars: number
+}
+export interface FeishuBotConfigPayload {
+  enabled: boolean
+  mode: 'ws' | 'webhook'
+  app_id: string
+  app_secret?: string
+  encrypt_key?: string
+  allow_chats: string[]
+  allow_users: string[]
+  ws_id: string
+  group_require_mention: boolean
+  max_reply_chars: number
+}
+export async function loadFeishuBotStatus(): Promise<FeishuBotStatus | null> {
+  try {
+    const { body } = await jsonFetch('/api/feishu-bot/status')
+    return body && body.ok ? body as FeishuBotStatus : null
+  } catch { return null }
+}
+export async function loadFeishuBotConfig(): Promise<FeishuBotConfigView | null> {
+  try {
+    const { body } = await jsonFetch('/api/feishu-bot/config')
+    return body && body.ok ? body as FeishuBotConfigView : null
+  } catch { return null }
+}
+export function saveFeishuBotConfig(payload: FeishuBotConfigPayload) {
+  return postJson<{ ok: boolean; enabled?: boolean; mode?: string; has_secret?: boolean; running?: boolean; last_error?: string; error?: string }>('/api/feishu-bot/config', payload)
 }

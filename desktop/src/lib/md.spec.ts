@@ -57,4 +57,27 @@ describe('流式正文渲染（稳定前缀 + 尾巴分开，代码围栏不走 
     const next = r('说明文字\n\n```html\n<html><body>hi</body></html>\n```')
     expect(next).toContain('code-preview')
   })
+
+  it('大输出逐帧追加时稳定前缀单调增长且不丢字（Codex 增量 segment 对齐）', () => {
+    const r = createStreamMarkdownRenderer()
+    const chunks = ['第一段\n\n', ...Array.from({ length: 40 }, (_, i) => `第 ${i} 行内容\n\n`)]
+    let src = ''
+    let lastStable = ''
+    for (const c of chunks) {
+      src += c
+      const p = r.parts(src)
+      expect(p.stableHtml.startsWith(lastStable)).toBe(true)
+      lastStable = p.stableHtml
+    }
+    const final = r.parts(src)
+    expect(final.tailHtml).toBe('')
+    expect(final.stableHtml).toContain('第一段')
+    expect(final.stableHtml).toContain('第 39 行内容')
+  })
+
+  it('无换行超长流保真直出且不丢字（防 O(tail²) 卡顿）', () => {
+    const r = createStreamMarkdownRenderer()
+    const long = 'a'.repeat(5000)
+    expect(r(long)).toContain(long)
+  })
 })

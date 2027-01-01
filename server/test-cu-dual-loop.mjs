@@ -658,7 +658,10 @@ if (process.platform === 'win32') {
     perm_mode: 'bypass', cu_free_mode: true, cu_dual_loop: true, thinking: 'off',
     skills: [], commands: [], hooks: [], mcp_servers: [], jobs: [], push_subscriptions: [], memory_notes: [],
   }))
-  const chatSrv = await startServer({ port: 0, dataDir: dir, host: '127.0.0.1' })
+  const chatSrv = await startServer({
+    port: 0, dataDir: dir, host: '127.0.0.1',
+    _testHooks: { captureCuDualFrame: async () => ({ url: BASE_JPG, width: 320, height: 200, hwnd: 1001, originX: 0, originY: 0, physW: 320, physH: 200 }) },
+  })
   try {
     const res = await fetch(`http://127.0.0.1:${chatSrv.port}/api/chat/start`, {
       method: 'POST', headers: { 'X-Access-Token': token, 'Content-Type': 'application/json' },

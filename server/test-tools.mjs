@@ -2,11 +2,12 @@
 // 用法：node --import tsx test-tools.mjs   （或在 server/ 下 npx tsx test-tools.mjs）
 // 目的：给 TS 后端迁移建立「可回归的安全网」，每补一个工具就加一组断言。
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, basename } from 'node:path'
 import { tmpdir } from 'node:os'
 import Database from 'better-sqlite3'
 import { SessionStore } from './src/store.ts'
 import { runTool } from './src/tools.ts'
+import { workspacePathBaseRule } from './src/lib/agent/workspaceContext.ts'
 import { archiveAppend } from './src/lib/agent/histarchive.ts'
 import { resolveTurnBaseMaxTokens, resolveStreamBudgetMs } from './src/lib/llm/thinkingWire.ts'
 
@@ -285,6 +286,15 @@ async function main() {
   console.log('\n== 未实现工具优雅降级 ==')
   r = await runTool('ws_nonexistent_tool_xyz', {}, ctx())
   check('未知工具返回明确提示', r.ok === false && /未实现/.test(r.summary || ''), JSON.stringify(r))
+
+  console.log('\n== 工作区路径基准与重复嵌套防线 ==')
+  const baseName = basename(root)
+  const rule = workspacePathBaseRule(root)
+  check('workspacePathBaseRule 明确工作区根目录与禁止重复拼目录名', rule.includes(root) && rule.includes(`${baseName}/`) && rule.includes('禁止再重复拼入'))
+  r = await runTool('ws_write_file', { path: `${baseName}/_tmp_ref/nested.txt`, content: 'x' }, ctx())
+  check('ws_write_file 重复含工作区目录名时给出自纠提示并阻断', r.ok === false && /重复包含工作区目录名/.test(r.for_model || '') && /_tmp_ref\/nested.txt/.test(r.for_model || ''), JSON.stringify(r).slice(0, 260))
+  r = await runTool('ws_write_file', { path: '_tmp_ref/ok.txt', content: 'ok' }, ctx())
+  check('ws_write_file 正常相对路径仍可写', r.ok !== false && readFileSync(join(root, '_tmp_ref/ok.txt'), 'utf8') === 'ok')
 
   console.log(`\n=== 结果：${pass} 通过 / ${fail} 失败 ===`)
   try { store.close?.() } catch {}

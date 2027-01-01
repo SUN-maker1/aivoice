@@ -183,6 +183,26 @@ export async function enableWorkbuddyProvider(activate = false) {
   return body
 }
 
+export async function getZcodeStatus(refresh = false) {
+  const { res, body } = await jsonFetch(refresh ? '/api/zcode/status?refresh=1' : '/api/zcode/status')
+  if (!res.ok || !body?.ok) throw new Error(body?.error || 'ZCode 状态查询失败')
+  return body
+}
+
+export async function enableZcodeProvider(activate = false) {
+  const { res, body } = await jsonFetch('/api/zcode/enable', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ activate }),
+  })
+  if (!res.ok || !body?.ok) throw new Error(body?.error || '接入 ZCode 套餐额度失败')
+  await loadProviders()
+  const cfg = await jsonFetch('/api/config')
+  if (cfg.body) state.cfg = cfg.body
+  if (body.provider?.id) state.openGroups.add(body.provider.id)
+  return body
+}
+
 export async function updateProviderModels(providerId: string, models: string[]) {
   const { res, body } = await jsonFetch('/api/providers', {
     method: 'POST',

@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { startServer } from './src/index.ts'
 import { modelCanSee } from './src/llm.ts'
+import { extractUpstreamCaps } from './src/config.ts'
 
 let pass = 0, fail = 0
 const check = (label, cond, detail = '') => {
@@ -36,6 +37,7 @@ writeFileSync(join(root, 'config.json'), JSON.stringify({
     { id: 'p1', name: 'p1', base_url: `http://127.0.0.1:${upstreamPort}/v1`, api_key: 'x', models: ['Hy4-flash'], model_meta: {} },
     { id: 'p2', name: 'p2', base_url: `http://127.0.0.1:${upstreamPort}/v1`, api_key: 'x', models: ['gemini-3.1-flash-lite'], model_meta: {} },
     { id: 'p3', name: 'p3', base_url: `http://127.0.0.1:${upstreamPort}/v1`, api_key: 'x', models: ['text-only'], model_meta: { 'text-only': { custom: true, caps: [] } } },
+    { id: 'p4', name: 'p4', base_url: `http://127.0.0.1:${upstreamPort}/v1`, api_key: 'x', models: ['glm-reasoning-only'], model_meta: { 'glm-reasoning-only': { caps: ['reasoning'], caps_source: 'upstream' } } },
   ],
   routing: { coding_model: '', model_locked: true },
   perm_mode: 'full', skills: [], commands: [], hooks: [], mcp_servers: [], jobs: [], push_subscriptions: [],
@@ -76,6 +78,11 @@ const activeRes = await (await fetch(`http://127.0.0.1:${srv.port}/api/active`, 
 })).json()
 check('手动选择模型会写入锁定标记', activeRes.model_locked === true)
 check('未知能力默认可尝试，明确无视觉才回退', modelCanSee(srv.store ? JSON.parse((await import('node:fs')).readFileSync(join(root, 'config.json'), 'utf-8')) : {}, 'Hy4-flash') === true && modelCanSee(JSON.parse((await import('node:fs')).readFileSync(join(root, 'config.json'), 'utf-8')), 'text-only') === false)
+check('上游只报 reasoning 未报模态不误判盲（ZCode GLM-5.4 回归）', modelCanSee(JSON.parse((await import('node:fs')).readFileSync(join(root, 'config.json'), 'utf-8')), 'glm-reasoning-only') === true)
+check('extractUpstreamCaps：只报 supported_parameters 不产出模态否定', JSON.stringify(extractUpstreamCaps({ supported_parameters: ['temperature', 'reasoning'] })) === JSON.stringify(['reasoning']))
+check('extractUpstreamCaps：modalities=[text] 显式 text-only', JSON.stringify(extractUpstreamCaps({ modalities: ['text'] })) === JSON.stringify(['text-only']))
+check('extractUpstreamCaps：报 image 输入 → vision', JSON.stringify(extractUpstreamCaps({ architecture: { input_modalities: ['image', 'text'] } })) === JSON.stringify(['vision']))
+check('extractUpstreamCaps：无决定性结论回 null 不落空数组', extractUpstreamCaps({ supported_parameters: ['temperature'] }) === null)
 
 const notifyRes = await (await fetch(`http://127.0.0.1:${srv.port}/api/notify`, {
   method: 'POST', headers: { 'X-Access-Token': token, 'Content-Type': 'application/json' }, body: JSON.stringify({ title: '任务完成', message: '构建通过' }),

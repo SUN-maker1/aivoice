@@ -15,11 +15,12 @@ export function shouldAutoScroll(stick: boolean, force = false): boolean {
 }
 
 /**
- * 外层滚动事件对 stick 的更新：
- * - 非用户手势（程序化滚动、布局抖动、内容回缩）一律不改 stick；
- * - 用户手势中向上走超过 0.5px 立刻停跟随；
- * - 恢复跟随必须是「明确的向下意图」（向下滚轮/下拉回底部，downIntent=true）且不在上滚冷却期（blockResume=false）
- *   且滚回底部（≤20px）。杜绝 700ms 手势窗口内轻微下飘/触控板回弹把 stick 误打开造成来回抽搐。
+ * 外层滚动事件对 stick 的更新（桌面/手机共用，Codex 式「上滚即脱离、回到底部才恢复」）：
+ * - 贴底中：实际位置往上走了且真的离开底部（gap > 20）→ 立即停跟随。拖滚动条、触控板惯性、键盘都走这里，
+ *   不依赖 wheel/touch 手势窗口是否命中；内容回缩被浏览器钳 scrollTop 的假上移（仍在底部 gap≤20）不停跟随；
+ * - 贴底中：明确用户手势造成的任何上移（哪怕 1px）→ 停跟随；
+ * - 已脱离：只有「明确向下意图 + 实际往下走 + 回到底部（≤20px）+ 不在上滚冷却期 + 非程序化滚动」才恢复，
+ *   杜绝自动贴底帧的正 delta 把用户重新粘回底部造成反复拉扯。
  */
 export function nextStickAfterScroll(opts: {
   stick: boolean
@@ -28,11 +29,16 @@ export function nextStickAfterScroll(opts: {
   userGesture: boolean
   downIntent?: boolean
   blockResume?: boolean
+  /** 这次 scroll 事件由程序化贴底/展开跟随产生（只会向下，绝不作为恢复跟随的依据） */
+  programmatic?: boolean
 }): boolean {
-  if (!opts.userGesture) return opts.stick
-  if (opts.delta < -0.5) return false
-  if (!opts.blockResume && opts.downIntent && opts.gap <= 20 && opts.delta > 0) return true
-  return opts.stick
+  if (opts.stick) {
+    if (opts.delta < -0.5 && (opts.gap > 20 || opts.userGesture)) return false
+    return true
+  }
+  if (opts.programmatic) return false
+  if (!opts.blockResume && opts.userGesture && opts.downIntent && opts.gap <= 20 && opts.delta > 0) return true
+  return false
 }
 
 export function isScrollUpKey(key: string, shiftKey = false): boolean {

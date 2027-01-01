@@ -16,6 +16,8 @@ import {
   enableWorkbuddyProvider,
   getOpencodeStatus,
   enableOpencodeProvider,
+  getZcodeStatus,
+  enableZcodeProvider,
 } from '../lib/api'
 import { useSheetDrag } from '../lib/sheetDrag'
 import { CAP_INFO, CAP_KEYS, CAP_LEGEND, THINK_INFO, THINK_LEVELS, fmtCtx, modelMeta } from '../lib/models'
@@ -39,6 +41,9 @@ const wbHasProvider = computed(() => state.providers.some((p: any) => p.workbudd
 const ocStatus = ref<any>(null)
 const ocEnabling = ref(false)
 const ocHasProvider = computed(() => state.providers.some((p: any) => p.opencode === 'ai' || p.id === 'opencode-free'))
+const zcStatus = ref<any>(null)
+const zcEnabling = ref(false)
+const zcHasProvider = computed(() => state.providers.some((p: any) => p.zcode === 'plan' || p.id === 'zcode-plan' || String(p.base_url || '').includes('/zcode-relay/v1')))
 const keyVisible = ref(false)
 // 正在展开“能力与参数”的模型（providerId|model）
 const metaFor = ref<string | null>(null)
@@ -101,6 +106,7 @@ watch(
       loadProviders()
       void loadWbStatus()
       void loadOcStatus()
+      void loadZcStatus()
       resetModelScroll()
     }
   },
@@ -189,6 +195,29 @@ async function doEnableOpencode() {
     toast('接入失败：' + (e?.message || String(e)))
   } finally {
     ocEnabling.value = false
+  }
+}
+
+async function loadZcStatus() {
+  try {
+    zcStatus.value = await getZcodeStatus()
+  } catch {
+    zcStatus.value = null
+  }
+}
+
+async function doEnableZcode() {
+  if (zcEnabling.value) return
+  zcEnabling.value = true
+  try {
+    const r = await enableZcodeProvider(false)
+    const fm = r.freeModels?.length ? r.freeModels : r.models || []
+    toast('已接入 ZCode 套餐额度：' + fm.slice(0, 4).join('、') + '，返回列表点选即可使用')
+    await loadZcStatus()
+  } catch (e: any) {
+    toast('接入失败：' + (e?.message || String(e)))
+  } finally {
+    zcEnabling.value = false
   }
 }
 
@@ -587,6 +616,22 @@ const { down: onHeadDown } = useSheetDrag(sheetEl, closeModelSheet)
               {{ ocEnabling ? '正在接入…' : ocHasProvider ? '更新 OpenCode 模型' : '一键接入免费模型' }}
             </button>
             <span v-if="ocHasProvider" class="wb-free-added">已添加，可在列表中直接选用</span>
+          </div>
+        </div>
+
+        <div class="wb-free-card">
+          <div class="wb-free-head">
+            <b>ZCode 套餐额度模型（GLM-5.4）</b>
+            <span class="wb-free-tag">电脑端登录免 Key</span>
+          </div>
+          <p class="wb-free-desc">复用电脑端已登录的 ZCode 客户端套餐额度（如 GLM-5.4 等），支持工具调用与思考，经电脑端本地服务自动中转，自动识别当前套餐有额度的模型。</p>
+          <div v-if="zcStatus?.freeModels?.length" class="wb-free-models">{{ zcStatus.freeModels.join(' · ') }}</div>
+          <div v-if="zcStatus && !zcStatus.loggedIn" class="wb-free-warn">{{ zcStatus.error || '未检测到已登录的 ZCode 账号，请先在电脑打开 ZCode 客户端登录并领取套餐。' }}</div>
+          <div class="wb-free-actions">
+            <button type="button" class="wb-free-btn" :disabled="zcEnabling || (zcStatus && !zcStatus.loggedIn)" @click="doEnableZcode">
+              {{ zcEnabling ? '正在探测套餐并接入…' : zcHasProvider ? '更新 ZCode 模型' : '一键接入免费模型' }}
+            </button>
+            <span v-if="zcHasProvider" class="wb-free-added">已添加，可在列表中直接选用</span>
           </div>
         </div>
 

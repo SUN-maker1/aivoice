@@ -84,12 +84,13 @@ describe('MessageRow 命令行只增不减（不折组防弹跳）', () => {
     expect((after[3].element as HTMLDetailsElement).open).toBe(false)
   })
 
-  it('穿插失败命令仍各自独立成行且失败行带 fail 状态', () => {
+  it('失败的命令不进时间线（退出码非 0 / ok=false 都隐藏），成功命令仍各自独立成行', () => {
     const w = mountAssistant([act('a'), act('d', 'boom', false), act('e')])
     const rows = w.findAll('.op-row.k-命令')
-    expect(rows).toHaveLength(3)
-    expect(rows[1].classes()).toContain('fail')
-    expect(rows[0].classes()).not.toContain('fail')
+    expect(rows).toHaveLength(2)
+    expect(w.findAll('.op-row.fail')).toHaveLength(0)
+    expect(w.text()).not.toContain('boom')
+    expect(rows[1].text()).toContain('e')
   })
 
   it('单文件读取行不可展开；0 命中的空结果行不进时间线', () => {

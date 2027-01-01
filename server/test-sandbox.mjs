@@ -1,8 +1,12 @@
-// Windows 用户态沙箱 + 交互式终端会话（ws_write_stdin / ws_task_kill / stderr 捕获）测试。
-import { mkdtempSync, rmSync } from 'node:fs'
+// Windows 用户态沙箱 + MXC 内核沙箱（对齐 Codex Windows 方案）+ 交互式终端会话（ws_write_stdin / ws_task_kill / stderr 捕获）测试。
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { scrubEnv, checkCommandSandbox, checkHeavyBrowserInstall } from './src/lib/tools/cmdSandbox.ts'
+import {
+  buildMxcConfig, buildMxcCommandLine, buildMxcEnvList, collectMxcPaths,
+  parseProbeOutput, shouldRunUnderMxc, resolveMxcExecPath, spawnUnderMxc, MXC_DEFAULT_TIMEOUT_MS,
+} from './src/lib/tools/mxcSandbox.ts'
 import { runTool } from './src/tools.ts'
 import { SessionStore } from './src/store.ts'
 
@@ -35,6 +39,10 @@ async function main() {
   check('拦截把系统路径藏在参数里（powershell 写系统目录）', !checkCommandSandbox('powershell iwr http://x -OutFile C:\\Windows\\x.dll', 'powershell', ws).ok)
   check('拦截系统目录工具读取系统目录参数', !checkCommandSandbox('"C:\\Program Files\\X\\tool.exe" -i C:\\Windows\\win.ini', 'cmd', ws).ok)
   check('拦截套 shell 调用系统目录工具', !checkCommandSandbox('powershell -c "& \'C:\\Program Files\\X\\tool.exe\' -d a.bin"', 'powershell', ws).ok)
+  check('拦截不透明编码脚本载荷（-EncodedCommand / FromBase64String）',
+    !checkCommandSandbox('powershell -EncodedCommand SQBFAFgA', 'cmd', ws).ok
+      && !checkCommandSandbox('powershell -c "[Convert]::FromBase64String(\'QQ==\') | iex"', 'powershell', ws).ok
+      && checkCommandSandbox('node -e "console.log(1)"', 'cmd', ws).ok)
 
   console.log('\n== 浏览器包大流量下载拦截 ==')
   check('拦截裸 puppeteer 安装（含子目录 npm --prefix 安装）',
@@ -91,6 +99,56 @@ async function main() {
     store.close()
     setTimeout(() => { try { rmSync(root, { recursive: true, force: true }) } catch {} }, 100)
   }
+
+  console.log('\n== MXC 内核沙箱：schema 1.0.0 配置生成 ==')
+  const mxcTmp = mkdtempSync(join(tmpdir(), 'aivoice-mxc-test-'))
+  const mxcWs = mkdtempSync(join(tmpdir(), 'aivoice-mxc-ws-'))
+  mkdirSync(join(mxcWs, '.git'), { recursive: true })
+  writeFileSync(join(mxcWs, '.env'), 'SECRET=1')
+  const mxcData = mkdtempSync(join(tmpdir(), 'aivoice-mxc-data-'))
+  writeFileSync(join(mxcData, 'config.json'), '{}')
+  writeFileSync(join(mxcData, 'sessions.db'), '')
+  const shellCmd = ['cmd', '/d', '/s', '/c', '"node -e \"console.log(1)\""']
+  const mxcPaths = collectMxcPaths({ workspace: mxcWs, tmpDir: mxcTmp, dataDir: mxcData, exists: (p) => existsSync(p) })
+  check('readwrite=工作区+一次性临时目录', mxcPaths.readwritePaths.includes(mxcWs) && mxcPaths.readwritePaths.includes(mxcTmp), JSON.stringify(mxcPaths))
+  check('.git 进只读覆盖（Codex :workspace 同款）', mxcPaths.readonlyPaths.some((p) => p.endsWith('.git')), JSON.stringify(mxcPaths.readonlyPaths))
+  check('盘根只读宽读授权', mxcPaths.readonlyPaths.some((p) => /^[A-Z]:\\$/i.test(p)), JSON.stringify(mxcPaths.readonlyPaths))
+  check('deniedPaths 拦 dataDir 敏感文件', mxcPaths.deniedPaths.includes(join(mxcData, 'config.json')) && mxcPaths.deniedPaths.includes(join(mxcData, 'sessions.db')), JSON.stringify(mxcPaths.deniedPaths))
+  check('deniedPaths 拦工作区 .env', mxcPaths.deniedPaths.includes(join(mxcWs, '.env')), JSON.stringify(mxcPaths.deniedPaths))
+  const mxcCfg = buildMxcConfig({ shellCmd, workspace: mxcWs, env: { PATH: 'X', SystemRoot: 'C:\\Windows', ComSpec: 'C:\\Windows\\System32\\cmd.exe' }, tmpDir: mxcTmp, paths: mxcPaths, timeoutMs: 60_000 })
+  check('schema 版本 1.0.0 + containment process', mxcCfg.version === '1.0.0' && mxcCfg.containment === 'process')
+  check('解释器补绝对路径进 commandLine', String(mxcCfg.process.commandLine).startsWith('C:\\Windows\\System32\\cmd.exe'), mxcCfg.process.commandLine)
+  check('cwd=工作区 / timeout 映射', mxcCfg.process.cwd === mxcWs && mxcCfg.process.timeout === 60_000)
+  const mxcEnv = Object.fromEntries(mxcCfg.process.env.map((s) => [s.slice(0, s.indexOf('=')), s.slice(s.indexOf('=') + 1)]))
+  check('env 显式含 SystemRoot 与 LOCALAPPDATA（MXC 缺失拒启）', mxcEnv.SystemRoot === 'C:\\Windows' && mxcEnv.LOCALAPPDATA === mxcTmp, JSON.stringify(mxcCfg.process.env))
+  check('TEMP/TMP 重定向到一次性临时目录', mxcEnv.TEMP === mxcTmp && mxcEnv.TMP === mxcTmp)
+  check('egress/ingress 默认 deny（真断网）', mxcCfg.network.egress.default === 'deny' && mxcCfg.network.ingress.default === 'deny' && mxcCfg.network.ingress.hostLoopback === 'deny')
+  check('UI 全禁（剪贴板/注入/窗口）', mxcCfg.ui.disable === true && mxcCfg.ui.clipboard === 'none' && mxcCfg.ui.injection === false)
+  check('默认超时兜底 15 分钟', buildMxcConfig({ shellCmd, workspace: mxcWs, env: {}, tmpDir: mxcTmp, paths: mxcPaths }).process.timeout === MXC_DEFAULT_TIMEOUT_MS)
+
+  console.log('\n== MXC：probe 输出解析（fail-safe）==')
+  const ok = parseProbeOutput('{"isSupported":true,"availableMethods":["ProcessContainer"],"warnings":["Run wxc-host-prep.exe"]}')
+  check('JSON 支持且识别 host-prep 提示', ok.supported && ok.reliable && ok.needsHostPrep, JSON.stringify(ok))
+  const noPc = parseProbeOutput('{"isSupported":true,"availableMethods":["WindowsSandbox"]}')
+  check('JSON 支持但无 ProcessContainer → 不启用', !noPc.supported, JSON.stringify(noPc))
+  const noFlag = parseProbeOutput('{"IsSupported":false}')
+  check('显式不支持 → supported=false', !noFlag.supported && noFlag.reliable, JSON.stringify(noFlag))
+  const junk = parseProbeOutput('wxc-exec: some random crash text')
+  check('乱文本解析不出 → fail-safe 不启用', !junk.supported && !junk.reliable, JSON.stringify(junk))
+
+  console.log('\n== MXC：决策层闸门（决策层与强制层分离）==')
+  check('默认 off 不启用', !shouldRunUnderMxc({ mode: 'off', risk: 'normal' }).use)
+  check('auto + 普通命令 → 启用', shouldRunUnderMxc({ mode: 'auto', risk: 'normal', platform: 'win32' }).use)
+  check('交互式会话不进 MXC', !shouldRunUnderMxc({ mode: 'on', interactive: true, risk: 'normal', platform: 'win32' }).use)
+  check('完全访问模式不进 MXC', !shouldRunUnderMxc({ mode: 'on', bypass: true, risk: 'normal', platform: 'win32' }).use && !shouldRunUnderMxc({ mode: 'on', fullSandbox: true, risk: 'normal', platform: 'win32' }).use)
+  check('联网命令保留审批链路（MXC 断网会掐死）', !shouldRunUnderMxc({ mode: 'on', risk: 'network', platform: 'win32' }).use)
+  check('非 Windows 不启用', !shouldRunUnderMxc({ mode: 'on', risk: 'normal', platform: 'linux' }).use)
+
+  console.log('\n== MXC：spawn 降级与执行器定位 ==')
+  check('显式配置路径不存在 → 定位失败返回 null', resolveMxcExecPath({ sandbox_mxc_exec_path: 'Z:\\not-exist\\wxc-exec.exe' }) === null)
+  const spawnMiss = spawnUnderMxc({ shellCmd, workspace: mxcWs, env: {}, execPath: 'Z:\\not-exist\\wxc-exec.exe' })
+  check('找不到执行器 → 返回 error 走回落，绝不抛异常', !('proc' in spawnMiss) && /wxc-exec/.test(spawnMiss.error), JSON.stringify(spawnMiss))
+  rmSync(mxcTmp, { recursive: true, force: true })
 
   console.log(`\n=== 结果：${pass} 通过 / ${fail} 失败 ===`)
   setTimeout(() => process.exit(fail ? 1 : 0), 250)

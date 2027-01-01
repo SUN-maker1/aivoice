@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 const { SessionStore } = await import('./src/store.ts')
 const { createConfigStore, loadConfig, saveConfig } = await import('./src/config.ts')
 const { runTool } = await import('./src/tools.ts')
-const { HOOK_EVENTS, EMITTED_HOOK_EVENTS, saveHook } = await import('./src/lib/integrations/extensions.ts')
+const { HOOK_EVENTS, EMITTED_HOOK_EVENTS, saveHook, hookHash, isHookTrusted, runHooksAsync } = await import('./src/lib/integrations/extensions.ts')
 const {
   createFileWatchService, drainFileWatchNotes, _resetFileWatchForTest,
   matchFileWatchPattern, isWatchNoisePath, hookPathsScopeAllows, planFileWatchBindings,
@@ -262,6 +262,23 @@ try {
   _resetFileWatchForTest()
   await sleep(200)
   try { rmSync(root, { recursive: true, force: true, maxRetries: 3 }) } catch { /* Windows 临时文件句柄释放延迟 */ }
+}
+
+console.log('\n== 钩子哈希信任与新增事件 ==')
+{
+  const cfg = {}
+  const saved = saveHook(cfg, { name: 'trust', event: 'pre_tool', matcher: 'ws_write_file', command: 'echo ok' })
+  const h = cfg.hooks.find((x) => x.id === saved.id)
+  check('saveHook 写入 reviewed_hash 且与内容一致', !!h.reviewed_hash && h.reviewed_hash === hookHash(h) && isHookTrusted(h))
+  h.command = 'echo tampered'
+  check('外部篡改命令后哈希失配 → 不再可信', !isHookTrusted(h) && hookHash(h) !== h.reviewed_hash)
+  h.command = 'echo ok'
+  check('还原内容后哈希恢复一致', isHookTrusted(h))
+  check('无 reviewed_hash 的旧钩子兼容放行', isHookTrusted({ event: 'pre_tool', matcher: '*', command: 'echo legacy' }))
+  check('EMITTED 补齐 permission_request/subagent/interrupt，pre/post_compact 可阻断',
+    ['permission_request', 'subagent_start', 'subagent_stop', 'interrupt'].every((e) => EMITTED_HOOK_EVENTS.includes(e)))
+  const res = await runHooksAsync({ hooks: [{ ...h, command: 'echo tampered', reviewed_hash: h.reviewed_hash, enabled: true }] }, 'pre_tool', 'ws_write_file', { args: {} })
+  check('失配钩子运行时不执行（无日志）', Array.isArray(res.logs) && res.logs.length === 0)
 }
 
 console.log(`\n结果: ${pass} 通过, ${fail} 失败`)

@@ -6,7 +6,7 @@ export interface ToolPrepInfo {
   lines: number
   tail: string
   /** 正在生成的参数字段（编辑工具区分 old/new，前端据此标注当前预览的是原文还是新内容） */
-  field?: 'old' | 'new' | 'content' | 'command'
+  field?: 'old' | 'new' | 'content' | 'command' | 'patch'
   /** ws_edit_file 多段替换时当前正在生成第几处（1-based） */
   editIndex?: number
 }
@@ -76,6 +76,16 @@ export function buildToolPrepInfo(name: string, argsText: string): ToolPrepInfo 
       chars: content.length,
       lines: content ? content.split('\n').length : 0,
       tail: content.slice(-2000),
+    }
+  }
+  if (name === 'apply_patch') {
+    const patch = extractPartialJsonString(argsText, 'patch')
+    const m = /^\*\*\* Update File:\s*(.+)$/m.exec(patch)
+    return {
+      name, path: m ? m[1]!.trim() : '', kind: 'file', field: 'patch',
+      chars: patch.length,
+      lines: patch ? patch.split('\n').length : 0,
+      tail: patch.slice(-2000),
     }
   }
   if (name === 'ws_edit_file') {

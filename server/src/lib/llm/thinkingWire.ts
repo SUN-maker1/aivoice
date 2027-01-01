@@ -1,6 +1,7 @@
 import type { Cfg, ConfigStore } from '../../config.js'
 import { providerProtocol, thinkingWireSave } from '../../config.js'
 import { isWorkbuddyProvider, loadWorkbuddyCatalog } from './workbuddyRelay.js'
+import { isZcodeProvider } from './zcodeRelay.js'
 import { resolveWorkbuddyEffortForModel } from './workbuddyEffort.js'
 
 export type ThinkLevelName = 'auto' | 'off' | 'low' | 'medium' | 'high' | 'xhigh' | 'persistent'
@@ -334,6 +335,21 @@ export function buildThinkingWire(prov: Cfg, model: string, levelInput: string):
         offNotSupported: !!learned.offNotSupported,
         maxEffortNotSupported: !!learned.maxEffortNotSupported,
       })
+    }
+  }
+  if (isZcodeProvider(prov)) {
+    // ZCode 套餐中继把 OpenAI reasoning_effort 翻成 Anthropic thinking/output_config；
+    // persistent 与 WorkBuddy 一致：下发 effort='max'、appliedLevel 保持 persistent、clamped=false，
+    // 由 chat.ts 开启原生 persistentLongTask 长任务循环并按 persistent 抬 max_tokens 下限。
+    const eff = level === 'off' ? 'off' : level === 'persistent' ? 'max' : level === 'auto' ? 'high' : level
+    return {
+      params: { reasoning_effort: eff },
+      style: 'effort',
+      requestedLevel: level,
+      appliedLevel: level === 'persistent' ? 'persistent' : eff,
+      clamped: false,
+      note: '',
+      ...(eff !== 'off' ? { omitTemperature: true } : {}),
     }
   }
   if (isWorkbuddyProvider(prov)) {

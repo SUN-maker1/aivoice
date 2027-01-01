@@ -168,38 +168,41 @@ function riskyBoundary(line: string) {
   return /^\s*(?:[-*+]|\d+[.)])\s/.test(line) || /^\s*\|/.test(line) || /^\s{2,}\S/.test(line)
 }
 
-function stableMarkdownSplit(src: string) {
-  const lines = src.split('\n')
+/** Codex v0.145 增量 segment 提交：只扫上次以来的新完整行，稳定前缀每帧 O(新增行) 而非 O(全文)。
+ *  逐行判定与原全量扫描一致；未写完的尾行留待下一帧，避免固化到半截内容。 */
+function createIncrementalSplitter() {
   let offset = 0
-  let fenced = false
   let stableEnd = 0
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    if (/^```/.test(line.trim())) {
-      fenced = !fenced
-      offset += line.length + 1
-      // 闭合围栏本身就是完整块：紧跟正文也无需等空行，立刻固化进稳定前缀
-      if (!fenced) {
-        const next = lines[i + 1] || ''
-        if (i + 1 >= lines.length || !riskyBoundary(next)) stableEnd = Math.min(src.length, offset)
+  let fenced = false
+  let prevLine = ''
+  const reset = () => { offset = 0; stableEnd = 0; fenced = false; prevLine = '' }
+  return {
+    reset,
+    scan(src: string): { stable: string; tail: string } {
+      if (src.length < offset) reset()
+      let i = offset
+      while (i < src.length) {
+        const nl = src.indexOf('\n', i)
+        if (nl < 0) break
+        const line = src.slice(i, nl)
+        const next = ''
+        if (/^```/.test(line.trim())) {
+          fenced = !fenced
+          const after = nl + 1
+          if (!fenced && !riskyBoundary(next)) stableEnd = Math.min(src.length, after)
+          prevLine = line
+          i = after
+          continue
+        }
+        if (!fenced && /^#{1,6}\s/.test(line) && !riskyBoundary(next)) stableEnd = Math.min(src.length, nl + 1)
+        if (!fenced && !line.trim() && !riskyBoundary(prevLine) && !riskyBoundary(next)) stableEnd = Math.min(src.length, nl + 1)
+        prevLine = line
+        i = nl + 1
       }
-      continue
-    }
-    if (!fenced && /^#{1,6}\s/.test(line) && i + 1 < lines.length) {
-      const next = lines[i + 1] || ''
-      if (!riskyBoundary(next)) stableEnd = Math.min(src.length, offset + line.length + 1)
-    }
-    if (!fenced && !line.trim()) {
-      const prev = lines[i - 1] || ''
-      const next = lines[i + 1] || ''
-      // 只在不会切开列表、表格、代码块或段落延续的位置缓存。
-      if (!riskyBoundary(prev) && !riskyBoundary(next)) {
-        stableEnd = Math.min(src.length, offset + line.length + 1)
-      }
-    }
-    offset += line.length + 1
+      offset = i
+      return { stable: src.slice(0, stableEnd), tail: src.slice(stableEnd) }
+    },
   }
-  return { stable: src.slice(0, stableEnd), tail: src.slice(stableEnd) }
 }
 
 /** 与桌面端一致：熔断后模型常把「已知信息 / 实现计划」整段再吐一遍，按空行切段去重 */
@@ -247,6 +250,7 @@ export type StreamMarkdownRenderer = ((src: string) => string) & { parts: (src: 
 export function createStreamMarkdownRenderer(): StreamMarkdownRenderer {
   let cachedSource = ''
   let cachedHtml = ''
+  const splitter = createIncrementalSplitter()
   // 尾巴（正在生长的正文/开放代码块）走增量高亮：每帧只重扫变化的行，不再整段重扫
   const tailHL = createStreamHLCache()
   const fenceHL = createStreamHLCache()
@@ -255,6 +259,8 @@ export function createStreamMarkdownRenderer(): StreamMarkdownRenderer {
    *  避免每帧对越来越长的代码块跑 marked + DOMPurify。 */
   const renderTail = (tail: string): string => {
     if (!tail) return ''
+    // Codex TUI issue #44956 同类防护：无换行超长流跳过 marked + DOMPurify，纯文本保真直出
+    if (tail.length > 2000 && !tail.includes('\n')) return `<p>${escapeHtml(tail)}</p>`
     const lines = tail.split('\n')
     let openFence = -1
     let lang = ''
@@ -284,13 +290,15 @@ export function createStreamMarkdownRenderer(): StreamMarkdownRenderer {
     if (!src) {
       cachedSource = ''
       cachedHtml = ''
+      splitter.reset()
       return { stableHtml: '', tailHtml: '' }
     }
     if (cachedSource && !src.startsWith(cachedSource)) {
       cachedSource = ''
       cachedHtml = ''
+      splitter.reset()
     }
-    const { stable, tail } = stableMarkdownSplit(src)
+    const { stable, tail } = splitter.scan(src)
     let html = ''
     if (stable) {
       if (stable === cachedSource) html = cachedHtml

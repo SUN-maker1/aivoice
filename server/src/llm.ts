@@ -220,7 +220,18 @@ export function modelCanSee(cfg: Cfg, model: string, preferProviderId?: string):
     const stored = (prov.model_meta || {})[model] || {}
     const meta = providerModelMeta(prov)[model] || {}
     const capsCustom = Array.isArray(stored.caps) || meta.capsCustom === true
-    if (capsCustom) return (meta.caps || stored.caps || []).includes('vision')
+    if (capsCustom) {
+      const caps = (meta.caps || stored.caps || []) as string[]
+      if (caps.includes('vision')) return true
+      // 只有显式否定信号才判盲：① 上游明确只吃文本（text-only）；② 纯生成型绘图模型（image 无 vision）；
+      // ③ 用户/系统手填了空 caps（明确无能力）。
+      if (caps.includes('text-only')) return false
+      if (caps.includes('image')) return false
+      // 上游只报了 reasoning 之类正向能力、没报输入模态：模态未知 → 乐观放行。
+      // 把「没说支持」当「明确不支持」会误杀被中转站少报模态的视觉模型（如 ZCode 的 GLM-5.4）。
+      if (caps.length) return true
+      return false
+    }
   }
   return true
 }

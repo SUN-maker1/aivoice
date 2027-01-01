@@ -28,7 +28,7 @@ import {
   type RuntimeModel,
 } from './state'
 import { mdToHtml, extractCodeBlocks } from './md'
-import { drainFrameChars, MAX_REVEAL_DRAIN_FRAMES, revealFrameChars } from './revealPace'
+import { revealDrainFrameChars, revealFrameChars } from './revealPace'
 import { capOutputTail } from './sessionSlim'
 import { createScrollFollow } from './scrollFollow'
 import { enqueueServerAudio, enqueueSpeechChunk, stopSpeaking, waitTtsIdle } from './tts'
@@ -618,6 +618,22 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
      等新一轮正文 delta 真正到达时再一次性替换，视觉上始终有内容，不闪回。 */
   let resetPending = false
 
+  /* tl（事件发生时正文已输出长度）是时间线把思考/工具插回正文原位的锚点。
+     正文被清空重写（nudge / turn_reset / verify_nudge）或被 loop 截断后，旧 tl 会超出最终正文长度，
+     收流定稿时 blocks 把所有行都钳到正文末尾 → 整段正文跑到最上面、思考链和工具全掉到最下面。
+     这里在正文回退的同时把已有事件的 tl 一起回退（清空→0，截断→min(tl, 新长度)）。 */
+  const clampTimelineTl = (cap: number) => {
+    const max = Math.max(0, cap)
+    for (const a of live.activity) if (typeof a.tl === 'number' && a.tl > max) a.tl = max
+    for (const s of live.thinkSegs) if (typeof s.tl === 'number' && s.tl > max) s.tl = max
+    for (const w of (live.widgets || []) as { tl?: number }[]) if (typeof w.tl === 'number' && w.tl > max) w.tl = max
+    // 进行中的思考段锚点一并回退：burst 跨越 reset（turn_reset/nudge/verify_nudge）时
+    // segStartTl / live.reasoningSegTl 还停在旧正文长度，「正在思考」行会带着超长 tl 被
+    // blocks 钳到随机 prev 位置，插到已完成思考链或新正文之上（时间线乱序）。
+    if (burstActive) segStartTl = Math.min(segStartTl, max)
+    live.reasoningSegTl = Math.min(live.reasoningSegTl, max)
+  }
+
   const reveal = (piece: string) => {
     if (!piece) return
     if (resetPending) {
@@ -653,17 +669,16 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
   }
 
   /* Codex `frameTextDeltaQueue`（oLe）式帧节奏：同一 item 的 delta 先合进 full，按 rAF 帧合并消费；
-     平时每帧最多 revealFrameChars（24 字，约 1440 字/秒上限，高于模型常规解码速率且每帧重绘工作量恒定）；
-     收流进入 drain 时按 drainFrameChars 切帧，最多 8 帧排完任意积压（替代旧 3600 字/s 导致末段慢放十几秒）。
+     显示流速贴人读速率（基础 200 字/秒，Codex/Onyx 业界对齐值），积压越多小幅加速把稳态落后量钉住，
+     流式单帧上限 15 字、排水单帧上限 30 字（revealPace.ts）——突发大 chunk 摊成连续水流，
+     绝不「一大段瞬现」；收流进入 drain 后用放宽上限匀速排空，模型说完后文字再流 ~1s 是 Codex 同款特性。
      切后台或系统开启减少动态效果时直接吐出，不拖 TTS/收尾队列。 */
   let draining = false
-  let drainFramesLeft = 0
   const finishDrain = () => {
     if (!drainResolve) return
     const done = drainResolve
     drainResolve = null
     draining = false
-    drainFramesLeft = 0
     done()
   }
   const paint = () => {
@@ -683,15 +698,10 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       const n = document.hidden || reduceMotion
         ? backlog
         : draining
-          ? drainFrameChars(backlog, Math.max(1, drainFramesLeft))
+          ? revealDrainFrameChars(backlog)
           : revealFrameChars(backlog)
       if (n > 0) reveal(full.slice(shown.length, shown.length + n))
-      if (draining) drainFramesLeft = Math.max(0, drainFramesLeft - 1)
       if (shown.length >= full.length) {
-        finishDrain()
-      } else if (draining && drainFramesLeft <= 0) {
-        // 公式本应在最后一帧清空；极端情况下兜底一次吐完，绝不挂住收尾 Promise
-        reveal(full.slice(shown.length))
         finishDrain()
       } else {
         paint()
@@ -699,18 +709,17 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
     })
   }
 
-  /** 网络收完后等渲染按 Codex 8 帧窗口追平再结束（极端环境保留 2s 保险丝直接吐完） */
+  /** 网络收完后等渲染按 Codex 式匀速排水追平再结束（极端环境保留 3s 保险丝直接吐完） */
   const drainText = () => {
     if (resetPending && full.length > 0) shown = ''
     if (shown.length >= full.length) return Promise.resolve()
     return new Promise<void>((resolve) => {
       draining = true
-      drainFramesLeft = MAX_REVEAL_DRAIN_FRAMES
       const timer = setTimeout(() => {
         if (!drainResolve) return
         reveal(full.slice(shown.length))
         finishDrain()
-      }, 2000)
+      }, 3000)
       drainResolve = () => { clearTimeout(timer); resolve() }
       paint()
     })
@@ -1039,6 +1048,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               heldText = ''
               speakBuf = ''
               resetPending = true
+              clampTimelineTl(0)
             }
             live.thinking = false
             live.note = t('直接开始执行…')
@@ -1054,6 +1064,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               heldText = ''
               speakBuf = ''
               resetPending = true
+              clampTimelineTl(0)
             }
             if (trimmed) {
               // 裁剪的是重复尾巴：直接把 shown 截到 trimmed 长度即可保留前半段原文，
@@ -1062,6 +1073,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               shown = full
               live.text = shown
               resetPending = false
+              clampTimelineTl(full.length)
             }
             live.thinking = false
             live.note = t('检测到重复输出，已截断重试…')
@@ -1124,6 +1136,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               heldText = ''
               speakBuf = ''
               resetPending = true
+              clampTimelineTl(0)
             }
             continue
           }
@@ -1142,6 +1155,7 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
               heldText = ''
               speakBuf = ''
               resetPending = true
+              clampTimelineTl(0)
             }
             live.thinking = false
             live.note = t('改完了，正在跑验证…')
@@ -1657,6 +1671,8 @@ export async function sendMessage(text: string, opts: SendOpts = {}) {
       }
       if (live.todo && live.todo.length) am.todo = live.todo.map((x) => ({ ...x }))
       if (live.widgets && live.widgets.length) am.widgets = live.widgets.map((x) => ({ ...x }))
+      // 定稿兜底：任何 tl 超过正文长度的历史锚点一律钳到正文末尾之前，保证正文与思考/工具按原发生顺序交错
+      clampTimelineTl(full.length)
       if (live.activity.length) am.activity = live.activity.map((x) => ({ ...x }))
       if (live.thinkSegs.length) am.thinkSegs = live.thinkSegs.map((x) => ({ ...x }))
       if (usageInfo) am.usage = usageInfo
@@ -1985,6 +2001,7 @@ const RUN_LABEL: Record<string, string> = {
   ws_read_file: '正在读取',
   ws_write_file: '正在写入',
   ws_edit_file: '正在编辑',
+  apply_patch: '正在应用补丁',
   ws_list_dir: '正在列出',
   ws_run_command: '正在执行',
   ws_task_output: '查看后台任务',
@@ -2017,7 +2034,7 @@ function actKind(name: string, label: string): string {
   const n = name || ''
   if (READ_KINDS.has(n)) return '查阅'
   if (n === 'ws_run_command' || n === 'ws_task_output') return '命令'
-  if (n === 'ws_write_file' || n === 'ws_edit_file') return '修改'
+  if (n === 'ws_write_file' || n === 'ws_edit_file' || n === 'apply_patch') return '修改'
   if (n === 'generate_image' || n === 'qrcode') return '生成'
   if (n === 'todo_write') return '清单'
   if (n.startsWith('mcp__')) return 'MCP'

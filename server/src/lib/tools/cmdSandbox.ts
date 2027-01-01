@@ -55,6 +55,8 @@ const SYSTEM_PATH_RE = /(?:[a-z]:[\\/](?:windows|program files|programdata)|%win
 // 命令开头是系统目录里的可执行文件（可带引号、可带 & 调用符）：只剥掉这一段程序路径，剩余参数照常过检查
 const SYS_TOOL_HEAD_RE = /^\s*(?:&\s*)?["']?(?:[a-z]:[\\/](?:program files(?: \(x86\))?|windows)|%programfiles(?: \(x86\))?%|%windir%|%systemroot%)[^"'<>|;&]*\.(?:exe|cmd|bat|com)["']?(?=\s|$)/i
 const SYSTEM_MUTATION_RE = /\b(?:reg\s+(?:delete|add)|bcdedit|sc\s+(?:delete|stop|config)|net\s+stop|netsh\b|set-executionpolicy|takeown\b|icacls\b|stop-process\b|taskkill\b[^|;&]*\/im\b|shutdown\b|restart-computer|stop-computer)\b/i
+// 不透明脚本执行/编码载荷（收口绕过：Base64 编码命令与 FromBase64String 无法被静态写检查看见）
+const OPAQUE_EXEC_RE = /(?:(?:powershell|pwsh)\b[^|;&]*\s-(?:e|ec|enc|encodedcommand)\b\s+[A-Za-z0-9+/=]{20,}|-encodedcommand\b|FromBase64String\s*\(|\[Convert\]::FromBase64)/i
 const WRITE_VERB_RE = /(?:>>?|\bOut-File\b|\bSet-Content\b|\bAdd-Content\b|\bNew-Item\b|\bcopy\b|\bxcopy\b|\brobocopy\b|\bmove\b|\bdel\b|\brd\b|\brmdir\b|\brm\b|\bRemove-Item\b|\bmkdir\b|\bmd\b|\bmklink\b)/i
 
 function isInsideWorkspace(target: string, wsRoot: string): boolean {
@@ -69,6 +71,9 @@ export function checkCommandSandbox(command: string, _kind: string, wsPath: stri
   const cmd = expandSandboxCommand(String(command || ''))
   if (SYSTEM_MUTATION_RE.test(cmd)) {
     return { ok: false, reason: '沙箱拦截：不允许修改注册表、系统服务、执行策略或终止系统进程（如确需执行，请让用户手动操作）。' }
+  }
+  if (OPAQUE_EXEC_RE.test(cmd)) {
+    return { ok: false, reason: '沙箱拦截：不允许不透明的编码/Base64 脚本载荷（-EncodedCommand / FromBase64String 会绕过静态写检查）。请直接写出明文命令或脚本文件。' }
   }
   if (CRED_PATH_RE.test(cmd) || CRED_READ_BLOCK_RE.test(cmd)) {
     return { ok: false, reason: '沙箱拦截：命令涉及敏感凭据文件/目录（.env/.npmrc/.ssh/.aws/私钥等）。' }
@@ -93,6 +98,9 @@ export function checkCommandSandbox(command: string, _kind: string, wsPath: stri
     .replace(/\b[12]?>&[12]\b/g, ' ')
     .replace(/(?:[12]?>\s*(?:nul|\/dev\/null))/gi, ' ')
   if (!WRITE_VERB_RE.test(normalized)) return { ok: true }
+  if (/\.git[\\/]/i.test(normalized)) {
+    return { ok: false, reason: '沙箱拦截：.git/ 为只读目录（对齐 Codex :workspace），不要直接改写 Git 内部文件；请用 git 命令操作版本库。' }
+  }
   if (opts?.allowOutsideWrite) return { ok: true }
 
   // 匹配 Windows 盘符路径、~ 家目录、以 / 开头的类 Unix 路径，以及 .. 段

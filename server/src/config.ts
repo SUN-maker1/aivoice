@@ -4,6 +4,7 @@ import { copyFileSync, existsSync, readFileSync, renameSync, rmSync, statSync, w
 import { dirname, join } from 'node:path'
 import { isWorkbuddyProvider, workbuddyRelayBaseUrl } from './lib/llm/workbuddyRelay.js'
 import { isOpencodeProvider, opencodeRelayBaseUrl } from './lib/llm/opencodeRelay.js'
+import { isZcodeProvider, zcodeRelayBaseUrl } from './lib/llm/zcodeRelay.js'
 
 export type Cfg = Record<string, any>
 
@@ -143,6 +144,17 @@ export function publicConfig(cfg: Cfg, includeMasterSecrets = true): Cfg {
   out.has_access_token = !!(cfg.access_token || '').trim()
   out.vapid_public = (cfg.vapid_public || '').trim()
   out.push_count = Array.isArray(cfg.push_subscriptions) ? cfg.push_subscriptions.length : 0
+  // 飞书 BOT 的 app_secret / encrypt_key 绝不明文下发（手机端等非主身份也能读 /api/config），只回布尔标记
+  const fb = cfg.feishu_bot
+  if (fb && typeof fb === 'object') {
+    out.feishu_bot = {
+      ...fb,
+      app_secret: '',
+      encrypt_key: '',
+      has_secret: !!String(fb.app_secret || '').trim(),
+      has_encrypt_key: !!String(fb.encrypt_key || '').trim(),
+    }
+  }
   out.providers = cfg.providers.map((p: any) => ({
     id: p.id,
     name: p.name || p.id,
@@ -183,6 +195,7 @@ export function anthropicApiRoot(baseUrl: string): string {
 export function chatCompletionsUrl(prov: Cfg): string {
   if (isWorkbuddyProvider(prov)) return `${workbuddyRelayBaseUrl()}/chat/completions`
   if (isOpencodeProvider(prov)) return `${opencodeRelayBaseUrl()}/chat/completions`
+  if (isZcodeProvider(prov)) return `${zcodeRelayBaseUrl()}/chat/completions`
   if (providerProtocol(prov) === 'anthropic') return `${anthropicApiRoot(prov.base_url || '')}/messages`
   return `${apiRoot(prov)}/chat/completions`
 }
@@ -190,6 +203,7 @@ export function chatCompletionsUrl(prov: Cfg): string {
 export function modelsUrlFor(prov: Cfg): string {
   if (isWorkbuddyProvider(prov)) return `${workbuddyRelayBaseUrl()}/models`
   if (isOpencodeProvider(prov)) return `${opencodeRelayBaseUrl()}/models`
+  if (isZcodeProvider(prov)) return `${zcodeRelayBaseUrl()}/models`
   if (providerProtocol(prov) === 'anthropic') return `${anthropicApiRoot(prov.base_url || '')}/models`
   return `${apiRoot(prov)}/models`
 }
@@ -306,7 +320,8 @@ export function saveModelParamPrefs(store: ConfigStore, pid: string, model: stri
 }
 
 // —— modelmeta（内联，与 ios/modelmeta.py 对齐）——
-const CAP_KEYS = ['vision', 'image', 'audio', 'video', 'reasoning', 'realtime']
+// text-only 是「上游明确只吃文本」的否定信号（extractUpstreamCaps 产出），必须放行过 providerModelMeta 的过滤
+const CAP_KEYS = ['vision', 'image', 'audio', 'video', 'reasoning', 'realtime', 'text-only']
 const CAP_RULES: Array<[string, string[]]> = [
   ['image', ['dall-e', 'dalle', 'flux', 'seedream', 'imagen', 'kolors', 'midjourney', 'mj-', 'sd3', 'sdxl', 'stable-diffusion', 'text2img', 'txt2img', 'image-gen', 'imagegen', 'cogview', 'ideogram', 'recraft', 'playground-v', 'wanx', 'janus', 'bailu-image', '-image', 'text-to-image', 'step-1x']],
   ['video', ['sora', 'veo', 'kling', 'hailuo', 'runway', 'pika', 'cogvideo', 'video-gen']],
@@ -357,7 +372,10 @@ export function extractUpstreamCtx(m: any): number {
 
 /** 上游 /models 单条记录里的多模态/思考能力。
  *  OpenRouter 双数据源：architecture.input_modalities 报 vision，supported_parameters 报 reasoning；
- *  部分 vLLM 只有 modalities。任一信息源说话就是决定性结论，都没说返回 null（保持按名字推断）。 */
+ *  部分 vLLM 只有 modalities。任一信息源说话就是决定性结论，都没说返回 null（保持按名字推断）。
+ *  模态没报（inputs 为空）时绝不产出 text-only：那是「上游没说」，不是「上游说不支持」——
+ *  旧实现把「只报了 supported_parameters」的中转站模型（如 ZCode 的 GLM-5.4）错标成无视觉。
+ *  返回空集也一律回 null，绝不落空数组 caps（空数组会被 capsCustom 当成「明确无能力」误判盲）。 */
 export function extractUpstreamCaps(m: any): string[] | null {
   if (!m || typeof m !== 'object') return null
   const arch = m.architecture || {}
@@ -368,14 +386,10 @@ export function extractUpstreamCaps(m: any): string[] | null {
       : []
   const supported: string[] = Array.isArray(m.supported_parameters) ? m.supported_parameters : []
   if (!inputs.length && !supported.length) return null
-  const caps: string[] = []
-  if (inputs.length) caps.push(inputs.includes('image') ? 'vision' : 'text-only')
-  if (supported.length) caps.push(supported.includes('reasoning') ? 'reasoning' : 'no-reasoning')
-  // 归并成 caps 数组：text-only / no-reasoning 是「排除」信号，只留正向标签
   const out: string[] = []
-  if (inputs.includes('image')) out.push('vision')
+  if (inputs.length) out.push(inputs.includes('image') ? 'vision' : 'text-only')
   if (supported.includes('reasoning')) out.push('reasoning')
-  return out
+  return out.length ? out : null
 }
 
 /** 把上游 /models 返回的窗口与多模态能力写进 provider.model_meta；

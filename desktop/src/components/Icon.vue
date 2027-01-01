@@ -69,6 +69,7 @@ const P: Record<string, string> = {
   pause: 'M8 5v14M16 5v14',
   trophy: 'M8 4h8v5a4 4 0 0 1-8 0zM6 5H4v2a3 3 0 0 0 3 3M18 5h2v2a3 3 0 0 1-3 3M12 13v5M8 21h8M9 18h6',
   upload: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12',
+  bot: 'M12 2.5V6M8 6h8a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H8a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3zM9.5 11v2M14.5 11v2M9.5 15.5h5M2 11v3M22 11v3',
 }
 
 /* 实心图标：描边改为填充 */

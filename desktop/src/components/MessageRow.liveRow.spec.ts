@@ -181,7 +181,12 @@ describe('MessageRow 实时状态行（.work-live）', () => {
     // 它前面是两条已结束的历史行（查阅/搜索 + 命令 + 第一段思考过程），后面没有任何比它晚的工具
     const beforeTexts = allRows.slice(0, liveIdx).map((el) => el.textContent || '')
     expect(beforeTexts.some((s) => s.includes('node --check js/game.js'))).toBe(true)
-    expect(beforeTexts.some((s) => s.includes('makeMats'))).toBe(true)
+    // 单条搜索只占一行：动作 + 关键词 + 处数都在摘要行里，不铺子项
+    const searchWrap = w.findAll('.op-item-wrap')[0]
+    expect(searchWrap!.text()).toContain('已搜索')
+    expect(searchWrap!.text()).toContain('makeMats|buildModel')
+    expect(searchWrap!.text()).toContain('4 处')
+    expect(searchWrap!.find('.od-explore').exists()).toBe(false)
     expect(live.element.parentElement?.querySelectorAll('details.work-live').length).toBe(1)
     w.unmount()
   })

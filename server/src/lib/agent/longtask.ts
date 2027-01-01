@@ -41,7 +41,7 @@ export function serializeForSummary(dropped: any[]): string {
 }
 
 const FOLD_MARK = '[历史工具输出已折叠]'
-const WRITE_TOOLS = new Set(['ws_write_file', 'ws_edit_file', 'ws_replace_in_files', 'ws_notebook_edit'])
+const WRITE_TOOLS = new Set(['ws_write_file', 'ws_edit_file', 'apply_patch', 'ws_replace_in_files', 'ws_notebook_edit'])
 
 // —— 验证命令按类别识别（Completion gate 按类别对账：宣称「测试通过」得有 test 类证据）——
 const TEST_CMD_RE = /(?:^|[\s;&|])(?:npm\s+(?:run\s+)?test\b|npx\s+(?:vitest|jest)\b|vitest\b|jest\b|pytest\b|python3?\s+(?:-m\s+pytest\b|\S*test\S*\.py)|node\s+\S*(?:test|spec)\S*\.(?:js|mjs|cjs|ts)\b|cargo\s+test\b|go\s+test\b|mvn\s+test\b|gradle\w*\s+test\b|dotnet\s+test\b|bun\s+test\b|deno\s+test\b)/i
@@ -396,7 +396,7 @@ export function foldStaleToolCallArgs(messages: any[], keepRecentBatches = 2, ma
     const nextCalls = m.tool_calls.map((tc: any) => {
       const raw = tc?.function?.arguments
       if (typeof raw !== 'string' || raw.length <= maxArgChars || raw.includes('[旧参数已折叠')) return tc
-      if (opts?.protectWriteCode && (tc.function?.name === 'ws_write_file' || tc.function?.name === 'ws_edit_file')) return tc
+      if (opts?.protectWriteCode && (tc.function?.name === 'ws_write_file' || tc.function?.name === 'ws_edit_file' || tc.function?.name === 'apply_patch')) return tc
       let obj: any
       try { obj = JSON.parse(raw) } catch { return tc }
       if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return tc

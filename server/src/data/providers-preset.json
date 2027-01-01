@@ -5531,6 +5531,27 @@
         }
       },
       "enabled": true
+    },
+    {
+      "id": "zcode-plan",
+      "zcode": "plan",
+      "name": "ZCode 套餐额度",
+      "protocol": "openai",
+      "base_url": "http://zcode-plan.local/v1",
+      "api_key": "",
+      "models": [
+        "GLM-5.4"
+      ],
+      "model_meta": {
+        "GLM-5.4": {
+          "ctx": 200000,
+          "ctx_source": "upstream",
+          "caps": [
+            "reasoning"
+          ],
+          "caps_source": "upstream"
+        }
+      }
     }
   ],
   "active": {
@@ -5618,6 +5639,14 @@
         "cached_in": 0,
         "out": 0,
         "source": "WorkBuddy AI 额度内免费"
+      }
+    },
+    "zcode-plan": {
+      "GLM-5.4": {
+        "in": 0,
+        "cached_in": 0,
+        "out": 0,
+        "source": "ZCode 套餐额度内免费"
       }
     }
   }

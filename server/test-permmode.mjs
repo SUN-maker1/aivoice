@@ -3,6 +3,7 @@
 // permissions.ts 的 MODES 没有它、/api/perm-mode 的白名单没有它、前端选了直接被 400 拒掉。
 import {
   MODES, allows, configure, needConfirmWrite, needConfirmCommand, permMode,
+  commandRisk, approvalPolicy, approvalsReviewer, confirmTimeoutMs,
 } from './src/lib/agent/permissions.ts'
 
 let pass = 0, fail = 0
@@ -21,7 +22,7 @@ function outcome(mode, tool, risk = 'normal') {
   return needConfirmCommand(mode, risk) ? '问' : '放'
 }
 
-function main() {
+async function main() {
   console.log('\n== 档位集合 ==')
   check('五个循环档位齐全', MODES.join(',') === 'plan,default,acceptEdits,auto,bypass', MODES.join(','))
 
@@ -70,6 +71,32 @@ function main() {
     check(`别名 ${k} → ${want}`, got === want, `实际 ${got}`)
   }
   check('未知值回落 default', permMode({ perm_mode: 'garbage' }) === 'default')
+
+  console.log('\n== 网络类命令风险分级（对齐 Codex 默认断网需显式授权） ==')
+  check('curl / wget / iwr 判 network', commandRisk('curl https://example.com', 'cmd').level === 'network' && commandRisk('iwr https://x -OutFile a.zip', 'powershell').level === 'network')
+  check('npm install / git clone / pip install 判 network', commandRisk('npm install lodash', 'cmd').level === 'network' && commandRisk('git clone https://x/y.git', 'cmd').level === 'network' && commandRisk('pip install requests', 'cmd').level === 'network')
+  check('npm test 仍是 normal / 普通命令不受影响', commandRisk('npm test && node test.js', 'cmd').level === 'normal')
+  check('auto 档网络命令要问', needConfirmCommand('auto', 'network') === true)
+  check('bypass 档网络命令仍放行', needConfirmCommand('bypass', 'network') === false)
+
+  console.log('\n== 细粒度审批策略（approval_policy）与审查员/超时 ==')
+  check('approvalPolicy 只收合法取值', (() => {
+    const p = approvalPolicy({ approval_policy: { write: 'deny', command: 'auto', desktop: 'ASK', network: 'bogus' } })
+    return p.write === 'deny' && p.command === 'auto' && p.desktop === 'ask' && p.network === undefined
+  })())
+  check('未配置策略返回空对象', Object.keys(approvalPolicy({})).length === 0)
+  check('approvalsReviewer 默认 user，auto 才启用', approvalsReviewer({}) === 'user' && approvalsReviewer({ approvals_reviewer: 'auto' }) === 'auto')
+  check('confirmTimeoutMs 默认 300s 且 30..600 夹紧', confirmTimeoutMs({}) === 300_000 && confirmTimeoutMs({ confirm_timeout_sec: 60 }) === 60_000 && confirmTimeoutMs({ confirm_timeout_sec: 5 }) === 30_000 && confirmTimeoutMs({ confirm_timeout_sec: 9999 }) === 600_000)
+
+  console.log('\n== 本地自动审查员（approvals_reviewer=auto_review 安全子集） ==')
+  const { autoReviewDecision } = await import('./src/lib/agent/autoReview.ts')
+  check('普通命令自动放行', autoReviewDecision({ category: 'command', mode: 'auto', risk: 'normal', command: 'node build.js' }).decision === 'approve')
+  check('危险/敏感/联网命令不放行', ['dangerous', 'sensitive', 'network'].every((r) => autoReviewDecision({ category: 'command', mode: 'auto', risk: r, command: 'x' }).decision === 'ask'))
+  check('联网类别永不自动放行', autoReviewDecision({ category: 'network', mode: 'auto' }).decision === 'ask')
+  check('工作区内新建/小改自动放行，大改/越界/桌面需人工', autoReviewDecision({ category: 'write', mode: 'default', chars: 1000, exists: false, insideWorkspace: true }).decision === 'approve'
+    && autoReviewDecision({ category: 'write', mode: 'default', chars: 20000, exists: true, insideWorkspace: true }).decision === 'ask'
+    && autoReviewDecision({ category: 'write', mode: 'default', chars: 1000, exists: false, insideWorkspace: false }).decision === 'ask'
+    && autoReviewDecision({ category: 'desktop', mode: 'default' }).decision === 'ask')
 
   console.log(`\n=== 结果：${pass} 通过 / ${fail} 失败 ===`)
   process.exit(fail ? 1 : 0)

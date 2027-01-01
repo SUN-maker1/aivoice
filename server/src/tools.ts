@@ -25,10 +25,12 @@ import { clipHeadTail, foldStaleToolOutputs, budgetToolResult } from './lib/agen
 import { extractErrorLine } from './lib/agent/workMemory.js'
 import { discoverProjectSkills, discoverUserSkills, findSkill, mergeSkills, skillDetail } from './lib/agent/skills.js'
 import { checkCommandSandbox, checkHeavyBrowserInstall, scrubEnv } from './lib/tools/cmdSandbox.js'
-import { permMode, allows } from './lib/agent/permissions.js'
+import { runHooksAsync } from './lib/integrations/extensions.js'
+import { permMode, allows, commandRisk } from './lib/agent/permissions.js'
+import { shouldRunUnderMxc, spawnUnderMxc } from './lib/tools/mxcSandbox.js'
 import { buildMap, find as repoFind } from './lib/agent/repomap.js'
 import { markInternalFileWrite, beginInternalCommandWrites, endInternalCommandWrites } from './lib/integrations/fileWatcher.js'
-import { runOfficeWriteWithLock } from './lib/office/fileLocks.js'
+import { runOfficeWriteWithLock, runOfficeMultiWriteWithLock } from './lib/office/fileLocks.js'
 import { definition, references, diagnostics } from './lib/tools/lspclient.js'
 import { MemorySystem } from './lib/agent/memory.js'
 import { buildContext, extractText, wantsNews, buildAgentContext } from './lib/integrations/websearch.js'
@@ -51,6 +53,7 @@ import { buildPlan, isWaitingApproval, planApprovedText, READ_ONLY_TOOLS } from 
 import { parseFrontmatter } from './lib/agent/skills.js'
 import { officeToolGate, pathMatchesScope, writeScopesOverlap } from './lib/office/policy.js'
 import { lazyRulesForToolPaths } from './lib/agent/workspaceContext.js'
+import { parsePatch, applyChunksToText, normalizePatchPath, patchTargetPaths } from './lib/tools/applyPatch.js'
 import { syntaxCheckAsync } from './lib/tools/syntaxCheck.js'
 import { decodeBufferAuto, stripAnsi } from './lib/common/textdecode.js'
 import { archiveRead, archiveReadLoop, archiveAppend } from './lib/agent/histarchive.js'
@@ -75,7 +78,7 @@ const IMPLEMENTED_WS = new Set([
   'ws_symbols', 'ws_find', 'ws_tool_search', 'ws_usage', // 工程地图/检索/工具搜索/费用
   'ws_definition', 'ws_references', 'ws_diagnostics',     // LSP 语义能力（不可用自动降级提示）
   'ws_recall', 'ws_goal',                                  // 压缩历史取回/目标
-  'ws_toolchain', 'ws_replace_in_files', 'ws_notebook_edit', 'ws_read_media', 'ws_batch', // 工具链/批量替换/笔记本/媒体/只读编排
+  'ws_toolchain', 'ws_replace_in_files', 'apply_patch', 'ws_notebook_edit', 'ws_read_media', 'ws_batch', // 工具链/批量替换/补丁/笔记本/媒体/只读编排
   'web_search', 'read_url', 'search_knowledge', 'ws_sheet_query', 'ws_pdf_page', 'save_memory', 'show_widget',  // 联网/知识库/表格查询/扫描PDF取页/记忆/可视化
   'agent_search', 'current_time', 'calculator', 'weather', 'unit_convert',  // 搜资料/时间/计算/天气/单位换算（高频通用）
   'translate', 'ip_lookup', 'whois', 'qrcode',  // 翻译/IP归属/域名Whois/二维码（通用工具）
@@ -207,12 +210,13 @@ export function selectToolSpec(body: Cfg): any[] {
   const seen = new Set<string>()
   const spec: any[] = []
   const deferred: string[] = []
+  const codexProfile = body.tool_profile === 'codex' || body.codex_tools === true
   for (const t of pool) {
     const name = t.function?.name
     if (!name || seen.has(name)) continue
     seen.add(name)
     if (body._plan_active && !READ_ONLY_TOOLS.has(name)) continue
-    if (full || CORE_TOOLS.has(name)) spec.push(t)
+    if (full || CORE_TOOLS.has(name) || (codexProfile && name === 'apply_patch')) spec.push(t)
     else if (name === 'ws_agent' && body.ws_id && !body._plan_active) continue // 下方注入精简常驻 schema，避免重复占位或同时出现在延迟目录
     else if (!HIDDEN_TOOLS.has(name) && officeToolGate(body, name, {}).ok) deferred.push(name)
   }
@@ -322,6 +326,23 @@ function wsResolve(wsrow: any, relPath: string): { target: string | null; err: s
   if (target !== base && !target.startsWith(base + sep)) {
     return { target: null, err: `路径越界：${relPath} 不在工作区范围内。` }
   }
+  // 防重复嵌套：工作区根目录已含末级目录名时，模型常把 <parent>/<name>/ 或 <name>/ 再拼进相对路径，
+  // 静默建出 <base>/<parent>/<name>/<parent>/<name>/... 并把同一批素材下载两遍。
+  // 不自动改写路径（避免误伤真实同名子目录），直接返回自纠提示让模型当轮改用正确相对路径。
+  const baseName = basename(base)
+  const parentName = basename(resolve(base, '..'))
+  const dupPrefix = parentName && rel.startsWith(`${parentName}/${baseName}/`)
+    ? `${parentName}/${baseName}/`
+    : baseName && rel.startsWith(`${baseName}/`)
+      ? `${baseName}/`
+      : ''
+  if (dupPrefix) {
+    const stripped = rel.slice(dupPrefix.length)
+    const retry = resolve(base, stripped)
+    if (retry === base || retry.startsWith(base + sep)) {
+      return { target: null, err: `路径重复包含工作区目录名「${baseName}」。当前工作区根目录已是 ${base} ，请改用相对路径：${stripped || '.'}` }
+    }
+  }
   if (isProtectedServerDataFile(target)) {
     return { target: null, err: '服务端配置、凭据或数据库文件受保护，不可直接读写。' }
   }
@@ -359,6 +380,36 @@ function rereadGuard(readState: Record<string, number>, rel: string, offset: num
   map.set(key, n)
   if (map.size > 600) for (const k of [...map.keys()].slice(0, 120)) map.delete(k)
   return n
+}
+// 探针纪律（对齐 Codex exec_command 内联探测）：readState 每用户回合新建一次，
+// 同一轮里连续落盘多个编号 _tmp_* 一次性脚本时，在工具结果尾部温和纠偏一次；
+// 不进 system 前缀、不改历史中段，不击穿 prompt cache。
+const TMP_PROBE_BY_STATE = new WeakMap<object, { files: Set<string>; nudged: boolean }>()
+function tmpProbeNudge(readState: unknown, name: string, args: Cfg): string {
+  if (name !== 'ws_write_file' || !readState || typeof readState !== 'object') return ''
+  const rel = String(args?.path || '').replace(/\\/g, '/').trim()
+  if (!/^_tmp_[^/]+\.(?:py|js|mjs|cjs|ts|ps1|sh|bat)$/i.test(rel)) return ''
+  let st = TMP_PROBE_BY_STATE.get(readState as object)
+  if (!st) { st = { files: new Set(), nudged: false }; TMP_PROBE_BY_STATE.set(readState as object, st) }
+  st.files.add(rel.toLowerCase())
+  if (st.nudged || st.files.size < 4) return ''
+  st.nudged = true
+  return '\n\n【效率纠偏】本轮已新建多个 _tmp_* 探针脚本。请在 ws_run_command 里内联脚本（python -c / python - <<\'PY\' / node -e）或复用同一个 _tmp_probe.*，把要查的字段与结构一次性全部打印出来，不要继续递增编号新建探针文件（每多一轮「写文件+跑命令」都会重送整段会话历史）；任务收尾时清理已生成的编号探针文件（Codex doc-gardening / 熵控制）。'
+}
+
+/** 结构 lint 错误即修复指令（Codex Harness Engineering 对齐）：命中工作区红线时直接给可执行修法，不泛泛警告。 */
+function writeLintHint(name: string, args: Cfg): string {
+  if (name !== 'ws_write_file' && name !== 'ws_edit_file') return ''
+  const rel = String(args?.path || '').replace(/\\/g, '/').trim()
+  if (/\.bak$/i.test(rel)) {
+    return '\n\n【结构 lint】工作区禁止留下 .bak 备份（会被 git 跟踪并污染项目）。请把备份移到系统临时目录或用户数据备份目录，再从工作区移除该 .bak 文件。'
+  }
+  // 按需注入（不进常驻 system / tool schema，保住 prompt cache 前缀）：
+  // 首次写编号探针文件时直接给内联替代方案，避免每步「写文件+跑命令」两次往返。
+  if (/^_tmp_[^/]+\.(?:py|js|mjs|cjs|ts|ps1|sh|bat)$/i.test(rel) && /[_-]\d+\./.test(rel)) {
+    return '\n\n【探针纪律】一次性探测请优先在 ws_run_command 里内联脚本（python -c / python - <<\'PY\' / node -e）或复用同一个 _tmp_probe.*，一次把全部候选字段打印出来，不要递增编号新建探针文件。'
+  }
+  return ''
 }
 function globSimple(name: string, pattern: string): boolean {
   const parts = pattern.split(',').map((p) => p.trim())
@@ -550,6 +601,15 @@ function refreshReadState(wsrow: any, rel: string, readState: Record<string, num
 
 // —— 写入 + diff 统计（_ws_write_with_diff 对齐；语法检查层未移植）——
 async function wsWriteWithDiff(wsrow: any, rel: string, content: string, verb: string, opts?: { nonBlockingSyntax?: boolean }) {
+  // .git/ 只读（对齐 Codex :workspace 权限集：防改写 hooks、配置与提交历史）
+  const relNorm = String(rel || '').replace(/\\/g, '/').replace(/^\.\//, '')
+  if (/^\.git(?:\/|$)/i.test(relNorm)) {
+    return {
+      ok: false,
+      summary: '只读路径已拦截',
+      for_model: '.git/ 是受保护的只读目录，不允许直接修改其中文件（含 hooks/config）。需要版本管理请通过 ws_run_command 运行 git 命令。',
+    }
+  }
   const { target, err } = wsResolve(wsrow, rel)
   if (err || !target) return { summary: '路径无效', for_model: err, ok: false }
   let oldLines: string[] = []
@@ -805,6 +865,239 @@ function globMatch(rel: string, pattern: string): boolean {
   // fnmatch 语义的最小实现：* 匹配任意字符（含 /），? 匹配单字符
   const rx = new RegExp('^' + pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i')
   return rx.test(rel) || rx.test(basename(rel))
+}
+
+// —— apply_patch（Codex 式文本补丁）：内存全量预演 → 权限确认 → 最新磁盘重算后统一落盘 ——
+export interface PlannedPatchFile {
+  kind: 'add' | 'edit' | 'delete'
+  rel: string
+  targetRel: string
+  content: string | null
+  existed: boolean
+  added: number
+  removed: number
+  verb: string
+}
+
+/** 纯预演（绝不写盘）：解析补丁、逐路径过 wsResolve/.git/.bak 护栏、在最新磁盘文本上做多级容错试算。 */
+export function planApplyPatch(wsrow: any, patchText: string): Cfg {
+  const parsed = parsePatch(patchText)
+  if (!parsed.ok) {
+    return { ok: false, summary: '补丁格式无效', for_model: parsed.error, label: '工作区 › 应用补丁', quiet: true }
+  }
+  const files: PlannedPatchFile[] = []
+  const touched = new Set<string>()
+  const normRel = (rel: string) => rel.replace(/\\/g, '/').replace(/^\.\//, '')
+  const isGitPath = (rel: string) => /^\.git(?:\/|$)/i.test(normRel(rel))
+  const fail = (summary: string, for_model: string, label = '工作区 › 应用补丁', quiet = true): Cfg => ({
+    ok: false, summary, for_model, label, ...(quiet ? { quiet: true } : {}),
+  })
+
+  const resolveChecked = (rawRel: string): { rel: string; target: string } | { err: string; code: string } => {
+    const rel = normalizePatchPath(rawRel)
+    if (isGitPath(rel)) return { err: `${rel} 位于 .git/ 只读目录内，不允许直接修改版本库内部文件（含 hooks/config）。`, code: 'git' }
+    const { target, err } = wsResolve(wsrow, rel)
+    if (err || !target) return { err: err || `路径无效：${rel}`, code: 'path' }
+    return { rel: normRel(rel), target }
+  }
+
+  for (const op of parsed.ops) {
+    if (op.kind === 'add') {
+      const r = resolveChecked(op.path)
+      if ('err' in r) return fail(r.code === 'path' ? '路径无效' : '只读路径已拦截', r.err, '工作区 › 应用补丁', r.code !== 'path')
+      if (/\.bak$/i.test(r.rel)) return fail('已拦截 .bak 写入', `工作区禁止新建 .bak 备份文件（${r.rel}）：临时备份请放系统临时目录，勿留在工作区。`)
+      if (existsSync(r.target)) {
+        return fail('补丁未生效', `Add File 目标已存在：${r.rel}。整份补丁未执行（未改动任何文件）。若只需修改已有文件，请改用 *** Update File。`)
+      }
+      files.push({ kind: 'add', rel: r.rel, targetRel: r.rel, content: op.lines.join('\n'), existed: false, added: op.lines.length, removed: 0, verb: '写入' })
+      touched.add(r.rel)
+      continue
+    }
+    if (op.kind === 'delete') {
+      const r = resolveChecked(op.path)
+      if ('err' in r) return fail(r.code === 'path' ? '路径无效' : '只读路径已拦截', r.err, '工作区 › 应用补丁', r.code !== 'path')
+      if (!existsSync(r.target)) return fail('补丁未生效', `Delete File 目标不存在：${r.rel}。整份补丁未执行（未改动任何文件）。`)
+      if (statSync(r.target).isDirectory()) return fail('补丁未生效', `Delete File 目标是目录而非文件：${r.rel}。apply_patch 不支持删除目录，整份补丁未执行。`)
+      files.push({ kind: 'delete', rel: r.rel, targetRel: r.rel, content: null, existed: true, added: 0, removed: wsReadText(r.target).split(/\r?\n/).filter((x, idx, a) => idx < a.length - 1 || x !== '').length, verb: '删除' })
+      touched.add(r.rel)
+      continue
+    }
+    const r = resolveChecked(op.path)
+    if ('err' in r) return fail(r.code === 'path' ? '路径无效' : '只读路径已拦截', r.err, '工作区 › 应用补丁', r.code !== 'path')
+    if (!existsSync(r.target)) return fail('补丁未生效', `Update File 目标不存在：${r.rel}。整份补丁未执行（未改动任何文件）。新建文件请用 *** Add File。`)
+    if (statSync(r.target).isDirectory()) return fail('补丁未生效', `Update File 目标是目录而非文件：${r.rel}。整份补丁未执行。`)
+
+    let targetRel = r.rel
+    if (op.moveTo) {
+      const mr = resolveChecked(op.moveTo)
+      if ('err' in mr) return fail(mr.code === 'path' ? '路径无效' : '只读路径已拦截', mr.err, '工作区 › 应用补丁', mr.code !== 'path')
+      if (/\.bak$/i.test(mr.rel)) return fail('已拦截 .bak 写入', `重命名目标禁止为 .bak 备份文件（${mr.rel}）。`)
+      if (mr.target !== r.target && existsSync(mr.target)) {
+        return fail('补丁未生效', `Move to 重命名目标已存在：${mr.rel}，为避免覆盖已有文件已拒绝。整份补丁未执行。`)
+      }
+      targetRel = mr.rel
+      touched.add(mr.rel)
+    }
+
+    const baseText = wsReadText(r.target)
+    const applied = applyChunksToText(baseText, op.chunks, r.rel)
+    if (!applied.ok) return fail('补丁未生效', applied.error, '工作区 › 编辑 ' + r.rel, true)
+
+    files.push({
+      kind: 'edit', rel: r.rel, targetRel, content: applied.content, existed: true,
+      added: applied.added, removed: applied.removed,
+      verb: op.moveTo && targetRel !== r.rel ? '写入' : '编辑',
+    })
+    touched.add(r.rel)
+  }
+
+  const totalChars = files.reduce((s, f) => s + (f.content ? f.content.length : 0), 0)
+  const added = files.reduce((s, f) => s + f.added, 0)
+  const removed = files.reduce((s, f) => s + f.removed, 0)
+  return { ok: true, files, touchedPaths: [...touched], totalChars, added, removed, count: files.length }
+}
+
+// 进程内串行锁：跨会话/子代理并发补丁也排队执行，避免多文件补丁彼此穿插写盘
+let patchExecChain: Promise<unknown> = Promise.resolve()
+function withPatchLock<T>(fn: () => Promise<T>): Promise<T> {
+  const next = patchExecChain.then(fn, fn)
+  patchExecChain = next.then(() => undefined, () => undefined)
+  return next
+}
+
+async function executeApplyPatch(wsrow: any, patchText: string, readState: Record<string, number>, toolCtx?: any): Promise<Cfg> {
+  return withPatchLock(async () => {
+    const pre = planApplyPatch(wsrow, patchText)
+    if (!pre.ok) return pre
+    // 办公多 worker 场景：先按补丁涉及的全部绝对路径在共享 FILE_LOCKS 表做原子占位（与 ws_edit_file 互斥），
+    // 占位成功后、锁内基于最新磁盘重算再写盘；任一文件被占用则整批不动，不交叉半写。
+    const absTargets = pre.touchedPaths.map((rel: string) => wsResolve(wsrow, rel).target || '').filter(Boolean)
+    return runOfficeMultiWriteWithLock(absTargets, toolCtx, async () => {
+      const plan = planApplyPatch(wsrow, patchText)
+      if (!plan.ok) return plan
+      return writePlannedPatchFiles(wsrow, plan, readState)
+    })
+  })
+}
+
+async function writePlannedPatchFiles(wsrow: any, plan: Cfg, readState: Record<string, number>): Promise<Cfg> {
+    const files: PlannedPatchFile[] = plan.files
+    const wsId = String(wsrow.id)
+    const results: Array<{ item: PlannedPatchFile; r: Cfg }> = []
+    const changedPaths = new Set<string>()
+
+    const removeOneFile = (rel: string) => {
+      const { target } = wsResolve(wsrow, rel)
+      if (target && existsSync(target)) {
+        wsBackup()?.save(wsId, rel, target)
+        unlinkSync(target)
+        markInternalFileWrite(target)
+      }
+      try { delete readState[readStateKey(rel)] } catch { /* 清理已删路径的 mtime 缓存 */ }
+    }
+
+    for (let idx = 0; idx < files.length; idx++) {
+      const item = files[idx]!
+      if (item.kind === 'delete') {
+        const { target, err } = wsResolve(wsrow, item.rel)
+        if (err || !target) {
+          return buildPatchOutcome(results, files.slice(idx).map((f) => f.targetRel), [`删除 ${item.rel} 前路径校验失败：${err}`], plan.touchedPaths)
+        }
+        let diffObj: Cfg | undefined
+        try {
+          const oldText = wsReadText(target)
+          const oldLines = oldText.split(/\r?\n/)
+          const d = wsDiffLines(oldLines, [])
+          diffObj = { added: d.added, removed: d.removed, lines: d.lines, truncated: false }
+        } catch { diffObj = undefined }
+        try {
+          removeOneFile(item.rel)
+        } catch (e: any) {
+          return buildPatchOutcome(results, files.slice(idx).map((f) => f.targetRel), [`删除 ${item.rel} 失败：${e?.message || e}`], plan.touchedPaths)
+        }
+        changedPaths.add(item.rel)
+        results.push({
+          item,
+          r: {
+            ok: true,
+            summary: `已删除 ${item.rel}`,
+            for_model: `文件已删除成功：${item.rel}。`,
+            label: `工作区 › 删除 ${item.rel}`,
+            ...(diffObj ? { diff: diffObj } : {}),
+          },
+        })
+        continue
+      }
+
+      const r: Cfg = await wsWriteWithDiff(wsrow, item.targetRel, item.content ?? '', item.verb)
+      refreshReadState(wsrow, item.targetRel, readState, r)
+      if (r.ok !== false || r.syntax_error) changedPaths.add(item.targetRel)
+      if (item.targetRel !== item.rel && (r.ok !== false || r.syntax_error)) {
+        try { removeOneFile(item.rel) } catch { /* 新文件已写入成功；旧文件清理失败在下方说明 */ }
+      }
+      results.push({ item, r })
+      if (String(r.summary || '').startsWith('写入失败')) {
+        const remaining = files.slice(idx + 1).map((f) => f.targetRel)
+        return buildPatchOutcome(results, remaining, [`写入 ${item.targetRel} 时底层磁盘报错，已中止后续文件写入。`], plan.touchedPaths)
+      }
+    }
+    return buildPatchOutcome(results, [], [], plan.touchedPaths)
+}
+
+function buildPatchOutcome(
+  results: Array<{ item: PlannedPatchFile; r: Cfg }>,
+  skipped: string[],
+  extraNotes: string[],
+  touchedPaths: string[],
+): Cfg {
+  const doneList = results.filter((x) => x.r.ok !== false || x.r.syntax_error)
+  const syntaxNotes = results.filter((x) => x.r.syntax_error).map((x) => `【${x.item.targetRel} 写后语法检查未通过】\n${x.r.syntax_error}`)
+  const notes: string[] = []
+  if (skipped.length) notes.push(`未执行/未完成写入的文件：${skipped.join('、')}。请检查磁盘或权限后补做这些文件（已写入的文件不要重复写）。`)
+  if (extraNotes.length) notes.push(...extraNotes)
+  if (syntaxNotes.length) notes.push(`以下文件已落盘但语法检查报错，必须修复后再汇报完成：\n${syntaxNotes.join('\n\n')}`)
+
+  const summaryText = (x: { r: Cfg }) => x.r.summary || ''
+  if (results.length === 1 && !skipped.length && !extraNotes.length) {
+    const only = results[0]!.r
+    return {
+      ...only,
+      ok: only.ok !== false,
+      for_model: `${only.for_model || only.summary || ''}${notes.length ? `\n\n${notes.join('\n')}` : ''}`,
+      touchedPaths,
+      changedFiles: [...new Set(results.map((x) => x.item.targetRel))],
+    }
+  }
+
+  const addedSum = results.reduce((s, x) => s + (typeof x.r.diff?.added === 'number' ? x.r.diff.added : x.item.added), 0)
+  const removedSum = results.reduce((s, x) => s + (typeof x.r.diff?.removed === 'number' ? x.r.diff.removed : x.item.removed), 0)
+  const hasErr = results.some((x) => x.r.ok === false) || skipped.length > 0 || extraNotes.length > 0
+  const first = results[0]
+  const perFile = results.map((x) => `- ${summaryText(x)}`).join('\n')
+  const summary = hasErr
+    ? `补丁部分完成：已写入 ${doneList.length} 个文件${skipped.length ? `，${skipped.length} 个未完成` : ''}`
+    : `已应用补丁：${results.length} 个文件`
+
+  return {
+    ok: !hasErr,
+    summary,
+    for_model: `补丁处理结果（${results.length} 个文件）：\n${perFile}\n共 +${addedSum} -${removedSum} 行。${notes.length ? `\n\n${notes.join('\n\n')}` : ''}`,
+    label: first ? first.r.label : '工作区 › 应用补丁',
+    ...(first?.r.diff ? { diff: first.r.diff } : {}),
+    ...(syntaxNotes.length ? { syntax_error: syntaxNotes.map((s) => s.replace(/^【[^】]+】\n/, '')).join('\n') } : {}),
+    touchedPaths,
+    changedFiles: [...new Set(results.filter((x) => x.r.ok !== false || x.r.syntax_error).map((x) => x.item.targetRel))],
+    // 多文件时其余文件的独立 UI 展示事件：chat.ts 会逐个推给前端（双端零改动即可把每个文件收进时间线与底部文件改动卡）
+    uiExtraTools: results.slice(1).map((x) => ({
+      name: x.item.kind === 'add' ? 'ws_write_file' : 'ws_edit_file',
+      path: x.item.targetRel,
+      ok: x.r.ok !== false,
+      label: x.r.label || `工作区 › 编辑 ${x.item.targetRel}`,
+      summary: summaryText(x),
+      ...(x.r.diff ? { diff: x.r.diff } : {}),
+      ...(x.r.syntax_error ? { syntax_error: x.r.syntax_error } : {}),
+    })),
+  }
 }
 
 // —— 后台任务 / 交互式终端会话（ws_run_command + ws_task_output + ws_write_stdin + ws_task_kill）——
@@ -1343,7 +1636,7 @@ const NO_WORKSPACE = {
 }
 
 // 需确认卡的工具（写操作 + 命令）——perm 判定在 chat 循环里做，这里只执行
-export const WRITE_TOOLS = new Set(['ws_write_file', 'ws_edit_file', 'ws_run_command'])
+export const WRITE_TOOLS = new Set(['ws_write_file', 'ws_edit_file', 'apply_patch', 'ws_run_command'])
 
 // —— 子代理角色（对齐 ios/harness.py AGENT_ROLES）——
 const AGENT_ROLES: Record<string, { write: boolean; rules: string }> = {
@@ -1362,12 +1655,15 @@ function roleRules(role: string): string {
   return `【角色：${role}】${spec.write ? '可读写' : '只读'}。\n${spec.rules}`
 }
 
-// 子代理并发闸门：免费中转站/低 RPM 运营商一并发就容易 429，最多同时 3 个子代理请求，其余排队。
+// 子代理并发闸门：免费中转站/低 RPM 运营商一并发就容易 429，默认最多同时 3 个子代理请求，其余排队；
+// 可通过 cfg.subagent_max_concurrent 调整（1..8，高配额运营商可调大）。
 const MAX_PARALLEL_SUBAGENTS = 3
 let activeSubagents = 0
 const subagentWaiters: (() => void)[] = []
-async function acquireSubagentSlot(): Promise<void> {
-  if (activeSubagents < MAX_PARALLEL_SUBAGENTS) {
+async function acquireSubagentSlot(cfg?: Record<string, any>): Promise<void> {
+  const want = Math.trunc(Number(cfg?.subagent_max_concurrent) || MAX_PARALLEL_SUBAGENTS)
+  const max = Math.max(1, Math.min(8, want || MAX_PARALLEL_SUBAGENTS))
+  if (activeSubagents < max) {
     activeSubagents++
     return
   }
@@ -1406,7 +1702,7 @@ async function sleepInterruptible(ms: number, isCancelled?: () => boolean): Prom
   }
 }
 
-const SUBAGENT_FILE_WRITE_TOOLS = new Set(['ws_write_file', 'ws_edit_file', 'ws_replace_in_files'])
+const SUBAGENT_FILE_WRITE_TOOLS = new Set(['ws_write_file', 'ws_edit_file', 'apply_patch', 'ws_replace_in_files'])
 
 async function runSubAgent(
   task: string, role: string, ctx: ToolCtx, maxRounds = SUBAGENT_POLICY.maxRoundsSingle,
@@ -1429,7 +1725,7 @@ async function runSubAgent(
     if (sess) { sess.model = model; sess.thinking = thinkLevel }
     const readonly = !AGENT_ROLES[r]!.write
     const roTools = ['ws_list_dir', 'ws_read_file', 'ws_read_media', 'ws_grep', 'ws_glob', 'ws_symbols', 'ws_find', 'ws_git', 'ws_definition', 'ws_references', 'ws_diagnostics', 'use_skill', 'ws_recall']
-    const wrTools = [...roTools, 'ws_write_file', 'ws_edit_file', 'ws_replace_in_files', 'ws_run_command', 'ws_preview', 'ws_browser']
+    const wrTools = [...roTools, 'ws_write_file', 'ws_edit_file', 'apply_patch', 'ws_replace_in_files', 'ws_run_command', 'ws_preview', 'ws_browser']
     const allow = new Set(readonly ? roTools : wrTools)
     const poolTools = [...WS_TOOLS, ...UI_TOOLS]
     const tools = poolTools.filter((t: any) => allow.has(t.function.name))
@@ -1473,6 +1769,9 @@ async function runSubAgent(
       if (subWireDir) appendWire(subWireDir, subWireConv, type, payload)
     }
     wireSub('subagent_start', { sessionId: opts.sessionId || '', parentConv, role: r, model, thinking: thinkLevel, paths: effectiveScopePaths, task: task.slice(0, 1500) })
+    try {
+      void runHooksAsync(cfg, 'subagent_start', r, { conv_id: parentConv, session_id: opts.sessionId || '', role: r, model, task: task.slice(0, 1500) }).catch(() => {})
+    } catch { /* 钩子异常不影响子代理 */ }
 
     let report = ''
     const usageTotal = { prompt: 0, completion: 0, cached: 0 }
@@ -1503,7 +1802,7 @@ async function runSubAgent(
         if (ctx.isCancelled?.()) return { text: null, message: null, usage: null, status: 0, finishReason: '', error: '任务已被用户停止', retryAfterMs: 0 }
         // 与主循环共享同一个 `${provId}|${model}` RPM 窗口；先等 RPM 位再占子代理并发许可，避免排队时占住并发名额
         await awaitProviderSlot(providerReqKey(prov, model), providerRpm(prov), () => !!ctx.isCancelled?.())
-        await acquireSubagentSlot()
+        await acquireSubagentSlot(cfg)
         let res: Awaited<ReturnType<typeof llmOnceDetailed>>
         try {
           if (ctx.isCancelled?.()) {
@@ -1663,6 +1962,9 @@ async function runSubAgent(
       return { report: finalReport, err: '', history: buildHistory(finalReport), wirePath }
     } finally {
       wireSub('subagent_end', { rounds, promptTokens: usageTotal.prompt, completionTokens: usageTotal.completion })
+      try {
+        void runHooksAsync(cfg, 'subagent_stop', r, { conv_id: parentConv, session_id: opts.sessionId || '', role: r, rounds, ok: !!report }).catch(() => {})
+      } catch { /* 钩子异常不影响子代理 */ }
       logAgentUsage()
     }
   } catch (e: any) {
@@ -1785,7 +2087,10 @@ export { CU_WRITE_ACTIONS, isComputerUseDangerous, wantsComputerUse, runComputer
 function touchedPathsForRules(name: string, args: Cfg, r: Cfg): string[] {
   const out: string[] = []
   const push = (v: unknown) => { const s = String(v || '').trim(); if (s) out.push(s) }
-  if (name === 'ws_read_file' || name === 'ws_write_file' || name === 'ws_edit_file' || name === 'ws_list_dir') {
+  if (name === 'apply_patch') {
+    const fromResult = Array.isArray(r?.touchedPaths) && r.touchedPaths.length ? r.touchedPaths : patchTargetPaths(String(args.patch || ''))
+    for (const p of fromResult.slice(0, 40)) push(p)
+  } else if (name === 'ws_read_file' || name === 'ws_write_file' || name === 'ws_edit_file' || name === 'ws_list_dir') {
     push(args.path || (name === 'ws_list_dir' ? '.' : ''))
   } else if (name === 'ws_glob' || name === 'ws_grep') {
     push(args.path)
@@ -1833,6 +2138,10 @@ export async function runTool(name: string, args: Cfg, ctx: ToolCtx, opts?: { sk
       r.rules_context = block
     }
   } catch { /* 规则注入失败不影响工具结果 */ }
+  try {
+    const nudge = tmpProbeNudge(ctx.readState, name, args || {}) + writeLintHint(name, args || {})
+    if (nudge) r.for_model = `${r.for_model ?? r.summary ?? ''}${nudge}`
+  } catch { /* 纠偏注入失败不影响工具结果 */ }
   return r
 }
 
@@ -2198,6 +2507,15 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
       return r
     }
 
+    case 'apply_patch': {
+      if (!wsrow) return NO_WORKSPACE
+      const patchText = typeof args.patch === 'string' ? args.patch : (typeof args.input === 'string' ? args.input : '')
+      if (!patchText.trim()) {
+        return { summary: '参数不全', for_model: 'apply_patch 需要 patch 参数（完整 *** Begin Patch ... *** End Patch 文本）。', ok: false }
+      }
+      return executeApplyPatch(wsrow, patchText, readState, ctx)
+    }
+
     case 'ws_glob':
     case 'ws_grep': {
       if (!wsrow) return { summary: '没有工作区', for_model: '当前会话没有绑定工作区。', ok: false }
@@ -2366,14 +2684,45 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
       const env = useFullSandbox ? rawEnv : scrubEnv(rawEnv)
       const sandboxNote = wantFullSandbox && !useFullSandbox ? '\n（提示：sandbox=full 仅在「完全访问」权限下生效，本次已按工作区沙箱执行。）' : ''
 
-      const startProc = () =>
-        spawn(shellCmd[0]!, shellCmd.slice(1), {
+      /* MXC 内核沙箱（对齐 Codex Windows 方案）：sandbox_mxc=auto/on 且本机探测可用时，命令经
+         wxc-exec.exe 在 ProcessContainer 中运行——写入限工作区+一次性临时目录、.git 只读、
+         dataDir 敏感文件硬拒、egress/ingress 默认 deny（真断网）、UI 全禁。
+         决策层（shouldRunUnderMxc）先筛：交互会话/联网与危险/敏感命令/完全访问模式回落原护栏；
+         强制层失败（找不到 wxc-exec、probe 不可用、配置拒绝）也自动回落并在 for_model 如实标注。 */
+      const mxcGate = shouldRunUnderMxc({
+        mode: String((freshCfg as Cfg).sandbox_mxc || 'off'),
+        interactive: !!args.interactive,
+        bypass: bypassMode,
+        fullSandbox: useFullSandbox,
+        risk: commandRisk(command, kind).level,
+      })
+      let mxcNote = ''
+      const mxcTimeoutMs = Math.max(60_000, Number((freshCfg as Cfg).sandbox_mxc_timeout_ms) || 900_000)
+      const startProc = () => {
+        if (mxcGate.use) {
+          const m = spawnUnderMxc({
+            shellCmd,
+            workspace: base,
+            env,
+            dataDir: String(ctx.cfgStore?.dataDir || ''),
+            timeoutMs: mxcTimeoutMs,
+            execPath: String((freshCfg as Cfg).sandbox_mxc_exec_path || ''),
+            debug: !!(freshCfg as Cfg).sandbox_mxc_debug,
+          })
+          if ('proc' in m) {
+            mxcNote = '\n（MXC 内核沙箱：写入限工作区与本次一次性临时目录、.git 只读、网络默认禁用、UI 剪贴板输入注入全禁。）'
+            return m.proc
+          }
+          mxcNote = `\n（MXC 内核沙箱本次未生效，已按现有用户态护栏执行：${m.error}。）`
+        }
+        return spawn(shellCmd[0]!, shellCmd.slice(1), {
           cwd: base,
           env,
           windowsHide: true,
           shell: false,
           ...(!isPs ? { windowsVerbatimArguments: true } : {}),
         })
+      }
 
       const convId = String(body.conv_id || '')
       if (args.interactive) {
@@ -2400,7 +2749,7 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
           summary: t.done ? `会话已结束（退出码 ${t.exit}）` : `交互式会话运行中（${tid}）`,
           for_model: t.done
             ? `命令已结束，退出码 ${t.exit}。输出：\n${modelDelta || '（无输出）'}`
-            : `交互式会话已启动，session_id=${tid}（仍在运行）。用 ws_write_stdin(id="${tid}", input="...") 发送输入，input 留空且 close=true 发送 EOF；用 ws_task_output 读增量输出，ws_task_kill 终止会话。${sandboxNote}\n当前输出：\n${modelDelta || '（暂无输出）'}`,
+            : `交互式会话已启动，session_id=${tid}（仍在运行）。用 ws_write_stdin(id="${tid}", input="...") 发送输入，input 留空且 close=true 发送 EOF；用 ws_task_output 读增量输出，ws_task_kill 终止会话。${sandboxNote}${mxcNote}\n当前输出：\n${modelDelta || '（暂无输出）'}`,
           label: '工作区 › 交互终端',
           session_id: tid,
           running: !t.done,
@@ -2424,7 +2773,7 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
           notifyBtask(t)
           return {
             summary: `后台任务已启动（${tid}）`,
-            for_model: `命令已在后台启动，任务 ID：${tid}（后台任务会自动通知结果）。你可以先回复用户或继续做别的事，不必轮询 ws_task_output；任务结束后系统会把输出和退出码自动送回，由你据此继续回答。${sandboxNote}`,
+            for_model: `命令已在后台启动，任务 ID：${tid}（后台任务会自动通知结果）。你可以先回复用户或继续做别的事，不必轮询 ws_task_output；任务结束后系统会把输出和退出码自动送回，由你据此继续回答。${sandboxNote}${mxcNote}`,
             label: '工作区 › 后台命令',
             cmd: command,
             output: '',
@@ -2496,7 +2845,7 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
         notifyBtask(t)
         return {
           summary: `命令超过 ${Math.round(waitMs / 1000)} 秒，已转后台继续（${tid}）`,
-          for_model: `命令超过前台 ${Math.round(waitMs / 1000)} 秒未结束，已转到后台独立运行（任务 ID：${tid}），进程没有被终止。当前对话不会原地卡等它：你可以直接继续做其它工作或向用户交付当前已有成果，不必轮询 ws_task_output；任务结束后系统会自动把输出和退出码送回并触发续跑。`,
+          for_model: `命令超过前台 ${Math.round(waitMs / 1000)} 秒未结束，已转到后台独立运行（任务 ID：${tid}），进程没有被终止。当前对话不会原地卡等它：你可以直接继续做其它工作或向用户交付当前已有成果，不必轮询 ws_task_output；任务结束后系统会自动把输出和退出码送回并触发续跑。${mxcNote}`,
           label: '工作区 › 后台命令',
           cmd: command,
           output: '',
@@ -2592,7 +2941,7 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
       }
       endInternalCommandWrites(base) // 无论是否做快照都必须配对释放 beginInternalCommandWrites
 
-      let forModel = `命令（${kind}，在工作区 ${wsrow.name} 目录下执行，退出码 ${t.exit}${failed ? '，未通过' : ''}）：\n${command}\n${errLine ? `\n首条报错：${errLine}\n` : ''}\n输出：\n${textOut || '（无输出）'}${sandboxNote}`
+      let forModel = `命令（${kind}，在工作区 ${wsrow.name} 目录下执行，退出码 ${t.exit}${failed ? '，未通过' : ''}）：\n${command}\n${errLine ? `\n首条报错：${errLine}\n` : ''}\n输出：\n${textOut || '（无输出）'}${sandboxNote}${mxcNote}`
       if (changedFiles.length) {
         forModel += `\n\n（本次命令实际写入/修改了 ${changedFiles.length} 个工作区文件：${changedFiles.slice(0, 20).join('、')}${changedFiles.length > 20 ? ' 等' : ''}。已同步纳入本会话改动与验证追踪。）`
       }
@@ -3637,6 +3986,12 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
       const norm = normalizeRole(kind)
       const role = body._plan_active && AGENT_ROLES[norm]?.write ? 'explore' : norm
       const resume = String(args.resume || '').trim()
+      if (String(args.action || '').trim().toLowerCase() === 'close') {
+        const cid = resume || String(args.agent_id || args.id || '').trim()
+        if (!cid || !AGENT_SESSIONS.has(cid)) return { summary: '子代理不存在', for_model: `没有 id=${cid} 的子代理会话，无法关闭。`, ok: false }
+        AGENT_SESSIONS.delete(cid)
+        return { summary: '子代理已关闭', for_model: `已关闭子代理会话 ${cid}（历史随会话结束释放）。`, ok: true, label: '子代理 › 关闭' }
+      }
       let aid = resume
       const slotModels: Cfg = (body as Cfg).agent_models && typeof (body as Cfg).agent_models === 'object' ? (body as Cfg).agent_models : {}
       const model = String(args.model || slotModels[String(args.slot || 1)] || '')
@@ -4013,27 +4368,29 @@ async function runToolInner(name: string, args: Cfg, ctx: ToolCtx): Promise<Cfg>
 }
 
 // —— 确认卡 / 选择卡 挂起原语（chat 循环用，emit 把卡片事件推进 SSE 流）——
-export async function waitConfirm(card: Cfg, convId: string, tool: string, emit: (ev: any) => void): Promise<boolean> {
+export async function waitConfirm(card: Cfg, convId: string, tool: string, emit: (ev: any) => void, timeoutMs = 300_000): Promise<boolean> {
   const cid = randomBytes(6).toString('hex')
+  const waitMs = Math.max(10_000, Math.min(600_000, Math.trunc(Number(timeoutMs) || 300_000)))
   return new Promise<boolean>((resolve) => {
     const pending: PendingConfirm = { ok: false, convId, tool, resolve: () => resolve(pending.ok) }
     PENDING_CONFIRMS.set(cid, pending)
     card.id = cid
     emit({ confirm: card })
-    // 300 秒超时视为拒绝（同样标记已终结：重放时这张过期卡不再弹）
+    // 超时视为拒绝（同样标记已终结：重放时这张过期卡不再弹）
     const timer = setTimeout(() => {
       if (PENDING_CONFIRMS.delete(cid)) {
         markCardResolved(cid)
         resolve(false)
         notifyPendingCardResolved(cid)
       }
-    }, 300_000)
+    }, waitMs)
     timer.unref?.()
   })
 }
 
-export async function waitChoice(card: Cfg, emit: (ev: any) => void): Promise<Cfg | null> {
+export async function waitChoice(card: Cfg, emit: (ev: any) => void, timeoutMs = 300_000): Promise<Cfg | null> {
   const cid = randomBytes(6).toString('hex')
+  const waitMs = Math.max(10_000, Math.min(600_000, Math.trunc(Number(timeoutMs) || 300_000)))
   return new Promise<Cfg | null>((resolve) => {
     const pending: PendingChoice = { answer: null, resolve: () => resolve(pending.answer) }
     PENDING_CHOICES.set(cid, pending)
@@ -4045,7 +4402,7 @@ export async function waitChoice(card: Cfg, emit: (ev: any) => void): Promise<Cf
         resolve(null)
         notifyPendingCardResolved(cid)
       }
-    }, 300_000)
+    }, waitMs)
     timer.unref?.()
   })
 }

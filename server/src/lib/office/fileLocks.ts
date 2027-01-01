@@ -45,3 +45,41 @@ export async function runOfficeWriteWithLock(
     FILE_LOCKS.delete(key)
   }
 }
+
+/** 多文件原子占位（供 apply_patch 跨文件补丁使用）：与单文件 runOfficeWriteWithLock 共用同一个 FILE_LOCKS 表。
+ *  任一目标路径已被占用则整批不占、直接返回 file_locked 冲突（不排队死等），否则全部占住执行 exec 并在 finally 统一释放。 */
+export async function runOfficeMultiWriteWithLock(
+  targetPaths: string[],
+  ctx: any,
+  exec: () => Promise<Cfg>,
+): Promise<Cfg> {
+  const taskId = String(ctx?.body?.office_task_id || '').trim()
+  if (!taskId) return exec()
+  const uniq = [...new Set(targetPaths.filter(Boolean))]
+  const normKey = (p: string) => (process.platform === 'win32' ? p.toLowerCase() : p)
+  for (const p of uniq) {
+    const holder = FILE_LOCKS.get(normKey(p))
+    if (holder) {
+      const sameTask = holder.taskId === taskId
+      return {
+        ok: false,
+        summary: '文件正被并发任务写入',
+        for_model: `补丁涉及的文件「${p}」此刻正被${sameTask ? '同一任务的另一个并发写入' : `「${holder.ownerLabel}」的任务`}写入，为避免跨文件补丁互相覆盖，本次补丁未执行（未改动任何文件）。请稍后重新读取最新文件内容再提交补丁，不要连续硬重试。`,
+        file_locked: true,
+      }
+    }
+  }
+  const ownerLabel = String(ctx?.body?.office_owner_name || taskId)
+  const now = Date.now()
+  const held: string[] = []
+  try {
+    for (const p of uniq) {
+      const k = normKey(p)
+      FILE_LOCKS.set(k, { taskId, ownerLabel, since: now })
+      held.push(k)
+    }
+    return await exec()
+  } finally {
+    for (const k of held) FILE_LOCKS.delete(k)
+  }
+}

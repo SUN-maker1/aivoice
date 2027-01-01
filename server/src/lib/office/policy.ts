@@ -1,6 +1,7 @@
 // 办公室角色权限、能力包与计划解析：纯函数，不依赖 chat.ts（避免循环引用）。
 import { isAbsolute, relative, resolve } from 'node:path'
 import { READ_ONLY_TOOLS } from '../agent/planmode.js'
+import { patchTargetPaths } from '../tools/applyPatch.js'
 
 type Cfg = Record<string, any>
 
@@ -11,7 +12,7 @@ export const OFFICE_CAPABILITIES: Array<{ id: string; label: string; desc: strin
   },
   {
     id: 'files_write', label: '文件编辑', icon: 'edit', desc: '新建与修改工作区文件（受权限档约束）',
-    tools: ['ws_write_file', 'ws_edit_file', 'ws_replace_in_files'],
+    tools: ['ws_write_file', 'ws_edit_file', 'apply_patch', 'ws_replace_in_files'],
   },
   {
     id: 'shell', label: '运行命令与测试', icon: 'terminal', desc: '执行构建、测试和脚本命令',
@@ -116,7 +117,7 @@ export function officeToolGate(body: Cfg, name: string, args: Cfg = {}): { ok: b
   return { ok: true, reason: '' }
 }
 
-const OFFICE_WRITE_SCOPE_TOOLS = new Set(['ws_write_file', 'ws_edit_file', 'ws_replace_in_files', 'ws_notebook_edit'])
+const OFFICE_WRITE_SCOPE_TOOLS = new Set(['ws_write_file', 'ws_edit_file', 'apply_patch', 'ws_replace_in_files', 'ws_notebook_edit'])
 
 export function extractWriteTargetPaths(name: string, args: Cfg, body: Cfg = {}): string[] {
   const rawPaths: string[] = []
@@ -125,6 +126,9 @@ export function extractWriteTargetPaths(name: string, args: Cfg, body: Cfg = {})
     for (const p of args.paths) if (typeof p === 'string' && p.trim()) rawPaths.push(p.trim())
   }
   if (typeof args?.file_path === 'string' && args.file_path.trim()) rawPaths.push(args.file_path.trim())
+  if (name === 'apply_patch' && typeof args?.patch === 'string') {
+    rawPaths.push(...patchTargetPaths(args.patch))
+  }
   return rawPaths.map((p) => normalizeWorkspaceRelPath(p, String(body?.office_ws_base || ''))).filter(Boolean)
 }
 

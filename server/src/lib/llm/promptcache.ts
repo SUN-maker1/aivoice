@@ -1,4 +1,6 @@
 // Prompt 缓存自适应（对齐 ios/promptcache.py）。任何一步失败都静默降级，绝不让对话失败。
+import { createHash } from 'node:crypto'
+
 const EXPLICIT_CACHE_HOSTS = ['api.anthropic.com', 'anthropic']
 const EXPLICIT_CACHE_MODEL_HINT = ['claude-', 'anthropic/']
 
@@ -71,19 +73,34 @@ export function applyCacheControl(messages: any[], tools?: any[], ttl = ''): Rec
   return info
 }
 
-export function stablePrefixReport(messages: any[]): Record<string, any> {
+/** Codex 缓存不变量诊断：system 前缀无动态数字 + tools 序列化字节稳定。
+ *  Codex《Unrolling the Codex agent loop》踩过的坑：中途变更 tools 枚举顺序或未给压缩请求带同款 tools，
+ *  会导致整段 prompt 缓存前缀失配、重复按全价计费。此处把 tools 前缀哈希纳入诊断，便于定位缓存击穿。 */
+export function stablePrefixReport(messages: any[], tools?: any[], prevToolsSha = ''): Record<string, any> {
+  const base = { ok: true, issues: [] as string[], system_chars: 0, tools_chars: 0, tools_sha: '', tools_changed: false }
+  const toolsText = Array.isArray(tools) ? JSON.stringify(tools) : ''
+  if (toolsText) {
+    base.tools_chars = toolsText.length
+    base.tools_sha = createHash('sha256').update(toolsText).digest('hex').slice(0, 16)
+    if (prevToolsSha && prevToolsSha !== base.tools_sha) {
+      base.tools_changed = true
+      base.issues.push('tools 序列化相对上一轮变化（可能击穿 prompt 缓存前缀）')
+    }
+  }
   if (!messages?.length || messages[0]?.role !== 'system') {
-    return { ok: true, issues: [], system_chars: 0 }
+    base.ok = !base.issues.length
+    return base
   }
   const content = messages[0].content
   const text = typeof content === 'string' ? content : JSON.stringify(content)
-  const issues: string[] = []
+  base.system_chars = text.length
   const patterns: [RegExp, string][] = [
     [/\b1[6-9]\d{11}\b/, '毫秒级时间戳'],
     [/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/, 'UUID'],
     [/第\s*\d+\s*轮/, '轮次计数'],
     [/耗时\s*\d+\s*(ms|秒|s)\b/, '耗时数字'],
   ]
-  for (const [pat, name] of patterns) if (pat.test(text)) issues.push(name)
-  return { ok: !issues.length, issues, system_chars: text.length }
+  for (const [pat, name] of patterns) if (pat.test(text)) base.issues.push(name)
+  base.ok = !base.issues.length
+  return base
 }

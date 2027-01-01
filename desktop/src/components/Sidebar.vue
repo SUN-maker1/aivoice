@@ -4,7 +4,7 @@ import { state, saveStore, newConv, startNewChat, toast, ui, removeJobsByConv, s
 import { openSettings, openWsSheet, openInbox, loadWorkspaces, pairDevices, apiHeaders, withToken, loadAgents, cancelChat, type AgentRow } from '../lib/api'
 import { abortStream } from '../lib/chat'
 import { removeArtifactsByConv } from '../lib/artifacts'
-import { shell, toggleRemotePage, togglePluginsPage, toggleOfficePage, setSbW, SB_W_DEFAULT, persistShell } from '../lib/shell'
+import { shell, toggleRemotePage, togglePluginsPage, toggleOfficePage, toggleBotPage, setSbW, SB_W_DEFAULT, persistShell } from '../lib/shell'
 import { startLayoutDrag, isLayoutDragging } from '../lib/layoutDrag'
 import { inboxVisibleCount } from '../lib/inbox'
 import { t } from '../lib/i18n'
@@ -59,14 +59,18 @@ onMounted(() => {
   void loadWorkspaces()
   void pollPhones()
   void pollAgents()
+  void pollBot()
   phoneTimer = setInterval(() => void pollPhones(), 15000)
   agentTimer = setInterval(() => void pollAgents(), 5000)
+  botTimer = setInterval(() => void pollBot(), 15000)
 })
 let phoneTimer: ReturnType<typeof setInterval> | undefined
 let agentTimer: ReturnType<typeof setInterval> | undefined
+let botTimer: ReturnType<typeof setInterval> | undefined
 onUnmounted(() => {
   if (phoneTimer) clearInterval(phoneTimer)
   if (agentTimer) clearInterval(agentTimer)
+  if (botTimer) clearInterval(botTimer)
 })
 
 /* ---------------- 宽度拖拽（右边缘）：双击复位；全屏 shield + 元素级 CSS 变量，拖拽帧不触发全文档样式重算 ---------------- */
@@ -91,6 +95,18 @@ async function pollPhones() {
   try {
     const list = await pairDevices()
     phoneOnline.value = list.filter((d) => d.online).length
+  } catch {
+    /* 静默 */
+  }
+}
+
+/* ---------------- 飞书 BOT 运行状态（侧栏小圆点） ---------------- */
+const botRunning = ref(false)
+async function pollBot() {
+  try {
+    const r = await fetch('/api/feishu-bot/status', { headers: apiHeaders(), cache: 'no-store' })
+    const j = await r.json()
+    botRunning.value = !!(j?.ok && j?.running)
   } catch {
     /* 静默 */
   }
@@ -387,6 +403,12 @@ function onPhone() {
   toggleRemotePage()
 }
 
+function onBot() {
+  // BOT 整页（飞书机器人配置）：与插件中心/手机连接互斥，已在该页再点回对话
+  ui.skills = false
+  toggleBotPage()
+}
+
 function onPlugins() {
   // 插件中心整页：已停在该页再点就回对话。sync ui.skills 供 PluginCenter 内部 watch 用。
   const going = shell.page !== 'plugins'
@@ -415,6 +437,11 @@ function onOffice() {
       <button class="sb-nav-item" :class="{ on: shell.page === 'plugins' }" :title="t('nav.pluginsTip')" @click="onPlugins">
         <Icon name="layers" :size="16" />
         <span>{{ t('nav.plugins') }}</span>
+      </button>
+      <button class="sb-nav-item" :class="{ on: shell.page === 'bot' }" :title="t('nav.botTip')" @click="onBot">
+        <Icon name="bot" :size="16" />
+        <span>{{ t('nav.bot') }}</span>
+        <span class="dot" :class="{ on: botRunning }" :title="botRunning ? t('运行中') : t('未启用')"></span>
       </button>
       <button class="sb-nav-item" :class="{ on: shell.page === 'remote' }" :title="t('nav.phoneTip')" @click="onPhone">
         <Icon name="phone" :size="16" />

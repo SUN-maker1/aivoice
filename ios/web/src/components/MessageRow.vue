@@ -88,9 +88,59 @@ const props = withDefaults(
 
 /* 图片点击放大（独立于 HTML 预览的 previewSrc） */
 const imgPreview = ref('')
-function openImgPreview(src: string) { imgPreview.value = src }
+/** 打开瞬间被点缩略图的屏幕矩形：大图从它那里「长出来」、关闭时收回它（FLIP），不再是生硬硬切 */
+let lbFromRect: { left: number; top: number; width: number; height: number } | null = null
+function openImgPreview(src: string, e?: Event) {
+  const el = (e?.currentTarget as HTMLElement | null) || null
+  const r = el && typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null
+  lbFromRect = r && r.width > 0 && r.height > 0 ? { left: r.left, top: r.top, width: r.width, height: r.height } : null
+  imgPreview.value = src
+}
 function closeImgPreview() { imgPreview.value = '' }
 function onImgPreviewKey(e: KeyboardEvent) { if (e.key === 'Escape') closeImgPreview() }
+function lbMotionReduced(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+}
+/** 缩略图 ↔ 大图 的 FLIP 关键帧（按当前真实布局算位移/缩放，横竖屏/不同图片尺寸都准确） */
+function lbFlipFrames(img: HTMLElement | null): { from: Keyframe; to: Keyframe } | null {
+  if (!img || !lbFromRect || typeof img.getBoundingClientRect !== 'function') return null
+  const r = img.getBoundingClientRect()
+  if (!r.width || !r.height) return null
+  const sx = Math.max(0.15, Math.min(1, lbFromRect.width / r.width))
+  const sy = Math.max(0.15, Math.min(1, lbFromRect.height / r.height))
+  const dx = lbFromRect.left + lbFromRect.width / 2 - (r.left + r.width / 2)
+  const dy = lbFromRect.top + lbFromRect.height / 2 - (r.top + r.height / 2)
+  return {
+    from: { transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`, opacity: 0.55 },
+    to: { transform: 'translate(0, 0) scale(1, 1)', opacity: 1 },
+  }
+}
+function onImgLbEnter(el: Element, done: () => void) {
+  const box = el as HTMLElement
+  if (lbMotionReduced() || typeof box.animate !== 'function') { done(); return }
+  const img = box.querySelector('img')
+  box.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 220, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' })
+  const frames = lbFlipFrames(img)
+  const anim = frames
+    ? img?.animate?.([frames.from, frames.to], { duration: 280, easing: 'cubic-bezier(0.2, 0.9, 0.25, 1)' })
+    : img?.animate?.([{ opacity: 0, transform: 'scale(0.92)' }, { opacity: 1, transform: 'scale(1)' }], { duration: 220, easing: 'cubic-bezier(0.2, 0.9, 0.25, 1)' })
+  if (!anim) { done(); return }
+  anim.onfinish = () => done()
+  anim.oncancel = () => done()
+}
+function onImgLbLeave(el: Element, done: () => void) {
+  const box = el as HTMLElement
+  if (lbMotionReduced() || typeof box.animate !== 'function') { done(); return }
+  const img = box.querySelector('img')
+  box.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 180, easing: 'ease-in', fill: 'forwards' })
+  const frames = lbFlipFrames(img)
+  const anim = frames
+    ? img?.animate?.([frames.to, frames.from], { duration: 190, easing: 'cubic-bezier(0.4, 0, 0.2, 1)', fill: 'forwards' })
+    : img?.animate?.([{ opacity: 1, transform: 'scale(1)' }, { opacity: 0, transform: 'scale(0.94)' }], { duration: 160, easing: 'ease-in', fill: 'forwards' })
+  if (!anim) { done(); return }
+  anim.onfinish = () => done()
+  anim.oncancel = () => done()
+}
 watch(imgPreview, (v) => {
   if (v) window.addEventListener('keydown', onImgPreviewKey)
   else window.removeEventListener('keydown', onImgPreviewKey)
@@ -139,7 +189,33 @@ function cleanReasoning(s: string) {
     .join('\n')
     .replace(/<\|?\/?\s*DSML[^>]*>/gi, '')
 }
-const cleanContent = computed(() => humanize(stripFakeToolText(props.content || '')))
+/** 抽样哈希（隔 97 字取一）：给流式期间的高频缓存键用，避免 O(全文) 逐字符哈希/拼接 */
+function sampledTextHash(s: string): number {
+  let h = 0
+  for (let i = 0; i < s.length; i += 97) h = (h * 31 + s.charCodeAt(i)) | 0
+  return h
+}
+/* 流式期间全文清洗节流（对齐桌面端）：humanize+stripFakeToolText 是 ~15 条正则 O(全文)，
+   正文每个 reveal 帧都在变，原实现每帧对全文跑一遍，长回答越吐越卡。
+   流式时同长度+抽样哈希命中且距上次精算 <250ms 直接返回缓存串（hasText/htmlBlocks 连带降频 4Hz）；
+   收流结束立即精算。 */
+const cleanCache = { src: '', len: 0, hash: 0, at: 0, val: '' }
+const cleanContent = computed(() => {
+  const raw = props.content || ''
+  const len = raw.length
+  const hash = sampledTextHash(raw)
+  if (props.streaming && len === cleanCache.len && hash === cleanCache.hash && Date.now() - cleanCache.at < 250) {
+    return cleanCache.val
+  }
+  if (raw === cleanCache.src) return cleanCache.val
+  const val = humanize(stripFakeToolText(raw))
+  cleanCache.src = raw
+  cleanCache.len = len
+  cleanCache.hash = hash
+  cleanCache.at = Date.now()
+  cleanCache.val = val
+  return val
+})
 const renderStream = createStreamMarkdownRenderer()
 const hasText = computed(() => !!cleanContent.value.trim())
 
@@ -342,7 +418,7 @@ const rowSegs = computed(() => {
   return []
 })
 /** 空结果探查不进时间线：模型试错路径/关键词得到 0 命中，对用户没有信息量还会显得像出错 */
-const EMPTY_RESULT_RE = /^找到\s*0\s*个(?:文件|工具|处相关片段|条相关资料)|^已搜索.*?[（(]0\s*处[）)]|^已搜索「[^」]*」，0\s*条结果|^按需查找\s*·\s*0\s*个文件/
+const EMPTY_RESULT_RE = /^找到\s*0\s*个(?:文件|工具|处相关片段|条相关资料)|^已搜索.*?[（(]0\s*处[）)]|^已搜索「[^」]*」，0\s*条结果|^按需查找\s*·\s*0\s*个文件|^「[^」]*」没有搜到资料/
 
 const opsRows = computed<OpsRow[]>(() => {
   // 引用 liveSec（流式中每秒 +1）：让本 computed 每秒重算，
@@ -351,8 +427,15 @@ const opsRows = computed<OpsRow[]>(() => {
   const rows: OpsRow[] = []
   for (const a of props.activity || []) {
     if (a.kind === '清单') continue
-    if (EMPTY_RESULT_RE.test(a.label || '')) continue
-    const p = actParts(a.label || '')
+    const rawLabel = a.label || ''
+    // 列目录（activity.label 是 summary「已列出 xx（N 项）」）是纯探路动作，不进时间线
+    if ((a.kind === '查阅' || a.kind === '搜索') && (/^(?:已列出|Listed)(?:\s|$)/.test(rawLabel) || rawLabel.includes('列目录'))) continue
+    if (EMPTY_RESULT_RE.test(rawLabel)) continue
+    // 失败的命令 / 没有任何信息的失败读取与搜索不进时间线（用户只看最终结果）
+    if (a.kind === '命令' && (a.ok === false || (typeof a.exit === 'number' && a.exit !== 0))) continue
+    if ((a.kind === '查阅' || a.kind === '搜索') && a.ok === false) continue
+    const p = actParts(rawLabel)
+    if ((a.kind === '查阅' || a.kind === '搜索') && !p.target.trim() && !p.tail.trim() && !a.detail) continue
     // +N -N 计数只挂修改行：读取行同路径匹配到写入记录会错挂计数
     const wf =
       a.kind === '修改'
@@ -529,17 +612,30 @@ type MsgBlock =
   | { kind: 'text'; html: string; raw: string; stream?: StreamRenderParts }
   | { kind: 'ops'; rows: OpsRow[]; summary: string; active?: boolean }
 const chunkCache = new Map<string, string>()
-function renderChunk(text: string, key: string): string {
+function renderChunk(text: string, key: string, preCleaned?: string): string {
   // 抽样哈希进键：多版本回答切换时同位置不同内容不会串缓存
-  let h = 0
-  for (let i = 0; i < text.length; i += 97) h = (h * 31 + text.charCodeAt(i)) | 0
+  const h = sampledTextHash(text)
   const k = `${key}:${text.length}:${h}`
   let html = chunkCache.get(k)
   if (html === undefined) {
-    html = mdToHtml(humanize(stripFakeToolText(text)))
+    html = mdToHtml(preCleaned ?? humanize(stripFakeToolText(text)))
+    if (chunkCache.size > 400) chunkCache.clear()
     chunkCache.set(k, html)
   }
   return html
+}
+/* 稳定段清洗缓存（对齐桌面端）：blocks 每帧随正文增长重算，已切出的 head 段不再变化——
+   原实现每帧对每段重跑 stripFakeToolText+humanize（段加起来=全文），长回答每帧都是 O(全文) 正则。 */
+const segCleanCache = new Map<string, { rawLen: number; hash: number; clean: string }>()
+function cleanSegCached(segRaw: string, key: string): string {
+  const rawLen = segRaw.length
+  const hash = sampledTextHash(segRaw)
+  const hit = segCleanCache.get(key)
+  if (hit && hit.rawLen === rawLen && hit.hash === hash) return hit.clean
+  const clean = humanize(stripFakeToolText(segRaw))
+  if (segCleanCache.size > 300) segCleanCache.clear()
+  segCleanCache.set(key, { rawLen, hash, clean })
+  return clean
 }
 function diffPathParts(p: string): { dir: string; file: string } {
   const s = p || ''
@@ -585,10 +681,13 @@ const blocks = computed<MsgBlock[]>(() => {
   let prev = 0
   let i = 0
   while (i < rows.length) {
-    const rawTl = Math.min(Math.max(rows[i].tl ?? 0, prev), raw.length)
+    const rowTl = rows[i].tl ?? 0
+    // tl 超出正文长度的历史脏数据：收口在上一段位置，不钳到末尾（否则整段正文顶到最上面、思考/工具全挤到最下面）
+    const rawTl = rowTl > raw.length ? Math.min(prev, raw.length) : Math.min(Math.max(rowTl, prev), raw.length)
     const tl = snapToSentence(raw, prev, rawTl)
-    const head = stripFakeToolText(raw.slice(prev, tl))
-    if (head.trim()) out.push({ kind: 'text', html: renderChunk(raw.slice(prev, tl), `${prev}:${tl}`), raw: raw.slice(prev, tl) })
+    const segRaw = raw.slice(prev, tl)
+    const head = cleanSegCached(segRaw, `${prev}:${tl}`)
+    if (head.trim()) out.push({ kind: 'text', html: renderChunk(segRaw, `${prev}:${tl}`, head), raw: segRaw })
     const grp: OpsRow[] = [rows[i]]
     i++
     while (i < rows.length && (rows[i].tl ?? 0) <= rawTl) {
@@ -1314,7 +1413,7 @@ const usageTitle = computed(() => {
         </span>
       </div>
       <div v-if="images && images.length" class="ub-imgs">
-        <img v-for="(u, i) in images" :key="i" :src="u" alt="点击放大" class="zoomable" @click="openImgPreview(u)" />
+        <img v-for="(u, i) in images" :key="i" :src="u" alt="点击放大" class="zoomable" @click="openImgPreview(u, $event)" />
       </div>
       <template v-if="content">{{ content }}</template>
     </div>
@@ -1422,7 +1521,7 @@ const usageTitle = computed(() => {
               <div v-else-if="hasDetail(row) && isRowBodyMounted(row, opRowKey(row))" class="op-detail" @scroll.passive="onThinkBoxScroll" @wheel.passive="onThinkBoxWheel">
                 <template v-if="row.images && row.images.length">
                   <div class="od-imgs">
-                    <img v-for="(u, ii) in row.images" :key="ii" :src="withToken(u)" :alt="row.target || '工具图片'" title="点击放大" @click.stop="openImgPreview(withToken(u))" />
+                    <img v-for="(u, ii) in row.images" :key="ii" :src="withToken(u)" :alt="row.target || '工具图片'" title="点击放大" @click.stop="openImgPreview(withToken(u), $event)" />
                   </div>
                 </template>
                 <template v-else-if="row.kind === '进展'">
@@ -1500,7 +1599,7 @@ const usageTitle = computed(() => {
 
       <!-- 正文：始终可见（不因步骤数量、工具执行或流式暂停而折叠/消失） -->
       <template v-for="(blk, i) in textBlocks" :key="'tx' + i">
-        <div v-if="blk.stream" class="md">
+        <div v-if="blk.stream" class="md" :class="{ 'md-no-tail': !blk.stream.tailHtml }">
           <div class="md-stable" v-memo="[blk.stream.stableHtml]" v-html="blk.stream.stableHtml"></div>
           <div class="md-tail" v-html="blk.stream.tailHtml"></div>
         </div>
@@ -1525,7 +1624,7 @@ const usageTitle = computed(() => {
       </details>
 
       <div v-if="images && images.length" class="ub-imgs ai-imgs">
-        <img v-for="(u, i) in images" :key="i" :src="u" alt="生成的图片，点击放大" class="zoomable" @click="openImgPreview(u)" />
+        <img v-for="(u, i) in images" :key="i" :src="u" alt="生成的图片，点击放大" class="zoomable" @click="openImgPreview(u, $event)" />
       </div>
 
       <!-- AI 读/写过的工作区文件：Kimi Code 式汇总卡——点文件行在右侧面板看改动 -->
@@ -1667,7 +1766,7 @@ const usageTitle = computed(() => {
   </Teleport>
 
   <Teleport to="body">
-    <Transition name="pv">
+    <Transition name="img-lb" @enter="onImgLbEnter" @leave="onImgLbLeave">
       <div v-if="imgPreview" class="img-lb" @click.self="closeImgPreview">
         <img :src="imgPreview" alt="图片预览" @click.self="closeImgPreview" />
         <button class="img-lb-close" @click="closeImgPreview" title="关闭（Esc）">×</button>
@@ -3214,6 +3313,9 @@ const usageTitle = computed(() => {
   object-fit: contain;
   border-radius: 8px;
   box-shadow: 0 12px 48px rgba(0, 0, 0, 0.6);
+  transform-origin: center center;
+  will-change: transform, opacity;
+  cursor: zoom-out;
 }
 .img-lb-close {
   position: absolute;
@@ -3228,8 +3330,9 @@ const usageTitle = computed(() => {
   font-size: 26px;
   line-height: 1;
   cursor: pointer;
+  transition: background 0.15s ease, transform 0.15s ease;
 }
-.img-lb-close:hover { background: rgba(255, 255, 255, 0.22); }
+.img-lb-close:hover { background: rgba(255, 255, 255, 0.22); transform: scale(1.06); }
 
 /* 可视化卡片 */
 .wd-card{border:1px solid var(--line);border-radius:12px;background:var(--bg);margin:10px 0;overflow:hidden}

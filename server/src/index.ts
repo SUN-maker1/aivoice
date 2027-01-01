@@ -12,14 +12,19 @@ import { createNodeWebSocket } from '@hono/node-ws'
 import type { Server } from 'node:http'
 import { createAuthMiddleware } from './auth.js'
 import { createConfigStore, resolveDataDir, type ConfigStore } from './config.js'
+import { randomBytes } from 'node:crypto'
 import { initCuLatency } from './lib/tools/cuLatency.js'
 import { setAuxUsageLogger } from './lib/llm/auxUsageLog.js'
 import { estimateCost } from './llm.js'
 import { registerRoutes } from './routes.js'
 import { registerWorkbuddyRoutes } from './routes/workbuddy.js'
 import { registerOpencodeRoutes } from './routes/opencode.js'
+import { registerZcodeRoutes } from './routes/zcode.js'
+import { registerQuworkRoutes } from './routes/quwork.js'
 import { setWorkbuddyRelayPort } from './lib/llm/workbuddyRelay.js'
 import { setOpencodeRelayPort } from './lib/llm/opencodeRelay.js'
+import { setZcodeRelayPort } from './lib/llm/zcodeRelay.js'
+import { registerFeishuBotRoutes, startFeishuBot, stopFeishuBot } from './lib/integrations/feishuBot.js'
 import { applyProvidersPreset } from './lib/llm/providerPreset.js'
 import { registerChatRoutes } from './chat.js'
 import { setProtectedDataDir } from './tools.js'
@@ -29,14 +34,14 @@ import { registerPublicRoutes, registerWebFallback } from './routes/public.js'
 import { SessionStore } from './store.js'
 import { configure as configurePermissions } from './lib/agent/permissions.js'
 import { configureWsBackup } from './lib/tools/wsbackup.js'
-import { loadConfig } from './config.js'
+import { loadConfig, saveConfig } from './config.js'
 import { startJobLoop } from './lib/integrations/jobs.js'
 import { createFileWatchService, type FileWatchService } from './lib/integrations/fileWatcher.js'
 import { scheduleMemoryPipeline } from './lib/agent/memoryPipeline.js'
 import { prewarmComputerUse, setCuFreeMode, shutdownComputerUseDaemon } from './lib/tools/computerUse.js'
 
 const WRITE_TOOL_NAMES = [
-  'ws_write_file', 'ws_edit_file', 'ws_replace_in_files', 'ws_notebook_edit', 'ws_run_command',
+  'ws_write_file', 'ws_edit_file', 'apply_patch', 'ws_replace_in_files', 'ws_notebook_edit', 'ws_run_command',
   'ws_git', 'ws_worktree', 'ws_team', 'ws_send', 'ws_fork', 'ws_compact', 'save_memory', 'manage_reminders',
 ]
 
@@ -54,6 +59,8 @@ export interface ServerOptions {
   marketDir?: string
   /** 生产启动时按内置 providers-preset 对齐运营商列表（保留本地已有 api_key）；测试默认关闭 */
   applyProviderPreset?: boolean
+  /** 仅离线测试注入钩子（生产调用方不传） */
+  _testHooks?: { captureCuDualFrame?: () => Promise<any> }
 }
 
 export interface AppBundle {
@@ -73,6 +80,18 @@ export interface AppBundle {
 export function createApp(opts: ServerOptions = {}): AppBundle {
   const dataDir = resolveDataDir(opts.dataDir)
   const store = createConfigStore(dataDir)
+  // 首次运行/数据目录重置：缺 access_token 就生成并写回。原逻辑只在 cli.ts 独立模式做，
+  // Electron 进程内模式（安装版/桌面调试）漏了 → config.json 里 token 为空时前端
+  // /api/local-bootstrap 拿到空口令，syncToServer 直接 return，/api/sync 永不执行，
+  // 会话只活在前端内存里——「桌面调试每次退出对话就没了」的根因。下沉到这里两种模式都覆盖。
+  try {
+    const bootCfg = loadConfig(store)
+    if (!(bootCfg.access_token || '').trim()) {
+      bootCfg.access_token = randomBytes(16).toString('hex')
+      saveConfig(store, bootCfg)
+      console.log('[aivoice-server] 首次运行：已生成访问口令（手机端首次打开要输入；「手机连接」扫码可免输）')
+    }
+  } catch { /* 生成失败不阻塞启动：本机回环请求仍免口令可用 */ }
   configurePermissions(() => loadConfig(store), WRITE_TOOL_NAMES)
   setCuFreeMode(!!loadConfig(store).cu_free_mode)
   const sessions = new SessionStore(dataDir)
@@ -94,12 +113,15 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
   const holder = { port: opts.port ?? 8080 }
   setWorkbuddyRelayPort(holder.port)
   setOpencodeRelayPort(holder.port)
+  setZcodeRelayPort(holder.port)
   const app = new Hono()
   const ws = createNodeWebSocket({ app })
   app.use('*', createAuthMiddleware(store))
   const fileWatcher = createFileWatchService({ store, sessions, dataDir })
   registerWorkbuddyRoutes(app, store)
   registerOpencodeRoutes(app, store)
+  registerZcodeRoutes(app, store)
+  registerQuworkRoutes(app, store)
   registerRoutes(app, store, {
     get port() {
       return holder.port
@@ -112,7 +134,8 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
     sessions,
     fileWatch: fileWatcher,
   })
-  registerChatRoutes(app, { cfg: store, sessions })
+  registerChatRoutes(app, { cfg: store, sessions, ...(opts._testHooks?.captureCuDualFrame ? { _testCaptureCuDualFrame: opts._testHooks.captureCuDualFrame } : {}) })
+  registerFeishuBotRoutes(app, store, () => holder.port)
   const officeRuntime = registerOfficeRoutes(app, { cfg: store, sessions })
   scheduleMemoryPipeline(store, sessions)
   // 后台预热 Computer Use 常驻 PowerShell（仅 Windows），首次桌面操控零冷启动
@@ -133,7 +156,7 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
     fileWatcher,
     dataDir,
     cuWarmTimer,
-    setBoundPort: (p: number) => { holder.port = p; setWorkbuddyRelayPort(p); setOpencodeRelayPort(p) },
+    setBoundPort: (p: number) => { holder.port = p; setWorkbuddyRelayPort(p); setOpencodeRelayPort(p); setZcodeRelayPort(p) },
     injectWS: (server: Server) => ws.injectWebSocket(server),
   }
 }
@@ -155,6 +178,8 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
   const address = server.address()
   const boundPort = typeof address === 'object' && address ? address.port : (opts.port ?? 8080)
   bundle.setBoundPort(boundPort)
+  // 飞书 bot 默认关闭；仅当 config.feishu_bot.enabled=true 时才动态载入 SDK 并建长连接
+  void startFeishuBot(bundle.store, boundPort)
   if (opts.applyProviderPreset) {
     try {
       applyProvidersPreset(bundle.store)
@@ -223,6 +248,7 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
       new Promise((resolveClose) => {
         if (bundle.cuWarmTimer) { clearTimeout(bundle.cuWarmTimer); bundle.cuWarmTimer = null }
         try { shutdownComputerUseDaemon() } catch { /* ignore */ }
+        try { stopFeishuBot() } catch { /* ignore */ }
         try { bundle.officeRuntime?.dispose() } catch { /* ignore */ }
         try { bundle.fileWatcher.dispose() } catch { /* ignore */ }
         // 先掐活连接（keep-alive 空闲 socket 会让 Windows 下进程退出时触发 libuv 断言崩溃：

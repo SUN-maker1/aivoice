@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { loadConfig, type ConfigStore } from '../../config.js'
+import { loadConfig, saveConfig as saveCfg, type ConfigStore } from '../../config.js'
 import { estimateCost, providerForModel } from '../../llm.js'
 import type { SessionStore } from '../../store.js'
 import { llmOnce } from '../llm/llmonce.js'
@@ -125,12 +125,22 @@ async function extractRollout(store: ConfigStore, sessions: SessionStore, conv: 
       status: 'failed', error: msg.slice(0, 300),
       retries: quotaStop ? 3 : Number(prev?.retries || 0) + 1, // 没额度就停止自动重试（retry>=3 不再自动重跑）
     })
+    // 额度耗尽：写入暂停时间窗（30 分钟），后台定时调度期间不再反复发失败请求（对齐 Codex 记忆限额预检查）
+    if (quotaStop) {
+      try {
+        const c2 = loadConfig(store)
+        c2.memory_paused_until = Date.now() + 30 * 60_000
+        saveCfg(store, c2)
+      } catch { /* 暂停标记落盘失败不影响主流程 */ }
+    }
   }
 }
 
 export async function runMemoryPhase1(store: ConfigStore, sessions: SessionStore, opts: { force?: boolean; idleMs?: number; limit?: number } = {}): Promise<number> {
   const cfg = loadConfig(store)
   if (!opts.force && cfg.memory_auto !== true) return 0
+  if (!opts.force && Number(cfg.memory_paused_until || 0) > Date.now()) return 0
+  const skipConvs = new Set<string>(Array.isArray(cfg.memory_skip_convs) ? cfg.memory_skip_convs.map(String) : [])
   const db = sessions.open()
   const now = Date.now()
   const idleMs = opts.idleMs ?? Math.max(30, Number(cfg.memory_idle_sec || 300)) * 1000
@@ -139,6 +149,7 @@ export async function runMemoryPhase1(store: ConfigStore, sessions: SessionStore
   for (const conv of rows) {
     if (done >= (opts.limit ?? 3)) break
     if (conv.parent_id) continue
+    if (skipConvs.has(String(conv.id || ''))) continue // 会话级记忆开关关闭
     if (now - Number(conv.updated || 0) < idleMs) continue
     const prev = db.prepare('SELECT * FROM memory_rollouts WHERE conv_id=?').get(conv.id) as any
     if (prev?.status === 'processing' && now - Number(prev.updated || 0) < 600_000) continue
@@ -245,6 +256,8 @@ export function memoryPipelineStatus(store: ConfigStore, sessions: SessionStore)
     enabled: cfg.memory_auto === true,
     running: running.has(store.dataDir),
     idle_sec: Math.max(30, Number(cfg.memory_idle_sec || 300)),
+    paused_until: Number(cfg.memory_paused_until || 0) || 0,
+    skip_convs: Array.isArray(cfg.memory_skip_convs) ? cfg.memory_skip_convs.map(String) : [],
     rollouts, artifacts,
   }
 }

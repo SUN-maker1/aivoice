@@ -137,8 +137,10 @@ try {
   const serverCfgWrite = await runTool('ws_write_file', { path: 'data/config.json', content: '{}' }, parentCtx)
   check('工作区内的服务端 config.json 受保护（读写均拦截）', serverCfgRead.ok === false && serverCfgWrite.ok === false && !JSON.stringify(serverCfgRead).includes('master-pw'))
 
+  // 2027-01-01 语义更新：普通项目的 config.json 不再一刀切判 sensitive（大量项目用它存非密钥配置，
+  // 全局命中会让 auto 档反复弹确认）；服务端 dataDir 的 config.json 由 mentionsProtectedDataDir 在沙箱层硬拦（下一条断言）。
   const risk = commandRisk('type "C:\\Users\\u\\AppData\\Roaming\\AIVoice\\config.json"', 'cmd')
-  check('commandRisk 把 config.json 命令判为 sensitive（auto 档需确认）', risk.level === 'sensitive', risk.level)
+  check('普通项目 config.json 不再全局判 sensitive（沙箱层单独拦 dataDir）', risk.level !== 'sensitive', risk.level)
   const sbData = checkCommandSandbox(`type "${join(dataDir, 'config.json').replace(/\\/g, '/')}"`, 'cmd', wsDir, { dataDir })
   check('命令护栏拦截直接读取服务端 dataDir/config.json', sbData.ok === false)
   process.env.QA_FAKE_OUTSIDE = outsideDir

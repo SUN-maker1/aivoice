@@ -9,13 +9,38 @@ export const HOOK_EVENTS = [
   'notification', 'task_completed', 'task_started', 'config_change',
   'post_tool_failure', 'permission_result', 'file_changed',
 ]
-/** 可阻断主流程的事件（其余为观察型，fail-open） */
-export const BLOCKABLE_HOOK_EVENTS = new Set(['pre_tool', 'post_tool', 'user_prompt_submit', 'stop', 'permission_request'])
+/** 可阻断主流程的事件（其余为观察型，fail-open）。pre/post_compact、permission_request 对齐 Codex 可拦截语义。 */
+export const BLOCKABLE_HOOK_EVENTS = new Set(['pre_tool', 'post_tool', 'user_prompt_submit', 'stop', 'permission_request', 'pre_compact', 'post_compact'])
 /** 运行时代码实际会派发的事件（未在此列表里的 HOOK_EVENTS 名称只保留配置兼容，界面选项应以本列表为准） */
 export const EMITTED_HOOK_EVENTS = [
-  'pre_tool', 'post_tool', 'user_prompt_submit', 'session_start', 'turn_started',
+  'pre_tool', 'post_tool', 'permission_request', 'user_prompt_submit', 'session_start', 'turn_started',
   'pre_compact', 'post_compact', 'stop', 'session_end', 'task_completed', 'file_changed',
+  'subagent_start', 'subagent_stop', 'interrupt',
 ]
+
+/** 钩子内容哈希（对齐 Codex 钩子信任模型）：命令/匹配器/超时/监听路径任一被外部改动，哈希即失配。
+ *  保存时写入 reviewed_hash；运行前若已有 reviewed_hash 但内容不匹配（被绕过界面直接改配置）则跳过不执行。 */
+export function hookHash(h: Record<string, any>): string {
+  const parts = [
+    String(h?.event || ''),
+    String(h?.matcher || '*'),
+    String(h?.command || ''),
+    String(Number(h?.timeout) || 10),
+    Array.isArray(h?.paths) ? h.paths.map(String).join(',') : '',
+    String(h?.ws_id || ''),
+  ]
+  let hash = 0
+  const s = parts.join('\u0001')
+  for (let i = 0; i < s.length; i++) hash = (hash * 31 + s.charCodeAt(i)) >>> 0
+  return 'hk_' + hash.toString(16).padStart(8, '0')
+}
+
+/** 钩子是否可信：无 reviewed_hash 的旧配置按兼容放行（由认证接口保存）；有哈希必须与当前内容一致。 */
+export function isHookTrusted(h: Record<string, any>): boolean {
+  if (!h || typeof h !== 'object') return false
+  if (!h.reviewed_hash) return true
+  return String(h.reviewed_hash) === hookHash(h)
+}
 
 export function normHooks(cfg: Record<string, any>): any[] {
   if (!Array.isArray(cfg.hooks)) cfg.hooks = []
@@ -38,10 +63,11 @@ export function saveHook(cfg: Record<string, any>, body: Record<string, any>, hi
   const wsId = String(body.ws_id || '').trim().slice(0, 80)
   const hooks = normHooks(cfg)
   const ts = Math.trunc(Date.now() / 1000)
+  const reviewed_hash = hookHash({ event, matcher, command, timeout, ...(event === 'file_changed' ? { paths, ws_id: wsId } : {}) })
   if (hid) {
     const target = hooks.find((h) => h.id === hid)
     if (!target) return { ok: false, id: '', err: '钩子不存在' }
-    Object.assign(target, { name, event, matcher, command, timeout, enabled, ts })
+    Object.assign(target, { name, event, matcher, command, timeout, enabled, ts, reviewed_hash })
     if (event === 'file_changed') {
       target.paths = paths
       if (wsId) target.ws_id = wsId
@@ -52,7 +78,7 @@ export function saveHook(cfg: Record<string, any>, body: Record<string, any>, hi
     }
   } else {
     hid = 'hk' + String(Date.now()).slice(-10)
-    hooks.push({ id: hid, name, event, matcher, command, timeout, enabled, ts, ...(event === 'file_changed' ? { paths, ...(wsId ? { ws_id: wsId } : {}) } : {}) })
+    hooks.push({ id: hid, name, event, matcher, command, timeout, enabled, ts, reviewed_hash, ...(event === 'file_changed' ? { paths, ...(wsId ? { ws_id: wsId } : {}) } : {}) })
     cfg.hooks = hooks
   }
   return { ok: true, id: hid, err: '' }
@@ -75,7 +101,7 @@ function hookMatch(matcher: string, name: string): boolean {
 
 export function runHooks(cfg: Record<string, any>, event: string, toolName: string, context: Record<string, any>): Record<string, any> {
   const out: Record<string, any> = { block: false, reason: '', logs: [], args: {}, replace: {}, additionalContext: '', updatedToolOutput: null }
-  const hooks = normHooks(cfg).filter((h) => h.enabled === true && h.event === event && hookMatch(String(h.matcher || '*'), toolName))
+  const hooks = normHooks(cfg).filter((h) => h.enabled === true && isHookTrusted(h) && h.event === event && hookMatch(String(h.matcher || '*'), toolName))
   if (!hooks.length) return out
   const hookCtx = JSON.stringify({ event, tool: toolName, ...context }).slice(0, 20000)
   for (const h of hooks) {
@@ -174,14 +200,14 @@ function spawnHookAsync(command: string, timeoutSec: number, payload: string, la
  * 完整上下文 JSON（≤200KB）走 stdin 传入（兼容 Kimi/Codex 脚本），同时 AIVOICE_HOOK 环境变量保留前 20k 兼容旧脚本。
  */
 export async function runHooksAsync(cfg: Record<string, any>, event: string, toolName: string, context: Record<string, any>): Promise<Record<string, any>> {
-  const hooks = normHooks(cfg).filter((h) => h.enabled === true && h.event === event && hookMatch(String(h.matcher || '*'), toolName))
+  const hooks = normHooks(cfg).filter((h) => h.enabled === true && isHookTrusted(h) && h.event === event && hookMatch(String(h.matcher || '*'), toolName))
   return runHookEntriesAsync(hooks, event, toolName, context)
 }
 
 /** 按已选定的 hook 配置并行执行（供 file_changed 调度器先按文件列表精确分组后直接调用） */
 export async function runHookEntriesAsync(hooksIn: any[], event: string, toolName: string, context: Record<string, any>): Promise<Record<string, any>> {
   const out: Record<string, any> = { block: false, reason: '', logs: [], args: {}, replace: {}, additionalContext: '', updatedToolOutput: null }
-  const hooks = (Array.isArray(hooksIn) ? hooksIn : []).filter((h) => h && h.enabled !== false)
+  const hooks = (Array.isArray(hooksIn) ? hooksIn : []).filter((h) => h && h.enabled !== false && isHookTrusted(h))
   if (!hooks.length) return out
   // 先逐字段限长再 JSON.stringify，绝不从 JSON 字符串中间硬切导致 hook 端 JSON.parse 永远失败
   const safeCtx: Record<string, any> = { ...(context || {}) }
@@ -207,7 +233,7 @@ export async function runHookEntriesAsync(hooksIn: any[], event: string, toolNam
     if (event === 'file_changed' && r.ok && msg && !msg.startsWith('{')) {
       out.additionalContext = (out.additionalContext ? out.additionalContext + '\n' : '') + msg.slice(0, 2000)
     }
-    const parseEvents = ['pre_tool', 'post_tool', 'permission_request', 'user_prompt_submit', 'stop', 'session_start', 'turn_started', 'pre_compact', 'file_changed']
+    const parseEvents = ['pre_tool', 'post_tool', 'permission_request', 'user_prompt_submit', 'stop', 'session_start', 'turn_started', 'pre_compact', 'post_compact', 'file_changed']
     if (parseEvents.includes(event) && r.ok && msg.startsWith('{')) {
       try {
         const j = JSON.parse(msg)

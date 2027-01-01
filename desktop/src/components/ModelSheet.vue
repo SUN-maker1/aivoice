@@ -16,6 +16,10 @@ import {
   enableWorkbuddyProvider,
   getOpencodeStatus,
   enableOpencodeProvider,
+  getZcodeStatus,
+  enableZcodeProvider,
+  getQuworkStatus,
+  enableQuworkProvider,
 } from '../lib/api'
 import { CAP_INFO, CAP_KEYS, CAP_LEGEND, THINK_LEVELS, fmtCtx, modelMeta } from '../lib/models'
 import { t } from '../lib/i18n'
@@ -45,6 +49,12 @@ const wbHasProvider = computed(() => state.providers.some((p: any) => p.workbudd
 const ocStatus = ref<any>(null)
 const ocEnabling = ref(false)
 const ocHasProvider = computed(() => state.providers.some((p: any) => p.opencode === 'ai' || p.id === 'opencode-free'))
+const zcStatus = ref<any>(null)
+const zcEnabling = ref(false)
+const zcHasProvider = computed(() => state.providers.some((p: any) => p.zcode === 'plan' || p.id === 'zcode-plan' || String(p.base_url || '').includes('/zcode-relay/v1')))
+const qwStatus = ref<any>(null)
+const qwEnabling = ref(false)
+const qwHasProvider = computed(() => state.providers.some((p: any) => p.quwork === 'local' || p.id === 'quwork'))
 const keyVisible = ref(false)
 // 正在展开“能力与参数”的模型（providerId|model）
 const metaFor = ref<string | null>(null)
@@ -111,6 +121,8 @@ watch(
       loadProviders()
       void loadWbStatus()
       void loadOcStatus()
+      void loadZcStatus()
+      void loadQwStatus()
       // 从模型浮层「添加运营商」入口进来时直达表单，省去再点一次
       if (ui.modelSheetAddForm) startAdd()
       else showForm.value = false
@@ -202,6 +214,52 @@ async function doEnableOpencode() {
     toast(t('接入失败：') + (e?.message || String(e)), 5000)
   } finally {
     ocEnabling.value = false
+  }
+}
+
+async function loadZcStatus() {
+  try {
+    zcStatus.value = await getZcodeStatus()
+  } catch {
+    zcStatus.value = null
+  }
+}
+
+async function doEnableZcode() {
+  if (zcEnabling.value) return
+  zcEnabling.value = true
+  try {
+    const r = await enableZcodeProvider(false)
+    const fm = r.freeModels?.length ? r.freeModels : r.models || []
+    toast(t('已接入 ZCode 套餐额度：') + fm.slice(0, 4).join('、') + t('，返回列表点选即可使用'), 4600)
+    await loadZcStatus()
+  } catch (e: any) {
+    toast(t('接入失败：') + (e?.message || String(e)), 5000)
+  } finally {
+    zcEnabling.value = false
+  }
+}
+
+async function loadQwStatus() {
+  try {
+    qwStatus.value = await getQuworkStatus()
+  } catch {
+    qwStatus.value = null
+  }
+}
+
+async function doEnableQuwork() {
+  if (qwEnabling.value) return
+  qwEnabling.value = true
+  try {
+    const r = await enableQuworkProvider(false)
+    const fm = r.models || []
+    toast(t('已接入 QuWork 模型：') + fm.slice(0, 3).join('、') + t('，返回列表点选即可使用'), 4600)
+    await loadQwStatus()
+  } catch (e: any) {
+    toast(t('接入失败：') + (e?.message || String(e)), 5000)
+  } finally {
+    qwEnabling.value = false
   }
 }
 
@@ -598,6 +656,40 @@ function backToList() {
               {{ ocEnabling ? t('正在接入…') : ocHasProvider ? t('更新 OpenCode 模型') : t('一键接入免费模型') }}
             </button>
             <span v-if="ocHasProvider" class="wb-free-added">{{ t('已添加，可在列表中直接选用') }}</span>
+          </div>
+        </div>
+
+        <div class="wb-free-card">
+          <div class="wb-free-head">
+            <b>{{ t('ZCode 套餐额度模型（GLM-5.4）') }}</b>
+            <span class="wb-free-tag">{{ t('本机登录免 Key') }}</span>
+          </div>
+          <p class="wb-free-desc">{{ t('复用本机已登录的 ZCode 客户端套餐额度（如 GLM-5.4 等），支持工具调用与思考，经本地服务自动中转，自动识别当前套餐有额度的模型。') }}</p>
+          <div v-if="zcStatus?.freeModels?.length" class="wb-free-models">{{ zcStatus.freeModels.join(' · ') }}</div>
+          <div v-if="zcStatus && !zcStatus.loggedIn" class="wb-free-warn">{{ zcStatus.error || t('未检测到已登录的 ZCode 账号，请先打开 ZCode 客户端登录并领取套餐。') }}</div>
+          <div class="wb-free-actions">
+            <button type="button" class="wb-free-btn" :disabled="zcEnabling || (zcStatus && !zcStatus.loggedIn)" @click="doEnableZcode">
+              {{ zcEnabling ? t('正在探测套餐并接入…') : zcHasProvider ? t('更新 ZCode 模型') : t('一键接入免费模型') }}
+            </button>
+            <span v-if="zcHasProvider" class="wb-free-added">{{ t('已添加，可在列表中直接选用') }}</span>
+          </div>
+        </div>
+
+        <div class="wb-free-card">
+          <div class="wb-free-head">
+            <b>{{ t('QuWork 模型（DeepSeek/GLM/Kimi/Qwen/豆包）') }}</b>
+            <span class="wb-free-tag">{{ t('本机登录免 Key') }}</span>
+          </div>
+          <p class="wb-free-desc">{{ t('复用本机已登录的 QuWork 客户端账号，直连官方模型网关，无需中转。自动检测每个模型的上下文档位、看图能力与思考档位（off/low/high/max）。') }}</p>
+          <div v-if="qwStatus?.models?.length" class="wb-free-models">{{ qwStatus.models.slice(0, 6).join(' · ') }}{{ qwStatus.models.length > 6 ? t(' 等 {n} 个模型', { n: String(qwStatus.models.length) }) : '' }}</div>
+          <div v-if="qwStatus && !qwStatus.installed" class="wb-free-warn">{{ t('未检测到本机 QuWork 客户端，请先安装并登录 QuWork。') }}</div>
+          <div v-else-if="qwStatus && !qwStatus.loggedIn" class="wb-free-warn">{{ qwStatus.error || t('未检测到 QuWork 登录凭据，请打开 QuWork 客户端登录后重试。') }}</div>
+          <div v-else-if="qwStatus?.error" class="wb-free-warn">{{ qwStatus.error }}</div>
+          <div class="wb-free-actions">
+            <button type="button" class="wb-free-btn" :disabled="qwEnabling || (qwStatus && (!qwStatus.installed || !qwStatus.loggedIn))" @click="doEnableQuwork">
+              {{ qwEnabling ? t('正在探测并接入…') : qwHasProvider ? t('更新 QuWork 模型') : t('一键接入 QuWork 模型') }}
+            </button>
+            <span v-if="qwHasProvider" class="wb-free-added">{{ t('已添加，可在列表中直接选用') }}</span>
           </div>
         </div>
 

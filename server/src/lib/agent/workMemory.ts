@@ -115,6 +115,16 @@ export function recordWorkMemory(
   const a = args || {}
   const rel = String(a.path || '').replace(/\\/g, '/').trim()
 
+  if (toolName === 'apply_patch' && (result.ok !== false || result.syntax_error) && Array.isArray(result.touchedPaths) && result.touchedPaths.length) {
+    for (const p of result.touchedPaths.slice(0, 20)) {
+      const item: WorkMemoryFile = { path: String(p).replace(/\\/g, '/'), round }
+      const i = mem.modified.findIndex((x) => x.path === item.path)
+      if (i >= 0) mem.modified.splice(i, 1)
+      pushCapped(mem.modified, item, CAP_MODIFIED)
+    }
+    return
+  }
+
   // 改动：写入/编辑成功（含写后语法检查失败——文件已经落盘，同样算改动过）
   if (['ws_write_file', 'ws_edit_file', 'ws_replace_in_files', 'ws_notebook_edit'].includes(toolName)) {
     if (result.ok !== false || result.syntax_error) {

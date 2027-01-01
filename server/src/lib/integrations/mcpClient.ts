@@ -4,6 +4,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
+import { scrubEnv } from '../tools/cmdSandbox.js'
 
 const CACHE_TTL_MS = 10 * 60_000
 const CALL_TIMEOUT_MS = 15_000
@@ -22,13 +23,18 @@ function timeoutOf(server: Record<string, any>, key: string, def: number, max: n
 }
 
 function fingerprint(server: Record<string, any>): string {
-  return JSON.stringify([server.url || '', server.command || '', server.args || [], server.env || {}, server.headers || {}])
+  return JSON.stringify([server.url || '', server.command || '', server.args || [], server.env || {}, server.headers || {}, server.access_token || server.oauth_access_token || server.token || ''])
 }
 
 function buildTransport(server: Record<string, any>): Transport {
   const url = String(server.url || '').trim()
   if (url) {
-    const headers = server.headers && typeof server.headers === 'object' ? server.headers : {}
+    const headers: Record<string, string> = server.headers && typeof server.headers === 'object' ? { ...server.headers } : {}
+    // OAuth / Bearer 鉴权：支持用户填入已获取的 access token（对齐 Codex MCP OAuth 的 token 注入；交互式浏览器授权未内置）
+    const tok = String(server.access_token || server.oauth_access_token || server.token || '').trim()
+    if (tok && !Object.keys(headers).some((k) => k.toLowerCase() === 'authorization')) {
+      headers.Authorization = /^bearer\s+/i.test(tok) ? tok : `Bearer ${tok}`
+    }
     return new StreamableHTTPClientTransport(new URL(url), {
       requestInit: { headers },
     })
@@ -38,7 +44,8 @@ function buildTransport(server: Record<string, any>): Transport {
   return new StdioClientTransport({
     command,
     args: Array.isArray(server.args) ? server.args.map(String) : [],
-    env: { ...process.env, ...(server.env && typeof server.env === 'object' ? server.env : {}) } as Record<string, string>,
+    // Codex 沙箱对齐：stdio MCP 子进程不继承主进程 API Key/token；仅保留用户为该服务显式配置的 env
+    env: { ...scrubEnv(process.env), ...(server.env && typeof server.env === 'object' ? server.env : {}) } as Record<string, string>,
     stderr: 'pipe',
   })
 }
@@ -149,13 +156,18 @@ export function resolveMcpToolTarget(fullName: string): { serverName: string; to
   return toolTargets.get(String(fullName || '')) || null
 }
 
-export async function getChatMcpSpecs(cfg: Record<string, any>): Promise<any[]> {
-  const servers = (cfg.mcp_servers || []).filter((s: any) => s && s.enabled !== false && (s.command || s.url))
-  const fp = JSON.stringify(servers.map(fingerprint))
-  // 成功清单粘性返回；全体失败（冷启动超时等）只缓存 30 秒就重试，绝不把空清单永久钉死
-  if (specCache && specCache.fp === fp) {
-    if (specCache.specs.length > 0 || specCache.ok || Date.now() - specCache.ts < EMPTY_RETRY_MS) return specCache.specs
-  }
+// 冷启动首轮最多等待时间：超时先放行首轮（空清单），后台继续拉取并写入粘性缓存，下一轮/下一回合直接命中，
+// 不再让慢 MCP（冷启动 stdio / 远端超时）把每个新会话的首字延迟拖到 list_timeout（默认 4s）。设 0 恢复全阻塞等待。
+const COLD_WAIT_MS = (() => {
+  const raw = process.env.AIVOICE_MCP_COLD_WAIT_MS
+  if (raw === undefined || raw === '') return 1000
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 ? Math.min(10_000, Math.trunc(n)) : 1000
+})()
+
+let inflightSpecs: { fp: string; p: Promise<any[]> } | null = null
+
+async function loadChatMcpSpecs(servers: any[], fp: string): Promise<any[]> {
   const specs: any[] = []
   const nextTargets = new Map<string, { serverName: string; toolName: string }>()
   // 同步分配唯一 safe 前缀（按配置数组顺序，与异步返回先后无关），保证 tools 数组字节稳定
@@ -199,6 +211,35 @@ export async function getChatMcpSpecs(cfg: Record<string, any>): Promise<any[]> 
   specCache = { fp, specs, ts: Date.now(), ok: anyOk || !servers.length }
   toolTargets = nextTargets
   return specs
+}
+
+export async function getChatMcpSpecs(cfg: Record<string, any>): Promise<any[]> {
+  const servers = (cfg.mcp_servers || []).filter((s: any) => s && s.enabled !== false && (s.command || s.url))
+  const fp = JSON.stringify(servers.map(fingerprint))
+  // 成功清单粘性返回；全体失败（冷启动超时等）只缓存 30 秒就重试，绝不把空清单永久钉死
+  if (specCache && specCache.fp === fp) {
+    if (specCache.specs.length > 0 || specCache.ok || Date.now() - specCache.ts < EMPTY_RETRY_MS) return specCache.specs
+  }
+  if (!servers.length) {
+    specCache = { fp, specs: [], ts: Date.now(), ok: true }
+    toolTargets = new Map()
+    return []
+  }
+  if (!inflightSpecs || inflightSpecs.fp !== fp) {
+    const p = loadChatMcpSpecs(servers, fp)
+      .catch(() => [] as any[])
+      .finally(() => { if (inflightSpecs && inflightSpecs.fp === fp) inflightSpecs = null })
+    inflightSpecs = { fp, p }
+  }
+  const p = inflightSpecs.p
+  if (COLD_WAIT_MS <= 0) return p
+  const hit = await Promise.race([
+    p.then((v) => v as any[] | null),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), COLD_WAIT_MS)),
+  ])
+  if (hit) return hit
+  // 冷启动超时：后台继续拉取，本轮先用空清单（不阻塞首字），下一轮/下一回合命中粘性缓存
+  return specCache && specCache.fp === fp ? specCache.specs : []
 }
 
 export function parseMcpToolName(fullName: string): { server: string; tool: string } | null {

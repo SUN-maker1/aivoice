@@ -376,6 +376,19 @@ export function registerResourceRoutes(app: Hono, opts: Opts): void {
     return c.json({ ok: true, added }, 200, NO_STORE)
   })
   app.get('/api/memories/pipeline', (c) => c.json({ ok: true, ...memoryPipelineStatus(store, sessions) }, 200, NO_STORE))
+  // 按会话开关记忆提取（对齐 Codex /memories 的会话级读/写开关）：enabled=false 把会话加入跳过名单
+  app.post('/api/memories/conv', async (c) => {
+    const b = await bodyOf(c)
+    const convId = q(b.conv_id).slice(0, 120)
+    if (!convId) return c.json({ ok: false, error: '需要 conv_id' }, 200, NO_STORE)
+    const cfg = loadConfig(store)
+    const cur = Array.isArray(cfg.memory_skip_convs) ? cfg.memory_skip_convs.map(String) : []
+    const enabled = b.enabled !== false
+    const next = enabled ? cur.filter((x) => x !== convId) : [...new Set([...cur, convId])].slice(-500)
+    cfg.memory_skip_convs = next
+    saveConfig(store, cfg)
+    return c.json({ ok: true, conv_id: convId, enabled, skip_convs: next }, 200, NO_STORE)
+  })
   app.post('/api/memories/pipeline', async (c) => {
     try {
       const result = await runMemoryPipeline(store, sessions, { force: true })

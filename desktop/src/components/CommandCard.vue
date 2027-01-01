@@ -3,7 +3,7 @@
  *  单条命令行与命令折叠组内的子项共用，预览展开/复制状态各自独立。
  *  大输出：小批首屏即时渲染，其余按 rAF 分批补齐；代码高亮只对已挂载窗口增量计算，
  *  行节点按批次进入 DOM，避免单次挂载几千行卡死主线程。 */
-import { computed, nextTick, onUnmounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { buildCommandOutputPreview, termLineSegs } from '../lib/codePreview'
 import { highlightLinesStream, createStreamHLCache } from '../lib/codehl'
 import { cleanCommandText, shellKindLabel } from '../lib/toolGrouping'
@@ -111,6 +111,27 @@ function onOutScroll() {
 const outBoxStyle = computed(() => props.running
   ? { height: '120px', maxHeight: '120px' }
   : { maxHeight: lineCount.value ? '440px' : 'none' })
+
+/* 中文列宽精确测量：2ch 是「半角字符宽的 2 倍」，但 JetBrains Mono 的 1ch≈0.6em，
+   中文回退字体常为 1em（≈1.67ch），写死 2ch 会让每个汉字多占约 0.33ch，
+   dir 输出里「个文件 / 字节」之后的列整体右偏。这里按当前实际字体测出中文/半角宽度比，
+   让 .wch 严格占满中文自身宽，后续列重新落回等宽网格。 */
+const termWch = ref(2)
+function measureTermWch() {
+  const el = outScrollEl.value
+  if (!el) return
+  const cs = getComputedStyle(el)
+  const ctx = document.createElement('canvas').getContext('2d')
+  if (!ctx) return
+  ctx.font = `${cs.fontStyle} ${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`
+  const half = ctx.measureText('0').width
+  const full = ctx.measureText('中').width
+  if (half > 0 && full > 0) termWch.value = Math.max(1, full / half)
+}
+onMounted(() => {
+  nextTick(measureTermWch)
+  document.fonts?.ready.then(measureTermWch).catch(() => {})
+})
 onUnmounted(cancelPendingBatch)
 
 const viewRows = computed(() => {
@@ -197,7 +218,7 @@ async function copyCmdText(text: string, key: string, ev?: Event) {
       </span>
     </div>
     <div class="cmd-out-box">
-      <div ref="outScrollEl" class="cmd-out-scroll code-surface" :class="{ 'is-code': info.isCode, nowrap: effectivePre }" :style="outBoxStyle" @scroll.passive="onOutScroll" @wheel.passive="(e) => { if (e.deltaY < 0) outStick = false }">
+      <div ref="outScrollEl" class="cmd-out-scroll code-surface" :class="{ 'is-code': info.isCode, nowrap: effectivePre }" :style="{ ...outBoxStyle, '--term-wch': termWch }" @scroll.passive="onOutScroll" @wheel.passive="(e) => { if (e.deltaY < 0) outStick = false }">
         <template v-if="lineCount">
           <template v-if="info.isCode">
             <div v-for="r in viewRows" :key="r.idx" class="cmd-out-ln has-no"><span class="cmd-out-no">{{ r.no }}</span><span class="cmd-out-code" v-html="r.html ?? ''" v-if="r.html !== null"></span><span class="cmd-out-code" v-else>{{ r.text }}</span></div>
@@ -519,11 +540,11 @@ async function copyCmdText(text: string, key: string, ev?: Event) {
   overflow-wrap: normal;
   word-break: normal;
 }
-/* 全角字符定宽 2ch 居中：2ch 取容器首个字体（JetBrains Mono）的字符步进，
-   使汉字后面的列严格对齐 cmd 按 2 列宽计算的列位置 */
+/* 全角字符按实测中文/半角宽度比定宽居中：--term-wch 由 measureTermWch 在当前字体下测得，
+   替代写死的 2ch，使「个文件 / 字节」等汉字后面的列与纯半角行严格对齐 */
 .cmd-out-ln .wch {
   display: inline-block;
-  width: 2ch;
+  width: calc(var(--term-wch, 2) * 1ch);
   text-align: center;
 }
 .cmd-out-empty {

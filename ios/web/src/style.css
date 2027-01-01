@@ -256,11 +256,13 @@ body{height:100dvh}
 .assistant-body{flex:1 1 auto;min-width:0;font-size:15.5px;line-height:1.7}
 .md{word-break:normal;overflow-wrap:break-word;max-width:100%;min-width:0}
 .md img{max-width:100%;height:auto;border-radius:10px}
-.md p{margin:0 0 .78em;line-height:1.7}
+.md p{margin:0 0 .55em;line-height:1.7}
 .md > :first-child{margin-top:0}
 .md > :last-child{margin-bottom:0}
 .md > .md-stable > :first-child{margin-top:0}
 .md > .md-tail > :last-child{margin-bottom:0}
+/* 收流后尾巴为空：最后一段落在 .md-stable 里，段后距清零，正文与下一行工具之间不再多一截空隙 */
+.md.md-no-tail > .md-stable > :last-child{margin-bottom:0}
 .md{color:var(--txt)}
 .md strong{font-weight:600;color:var(--txt)}
 .md .h1,.md .h2,.md .h3,.md .h4{font-weight:600;margin:1.2em 0 .45em;letter-spacing:0;line-height:1.4;color:var(--txt)}

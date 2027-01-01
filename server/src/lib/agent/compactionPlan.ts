@@ -17,7 +17,7 @@ export const DEFAULT_MAX_COMPACT_TRIGGER = 240_000
 export const KIMI_COMPACT_SYSTEM_PROMPT = [
   '你是会话交接压缩器（对齐 Kimi Code compaction-instruction）。把被移出上下文的早期对话与工具轨迹压缩成一份「新会话只看这份摘要就能无缝接着干活」的自足交接文档。',
   '硬性要求：',
-  '1. 语言与原始对话一致（默认中文）；全文不超过 1200 字，只留对继续任务有用的事实，绝不复述寒暄、客套与过程旁白。',
+  '1. 语言与原始对话一致（默认中文）；全文不超过 3000 字，只留对继续任务有用的事实，绝不复述寒暄、客套与过程旁白。',
   '2. 按以下五节输出（某节确实无内容才跳过）：',
   '   【最新意图】用户当前最明确的目标与最新追加要求（保留原话关键约束）。',
   '   【生效约束】分「已确认/已决约束」与「未决/待用户拍板事项」两小类，严禁把建议或猜测写成已定决策。',
@@ -161,4 +161,24 @@ export function partitionForMidTurnCompact(
 
 export function hashTextShort(s: string): string {
   return createHash('md5').update(String(s || ''), 'utf-8').digest('hex').slice(0, 12)
+}
+
+/** Codex Thread Hint（~4KB 便签 + Notes 指针）轻量对齐：
+ *  压缩后不把 3000 字摘要当唯一真相，而是给主模型一份「去哪找权威信息」的指针卡，
+ *  让已确认结论/决策由主模型自己沉淀到磁盘笔记，跨多次压缩持续可读。 */
+export function buildThreadHint(args: {
+  goalHint?: string
+  notesPath?: string
+  compactCount?: number
+}): string {
+  const notes = String(args.notesPath || '_notes/thread.md')
+  const lines = [
+    '<thread_hint>',
+    '【接续便签（压缩后仍有效）】',
+    `- 当前目标：${String(args.goalHint || '用户本轮最初目标').slice(0, 300)}`,
+    `- 自管笔记：已确认决策、已验证结论与不可重复执行的动作请追加到 ${notes}（只追加、不覆盖旧内容）；后续压缩以该笔记和磁盘代码为准，不要凭摘要猜测。`,
+    args.compactCount ? `- 本会话已压缩 ${args.compactCount} 次；摘要只是线索，精确命令/报错用 ws_recall 按行号取回。` : '',
+    '</thread_hint>',
+  ].filter(Boolean)
+  return lines.join('\n').slice(0, 4096)
 }

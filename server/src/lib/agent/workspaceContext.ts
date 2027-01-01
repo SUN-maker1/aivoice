@@ -368,6 +368,23 @@ export function alwaysRulesForSystem(wsPath: string): string {
   } catch { return '' }
 }
 
+/** 稳定的工作区路径基准提示：只随工作区绝对路径变化，拼进 system 前缀。
+ *  防止模型把工作区目录名（或其末两级路径）再次拼进相对路径，静默建出 <base>/<name>/<name>/... 嵌套目录。 */
+export function workspacePathBaseRule(wsPath: string): string {
+  try {
+    const base = resolve(wsPath)
+    const name = basename(base)
+    if (!name) return ''
+    const parentName = basename(resolve(base, '..'))
+    const prefixes = parentName && parentName !== name
+      ? `\`${name}/\` 或 \`${parentName}/${name}/\``
+      : `\`${name}/\``
+    return `\n\n【工作区路径基准（必须遵循）】当前工作区根目录就是 \`${base}\`（目录名 \`${name}\`）。所有 ws_* 工具参数与 shell 命令里的相对路径一律以该根目录为起点，禁止再重复拼入 ${prefixes} 前缀：写 \`_tmp_ref/a.png\` 而不是 \`${name}/_tmp_ref/a.png\`${parentName && parentName !== name ? ` 或 \`${parentName}/${name}/_tmp_ref/a.png\`` : ''}。项目文档里写的「工作副本：<路径>/」若指当前工作区本身，同样不要带进相对路径。`
+  } catch {
+    return ''
+  }
+}
+
 /** 规范化工作区内相对路径为正斜杠相对路径；越界返回 '' */
 function normalizeWorkspaceRel(base: string, raw: string): string {
   const s = String(raw || '').trim()

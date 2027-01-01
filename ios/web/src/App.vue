@@ -5,7 +5,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { state, live, ui, loadStore, saveStore, newConv, activeConv, isTouch, syncToServer, toast } from './lib/state'
 import { loadConfig, closeAll, saveToken, openWsSheet, startPairHeartbeat } from './lib/api'
 
-import { resumeStoredTasks, sendMessage, scrollToBottom, pauseFollowBottom, updateJumpLatest, applyScrollPlan, compactConversationNow } from './lib/chat'
+import { resumeStoredTasks, sendMessage, scrollToBottom, pauseFollowBottom, updateJumpLatest, applyScrollPlan, compactConversationNow, isProgrammaticScroll } from './lib/chat'
 import { bottomGap, innerScrollConsumesWheel, isScrollUpKey, nextStickAfterScroll, planAnchorKeepScroll } from './lib/scrollFollow'
 import { cancelDisclosureScroll, handleDisclosureClick } from './lib/disclosureScroll'
 
@@ -172,6 +172,8 @@ function onScroll(e: Event) {
   const top = sc.scrollTop
   const delta = top - lastScrollTop
   const now = Date.now()
+  // 与桌面端同一口径（Codex 式）：上滚脱离看真实位置 delta，不依赖 wheel/touch 是否命中；
+  // 程序化标记只用于阻止自动贴底的向下 delta 把已脱离的用户重新粘回底部。
   const next = nextStickAfterScroll({
     stick: ui.stick,
     gap: bottomGap({ scrollTop: top, scrollHeight: sc.scrollHeight, clientHeight: sc.clientHeight }),
@@ -179,10 +181,16 @@ function onScroll(e: Event) {
     userGesture: hasUserGesture(),
     downIntent: now < wheelDownUntil || now < touchDownUntil || scrollbarDragging,
     blockResume: now < blockResumeUntil,
+    programmatic: isProgrammaticScroll(),
   })
   if (next !== ui.stick) {
-    if (!next) pauseFollowBottom()
-    else { ui.stick = true; ui.lastUserScrollAt = 0 }
+    if (!next) {
+      markScrollUpIntent()
+      pauseFollowBottom()
+    } else {
+      ui.stick = true
+      ui.lastUserScrollAt = 0
+    }
   }
   lastScrollTop = top
   ui.topbarScrolled = top > 4
@@ -801,13 +809,6 @@ onMounted(async () => {
     messagesRO.observe(messagesEl)
   }
 
-  const scrollerEl = document.getElementById('scroller')
-  if (scrollerEl) {
-    scrollerEl.addEventListener('wheel', onWheel, { passive: true, capture: true })
-    scrollerEl.addEventListener('pointerdown', onScrollerPointerDown, { passive: true })
-    scrollerEl.addEventListener('touchstart', onScrollerTouchStart, { passive: true })
-    scrollerEl.addEventListener('touchmove', onScrollerTouchMove, { passive: true })
-  }
   window.addEventListener('pointerup', onPointerRelease, { passive: true, capture: true })
   window.addEventListener('pointercancel', onPointerRelease, { passive: true, capture: true })
   window.addEventListener('pointermove', onScrollbarPointerMove, { passive: true, capture: true })
@@ -838,13 +839,6 @@ onUnmounted(() => {
 
   window.removeEventListener('pageshow', syncViewport)
 
-  const scrollerEl0 = document.getElementById('scroller')
-  if (scrollerEl0) {
-    scrollerEl0.removeEventListener('wheel', onWheel, true)
-    scrollerEl0.removeEventListener('pointerdown', onScrollerPointerDown)
-    scrollerEl0.removeEventListener('touchstart', onScrollerTouchStart)
-    scrollerEl0.removeEventListener('touchmove', onScrollerTouchMove)
-  }
   window.removeEventListener('pointerup', onPointerRelease, true)
   window.removeEventListener('pointercancel', onPointerRelease, true)
   window.removeEventListener('pointermove', onScrollbarPointerMove, true)
@@ -879,7 +873,7 @@ onUnmounted(() => {
 
 
 
-  <main id="scroller" @scroll.passive="onScroll">
+  <main id="scroller" @scroll.passive="onScroll" @wheel.capture.passive="onWheel" @pointerdown.passive="onScrollerPointerDown" @touchstart.passive="onScrollerTouchStart" @touchmove.passive="onScrollerTouchMove">
 
     <EmptyState v-show="!hasMessages && !liveHere" />
 

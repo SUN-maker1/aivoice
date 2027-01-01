@@ -10,7 +10,7 @@ import { state, ui, codeView, loadStore, saveStore, newConv, activeConv, syncToS
 import { loadConfig, closeAll, saveToken, openWsSheet, startPairHeartbeat } from './lib/api'
 
 
-import { sendMessage, scrollToBottom, pinBottomImmediate, pauseFollowBottom, updateJumpLatest, applyScrollPlan, resumeStoredTasks, compactConversationNow } from './lib/chat'
+import { sendMessage, scrollToBottom, pinBottomImmediate, pauseFollowBottom, updateJumpLatest, applyScrollPlan, resumeStoredTasks, compactConversationNow, isProgrammaticScroll } from './lib/chat'
 import { bottomGap, innerScrollConsumesWheel, isScrollUpKey, nextStickAfterScroll, planAnchorKeepScroll } from './lib/scrollFollow'
 import { cancelDisclosureScroll, handleDisclosureClick } from './lib/disclosureScroll'
 import { loadArtifacts, addArtifact } from './lib/artifacts'
@@ -116,6 +116,7 @@ import InboxSheet from './components/InboxSheet.vue'
 
 
 import RemotePage from './components/RemotePage.vue'
+import BotPage from './components/BotPage.vue'
 
 import OfficePage from './components/OfficePage.vue'
 
@@ -377,17 +378,29 @@ function onScroll(e: Event) {
   const top = sc.scrollTop
   const delta = top - lastScrollTop
   const now = Date.now()
+  const gap = bottomGap({ scrollTop: top, scrollHeight: sc.scrollHeight, clientHeight: sc.clientHeight })
+  // 上滚脱离判定不依赖 onWheel/onTouch 是否命中（拖滚动条、触控板惯性、键盘都靠这里的真实 delta）：
+  // 旧版在流式输出期间用 isProgrammaticScroll() 整体跳过 onScroll，结果自动贴底的 160ms 窗口几乎常亮，
+  // 用户往上滚/拖滚动条产生的位置变化全被吞掉 → stick 仍是 true → 下一帧输出又把画面拉回底部，反复拉扯。
+  // 程序化贴底只会向下滚，绝不会产生「位置往上走」的 delta，所以上滚判定无需程序化窗口保护；
+  // 程序化标记只用于阻止自动贴底的向下 delta 把已脱离的用户重新粘回底部。
   const next = nextStickAfterScroll({
     stick: ui.stick,
-    gap: bottomGap({ scrollTop: top, scrollHeight: sc.scrollHeight, clientHeight: sc.clientHeight }),
+    gap,
     delta,
     userGesture: hasUserGesture(),
     downIntent: now < wheelDownUntil || now < touchDownUntil || scrollbarDragging,
     blockResume: now < blockResumeUntil,
+    programmatic: isProgrammaticScroll(),
   })
   if (next !== ui.stick) {
-    if (!next) pauseFollowBottom()
-    else { ui.stick = true; ui.lastUserScrollAt = 0 }
+    if (!next) {
+      markScrollUpIntent()
+      pauseFollowBottom()
+    } else {
+      ui.stick = true
+      ui.lastUserScrollAt = 0
+    }
   }
   lastScrollTop = top
   updateJumpLatest()
@@ -998,15 +1011,8 @@ onMounted(async () => {
   // 只靠 scrollToBottom 的调用点会漏，内容一长 stick 就被甩出 90px 阈值而失效。
 
 
-  const scrollerEl = document.getElementById('scroller')
-
-
-  if (scrollerEl) {
-    scrollerEl.addEventListener('wheel', onWheel, { passive: true, capture: true })
-    scrollerEl.addEventListener('pointerdown', onScrollerPointerDown, { passive: true })
-    scrollerEl.addEventListener('touchstart', onScrollerTouchStart, { passive: true })
-    scrollerEl.addEventListener('touchmove', onScrollerTouchMove, { passive: true })
-  }
+  // 滚轮/触摸/滚动条拖拽监听改由模板直接绑在 #scroller 上：挂载时若不在对话页（#scroller 尚未渲染）
+  // 也不会漏绑；window 级释放/键盘监听仍在下面挂
   window.addEventListener('pointerup', onPointerRelease, { passive: true, capture: true })
   window.addEventListener('pointercancel', onPointerRelease, { passive: true, capture: true })
   window.addEventListener('pointermove', onScrollbarPointerMove, { passive: true, capture: true })
@@ -1072,15 +1078,6 @@ onUnmounted(() => {
   window.removeEventListener('blur', releaseSpace)
 
 
-  const scrollerEl0 = document.getElementById('scroller')
-
-
-  if (scrollerEl0) {
-    scrollerEl0.removeEventListener('wheel', onWheel, true)
-    scrollerEl0.removeEventListener('pointerdown', onScrollerPointerDown)
-    scrollerEl0.removeEventListener('touchstart', onScrollerTouchStart)
-    scrollerEl0.removeEventListener('touchmove', onScrollerTouchMove)
-  }
   window.removeEventListener('pointerup', onPointerRelease, true)
   window.removeEventListener('pointercancel', onPointerRelease, true)
   window.removeEventListener('pointermove', onScrollbarPointerMove, true)
@@ -1140,6 +1137,15 @@ onUnmounted(() => {
     </template>
 
 
+    <template v-else-if="shell.page === 'bot'">
+
+
+      <BotPage class="page-swap-in" />
+
+
+    </template>
+
+
     <template v-else-if="shell.page === 'plugins'">
 
 
@@ -1186,7 +1192,7 @@ onUnmounted(() => {
       </svg>
     </button>
 
-    <main id="scroller" @scroll.passive="onScroll">
+    <main id="scroller" @scroll.passive="onScroll" @wheel.capture.passive="onWheel" @pointerdown.passive="onScrollerPointerDown" @touchstart.passive="onScrollerTouchStart" @touchmove.passive="onScrollerTouchMove">
 
 
       <Welcome v-if="!hasMessages && !liveHere" />

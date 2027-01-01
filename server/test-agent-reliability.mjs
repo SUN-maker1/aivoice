@@ -143,6 +143,14 @@ const upstream = createServer(async (req, res) => {
     return sendToolCalls(res, [{ name: 'ws_write_file', args: { path: `verify_claim_${roundIdx}.txt`, content: 'data ' + roundIdx } }])
   }
 
+  if (allMsgsText.includes('文本循环熔断测试')) {
+    const hadLoopNudge = msgs.some((m) => m.role === 'user' && String(m.content || '').includes('已被系统截断'))
+    if (hadLoopNudge) return sendText(res, '循环已纠正，正常交付结论。')
+    if (String(lastUserText).includes('纯重复场景')) return sendText(res, '这是我反复重复输出的同一句话内容'.repeat(60))
+    const head = '以下是正常分析结论的第一部分内容，包含具体的判断依据、数据来源与分步说明，用于验证死循环截断时保留正文头部。'.repeat(12)
+    return sendText(res, head + '这是我反复重复输出的同一句话内容'.repeat(6))
+  }
+
   if (lastUserText.includes('高缓存长任务')) {
     const ownToolRounds = msgs.filter((m) => m.role === 'assistant' && Array.isArray(m.tool_calls)).length
     if (body.tool_choice !== 'none' && ownToolRounds < 6) {
@@ -447,6 +455,37 @@ try {
   })
   check('model_locked 下开启 same_model_failover：渠道 A 500 后切到同名模型健康渠道 B 成功交付', JSON.stringify(evsFb).includes('同名渠道容错成功') && !evsFb.some((e) => e.error))
 
+  console.log('\n== 11. 文本级死循环熔断（loopguard detect 接线） ==')
+  // 场景 A：正常正文头 + 退化重复尾段 → 截掉重复尾、回灌纠正提示重试，头部保留
+  streamChatBodies.length = 0
+  const evsLoop = await postChat({
+    conv_id: 'conv_textloop', ws_id: wsId, model: 'mock-main', model_locked: true, thinking: 'off',
+    messages: [{ role: 'user', content: '文本循环熔断测试：请回答问题' }],
+  })
+  await until(() => streamChatBodies.length >= 2, 8000)
+  check('退化尾段重复被检测并触发 text_loop_retry', evsLoop.some((e) => e.status === 'text_loop_retry'), JSON.stringify(evsLoop.map((e) => e.status || (typeof e.delta === 'string' ? 'delta:' + e.delta.slice(0, 12) : e)).slice(0, 14)))
+  check('纠正轮上游请求带 loopNudge 截断提示', (streamChatBodies[streamChatBodies.length - 1]?.messages || []).some((m) => m.role === 'user' && String(m.content || '').includes('已被系统截断')))
+  let shownLoop = ''
+  for (const e of evsLoop) {
+    if (e.status === 'turn_reset' || (e.reset && !e.status)) shownLoop = ''
+    else if (typeof e.delta === 'string' && e.status !== 'commentary') shownLoop += e.delta
+  }
+  check('重试轮正常交付且正文头部保留、整段重复消失', shownLoop.includes('循环已纠正') && shownLoop.includes('正常分析结论') && !shownLoop.includes('同一句话内容这是我反复重复输出的同一句话内容'), shownLoop.slice(0, 200))
+
+  // 场景 B：从头到尾纯周期重复（合法大段规律性内容）→ 原样交付不截断不重试
+  streamChatBodies.length = 0
+  const evsPure = await postChat({
+    conv_id: 'conv_textloop_pure', ws_id: wsId, model: 'mock-main', model_locked: true, thinking: 'off',
+    messages: [{ role: 'user', content: '文本循环熔断测试纯重复场景：请整理成长清单' }],
+  })
+  let shownPure = ''
+  for (const e of evsPure) {
+    if (e.status === 'turn_reset' || (e.reset && !e.status)) shownPure = ''
+    else if (typeof e.delta === 'string' && e.status !== 'commentary') shownPure += e.delta
+  }
+  check('纯周期重复不触发重试（识别为合法规律性内容照常交付）', evsPure.some((e) => e.status === 'text_loop_pass') && !evsPure.some((e) => e.status === 'text_loop_retry'), JSON.stringify(evsPure.map((e) => e.status || (typeof e.delta === 'string' ? 'delta' : e)).slice(0, 10)))
+  check('纯周期重复正文完整交付未被截断', shownPure.includes('这是我反复重复输出的同一句话内容这是我反复重复输出的同一句话内容'), shownPure.slice(0, 120))
+
   console.log('\n== 9. 工作台交付核验与 limit 状态 ==')
   mkdirSync(join(wsDir, 'unrelated_dir'), { recursive: true })
   writeFileSync(join(wsDir, 'unrelated_dir', 'other.md'), 'just a side note', 'utf-8')
@@ -480,6 +519,20 @@ try {
 } finally {
   await srv.close().catch(() => {})
   upstream.close()
+}
+
+console.log('\n== 12. 思考链原地打转流中熔断（detectThinkStall 接线） ==')
+{
+  const { detectThinkStall } = await import('./src/lib/agent/loopguard.ts')
+  const stallText = Array.from({ length: 6 }, () => '让我来写代码，接下来我来实现这个文件，我现在准备生成代码，好的我来创建文件并完成它。').join('')
+  const hit = detectThinkStall(stallText)
+  check('意图句+动作词反复堆叠判为 think_stall', !!hit && hit.kind === 'think_stall')
+  const normal = '先读取 package.json 看依赖，再检查 src/main.ts 的入口配置，然后运行 npm test 验证现有用例是否通过。'
+  check('正常计划性思考不误判', detectThinkStall(normal) === null)
+  check('短文本不误判', detectThinkStall('让我来写代码完成它。') === null)
+  const chatSrc = readFileSync(join(process.cwd(), 'src/chat.ts'), 'utf-8')
+  check('chat.ts 已接入 detectThinkStall 并发出 think_stall 事件/重试',
+    chatSrc.includes('detectThinkStall(roundReasoning)') && chatSrc.includes("status: 'think_stall'") && chatSrc.includes("detail === 'think_stall'"))
 }
 
 console.log(`\n=== 长链路可靠性综合测试：${pass} 通过 / ${fail} 失败 ===`)

@@ -96,8 +96,16 @@ describe('scroll follow controller', () => {
 })
 
 describe('outer scroll intent rules', () => {
-  it('programmatic events never change stick without user gesture', () => {
-    expect(nextStickAfterScroll({ stick: true, gap: 300, delta: -400, userGesture: false })).toBe(true)
+  it('user scroll up away from bottom detaches even without a gesture window (scrollbar drag / inertia); content-shrink clamp at bottom keeps stick', () => {
+    // 拖滚动条/惯性上滚：没有 wheel/touch 手势标记，只要真的离开底部就停跟随（防流式输出反复拉回）
+    expect(nextStickAfterScroll({ stick: true, gap: 300, delta: -400, userGesture: false })).toBe(false)
+    expect(nextStickAfterScroll({ stick: true, gap: 24, delta: -1, userGesture: false })).toBe(false)
+    // 内容回缩被浏览器钳 scrollTop（仍在底部 gap=0）不是用户上滚，继续贴底
+    expect(nextStickAfterScroll({ stick: true, gap: 0, delta: -200, userGesture: false })).toBe(true)
+    // 仍在底部但明确是用户手势上移（哪怕几像素）→ 立刻脱离
+    expect(nextStickAfterScroll({ stick: true, gap: 6, delta: -2, userGesture: true })).toBe(false)
+    // 程序化贴底的向下 delta 绝不把已脱离的用户重新粘回底部
+    expect(nextStickAfterScroll({ stick: false, gap: 0, delta: 30, userGesture: true, downIntent: true, programmatic: true })).toBe(false)
     expect(nextStickAfterScroll({ stick: false, gap: 0, delta: 20, userGesture: false })).toBe(false)
   })
 

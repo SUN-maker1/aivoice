@@ -1575,6 +1575,25 @@
   {
    "type": "function",
    "function": {
+    "name": "apply_patch",
+    "description": "用 Codex 风格文本补丁一次原子新建/修改/删除/重命名多个文件（补丁文本放在 patch 参数中，不做逐行 JSON 转义）。支持 *** Add File / *** Update File（可带 *** Move to 重命名、多个 @@ 块）/ *** Delete File。上下文行以空格开头、删除行以 - 开头、新增行以 + 开头。整份补丁先在内存试算，全部匹配成功才落盘，任一上下文找不到则一个文件都不改并回喂最接近的真实原文。适合跨多文件联动修改。",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "patch": {
+       "type": "string",
+       "description": "完整补丁文本，以 *** Begin Patch 开头、*** End Patch 结尾。例如：\n*** Begin Patch\n*** Update File: src/a.ts\n@@\n const keep = 1\n-old line\n+new line\n*** Add File: src/b.ts\n+export const b = 1\n*** End Patch"
+      }
+     },
+     "required": [
+      "patch"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
     "name": "ws_replace_in_files",
     "description": "跨文件批量查找替换：一次改掉工作区所有匹配（改名/换 API/统一文案），比逐文件编辑快得多。默认按字面量；regex=true 按正则（replacement 可用 \\1 分组引用）。include 过滤文件（如 *.py，逗号分隔），path 限定子目录。写操作：弹一张汇总确认卡（逐文件命中数），批准后批量落盘并逐文件自动备份。",
     "parameters": {
@@ -1616,7 +1635,7 @@
    "type": "function",
    "function": {
     "name": "ws_run_command",
-    "description": "在工作区目录执行命令（cmd/powershell），返回输出与真实退出码。用于构建/测试/装依赖/查信息；写文件优先 ws_write_file（脚本改文件也会纳入验证追踪）。破坏性命令与工作区外写入会被沙箱拦截。同步默认等 60 秒，构建/测试可传 timeout_ms 延长到 180 秒一次跑完；超时不杀进程，自动转后台，结果自动送回、不必轮询。长任务传 background=true 转后台；需要交互输入传 interactive=true 拿 session_id，再用 ws_write_stdin 喂输入。输出很大（反汇编/日志等）时用 > 工作区文件 重定向，再用 ws_grep / ws_read_file 分段读，不要直接看 stdout。 禁止安装完整版 puppeteer 或执行 playwright install 下载浏览器（会被本地拦截防数百 MB 下载卡死），离线截图用系统 Chrome 加 --remote-debugging-port 走 CDP 无需装包；转后台后当前回合不原地卡等，后台完成后系统自动续跑送回结果，勿反复轮询。",
+    "description": "在工作区目录执行命令（cmd/powershell），返回输出与真实退出码。用于构建/测试/装依赖/查信息；写文件优先 ws_write_file（脚本改文件也会纳入验证追踪）。破坏性命令与工作区外写入会被沙箱拦截。同步默认等 60 秒，构建/测试可传 timeout_ms 延长到 180 秒；超时不杀进程自动转后台，结果自动送回不必轮询。长任务传 background=true；需要交互输入传 interactive=true 拿 session_id，再用 ws_write_stdin 喂输入。输出很大时重定向到工作区文件，再用 ws_grep / ws_read_file 分段读。禁止安装完整版 puppeteer 或执行 playwright install 下载浏览器（会被拦截），离线截图用系统 Chrome 加 --remote-debugging-port 走 CDP 无需装包。",
     "parameters": {
      "type": "object",
      "properties": {
@@ -2244,7 +2263,7 @@
    "type": "function",
    "function": {
     "name": "ws_browser",
-    "description": "在独立自检页面会话查看并驱动网页自检（先用 ws_preview 打开给用户看）。写网页/动画/3D/HTML 后用 screenshot（或 view）看图，page_errors 是真实报错；截图前要先改时刻/相机/场景，用 screenshot 带 js（先执行再截）或 eval 带 screenshot:true（一次拿结果+图）一次完成，不必拆两轮。改代码后 screenshot 自动重载最新文件，不要因曾失败而自我禁言，不要 npm install puppeteer/playwright 或探测系统目录。click/key 测交互，status 读状态，RGB 均值只排查黑屏。",
+    "description": "在独立自检页面会话查看并驱动网页自检（先用 ws_preview 打开给用户看）。写网页/动画/3D/HTML 后用 screenshot（或 view）看图，page_errors 是真实报错；截图前要先改时刻/相机/场景，用 screenshot 带 js（先执行再截）或 eval 带 screenshot:true（一次拿结果+图）一次完成，不必拆两轮。改代码后 screenshot 自动重载最新文件，不要因曾失败而自我禁言，不要 npm install puppeteer/playwright 或探测系统目录。click/key 测交互，status 读状态，RGB 均值只排查黑屏。three.js/WebGL 页面禁止用 readPixels 或像素统计判断画面（preserveDrawingBuffer=false 时本就不可信），一律直接 screenshot 看图对照参考图。",
     "parameters": {
      "type": "object",
      "properties": {

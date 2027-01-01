@@ -5,6 +5,7 @@ const NAMES: Record<string, string> = {
   ws_read_file: '读取文件',
   ws_write_file: '写入文件',
   ws_edit_file: '修改文件',
+  apply_patch: '应用补丁',
   ws_replace_in_files: '批量替换',
   ws_list_dir: '查看目录',
   ws_run_command: '执行命令',

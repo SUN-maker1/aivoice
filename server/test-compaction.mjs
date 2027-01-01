@@ -75,7 +75,7 @@ async function main() {
     { id: 'U-Model', context_length: 100000 },
   ])
   check('多模态模型写入 caps=[vision]', JSON.stringify(providerModelMeta(prov2)['V-Model'].caps) === '["vision"]')
-  check('纯文本模型写入 caps=[]（决定性盲，不再靠名字猜）', Array.isArray(providerModelMeta(prov2)['T-Model'].caps) && providerModelMeta(prov2)['T-Model'].caps.length === 0)
+  check('纯文本模型写入 caps=[text-only]（显式否定信号，决定性盲）', JSON.stringify(providerModelMeta(prov2)['T-Model'].caps) === '["text-only"]')
   check('上游没说能力时不写 caps（保持名字推断）', providerModelMeta(prov2)['U-Model'].capsCustom === false)
   check('用户手填 caps 不被上游覆盖', (() => {
     const p3 = { id: 'p3', models: ['M'], model_meta: { M: { caps: ['vision'], caps_source: 'manual' } } }
@@ -96,7 +96,7 @@ async function main() {
     { id: 'N-Model', context_length: 100000, supported_parameters: ['tools'] },
     { id: 'VR-Model', context_length: 100000, architecture: { input_modalities: ['text', 'image'] }, supported_parameters: ['tools', 'reasoning'] },
   ])
-  check('支持 reasoning → caps 带推理标（且仍无 vision）', JSON.stringify(providerModelMeta(prov3)['R-Model'].caps) === '["reasoning"]')
+  check('支持 reasoning → caps 带推理标与 text-only（模态明确为纯文本）', JSON.stringify(providerModelMeta(prov3)['R-Model'].caps) === '["text-only","reasoning"]')
   check('不支持 reasoning → caps 无推理标', !providerModelMeta(prov3)['N-Model'].caps.includes('reasoning'))
   check('vision+reasoning 双标合并', JSON.stringify(providerModelMeta(prov3)['VR-Model'].caps.sort()) === '["reasoning","vision"]')
 
