@@ -27,6 +27,7 @@ import { setZcodeRelayPort } from './lib/llm/zcodeRelay.js'
 import { registerFeishuBotRoutes, startFeishuBot, stopFeishuBot } from './lib/integrations/feishuBot.js'
 import { applyProvidersPreset } from './lib/llm/providerPreset.js'
 import { registerChatRoutes } from './chat.js'
+import { registerCodexGatewayRoutes, newGatewayInternalToken } from './coreCodex/responsesGateway.js'
 import { setProtectedDataDir } from './tools.js'
 export { setPersistentKeepAwakeHook } from './chat.js'
 import { registerOfficeRoutes } from './routes/office.js'
@@ -71,6 +72,8 @@ export interface AppBundle {
   officeRuntime?: { dispose: () => void }
   fileWatcher: FileWatchService
   cuWarmTimer?: NodeJS.Timeout | null
+  /** 仅供后端内部（Electron 主进程/测试）拉起 Codex 时读取本地 Responses 网关地址与内存随机 token；不经任何 HTTP 接口暴露 */
+  getCodexGatewayInfo: () => { baseUrl: string; token: string }
   /** 实际绑定的端口；Electron 随机端口模式下，端口确定后调用方要回填，server_info 才准确 */
   setBoundPort: (p: number) => void
   /** 把 WebSocket 升级事件接上 HTTP server（startServer 内部已调用；自管 server 时需要自己调） */
@@ -135,6 +138,8 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
     fileWatch: fileWatcher,
   })
   registerChatRoutes(app, { cfg: store, sessions, ...(opts._testHooks?.captureCuDualFrame ? { _testCaptureCuDualFrame: opts._testHooks.captureCuDualFrame } : {}) })
+  const codexGatewayToken = newGatewayInternalToken()
+  registerCodexGatewayRoutes(app, { store, sessions, internalToken: codexGatewayToken })
   registerFeishuBotRoutes(app, store, () => holder.port)
   const officeRuntime = registerOfficeRoutes(app, { cfg: store, sessions })
   scheduleMemoryPipeline(store, sessions)
@@ -156,6 +161,7 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
     fileWatcher,
     dataDir,
     cuWarmTimer,
+    getCodexGatewayInfo: () => ({ baseUrl: `http://127.0.0.1:${holder.port}/internal/codex/v1`, token: codexGatewayToken }),
     setBoundPort: (p: number) => { holder.port = p; setWorkbuddyRelayPort(p); setOpencodeRelayPort(p); setZcodeRelayPort(p) },
     injectWS: (server: Server) => ws.injectWebSocket(server),
   }

@@ -1,0 +1,9 @@
+{
+  "upstream": "https://github.com/openai/codex",
+  "tag": "rust-v0.180.0",
+  "commit": "cc8ab2ea5654c15673ca3095fee461c88429a0c3",
+  "version": "0.180.0",
+  "license": "Apache-2.0",
+  "command": "codex app-server generate-ts --out <dir>",
+  "note": "Official ts-rs generated protocol bindings for Codex app-server 0.180.0. Do not edit by hand; regenerate with matching codex version."
+}

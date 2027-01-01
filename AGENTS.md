@@ -82,3 +82,4 @@ cd desktop && npm test && npm run build    # 含 vue-tsc；ios/web 同样 npm te
 | `cu-dual.md` | 非实时双模 S1/S2、行协议、smart 核验、防空转与现场改向 | `cuDualLoop.ts`、`cuDualTools.ts` 等 |
 | `cu-rt-voice.md` | RT realtime Manual 快照/轮换/防重、语音全双工 VAD | `cuRealtime.ts`、`cuVoiceLive.ts`、`cuVoice.ts` |
 | `skydive-electron.md` | Skydive 透明窗/CSS 铁律、Electron 窗口与内容保护 | `Skydive*.vue`、`desktop/src/main.ts`、`electron/*.cjs` |
+| `codex-rs-engine.md` | Codex Rust 内核接入（Fork 官方 codex-rs）、Responses 网关、app-server JSON-RPC、默认 legacy 隔离 | `server/src/coreCodex/**`、`server/test-codex-bridge.mjs` |
