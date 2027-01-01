@@ -39,6 +39,133 @@ function normalizeToolArgs(raw: unknown): string {
   return '{}'
 }
 
+// —— Codex namespace / freeform 工具 ⇄ Chat Completions 函数 双向映射 ——
+// 背景（codex-rs 0.180.0 源码事实）：
+//   MCP 工具以 ToolSpec::Namespace 下发：{ type:'namespace', name:'mcp__srv', tools:[{ type:'function', name:'foo', ... }] }；
+//   Codex ToolRegistry 按 (namespace, name) 二元组精确查表，模型回调时必须带 namespace:'mcp__srv' + name:'foo' 才能命中。
+//   而 Chat Completions 工具是扁平命名空间，且函数名仅允许 [A-Za-z0-9_-]、部分上游限长 64。
+// 方案：
+//   1. 下发 Chat tools 时把命名空间内工具拍平为 `<ns>__<inner>`（纯确定性函数，超长加 FNV 哈希后缀，保证历史重放可重算）；
+//   2. 记录 flat → { namespace, name, custom } 路由表，Chat tool_calls 回调时还原成 Codex 原生 function_call（带 namespace）或 custom_tool_call；
+//   3. 下一轮 input 里 Codex 回传的 function_call / custom_tool_call（含 namespace）重新用同一纯函数拍平回同一个 Chat 函数名，保证 tools 与 tool_calls 名一致。
+interface ToolRouteEntry {
+  namespace: string
+  name: string
+  custom?: boolean
+}
+
+const toolRouteMap = new Map<string, ToolRouteEntry>()
+const knownNamespaces = new Set<string>()
+const MAX_TOOL_ROUTE_CACHE = 4096
+
+function fnvHashHex(s: string): string {
+  let h = 0x811c9dc5
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i)
+    h = Math.imul(h, 0x01000193) >>> 0
+  }
+  return h.toString(16).padStart(8, '0')
+}
+
+function isDefaultNamespace(ns: string): boolean {
+  return !ns || ns === 'functions'
+}
+
+function rememberRoute(flat: string, entry: ToolRouteEntry): void {
+  if (toolRouteMap.has(flat)) toolRouteMap.delete(flat)
+  toolRouteMap.set(flat, entry)
+  if (entry.namespace) knownNamespaces.add(entry.namespace)
+  while (toolRouteMap.size > MAX_TOOL_ROUTE_CACHE) {
+    const oldest = toolRouteMap.keys().next().value
+    if (oldest === undefined) break
+    toolRouteMap.delete(oldest)
+  }
+}
+
+/** 纯确定性拍平函数：相同 (namespace, name) 无论何时何地计算都得到同一个合法 Chat 函数名（≤64 字符）。 */
+export function flattenCodexToolName(namespace: unknown, name: unknown): string {
+  const rawName = str(name).trim()
+  const ns = str(namespace).trim()
+  const cleanName = (rawName || 'tool').replace(/[^A-Za-z0-9_-]/g, '_')
+  if (isDefaultNamespace(ns)) return cleanName.slice(0, 64)
+  const cleanNs = ns.replace(/[^A-Za-z0-9_-]/g, '_')
+  const flat = `${cleanNs}__${cleanName}`
+  if (flat.length <= 64) return flat
+  return `${flat.slice(0, 55)}_${fnvHashHex(`${ns}\u0000${rawName}`)}`
+}
+
+function lookupRoute(flat: string): ToolRouteEntry | undefined {
+  const hit = toolRouteMap.get(flat)
+  if (hit) return hit
+  // 缓存被淘汰时的兜底：只在已登记过的命名空间里按最长前缀匹配（排除哈希截断形态）
+  if (!/_[0-9a-f]{8}$/.test(flat)) {
+    const sortedNs = [...knownNamespaces].sort((a, b) => b.length - a.length)
+    for (const ns of sortedNs) {
+      const prefix = `${ns.replace(/[^A-Za-z0-9_-]/g, '_')}__`
+      if (flat.startsWith(prefix) && flat.length > prefix.length) {
+        return { namespace: ns, name: flat.slice(prefix.length) }
+      }
+    }
+  }
+  return undefined
+}
+
+function freeformParameters(): Cfg {
+  return {
+    type: 'object',
+    properties: {
+      input: {
+        type: 'string',
+        description: 'freeform 工具的原始文本输入（apply_patch 工具此处填写完整的 *** Begin Patch ... *** End Patch 补丁文本）',
+      },
+    },
+    required: ['input'],
+  }
+}
+
+function extractFreeformInput(argsRaw: string): string {
+  const s = typeof argsRaw === 'string' ? argsRaw : ''
+  if (!s.trim()) return ''
+  try {
+    const parsed = JSON.parse(s)
+    if (typeof parsed === 'string') return parsed
+    if (parsed && typeof parsed === 'object') {
+      if (typeof (parsed as Cfg).input === 'string') return (parsed as Cfg).input
+      if (typeof (parsed as Cfg).patch === 'string') return (parsed as Cfg).patch
+    }
+    return s
+  } catch {
+    return s
+  }
+}
+
+/** 把模型返回的一条 Chat tool_call（{ id, name, arguments }）还原为 Codex ResponseItem 工具调用对象。 */
+export function buildResponsesToolCallItem(slot: { itemId?: string; callId: string; name: string; args: string }): Cfg {
+  const route = lookupRoute(slot.name)
+  if (route?.custom) {
+    return {
+      ...(slot.itemId ? { id: slot.itemId } : {}),
+      type: 'custom_tool_call',
+      status: 'completed',
+      call_id: slot.callId,
+      name: route.name,
+      ...(route.namespace ? { namespace: route.namespace } : {}),
+      input: extractFreeformInput(slot.args),
+    }
+  }
+  const targetName = route ? route.name : slot.name
+  const targetNs = route?.namespace || ''
+  return {
+    ...(slot.itemId ? { id: slot.itemId } : {}),
+    type: 'function_call',
+    status: 'completed',
+    name: targetName,
+    ...(targetNs ? { namespace: targetNs } : {}),
+    arguments: normalizeToolArgs(slot.args),
+    call_id: slot.callId,
+  }
+}
+
 /** 从 Responses 内容片段提取 Chat content 片段（text / image_url） */
 function contentPartsOf(raw: unknown): { parts: Cfg[]; hasImage: boolean } {
   if (typeof raw === 'string') {
@@ -161,12 +288,15 @@ export function responsesInputToChatMessages(input: unknown, instructions?: unkn
     if (t === 'reasoning') continue // 思考原文不灌回非推理 Chat 历史，避免污染上下文
 
     if (t === 'function_call') {
-      const name = str(item.name).trim()
-      if (!name) continue
+      const rawName = str(item.name).trim()
+      if (!rawName) continue
+      const ns = str(item.namespace).trim()
+      const flat = isDefaultNamespace(ns) ? rawName : flattenCodexToolName(ns, rawName)
+      if (!isDefaultNamespace(ns)) rememberRoute(flat, { namespace: ns, name: rawName })
       asstTools.push({
         id: str(item.call_id || item.id) || rid('call'),
         type: 'function',
-        function: { name, arguments: normalizeToolArgs(item.arguments) },
+        function: { name: flat, arguments: normalizeToolArgs(item.arguments) },
       })
       continue
     }
@@ -185,12 +315,15 @@ export function responsesInputToChatMessages(input: unknown, instructions?: unkn
     }
 
     if (t === 'custom_tool_call') {
-      const name = str(item.name).trim()
-      if (name) {
+      const rawName = str(item.name).trim()
+      if (rawName) {
+        const ns = str(item.namespace).trim()
+        const flat = isDefaultNamespace(ns) ? rawName : flattenCodexToolName(ns, rawName)
+        rememberRoute(flat, { namespace: isDefaultNamespace(ns) ? '' : ns, name: rawName, custom: true })
         asstTools.push({
           id: str(item.call_id || item.id) || rid('call'),
           type: 'function',
-          function: { name, arguments: normalizeToolArgs({ input: str(item.input) }) },
+          function: { name: flat, arguments: normalizeToolArgs({ input: str(item.input) }) },
         })
       }
       continue
@@ -224,26 +357,71 @@ export function responsesToolsToChatTools(tools: unknown): Cfg[] {
   if (!Array.isArray(tools)) return []
   const out: Cfg[] = []
   const seen = new Set<string>()
-  for (const raw of tools) {
-    if (!raw || typeof raw !== 'object') continue
-    const t = raw as Cfg
-    const type = str(t.type)
-    const isFn = type === 'function' || (!type && (t.name || t.function))
-    if (!isFn) continue
-    const fn = (t.function && typeof t.function === 'object' ? t.function : t) as Cfg
-    const name = str(fn.name).trim()
-    if (!name || seen.has(name)) continue
+  const pushFn = (name: string, description: unknown, parameters: unknown) => {
+    if (!name || seen.has(name)) return
     seen.add(name)
     out.push({
       type: 'function',
       function: {
         name,
-        ...(fn.description !== undefined && fn.description !== null ? { description: String(fn.description) } : {}),
-        parameters: fn.parameters && typeof fn.parameters === 'object'
-          ? fn.parameters
+        ...(description !== undefined && description !== null && description !== '' ? { description: String(description) } : {}),
+        parameters: parameters && typeof parameters === 'object'
+          ? parameters
           : { type: 'object', properties: {} },
       },
     })
+  }
+
+  for (const raw of tools) {
+    if (!raw || typeof raw !== 'object') continue
+    const t = raw as Cfg
+    const type = str(t.type)
+
+    // 1) Codex namespace 工具组：{ type:'namespace', name:'mcp__xxx', description, tools:[...] }
+    if (type === 'namespace' || (type !== 'function' && type !== 'custom' && Array.isArray(t.tools))) {
+      const ns = str(t.name || t.namespace).trim()
+      const nsDesc = str(t.description).trim()
+      for (const item of (t.tools as unknown[])) {
+        if (!item || typeof item !== 'object') continue
+        const it = item as Cfg
+        const itType = str(it.type)
+        const fnObj = (it.function && typeof it.function === 'object' ? it.function : it) as Cfg
+        const innerName = str(fnObj.name).trim()
+        if (!innerName) continue
+        const flat = flattenCodexToolName(ns, innerName)
+        if (itType === 'custom') {
+          rememberRoute(flat, { namespace: isDefaultNamespace(ns) ? '' : ns, name: innerName, custom: true })
+          pushFn(flat, fnObj.description || nsDesc || `freeform 工具 ${innerName}`, freeformParameters())
+        } else if (itType === 'function' || !itType) {
+          rememberRoute(flat, { namespace: isDefaultNamespace(ns) ? '' : ns, name: innerName })
+          pushFn(flat, fnObj.description || nsDesc, fnObj.parameters)
+        }
+      }
+      continue
+    }
+
+    // 2) Codex freeform 自定义工具（如 apply_patch）：{ type:'custom', name, description, ... }
+    if (type === 'custom') {
+      const rawName = str(t.name).trim()
+      if (!rawName) continue
+      const ns = str(t.namespace).trim()
+      const flat = isDefaultNamespace(ns) ? rawName.replace(/[^A-Za-z0-9_-]/g, '_') : flattenCodexToolName(ns, rawName)
+      rememberRoute(flat, { namespace: isDefaultNamespace(ns) ? '' : ns, name: rawName, custom: true })
+      const desc = `${str(t.description || '').trim()}${t.description ? '\n' : ''}请用 input 参数传完整文本（apply_patch 传 *** Begin Patch ... *** End Patch 全文，不要包裹 JSON 代码块标记）。`
+      pushFn(flat, desc, freeformParameters())
+      continue
+    }
+
+    // 3) 普通 function 工具（若自带非默认 namespace 也拍平并登记映射）
+    const isFn = type === 'function' || (!type && (t.name || t.function))
+    if (!isFn) continue
+    const fn = (t.function && typeof t.function === 'object' ? t.function : t) as Cfg
+    const rawName = str(fn.name).trim()
+    if (!rawName) continue
+    const ns = str(t.namespace || fn.namespace).trim()
+    const flat = isDefaultNamespace(ns) ? rawName : flattenCodexToolName(ns, rawName)
+    if (!isDefaultNamespace(ns)) rememberRoute(flat, { namespace: ns, name: rawName })
+    pushFn(flat, fn.description, fn.parameters)
   }
   return out
 }
@@ -391,14 +569,7 @@ export class ChatToResponsesTranslator {
       slot.closed = true
       const args = normalizeToolArgs(slot.args)
       slot.args = args
-      const item: Cfg = {
-        id: slot.itemId,
-        type: 'function_call',
-        status: 'completed',
-        name: slot.name,
-        arguments: args,
-        call_id: slot.callId,
-      }
+      const item = buildResponsesToolCallItem({ itemId: slot.itemId, callId: slot.callId, name: slot.name, args })
       this.itemsByOutputIndex.set(slot.outputIndex, item)
       out.push(this.wrap('response.output_item.done', { item_id: slot.itemId, output_index: slot.outputIndex, item }))
     }
@@ -508,19 +679,20 @@ export class ChatToResponsesTranslator {
           slot.name = slot.name && fnName !== slot.name && fnName.startsWith(slot.name) ? fnName : slot.name || fnName
         }
         if (typeof fn.arguments === 'string' && fn.arguments.length) {
+          const deltaEvent = lookupRoute(slot.name)?.custom ? 'response.custom_tool_call_input.delta' : 'response.function_call_arguments.delta'
           if (tc.__replaceArgs === true) {
             const prev = slot.args
             const nextFull = fn.arguments
             slot.args = nextFull
             const deltaArgs = nextFull.startsWith(prev) ? nextFull.slice(prev.length) : nextFull
             if (deltaArgs) {
-              out.push(this.wrap('response.function_call_arguments.delta', {
+              out.push(this.wrap(deltaEvent, {
                 item_id: slot.itemId, output_index: slot.outputIndex, call_id: slot.callId, delta: deltaArgs,
               }))
             }
           } else {
             slot.args += fn.arguments
-            out.push(this.wrap('response.function_call_arguments.delta', {
+            out.push(this.wrap(deltaEvent, {
               item_id: slot.itemId, output_index: slot.outputIndex, call_id: slot.callId, delta: fn.arguments,
             }))
           }

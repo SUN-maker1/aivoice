@@ -29,6 +29,7 @@ import { applyProvidersPreset } from './lib/llm/providerPreset.js'
 import { registerChatRoutes } from './chat.js'
 import { registerCodexGatewayRoutes, newGatewayInternalToken } from './coreCodex/responsesGateway.js'
 import { registerCodexLegacyBridge } from './coreCodex/legacyRustBridge.js'
+import { registerCodexInternalMcp } from './coreCodex/internalMcp.js'
 import { setProtectedDataDir } from './tools.js'
 export { setPersistentKeepAwakeHook } from './chat.js'
 import { registerOfficeRoutes } from './routes/office.js'
@@ -76,6 +77,8 @@ export interface AppBundle {
   cuWarmTimer?: NodeJS.Timeout | null
   /** 仅供后端内部（Electron 主进程/测试）拉起 Codex 时读取本地 Responses 网关地址与内存随机 token；不经任何 HTTP 接口暴露 */
   getCodexGatewayInfo: () => { baseUrl: string; token: string }
+  /** 仅供后端内部/离线测试读取内置 MCP 内存 token；绝不写入 config.json 或经任何 HTTP 接口暴露 */
+  getCodexMcpInfo: () => { token: string }
   /** 实际绑定的端口；Electron 随机端口模式下，端口确定后调用方要回填，server_info 才准确 */
   setBoundPort: (p: number) => void
   /** 把 WebSocket 升级事件接上 HTTP server（startServer 内部已调用；自管 server 时需要自己调） */
@@ -140,14 +143,23 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
     fileWatch: fileWatcher,
   })
   const codexGatewayToken = newGatewayInternalToken()
+  const codexMcpToken = newGatewayInternalToken()
   registerCodexGatewayRoutes(app, { store, sessions, internalToken: codexGatewayToken })
-  // Codex 引擎桥必须注册在 chat.ts 路由之前（Hono 同路径处理器按注册顺序走 next() 链；默认 legacy 直接 next() 零影响）
+  // Codex 引擎桥必须注册在 chat.ts 路由之前（app.use 精确中间件；默认 legacy 直接 next() 零影响）
   const codexBridge = registerCodexLegacyBridge(app, {
     store,
     sessions,
     dataDir,
     ...(opts._testHooks?.createCodexClient ? { createClient: opts._testHooks.createCodexClient } : {}),
     getCodexGatewayInfo: () => ({ baseUrl: `http://127.0.0.1:${holder.port}/internal/codex/v1`, token: codexGatewayToken }),
+    mcpInternalToken: codexMcpToken,
+  })
+  registerCodexInternalMcp(app, {
+    internalToken: codexMcpToken,
+    store,
+    sessions,
+    dataDir,
+    resolveTask: (meta) => codexBridge.resolveMcpTask(meta),
   })
   registerChatRoutes(app, { cfg: store, sessions, ...(opts._testHooks?.captureCuDualFrame ? { _testCaptureCuDualFrame: opts._testHooks.captureCuDualFrame } : {}) })
   registerFeishuBotRoutes(app, store, () => holder.port)
@@ -173,6 +185,7 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
     dataDir,
     cuWarmTimer,
     getCodexGatewayInfo: () => ({ baseUrl: `http://127.0.0.1:${holder.port}/internal/codex/v1`, token: codexGatewayToken }),
+    getCodexMcpInfo: () => ({ token: codexMcpToken }),
     setBoundPort: (p: number) => { holder.port = p; setWorkbuddyRelayPort(p); setOpencodeRelayPort(p); setZcodeRelayPort(p) },
     injectWS: (server: Server) => ws.injectWebSocket(server),
   }

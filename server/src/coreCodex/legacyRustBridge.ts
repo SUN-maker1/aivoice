@@ -17,8 +17,11 @@ import type { Cfg, ConfigStore } from '../config.js'
 import { loadConfig } from '../config.js'
 import type { SessionStore } from '../store.js'
 import { isCardResolved, waitConfirm, sessionApproved } from '../tools.js'
+import { handleAskChoice } from '../lib/agent/chatToolHandlers.js'
 import { CodexAppServerClient, findCodexBinary, type ServerRequestResponder } from './appServerClient.js'
 import { resolveAgentEngine } from './engineSwitch.js'
+import { writeCodexModelCatalog } from './modelCatalog.js'
+import { AIVOICE_INTERNAL_MCP_NAME, AIVOICE_MCP_TOKEN_ENV, type McpTaskBinding } from './internalMcp.js'
 
 interface BridgeTask {
   id: string
@@ -36,6 +39,7 @@ interface BridgeTask {
   outputSeen: Set<string>
   itemOutBuf: Map<string, string>
   cancelHooks: Array<() => void>
+  body: Cfg
 }
 
 interface ConvThreadEntry {
@@ -53,6 +57,8 @@ export interface CodexLegacyBridgeDeps {
   /** 测试可注入自定义 CodexAppServerClient 工厂（默认真实拉起官方 codex.exe） */
   createClient?: (opts: ConstructorParameters<typeof CodexAppServerClient>[0]) => CodexAppServerClient
   binaryPath?: string
+  /** 内置 MCP 端点的内存随机 Bearer token（每次启动生成，仅经环境变量传给 Codex 进程） */
+  mcpInternalToken?: string
 }
 
 function sse(obj: Cfg): string {
@@ -157,14 +163,28 @@ function itemToLegacyTool(item: Cfg, forceRunning?: boolean): Cfg | null {
   if (type === 'mcpToolCall') {
     const nm = str(item.tool || 'mcp_tool')
     const srv = str(item.server || '')
+    const isInternal = srv === AIVOICE_INTERNAL_MCP_NAME
+    const INTERNAL_LABELS: Record<string, string> = {
+      search_knowledge: '资料库检索', save_memory: '保存记忆', show_widget: '可视化卡片', ask_choice: '询问用户',
+      ws_progress: '进展播报', ws_preview: '预览页面', ws_browser: '浏览器自检', ws_read_media: '读取媒体',
+      agent_search: '联网搜索', web_search: '联网搜索', read_url: '读取网页', current_time: '查询时间',
+      calculator: '计算', weather: '天气查询', unit_convert: '单位换算', translate: '翻译',
+      market: '行情查询', ip_lookup: 'IP 查询', whois: 'Whois 查询', qrcode: '生成二维码',
+    }
+    const baseLabel = isInternal ? (INTERNAL_LABELS[nm] || nm) : (srv ? `${srv} › ${nm}` : nm)
+    const structSummary = str(item.result?.structuredContent?.summary || '').trim()
+    const resContent = Array.isArray(item.result?.content) ? item.result.content : []
+    const resText = resContent.filter((x: Cfg) => x?.type === 'text').map((x: Cfg) => str(x.text)).join('\n').slice(0, 1500)
+    const argText = typeof item.arguments === 'object' && item.arguments !== null ? JSON.stringify(item.arguments).slice(0, 400) : str(item.arguments).slice(0, 400)
+    const detail = [argText && argText !== '{}' ? `参数：${argText}` : '', !running && resText ? `结果：${resText}` : ''].filter(Boolean).join('\n')
     return {
       id: str(item.id),
       name: nm === 'cu_desktop' ? 'cu_desktop' : nm,
-      label: srv ? `${srv} › ${nm}` : nm,
-      summary: `${srv ? srv + ' › ' : ''}${nm}`,
+      label: structSummary ? `${baseLabel} · ${structSummary.slice(0, 40)}` : baseLabel,
+      summary: structSummary || baseLabel,
       status: running ? 'running' : 'done',
-      ok: running ? true : item.status === 'completed',
-      detail: typeof item.arguments === 'object' ? JSON.stringify(item.arguments).slice(0, 300) : str(item.arguments).slice(0, 300),
+      ok: running ? true : (item.status === 'completed' && !item.error && item.result?.isError !== true),
+      detail,
     }
   }
   if (type === 'plan') {
@@ -197,6 +217,39 @@ export class CodexLegacyBridge {
 
   constructor(deps: CodexLegacyBridgeDeps) {
     this.deps = deps
+  }
+
+  private bindingForTask(t: BridgeTask): McpTaskBinding {
+    return {
+      taskId: t.id,
+      convId: t.convId,
+      threadId: t.threadId,
+      body: t.body,
+      isCancelled: () => t.cancelled || t.done,
+      emit: (ev: Cfg) => {
+        if (!t.done) { this.pushEvent(t, ev); this.notifyTask(t) }
+      },
+    }
+  }
+
+  /** 供内置 MCP 服务定位发起工具调用的 BridgeTask：优先 _meta 中的 threadId，其次最近活跃任务（状态无关的只读工具总能执行）。 */
+  resolveMcpTask(meta: Cfg = {}): McpTaskBinding | undefined {
+    const candidates: string[] = []
+    const scan = (v: unknown, depth: number) => {
+      if (typeof v === 'string' && v.trim()) candidates.push(v.trim())
+      else if (v && typeof v === 'object' && depth < 2) for (const x of Object.values(v as Cfg)) scan(x, depth + 1)
+    }
+    scan(meta, 0)
+    for (const c of candidates) {
+      const t = this.taskByThread.get(c)
+      if (t && !t.done) return this.bindingForTask(t)
+    }
+    let best: BridgeTask | undefined
+    for (const t of this.tasks.values()) {
+      if (t.done) continue
+      if (!best || t.startedAt >= best.startedAt) best = t
+    }
+    return best ? this.bindingForTask(best) : undefined
   }
 
   hasTask(taskId: string): boolean {
@@ -299,14 +352,17 @@ export class CodexLegacyBridge {
       const gw = this.deps.getCodexGatewayInfo()
       const codexHome = join(this.deps.dataDir, 'codex_home')
       mkdirSync(codexHome, { recursive: true })
-      writeCodexConfigToml(codexHome, gw.baseUrl, model)
+      writeCodexConfigToml(codexHome, gw.baseUrl, model, { mcpToken: this.deps.mcpInternalToken, store: this.deps.store })
 
       const create = this.deps.createClient || ((o) => new CodexAppServerClient(o))
       const client = create({
         binaryPath: bin,
         codexHome,
         cwd: codexHome,
-        env: { AIVOICE_CODEX_GW_KEY: gw.token },
+        env: {
+          AIVOICE_CODEX_GW_KEY: gw.token,
+          ...(this.deps.mcpInternalToken ? { [AIVOICE_MCP_TOKEN_ENV]: this.deps.mcpInternalToken } : {}),
+        },
         onNotification: (method, params) => this.onNotification(method, params),
         onServerRequest: (method, params, responder) => this.onServerRequest(method, params, responder),
         onExit: (code) => this.onClientExit(code),
@@ -327,12 +383,12 @@ export class CodexLegacyBridge {
     }
   }
 
-  private writeConfigForCurrentGateway(): void {
+  private writeConfigForCurrentGateway(extraModel = ''): void {
     try {
       const cfg = loadConfig(this.deps.store)
-      const model = String(cfg.active?.model || cfg.model || '').trim()
+      const model = String(extraModel || cfg.active?.model || cfg.model || '').trim()
       const gw = this.deps.getCodexGatewayInfo()
-      writeCodexConfigToml(join(this.deps.dataDir, 'codex_home'), gw.baseUrl, model)
+      writeCodexConfigToml(join(this.deps.dataDir, 'codex_home'), gw.baseUrl, model, { mcpToken: this.deps.mcpInternalToken, store: this.deps.store })
     } catch { /* ignore */ }
   }
 
@@ -456,68 +512,168 @@ export class CodexLegacyBridge {
   private async onServerRequest(method: string, params: Cfg, responder: ServerRequestResponder): Promise<void> {
     const isCmd = method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval'
     const isFile = method === 'item/fileChange/requestApproval' || method === 'applyPatchApproval'
-    if (!isCmd && !isFile) {
+    const isElicitation = method === 'mcpServer/elicitation/request'
+    const isPerms = method === 'item/permissions/requestApproval'
+    const isUserInput = method === 'item/tool/requestUserInput'
+    if (!isCmd && !isFile && !isElicitation && !isPerms && !isUserInput) {
       responder.reject({ code: -32601, message: `Bridge does not handle ${method}` })
       return
     }
 
     const threadId = str(params.threadId || params.conversationId || '')
-    const convId = this.threadToConv.get(threadId) || ''
     const task = threadId ? this.taskByThread.get(threadId) : undefined
+    const convId = this.threadToConv.get(threadId) || task?.convId || ''
+
+    // 1) item/tool/requestUserInput：Codex 原生 request_user_input 工具提问 → 复用 aivoice ask_choice 选择卡逐题询问
+    if (isUserInput) {
+      if (!task || task.done) {
+        responder.resolve({ answers: {} })
+        return
+      }
+      const answers: Record<string, { answers: string[] }> = {}
+      const emitEv = (ev: Cfg) => { if (!task.done) { this.pushEvent(task, ev); this.notifyTask(task) } }
+      try {
+        const qs = (Array.isArray(params.questions) ? params.questions : []).slice(0, 6)
+        for (const q of qs) {
+          if (task.cancelled || task.done) break
+          const qid = str(q?.id || '')
+          if (!qid) continue
+          const questionText = str(q.question || q.header || '请补充信息').slice(0, 300)
+          const rawOpts = Array.isArray(q.options) ? q.options : []
+          const opts = rawOpts
+            .map((o: Cfg, i: number) => ({
+              id: String.fromCharCode(97 + i),
+              title: str(o?.label || o?.title || '').slice(0, 60),
+              detail: str(o?.description || '').slice(0, 200),
+            }))
+            .filter((o: Cfg) => o.title)
+            .slice(0, 6)
+          const finalOpts = opts.length >= 2 ? opts : [{ id: 'a', title: '按默认继续' }, { id: 'b', title: '跳过此项' }]
+          const r = await handleAskChoice({ question: questionText, options: finalOpts, allow_custom: q.isOther !== false, background: false }, convId, emitEv, { cfgStore: this.deps.store })
+          if (!r || r.ok === false || !r.choice) break
+          const custom = str(r.choice.custom || '').trim()
+          const optId = str(r.choice.option_id || '')
+          const picked = finalOpts.find((o: Cfg) => o.id === optId)
+          const val = custom || str(picked?.title || '')
+          if (val && !(opts.length < 2 && optId === 'b')) answers[qid] = { answers: [val] }
+        }
+      } catch { /* 提问异常时返回已收集答案 */ }
+      responder.resolve({ answers })
+      return
+    }
+
+    // 2) 各类审批请求
+    const elMeta = (params._meta && typeof params._meta === 'object' ? params._meta : {}) as Cfg
+    const isMcpToolApproval = isElicitation && str(elMeta.codex_approval_kind) === 'mcp_tool_call'
+    const reqPerms = (params.permissions && typeof params.permissions === 'object' ? params.permissions : {}) as Cfg
+
+    // elicitation 中无法由确认卡填写的复杂表单（url 授权模式、或带必填输入字段的外部表单）安全 decline，模型可改文字问用户
+    if (isElicitation && !isMcpToolApproval) {
+      const mode = str(params.mode || 'form')
+      const requiredFields = Array.isArray(params.requestedSchema?.required) ? params.requestedSchema.required : []
+      if (mode === 'url' || requiredFields.length > 0) {
+        responder.resolve({ action: 'decline', content: null, _meta: null })
+        return
+      }
+    }
+
+    const buildResponse = (outcome: 'accept' | 'session' | 'decline' | 'cancel'): Cfg => {
+      if (isCmd || isFile) {
+        return { decision: outcome === 'accept' ? 'accept' : outcome === 'session' ? 'acceptForSession' : 'decline' }
+      }
+      if (isElicitation) {
+        if (outcome === 'accept') return { action: 'accept', content: {}, _meta: null }
+        if (outcome === 'session') return { action: 'accept', content: {}, _meta: { persist: 'session' } }
+        if (outcome === 'cancel') return { action: 'cancel', content: null, _meta: null }
+        return { action: 'decline', content: null, _meta: null }
+      }
+      // item/permissions/requestApproval：拒绝时返回空授权而非协议错误（官方响应类型）
+      if (outcome === 'accept') return { permissions: reqPerms, scope: 'turn' }
+      if (outcome === 'session') return { permissions: reqPerms, scope: 'session' }
+      return { permissions: {}, scope: 'turn' }
+    }
 
     if (!convId || !task || task.done) {
-      responder.resolve({ decision: 'decline' })
+      responder.resolve(buildResponse('decline'))
       return
     }
 
-    const toolTag = isCmd ? 'ws_run_command' : 'ws_edit_file'
-    const sendDecision = (decision: string) => responder.resolve({ decision })
+    // toolTag 保持 ≤40 字符（confirmRouteHandler 的 sessionApproved 键会做 40 字符截断）
+    const toolTag = isCmd
+      ? 'ws_run_command'
+      : isFile
+        ? 'ws_edit_file'
+        : isPerms
+          ? 'codex_perm_grant'
+          : `mcp_${str(elMeta.tool_name || params.serverName || 'tool').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 35)}`
 
     if (sessionApproved(convId, toolTag)) {
-      sendDecision('acceptForSession')
+      responder.resolve(buildResponse('session'))
       return
     }
 
-    const card: Cfg = isCmd
-      ? {
-          conv_id: convId,
-          tool: toolTag,
-          cmd: str(params.command || ''),
-          path: str(params.cwd || '') || undefined,
-          detail: params.reason ? String(params.reason) : undefined,
-        }
-      : {
-          conv_id: convId,
-          tool: toolTag,
-          path: str(params.path || params.file || params.cwd || '') || undefined,
-          detail: 'Codex 请求修改工作区文件',
-        }
+    let card: Cfg
+    if (isCmd) {
+      card = {
+        conv_id: convId,
+        tool: toolTag,
+        cmd: str(params.command || ''),
+        path: str(params.cwd || '') || undefined,
+        detail: params.reason ? String(params.reason) : undefined,
+      }
+    } else if (isFile) {
+      card = {
+        conv_id: convId,
+        tool: toolTag,
+        path: str(params.path || params.file || params.cwd || '') || undefined,
+        detail: 'Codex 请求修改工作区文件',
+      }
+    } else if (isPerms) {
+      card = {
+        conv_id: convId,
+        tool: toolTag,
+        cmd: `申请扩展权限：${JSON.stringify(reqPerms).slice(0, 160)}`,
+        detail: str(params.reason || 'Codex 请求在沙箱外授予额外权限（网络或文件系统）'),
+      }
+    } else {
+      const srv = str(params.serverName || 'MCP')
+      const tn = str(elMeta.tool_name || elMeta.tool_title || (isMcpToolApproval ? '工具调用' : '确认请求'))
+      const toolParams = elMeta.tool_params !== undefined ? JSON.stringify(elMeta.tool_params) : str(params.message || '')
+      card = {
+        conv_id: convId,
+        tool: toolTag,
+        cmd: `${srv} › ${tn}${toolParams && toolParams !== '{}' ? ' ' + toolParams.slice(0, 120) : ''}`,
+        detail: `${str(params.message || 'Codex 请求调用 MCP 工具')}\n${toolParams && toolParams !== '{}' ? '\n参数：\n' + toolParams.slice(0, 1200) : ''}`.trim(),
+      }
+    }
 
     let settled = false
-    const settle = (decision: string) => {
+    const settle = (outcome: 'accept' | 'session' | 'decline' | 'cancel') => {
       if (settled) return
       settled = true
-      sendDecision(decision)
+      responder.resolve(buildResponse(outcome))
     }
-    // 用户在确认卡挂起期间点了“停止”：立即按拒绝应答，不让 Codex 审批 Promise 挂着
-    const onCancel = () => settle('decline')
+    const onCancel = () => settle(isElicitation ? 'cancel' : 'decline')
     task.cancelHooks.push(onCancel)
 
     try {
       const ok = await waitConfirm(card, convId, toolTag, (ev) => {
         if (!task.done) { this.pushEvent(task, ev); this.notifyTask(task) }
       }, 300_000)
-      task.cancelHooks = task.cancelHooks.filter((f) => f !== onCancel)
-      if (!ok || task.cancelled || task.done) {
+      if (task.cancelled || task.done) {
+        settle(isElicitation ? 'cancel' : 'decline')
+      } else if (!ok) {
         settle('decline')
       } else if (sessionApproved(convId, toolTag)) {
         // 用户在 ConfirmCard 点了「本次都允许」→ confirmRouteHandler 已写 sessionApproved
-        settle('acceptForSession')
+        settle('session')
       } else {
         settle('accept')
       }
     } catch {
       settle('decline')
+    } finally {
+      task.cancelHooks = task.cancelHooks.filter((f) => f !== onCancel)
     }
   }
 
@@ -611,7 +767,7 @@ export class CodexLegacyBridge {
   }
 
   async startTask(body: Cfg): Promise<BridgeTask> {
-    this.writeConfigForCurrentGateway()
+    this.writeConfigForCurrentGateway(str(body.model || ''))
     const client = await this.ensureClient()
     const convId = str(body.conv_id || '').trim()
     const cfg = loadConfig(this.deps.store)
@@ -641,6 +797,7 @@ export class CodexLegacyBridge {
       outputSeen: new Set(),
       itemOutBuf: new Map(),
       cancelHooks: [],
+      body: { ...body },
     }
     this.tasks.set(taskId, task)
     this.taskByThread.set(prep.threadId, task)
@@ -732,18 +889,28 @@ export class CodexLegacyBridge {
   }
 }
 
-function writeCodexConfigToml(codexHome: string, gatewayBaseUrl: string, model: string): void {
-  const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+function writeCodexConfigToml(
+  codexHome: string,
+  gatewayBaseUrl: string,
+  model: string,
+  opts?: { mcpToken?: string; store?: ConfigStore },
+): void {
+  const tomlStr = (v: unknown) => JSON.stringify(String(v ?? ''))
+  let catalogPath = ''
+  if (opts?.store) {
+    try { catalogPath = writeCodexModelCatalog(codexHome, opts.store, model ? [model] : []) } catch { catalogPath = '' }
+  }
+
   const lines = [
     `model_provider = "aivoice-local"`,
-    ...(model ? [`model = "${esc(model)}"`] : []),
-    `preferred_auth_method = "apikey"`,
+    ...(model ? [`model = ${tomlStr(model)}`] : []),
     `web_search = "disabled"`,
-    `model_context_window = 200000`,
+    // 有 model_catalog_json 时用每个模型各自的 context_window（不全局硬砍 200k）；catalog 生成失败才兜底 200k
+    ...(catalogPath ? [`model_catalog_json = ${tomlStr(catalogPath)}`] : [`model_context_window = 200000`]),
     ``,
     `[model_providers.aivoice-local]`,
     `name = "AIVoice Responses Gateway"`,
-    `base_url = "${esc(gatewayBaseUrl)}"`,
+    `base_url = ${tomlStr(gatewayBaseUrl)}`,
     `wire_api = "responses"`,
     `env_key = "AIVOICE_CODEX_GW_KEY"`,
     `requires_openai_auth = false`,
@@ -751,6 +918,64 @@ function writeCodexConfigToml(codexHome: string, gatewayBaseUrl: string, model: 
     `stream_max_retries = 2`,
     ``,
   ]
+
+  // 内置 aivoice MCP 端点：URL 指向本机 Streamable HTTP，token 走环境变量名（绝不把明文 token 写进 config.toml）
+  if (opts?.mcpToken) {
+    let origin = ''
+    try { origin = new URL(gatewayBaseUrl).origin } catch { origin = gatewayBaseUrl.replace(/\/internal\/codex\/v1.*$/, '') }
+    lines.push(
+      `[mcp_servers.${AIVOICE_INTERNAL_MCP_NAME}]`,
+      `url = ${tomlStr(`${origin}/internal/codex/mcp`)}`,
+      `bearer_token_env_var = ${tomlStr(AIVOICE_MCP_TOKEN_ENV)}`,
+      `enabled = true`,
+      `startup_timeout_sec = 20.0`,
+      `tool_timeout_sec = 600.0`,
+      ``,
+    )
+  }
+
+  // 用户在 aivoice 设置里已启用的外部 MCP 服务器：原生透传给 Codex Rust MCP 客户端直连（与 getChatMcpSpecs 的启用判定一致）
+  if (opts?.store) {
+    try {
+      const cfg = loadConfig(opts.store)
+      const servers = (Array.isArray(cfg.mcp_servers) ? cfg.mcp_servers : []).filter(
+        (s: Cfg) => s && s.enabled !== false && (s.command || s.url) && str(s.name).trim() && str(s.name).trim().toLowerCase() !== AIVOICE_INTERNAL_MCP_NAME,
+      )
+      const usedKeys = new Set<string>([AIVOICE_INTERNAL_MCP_NAME])
+      for (const s of servers.slice(0, 32)) {
+        const rawName = str(s.name).trim()
+        if (usedKeys.has(rawName)) continue
+        usedKeys.add(rawName)
+        const sec = `mcp_servers.${tomlStr(rawName)}`
+        lines.push(
+          `[${sec}]`,
+          `enabled = true`,
+          `startup_timeout_sec = 20.0`,
+          `tool_timeout_sec = 120.0`,
+        )
+        if (s.command) {
+          lines.push(`command = ${tomlStr(s.command)}`)
+          if (Array.isArray(s.args)) lines.push(`args = [${s.args.map(tomlStr).join(', ')}]`)
+          if (s.cwd) lines.push(`cwd = ${tomlStr(s.cwd)}`)
+        } else {
+          lines.push(`url = ${tomlStr(s.url)}`)
+          if (s.bearer_token_env_var) lines.push(`bearer_token_env_var = ${tomlStr(s.bearer_token_env_var)}`)
+        }
+        lines.push('')
+        if (s.env && typeof s.env === 'object' && !Array.isArray(s.env) && Object.keys(s.env).length) {
+          lines.push(`[${sec}.env]`)
+          for (const [k, v] of Object.entries(s.env)) lines.push(`${tomlStr(k)} = ${tomlStr(v)}`)
+          lines.push('')
+        }
+        if (s.url && s.headers && typeof s.headers === 'object' && !Array.isArray(s.headers) && Object.keys(s.headers).length) {
+          lines.push(`[${sec}.http_headers]`)
+          for (const [k, v] of Object.entries(s.headers)) lines.push(`${tomlStr(k)} = ${tomlStr(v)}`)
+          lines.push('')
+        }
+      }
+    } catch { /* 外部 MCP 配置异常不影响主配置写入 */ }
+  }
+
   writeFileSync(join(codexHome, 'config.toml'), lines.join('\n'), 'utf8')
 }
 
