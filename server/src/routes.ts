@@ -120,6 +120,13 @@ export function registerRoutes(
       const m = String(body.temperature_mode || '').trim()
       if (m === 'auto' || m === 'manual') cfg.temperature_mode = m
     }
+    if ('agent_engine' in body) {
+      // 切换执行内核影响命令执行/沙箱行为，按主口令红线限制；空或 legacy 即恢复默认旧引擎
+      if (!isMasterRequest(store, c)) return c.json({ ok: false, error: '切换 Agent 内核引擎需要主口令' }, 403)
+      const v = String(body.agent_engine || '').trim().toLowerCase()
+      if (v === 'codex-rs') cfg.agent_engine = 'codex-rs'
+      else if (v === 'legacy' || v === '') delete cfg.agent_engine
+    }
     if ('temperature_profiles' in body && typeof body.temperature_profiles === 'object' && body.temperature_profiles) {
       const profiles: Record<string, number> = { ...(cfg.temperature_profiles || {}) }
       for (const [scene, val] of Object.entries(body.temperature_profiles)) {

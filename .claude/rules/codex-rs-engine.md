@@ -22,4 +22,16 @@ paths:
 - **子进程与 CODEX_HOME 隔离**：`CodexAppServerClient` 用 `codex.exe app-server --stdio`，`CODEX_HOME` 必须指向 `dataDir` 下独立目录（**绝不用用户本机 `~/.codex`**，避免覆盖用户自己的 Codex 配置或触发其登录态冲突）；stdout 按 UTF-8 流式解码 + `\n` 切分 JSON 行，stderr 必须异步持续消费防管道塞满死锁；`initialize` 后必须发 `initialized` 通知；收到服务端反向请求（`id`+`method` 同时存在）必须回包，无业务处理器时审批类默认 `decline`，绝不能挂起不答。`close()` 先 `stdin.end()` 优雅退出再兜底 `kill()`。
 - **二进制与官方包目录布局（打包红线）**：开发期通过 `@openai/codex@0.180.0`（npmmirror 有 `win32-x64` 预编译包）获取官方 `codex.exe`。官方包自包含布局（`codex-package.json`）在 `vendor/<triple>/` 下：`bin/codex.exe`、`bin/codex-code-mode-host.exe`、`codex-resources/`（含 `codex-command-runner.exe`、`codex-windows-sandbox-setup.exe` 等）与 `codex-path/`（含 `rg.exe`）——将来 Electron `extraResources` 打包时**必须整棵 `vendor/<triple>/` 目录原样保留相对布局**，不能只拎一个 `codex.exe` 单文件。
 - **本机环境注意事项**：Windows 本机 Defender AMSI 若拦截 `computer-use.ps1`（报 `ScriptContainedMaliciousContent`），CU 真实 PS daemon 无法启动；测试严禁依赖真实截屏（已统一用 `_testHooks.captureCuDualFrame` 注入起始帧）。思考流中 `detectThinkStall` 的「意图句堆叠」检测不得带长度硬杀（长度兜底归 `reasoningCapChars` / `reasoning_capped` 管）。
-- **测试与 CI 守卫**：离线测试 `server/test-codex-bridge.mjs` 已入 `npm test` 链（末尾）。A/B/C 层为纯本地 mock（任何机器与 CI 必跑）；D 层真拉起官方 `codex.exe` 跑「对话 + 真实 shell 工具闭环」，在 `process.env.CI` / `GITHUB_ACTIONS` 为真或找不到二进制时必须 `skip` 而非报错，绝不让云端 CI 红。
+- **测试与 CI 守卫**：离线测试 `server/test-codex-bridge.mjs` 与 `server/test-codex-legacy-bridge.mjs` 均已入 `npm test` 链（末尾）。Fake/纯本地 mock 层任何机器与 CI 必跑；真拉起官方 `codex.exe` 的 E2E 层在 `process.env.CI` / `GITHUB_ACTIONS` 为真或找不到二进制时必须 `skip` 而非报错，绝不让云端 CI 红。
+- **旧接口桥接 `legacyRustBridge.ts`（零损坏隔离）**：
+  - 路由用 **`app.use` 精确中间件**（严格校验 `c.req.method` 与精确 `pathname`，防 `/api/chat` 前缀误伤 `/api/chat/compact`）注册在 `index.ts` 的 `registerChatRoutes` **之前**，判定为 legacy 时一律 `return next()` 落回原路由。**严禁改用重复 `app.post` 注册同路径**（`test-route-contract.mjs` 红线「每个路由只注册一次」必挂）。已验证 Hono `c.req.json()` 缓存保证下游 `chat.ts` 仍能读到完整 body。
+  - 即便请求要走 codex-rs，若在发出任何 SSE 帧前 `ensureClient`/握手失败（如未装 codex.exe、路径错误），**必须在 catch 里 `return next()` 自动回落 legacy**，绝不让用户聊天卡死。进入 Codex 任务后若 Rust 进程崩溃退出，必须给活跃任务发顶层 `{ error }` 并 `done=true` 结束 SSE。
+  - `agent_engine` 配置写入走 `/api/config` 白名单且**必须 `isMasterRequest`**；默认（空 / `'legacy'`）即旧引擎，绝不默认开启。
+- **Codex → 旧 SSE/前端契约映射铁律**：
+  - 事件帧格式与 `chat.ts taskEventStream` 一致：首帧 `{ task_id }`（仅 start/直连带，stream 重连带 `from` 时不带），后续 `{ i, ...ev }`，结束时 `data: [DONE]\n\n`，15s 空闲发 `: ping\n\n`；重放时必须用 `isCardResolved` 跳过已答/超时确认卡。
+  - 致命错误帧用顶层 `{ error }`（**不要同时带 `status`**，否则前端 `if (obj.error && !obj.status)` 分支不会进）。
+  - 工具卡片：`item/started` 只发 `tool.status='running'`（前端只更新运行行不入时间线列表），`item/completed` 发非 running（前端时间线恰好追加一行）；命令用 `name:'ws_run_command'` 并带 `cmd/output/exit`，文件改动 `label` 用 `'工作区 › 修改 <path>'` 供前端底部文件清单正则识别。
+  - 正文防重：`item/agentMessage/delta` 到达即把 `itemId` 记入 `outputSeen`；`item/completed` 若 `outputSeen.has(id)` 则**不再补发 `item.text`**（防同一回答显示两遍）。
+  - 审批直接复用 `tools.ts` 的 `waitConfirm` + `POST /api/tool_confirm`（前端双端现有 `ConfirmCard.vue` 零改动）：卡片带 `conv_id`、`cmd`（命令）或 `path`（文件）；先查 `sessionApproved(convId, toolTag)`，用户点「本次都允许」后通过 `sessionApproved` 判断回 `acceptForSession`，点拒绝回 `decline`；任务取消（`cancelHooks`）时立即回 `decline` 并带 3s 超时兜底 `turn/completed` 收尾。
+  - `inject` 映射官方 `turn/steer`（**必须带 `expectedTurnId`**）；`cancel` 映射 `turn/interrupt`（参数 `{ threadId, turnId }`）。
+  - 服务关闭（`index.ts` `close()`）必须 `await codexBridge.dispose()`，先同步收尾活跃任务再关子进程（stdin.end 优雅退出 + 1.5s 后 kill 兜底），防残留 `codex.exe` 孤儿进程。

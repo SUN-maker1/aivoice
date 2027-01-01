@@ -28,6 +28,7 @@ import { registerFeishuBotRoutes, startFeishuBot, stopFeishuBot } from './lib/in
 import { applyProvidersPreset } from './lib/llm/providerPreset.js'
 import { registerChatRoutes } from './chat.js'
 import { registerCodexGatewayRoutes, newGatewayInternalToken } from './coreCodex/responsesGateway.js'
+import { registerCodexLegacyBridge } from './coreCodex/legacyRustBridge.js'
 import { setProtectedDataDir } from './tools.js'
 export { setPersistentKeepAwakeHook } from './chat.js'
 import { registerOfficeRoutes } from './routes/office.js'
@@ -61,7 +62,7 @@ export interface ServerOptions {
   /** 生产启动时按内置 providers-preset 对齐运营商列表（保留本地已有 api_key）；测试默认关闭 */
   applyProviderPreset?: boolean
   /** 仅离线测试注入钩子（生产调用方不传） */
-  _testHooks?: { captureCuDualFrame?: () => Promise<any> }
+  _testHooks?: { captureCuDualFrame?: () => Promise<any>; createCodexClient?: (opts: any) => any }
 }
 
 export interface AppBundle {
@@ -70,6 +71,7 @@ export interface AppBundle {
   dataDir: string
   sessions: SessionStore
   officeRuntime?: { dispose: () => void }
+  codexBridge?: { dispose: () => Promise<void> }
   fileWatcher: FileWatchService
   cuWarmTimer?: NodeJS.Timeout | null
   /** 仅供后端内部（Electron 主进程/测试）拉起 Codex 时读取本地 Responses 网关地址与内存随机 token；不经任何 HTTP 接口暴露 */
@@ -137,9 +139,17 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
     sessions,
     fileWatch: fileWatcher,
   })
-  registerChatRoutes(app, { cfg: store, sessions, ...(opts._testHooks?.captureCuDualFrame ? { _testCaptureCuDualFrame: opts._testHooks.captureCuDualFrame } : {}) })
   const codexGatewayToken = newGatewayInternalToken()
   registerCodexGatewayRoutes(app, { store, sessions, internalToken: codexGatewayToken })
+  // Codex 引擎桥必须注册在 chat.ts 路由之前（Hono 同路径处理器按注册顺序走 next() 链；默认 legacy 直接 next() 零影响）
+  const codexBridge = registerCodexLegacyBridge(app, {
+    store,
+    sessions,
+    dataDir,
+    ...(opts._testHooks?.createCodexClient ? { createClient: opts._testHooks.createCodexClient } : {}),
+    getCodexGatewayInfo: () => ({ baseUrl: `http://127.0.0.1:${holder.port}/internal/codex/v1`, token: codexGatewayToken }),
+  })
+  registerChatRoutes(app, { cfg: store, sessions, ...(opts._testHooks?.captureCuDualFrame ? { _testCaptureCuDualFrame: opts._testHooks.captureCuDualFrame } : {}) })
   registerFeishuBotRoutes(app, store, () => holder.port)
   const officeRuntime = registerOfficeRoutes(app, { cfg: store, sessions })
   scheduleMemoryPipeline(store, sessions)
@@ -158,6 +168,7 @@ export function createApp(opts: ServerOptions = {}): AppBundle {
     store,
     sessions,
     officeRuntime,
+    codexBridge,
     fileWatcher,
     dataDir,
     cuWarmTimer,
@@ -255,21 +266,23 @@ export async function startServer(opts: ServerOptions = {}): Promise<RunningServ
         if (bundle.cuWarmTimer) { clearTimeout(bundle.cuWarmTimer); bundle.cuWarmTimer = null }
         try { shutdownComputerUseDaemon() } catch { /* ignore */ }
         try { stopFeishuBot() } catch { /* ignore */ }
+        try { void bundle.codexBridge?.dispose().catch(() => {}) } catch { /* ignore */ }
         try { bundle.officeRuntime?.dispose() } catch { /* ignore */ }
         try { bundle.fileWatcher.dispose() } catch { /* ignore */ }
         // 先掐活连接（keep-alive 空闲 socket 会让 Windows 下进程退出时触发 libuv 断言崩溃：
         // !(handle->flags & UV_HANDLE_CLOSING)）
         ;(server as any).closeAllConnections?.()
         server.close(() => {
-          Promise.all(
-            extra.map(
+          Promise.all([
+            ...extra.map(
               (s) =>
                 new Promise<void>((resolveOne) => {
                   if (!s.listening) return resolveOne()
                   s.close(() => resolveOne())
                 }),
             ),
-          ).then(() => resolveClose())
+            bundle.codexBridge ? bundle.codexBridge.dispose().catch(() => {}) : Promise.resolve(),
+          ]).then(() => resolveClose())
         })
       }),
   }

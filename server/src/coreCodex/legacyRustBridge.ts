@@ -1,0 +1,849 @@
+// Codex Rust 内核（官方 app-server）⇄ 现有 /api/chat/* HTTP/SSE 契约适配器。
+// 设计红线（保证现有功能零损坏）：
+//   1. 本模块的路由注册在 chat.ts registerChatRoutes 之前，利用 Hono 多处理器 next() 链工作：
+//      只要 resolveAgentEngine 判定为 'legacy'（默认），一律 `return next()` 原样落回旧路由处理器，旧代码路径完全不变。
+//   2. 即使显式开启 codex-rs，若官方 codex 二进制缺失、子进程拉起或 initialize 失败，在开始发送任何 SSE 帧之前
+//      自动 return next() 回落 legacy 引擎——用户聊天永远不会因 Rust 侧车未就绪而卡死。
+//   3. 一旦进入 Codex 任务，若 app-server 进程中途崩溃退出，立即给该任务推送 { error } 并置 done=true 发 [DONE]，前端绝不无限转圈。
+//   4. 工具卡片映射：item/started 发 status:'running'（只改前端运行态行），item/completed 发完成状态（前端时间线恰好追加一行）；
+//      正文 delta 按 itemId 去重，若已流过 delta 则 item/completed 不重复补发整段 text。
+
+import { randomBytes } from 'node:crypto'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { stream } from 'hono/streaming'
+import type { Hono, Context, Next } from 'hono'
+import type { Cfg, ConfigStore } from '../config.js'
+import { loadConfig } from '../config.js'
+import type { SessionStore } from '../store.js'
+import { isCardResolved, waitConfirm, sessionApproved } from '../tools.js'
+import { CodexAppServerClient, findCodexBinary, type ServerRequestResponder } from './appServerClient.js'
+import { resolveAgentEngine } from './engineSwitch.js'
+
+interface BridgeTask {
+  id: string
+  convId: string
+  threadId: string
+  turnId: string
+  model: string
+  events: Cfg[]
+  subs: Set<{ notify: () => void }>
+  done: boolean
+  cancelled: boolean
+  created: number
+  startedAt: number
+  usage: { input: number; output: number; cached: number; reasoning: number }
+  outputSeen: Set<string>
+  itemOutBuf: Map<string, string>
+  cancelHooks: Array<() => void>
+}
+
+interface ConvThreadEntry {
+  threadId: string
+  seenClientUsers: number
+  model: string
+  lastSentUserText: string
+}
+
+export interface CodexLegacyBridgeDeps {
+  store: ConfigStore
+  sessions: SessionStore
+  dataDir: string
+  getCodexGatewayInfo: () => { baseUrl: string; token: string }
+  /** 测试可注入自定义 CodexAppServerClient 工厂（默认真实拉起官方 codex.exe） */
+  createClient?: (opts: ConstructorParameters<typeof CodexAppServerClient>[0]) => CodexAppServerClient
+  binaryPath?: string
+}
+
+function sse(obj: Cfg): string {
+  return `data: ${JSON.stringify(obj)}\n\n`
+}
+
+function str(v: unknown): string {
+  return typeof v === 'string' ? v : v == null ? '' : String(v)
+}
+
+function contentText(c: unknown): string {
+  if (typeof c === 'string') return c
+  if (!Array.isArray(c)) return ''
+  return c.map((p) => (typeof p === 'string' ? p : str(p?.text || ''))).filter(Boolean).join('\n')
+}
+
+function messageImages(content: unknown): string[] {
+  if (!Array.isArray(content)) return []
+  const urls: string[] = []
+  for (const p of content) {
+    if (!p || typeof p !== 'object') continue
+    const u = str(p.image_url?.url || p.image_url || p.url || '')
+    if (u) urls.push(u)
+  }
+  return urls
+}
+
+function lastUserInfo(messages: unknown): { text: string; images: string[]; users: Array<{ text: string; images: string[] }> } {
+  const list = Array.isArray(messages) ? messages : []
+  const users: Array<{ text: string; images: string[] }> = []
+  for (const m of list) {
+    if (m && typeof m === 'object' && (m as Cfg).role === 'user') {
+      users.push({ text: contentText((m as Cfg).content), images: messageImages((m as Cfg).content) })
+    }
+  }
+  const last = users[users.length - 1] || { text: '', images: [] }
+  return { text: last.text, images: last.images, users }
+}
+
+function buildUserInput(text: string, images: string[]): Cfg[] {
+  const out: Cfg[] = []
+  if (text.trim()) out.push({ type: 'text', text, text_elements: [] })
+  for (const url of images) {
+    if (url) out.push({ type: 'image', url })
+  }
+  if (!out.length) out.push({ type: 'text', text: text || '继续', text_elements: [] })
+  return out
+}
+
+function diffStats(diffText: string): { added: number; removed: number; lines: string[] } | undefined {
+  if (!diffText) return undefined
+  const all = diffText.replace(/\r\n/g, '\n').split('\n').filter((l) => l.length > 0)
+  let added = 0, removed = 0
+  for (const l of all) {
+    if (l.startsWith('+') && !l.startsWith('+++')) added++
+    else if (l.startsWith('-') && !l.startsWith('---')) removed++
+  }
+  return { added, removed, lines: all.slice(0, 600) }
+}
+
+function itemToLegacyTool(item: Cfg, forceRunning?: boolean): Cfg | null {
+  if (!item || typeof item !== 'object') return null
+  const type = str(item.type)
+  const running = forceRunning === true || item.status === 'inProgress'
+  if (type === 'commandExecution') {
+    const cmd = str(item.command).trim()
+    const shortCmd = cmd.length > 140 ? cmd.slice(0, 137) + '…' : cmd
+    const ok = !running && item.status === 'completed'
+    const out = str(item.aggregatedOutput || '')
+    return {
+      id: str(item.id),
+      name: 'ws_run_command',
+      label: running ? `执行命令 › ${shortCmd}` : `命令 › ${shortCmd}`,
+      summary: shortCmd || '执行命令',
+      status: running ? 'running' : 'done',
+      ok: running ? true : ok,
+      cmd,
+      output: out.length > 24000 ? out.slice(-24000) : out,
+      exit: item.exitCode == null ? undefined : Number(item.exitCode),
+      secs: item.durationMs ? Number(item.durationMs) / 1000 : undefined,
+    }
+  }
+  if (type === 'fileChange') {
+    const changes: Cfg[] = Array.isArray(item.changes) ? item.changes : []
+    const paths = changes.map((c) => str(c.path)).filter(Boolean)
+    const first = paths[0] || '工作区文件'
+    const label = `工作区 › 修改 ${first}`
+    const added = changes.reduce((n, c) => n + (diffStats(str(c.diff))?.added || 0), 0)
+    const removed = changes.reduce((n, c) => n + (diffStats(str(c.diff))?.removed || 0), 0)
+    const firstDiff = diffStats(str(changes[0]?.diff))
+    return {
+      id: str(item.id),
+      name: 'apply_patch',
+      label,
+      summary: `${paths.length > 1 ? `修改 ${paths.length} 个文件（含 ${first}）` : `修改 ${first}`}${running ? '' : ` (+${added} -${removed})`}`,
+      status: running ? 'running' : 'done',
+      ok: running ? true : item.status !== 'failed' && item.status !== 'declined',
+      detail: paths.join('\n'),
+      diff: firstDiff ? { added, removed, lines: firstDiff.lines } : undefined,
+    }
+  }
+  if (type === 'mcpToolCall') {
+    const nm = str(item.tool || 'mcp_tool')
+    const srv = str(item.server || '')
+    return {
+      id: str(item.id),
+      name: nm === 'cu_desktop' ? 'cu_desktop' : nm,
+      label: srv ? `${srv} › ${nm}` : nm,
+      summary: `${srv ? srv + ' › ' : ''}${nm}`,
+      status: running ? 'running' : 'done',
+      ok: running ? true : item.status === 'completed',
+      detail: typeof item.arguments === 'object' ? JSON.stringify(item.arguments).slice(0, 300) : str(item.arguments).slice(0, 300),
+    }
+  }
+  if (type === 'plan') {
+    return {
+      id: str(item.id),
+      name: 'ws_plan',
+      label: '更新计划',
+      summary: '更新执行计划',
+      status: running ? 'running' : 'done',
+      ok: true,
+      detail: str(item.text).slice(0, 2000),
+    }
+  }
+  if (type === 'contextCompaction' && !running) {
+    return { id: str(item.id), name: 'ws_compact', label: '上下文压缩', summary: '上下文已自动压缩整理', status: 'done', ok: true }
+  }
+  return null
+}
+
+export class CodexLegacyBridge {
+  private deps: CodexLegacyBridgeDeps
+  private client: CodexAppServerClient | null = null
+  private clientInit: Promise<CodexAppServerClient> | null = null
+  private tasks = new Map<string, BridgeTask>()
+  private taskByThread = new Map<string, BridgeTask>()
+  private activeTaskByConv = new Map<string, BridgeTask>()
+  private convThreads = new Map<string, ConvThreadEntry>()
+  private threadToConv = new Map<string, string>()
+  private lastUsedByConv = new Map<string, number>()
+
+  constructor(deps: CodexLegacyBridgeDeps) {
+    this.deps = deps
+  }
+
+  hasTask(taskId: string): boolean {
+    return !!this.getTask(taskId)
+  }
+
+  getTask(taskId: string): BridgeTask | undefined {
+    const t = this.tasks.get(taskId)
+    if (!t) return undefined
+    this.sweepOldTasks()
+    return this.tasks.get(taskId)
+  }
+
+  hasActiveConv(convId: string): boolean {
+    const t = this.activeTaskByConv.get(convId)
+    return !!t && !t.done
+  }
+
+  cancelByQuery(taskId: string, convId: string): number {
+    let n = 0
+    for (const task of this.tasks.values()) {
+      if (task.done) continue
+      if ((taskId && task.id === taskId) || (convId && task.convId === convId)) {
+        this.cancelTask(task)
+        n++
+      }
+    }
+    return n
+  }
+
+  cancelConvs(convIds: string[]): number {
+    if (!convIds.length) return 0
+    const set = new Set(convIds.map(String))
+    let n = 0
+    for (const task of this.tasks.values()) {
+      if (!task.done && set.has(task.convId)) { this.cancelTask(task); n++ }
+    }
+    return n
+  }
+
+  private cancelTask(task: BridgeTask) {
+    if (task.done || task.cancelled) return
+    task.cancelled = true
+    for (const fn of task.cancelHooks) { try { fn() } catch { /* ignore */ } }
+    task.cancelHooks = []
+    if (this.client && task.turnId && task.threadId) {
+      this.client.request('turn/interrupt', { threadId: task.threadId, turnId: task.turnId }, 10_000).catch(() => {
+        this.finishStopped(task)
+      })
+      // 兜底：即使中断 RPC 或 turn/completed 丢失，3s 后也保证前端流收尾
+      const timer = setTimeout(() => { if (!task.done) this.finishStopped(task) }, 3_000)
+      timer.unref?.()
+    } else {
+      this.finishStopped(task)
+    }
+  }
+
+  private finishStopped(task: BridgeTask) {
+    if (task.done) return
+    this.pushEvent(task, { status: 'stopped', summary: '已停止' })
+    task.done = true
+    this.notifyTask(task)
+  }
+
+  private failTask(task: BridgeTask, message: string) {
+    if (task.done) return
+    // 顶层 error（不带 status 字段）是前端约定的致命错误终止帧
+    this.pushEvent(task, { error: String(message || 'Codex 任务异常').slice(0, 500) })
+    task.done = true
+    this.notifyTask(task)
+  }
+
+  private pushEvent(task: BridgeTask, ev: Cfg) {
+    task.events.push(ev)
+  }
+
+  private notifyTask(task: BridgeTask) {
+    for (const s of task.subs) { try { s.notify() } catch { /* ignore */ } }
+  }
+
+  private sweepOldTasks() {
+    const now = Date.now()
+    for (const [id, t] of this.tasks) {
+      if (t.done && now - t.created > 2 * 3600_000) {
+        this.tasks.delete(id)
+        if (this.taskByThread.get(t.threadId) === t) this.taskByThread.delete(t.threadId)
+      }
+    }
+  }
+
+  async ensureClient(): Promise<CodexAppServerClient> {
+    if (this.client && this.client.isRunning()) return this.client
+    if (this.clientInit) return this.clientInit
+    const bin = this.deps.createClient ? (this.deps.binaryPath || '') : findCodexBinary(this.deps.binaryPath || process.env.AIVOICE_CODEX_BIN || '')
+    if (!bin && !this.deps.createClient) throw new Error('未找到官方 codex 二进制（可设置 AIVOICE_CODEX_BIN 指向官方 codex.exe）')
+
+    this.clientInit = (async () => {
+      const cfg = loadConfig(this.deps.store)
+      const model = String(cfg.active?.model || cfg.model || '').trim()
+      const gw = this.deps.getCodexGatewayInfo()
+      const codexHome = join(this.deps.dataDir, 'codex_home')
+      mkdirSync(codexHome, { recursive: true })
+      writeCodexConfigToml(codexHome, gw.baseUrl, model)
+
+      const create = this.deps.createClient || ((o) => new CodexAppServerClient(o))
+      const client = create({
+        binaryPath: bin,
+        codexHome,
+        cwd: codexHome,
+        env: { AIVOICE_CODEX_GW_KEY: gw.token },
+        onNotification: (method, params) => this.onNotification(method, params),
+        onServerRequest: (method, params, responder) => this.onServerRequest(method, params, responder),
+        onExit: (code) => this.onClientExit(code),
+      })
+      try {
+        await client.start()
+      } catch (e) {
+        await client.close().catch(() => {})
+        throw e
+      }
+      this.client = client
+      return client
+    })()
+    try {
+      return await this.clientInit
+    } finally {
+      this.clientInit = null
+    }
+  }
+
+  private writeConfigForCurrentGateway(): void {
+    try {
+      const cfg = loadConfig(this.deps.store)
+      const model = String(cfg.active?.model || cfg.model || '').trim()
+      const gw = this.deps.getCodexGatewayInfo()
+      writeCodexConfigToml(join(this.deps.dataDir, 'codex_home'), gw.baseUrl, model)
+    } catch { /* ignore */ }
+  }
+
+  private onClientExit(code: number | null) {
+    this.client = null
+    for (const t of this.tasks.values()) {
+      if (!t.done) this.failTask(t, `Codex 内核进程意外退出 (code=${code})，可重试；本次任务已安全终止。`)
+    }
+    this.convThreads.clear()
+    this.threadToConv.clear()
+  }
+
+  private onNotification(method: string, params: Cfg) {
+    if (method === 'item/agentMessage/delta') {
+      const task = this.taskByThread.get(str(params.threadId))
+      if (task && !task.done) {
+        const delta = str(params.delta)
+        if (delta) {
+          task.outputSeen.add(str(params.itemId))
+          this.pushEvent(task, { delta })
+          this.notifyTask(task)
+        }
+      }
+      return
+    }
+    if (method === 'item/reasoning/summaryTextDelta' || method === 'item/reasoning/textDelta') {
+      const task = this.taskByThread.get(str(params.threadId))
+      if (task && !task.done) {
+        const delta = str(params.delta)
+        if (delta) { this.pushEvent(task, { reasoning: delta }); this.notifyTask(task) }
+      }
+      return
+    }
+    if (method === 'item/commandExecution/outputDelta') {
+      const task = this.taskByThread.get(str(params.threadId))
+      if (task) {
+        const id = str(params.itemId)
+        task.itemOutBuf.set(id, (task.itemOutBuf.get(id) || '') + str(params.delta))
+      }
+      return
+    }
+    if (method === 'item/started') {
+      const task = this.taskByThread.get(str(params.threadId))
+      if (task && !task.done) {
+        const t = itemToLegacyTool(params.item, true)
+        if (t) { this.pushEvent(task, { tool: t }); this.notifyTask(task) }
+      }
+      return
+    }
+    if (method === 'item/completed') {
+      const task = this.taskByThread.get(str(params.threadId))
+      if (!task || task.done) return
+      const item = params.item || {}
+      if (item.type === 'agentMessage') {
+        const id = str(item.id)
+        const text = str(item.text)
+        // 仅在未通过流式 delta 发过该 item 正文时补发，杜绝正文重复两遍
+        if (text && !task.outputSeen.has(id)) {
+          task.outputSeen.add(id)
+          this.pushEvent(task, { delta: text })
+          this.notifyTask(task)
+        }
+        return
+      }
+      if (item.type === 'commandExecution' && !item.aggregatedOutput) {
+        const buffered = task.itemOutBuf.get(str(item.id))
+        if (buffered) item.aggregatedOutput = buffered
+      }
+      const t = itemToLegacyTool(item, false)
+      if (t) { this.pushEvent(task, { tool: t }); this.notifyTask(task) }
+      return
+    }
+    if (method === 'thread/tokenUsage/updated') {
+      const task = this.taskByThread.get(str(params.threadId))
+      if (task && !task.done) {
+        const last = params.tokenUsage?.last || {}
+        const input = Number(last.inputTokens) || 0
+        const output = Number(last.outputTokens) || 0
+        const cached = Number(last.cachedInputTokens) || 0
+        const reasoning = Number(last.reasoningOutputTokens) || 0
+        if (input || output) {
+          task.usage = { input, output, cached, reasoning }
+          this.pushEvent(task, { status: 'context_usage', prompt: input, exact: true })
+          this.notifyTask(task)
+        }
+      }
+      return
+    }
+    if (method === 'turn/completed') {
+      const turn = params.turn || {}
+      const task = this.taskByThread.get(str(params.threadId))
+      if (!task || task.done) return
+      const tid = str(turn.id)
+      if (task.turnId && tid && task.turnId !== tid) return // 非本轮（如历史残留 turn 收尾）忽略
+      if (!task.turnId && tid) task.turnId = tid
+      const status = str(turn.status)
+      const cfg = loadConfig(this.deps.store)
+      this.pushEvent(task, {
+        usage: {
+          model: task.model || String(cfg.model || ''),
+          provider: 'codex-rs',
+          prompt: task.usage.input,
+          completion: task.usage.output,
+          cached: task.usage.cached,
+          reasoning: task.usage.reasoning,
+          gen_ms: Math.max(0, Date.now() - task.startedAt),
+        },
+      })
+      if (task.cancelled || status === 'interrupted') {
+        this.finishStopped(task)
+      } else if (status === 'completed') {
+        task.done = true
+        this.notifyTask(task)
+      } else {
+        const errMsg = str(turn.error?.message || turn.error || 'Codex 轮次失败')
+        this.failTask(task, errMsg)
+      }
+    }
+  }
+
+  private async onServerRequest(method: string, params: Cfg, responder: ServerRequestResponder): Promise<void> {
+    const isCmd = method === 'item/commandExecution/requestApproval' || method === 'execCommandApproval'
+    const isFile = method === 'item/fileChange/requestApproval' || method === 'applyPatchApproval'
+    if (!isCmd && !isFile) {
+      responder.reject({ code: -32601, message: `Bridge does not handle ${method}` })
+      return
+    }
+
+    const threadId = str(params.threadId || params.conversationId || '')
+    const convId = this.threadToConv.get(threadId) || ''
+    const task = threadId ? this.taskByThread.get(threadId) : undefined
+
+    if (!convId || !task || task.done) {
+      responder.resolve({ decision: 'decline' })
+      return
+    }
+
+    const toolTag = isCmd ? 'ws_run_command' : 'ws_edit_file'
+    const sendDecision = (decision: string) => responder.resolve({ decision })
+
+    if (sessionApproved(convId, toolTag)) {
+      sendDecision('acceptForSession')
+      return
+    }
+
+    const card: Cfg = isCmd
+      ? {
+          conv_id: convId,
+          tool: toolTag,
+          cmd: str(params.command || ''),
+          path: str(params.cwd || '') || undefined,
+          detail: params.reason ? String(params.reason) : undefined,
+        }
+      : {
+          conv_id: convId,
+          tool: toolTag,
+          path: str(params.path || params.file || params.cwd || '') || undefined,
+          detail: 'Codex 请求修改工作区文件',
+        }
+
+    let settled = false
+    const settle = (decision: string) => {
+      if (settled) return
+      settled = true
+      sendDecision(decision)
+    }
+    // 用户在确认卡挂起期间点了“停止”：立即按拒绝应答，不让 Codex 审批 Promise 挂着
+    const onCancel = () => settle('decline')
+    task.cancelHooks.push(onCancel)
+
+    try {
+      const ok = await waitConfirm(card, convId, toolTag, (ev) => {
+        if (!task.done) { this.pushEvent(task, ev); this.notifyTask(task) }
+      }, 300_000)
+      task.cancelHooks = task.cancelHooks.filter((f) => f !== onCancel)
+      if (!ok || task.cancelled || task.done) {
+        settle('decline')
+      } else if (sessionApproved(convId, toolTag)) {
+        // 用户在 ConfirmCard 点了「本次都允许」→ confirmRouteHandler 已写 sessionApproved
+        settle('acceptForSession')
+      } else {
+        settle('accept')
+      }
+    } catch {
+      settle('decline')
+    }
+  }
+
+  private policyFor(body: Cfg, cfg: Cfg): { approvalPolicy: string; sandbox: string } {
+    const pm = str(body.perm_mode || cfg.perm_mode || '').toLowerCase()
+    if (pm === 'bypass' || pm === 'full' || pm === 'danger-full-access') return { approvalPolicy: 'never', sandbox: 'danger-full-access' }
+    if (pm === 'readonly' || pm === 'read-only' || pm === 'read_only') return { approvalPolicy: 'on-request', sandbox: 'read-only' }
+    return { approvalPolicy: 'on-request', sandbox: 'workspace-write' }
+  }
+
+  private workspaceCwd(body: Cfg): string {
+    if (str(body.cwd).trim() && existsSync(str(body.cwd).trim())) return str(body.cwd).trim()
+    if (body.ws_id) {
+      try {
+        const row = this.deps.sessions.open().prepare('SELECT path FROM workspaces WHERE id=?').get(String(body.ws_id)) as Cfg
+        if (row?.path && existsSync(String(row.path))) return String(row.path)
+      } catch { /* fallback */ }
+    }
+    return this.deps.dataDir
+  }
+
+  private effortFor(body: Cfg): string | undefined {
+    const raw = str(body.thinking || '').toLowerCase()
+    const map: Cfg = { off: 'none', none: 'none', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'high' }
+    return map[raw]
+  }
+
+  /** 准备 Codex 线程（可能 thread/start + thread/inject_items 播种历史），全部在发出 SSE 前完成以便失败时安全回落 */
+  private async prepareThread(client: CodexAppServerClient, body: Cfg, convId: string): Promise<{ threadId: string; text: string; images: string[] }> {
+    const cfg = loadConfig(this.deps.store)
+    const model = str(body.model || cfg.model || cfg.active?.model || '').trim()
+    const cwd = this.workspaceCwd(body)
+    const pol = this.policyFor(body, cfg)
+    const info = lastUserInfo(body.messages)
+    const existing = convId ? this.convThreads.get(convId) : undefined
+
+    const startNew = async (): Promise<string> => {
+      const res = await client.request('thread/start', {
+        cwd,
+        model: model || undefined,
+        modelProvider: 'aivoice-local',
+        approvalPolicy: pol.approvalPolicy,
+        sandbox: pol.sandbox,
+      }, 60_000)
+      const tid = str(res?.thread?.id)
+      if (!tid) throw new Error('Codex thread/start 未返回 thread.id')
+      // 已有历史的老会话（或重写历史后的会话）：把之前的 user/assistant 文本上下文用官方 thread/inject_items 播入模型历史
+      const priorMsgs = (Array.isArray(body.messages) ? body.messages : [])
+        .slice(0, -1)
+        .filter((m: Cfg) => m && (m.role === 'user' || m.role === 'assistant'))
+        .slice(-16)
+      const injectItems: Cfg[] = []
+      for (const m of priorMsgs) {
+        const t = contentText(m.content).trim()
+        if (!t) continue
+        if (m.role === 'user') injectItems.push({ type: 'message', role: 'user', content: [{ type: 'input_text', text: t }] })
+        else injectItems.push({ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: t }] })
+      }
+      if (injectItems.length) {
+        await client.request('thread/inject_items', { threadId: tid, items: injectItems }, 30_000).catch(() => {})
+      }
+      return tid
+    }
+
+    if (existing && existing.threadId) {
+      const newUsers = info.users.slice(existing.seenClientUsers)
+      // 兼容两类客户端：全量历史客户端（users 增长）与增量客户端（只发最新一条 user 消息）
+      const incrementalOnly = newUsers.length === 0 && info.users.length <= existing.seenClientUsers && info.text.trim() && info.text.trim() !== existing.lastSentUserText
+      if ((newUsers.length >= 1 || incrementalOnly) && (!existing.model || existing.model === model || !model)) {
+        const text = newUsers.length >= 1 ? newUsers.map((u) => u.text).filter(Boolean).join('\n\n') : info.text
+        const images = newUsers.length >= 1 ? newUsers.flatMap((u) => u.images) : info.images
+        existing.seenClientUsers = Math.max(existing.seenClientUsers, info.users.length)
+        existing.lastSentUserText = info.text
+        if (model) existing.model = model
+        return { threadId: existing.threadId, text, images }
+      }
+    }
+
+    // 新建 thread（或历史被回退/编辑/重生成 → 重建干净线程并播种前情）
+    const tid = await startNew()
+    if (convId) {
+      const prev = this.convThreads.get(convId)
+      if (prev) this.threadToConv.delete(prev.threadId)
+      this.convThreads.set(convId, { threadId: tid, seenClientUsers: info.users.length, model, lastSentUserText: info.text })
+      this.threadToConv.set(tid, convId)
+    } else {
+      this.threadToConv.set(tid, '')
+    }
+    void cwd
+    return { threadId: tid, text: info.text, images: info.images }
+  }
+
+  async startTask(body: Cfg): Promise<BridgeTask> {
+    this.writeConfigForCurrentGateway()
+    const client = await this.ensureClient()
+    const convId = str(body.conv_id || '').trim()
+    const cfg = loadConfig(this.deps.store)
+
+    // 同一对话已有未结束任务：先按 Codex 轮次规则 steer 或先停旧轮（避免同 thread 并发 turn/start）
+    const prevTask = convId ? this.activeTaskByConv.get(convId) : undefined
+    if (prevTask && !prevTask.done && prevTask.turnId) {
+      try { await client.request('turn/interrupt', { threadId: prevTask.threadId, turnId: prevTask.turnId }, 10_000) } catch { /* ignore */ }
+      this.finishStopped(prevTask)
+    }
+
+    const prep = await this.prepareThread(client, body, convId)
+    const taskId = randomBytes(16).toString('hex')
+    const task: BridgeTask = {
+      id: taskId,
+      convId,
+      threadId: prep.threadId,
+      turnId: '',
+      model: str(body.model || cfg.model || ''),
+      events: [],
+      subs: new Set(),
+      done: false,
+      cancelled: false,
+      created: Date.now(),
+      startedAt: Date.now(),
+      usage: { input: 0, output: 0, cached: 0, reasoning: 0 },
+      outputSeen: new Set(),
+      itemOutBuf: new Map(),
+      cancelHooks: [],
+    }
+    this.tasks.set(taskId, task)
+    this.taskByThread.set(prep.threadId, task)
+    if (convId) { this.activeTaskByConv.set(convId, task); this.lastUsedByConv.set(convId, Date.now()) }
+
+    try {
+      const turnRes = await client.request('turn/start', {
+        threadId: prep.threadId,
+        input: buildUserInput(prep.text, prep.images),
+        ...(this.effortFor(body) ? { effort: this.effortFor(body) } : {}),
+        ...(body.model ? { model: str(body.model) } : {}),
+      }, 60_000)
+      task.turnId = str(turnRes?.turn?.id || '')
+    } catch (e: any) {
+      // 复用旧 thread 时若 Codex 侧 thread 已丢失，重建一次新 thread 再试（不重复塞旧 threadId）
+      const entry = convId ? this.convThreads.get(convId) : undefined
+      if (entry && entry.threadId === prep.threadId && !task.cancelled) {
+        task.done = true
+        if (convId && this.activeTaskByConv.get(convId) === task) this.activeTaskByConv.delete(convId)
+        this.convThreads.delete(convId)
+        this.threadToConv.delete(prep.threadId)
+        this.tasks.delete(taskId)
+        this.taskByThread.delete(prep.threadId)
+        return this.startTask(body)
+      }
+      this.failTask(task, `启动 Codex 轮次失败：${String(e?.message || e).slice(0, 300)}`)
+    }
+    return task
+  }
+
+  /** 注入插队：优先用官方 turn/steer 送进当前活跃轮次（不打断不排队） */
+  async inject(taskId: string, text: string): Promise<{ ok: boolean; injected: number }> {
+    const task = this.tasks.get(taskId)
+    if (!task || task.done || !this.client || !task.threadId || !task.turnId) return { ok: false, injected: 0 }
+    try {
+      await this.client.request('turn/steer', {
+        threadId: task.threadId,
+        expectedTurnId: task.turnId,
+        input: [{ type: 'text', text, text_elements: [] }],
+      }, 15_000)
+      this.pushEvent(task, { status: 'injected' })
+      this.notifyTask(task)
+      return { ok: true, injected: 1 }
+    } catch {
+      return { ok: false, injected: 0 }
+    }
+  }
+
+  async *eventStream(task: BridgeTask, hello: Cfg | null, cursor: number): AsyncGenerator<string> {
+    if (hello !== null) yield sse(hello)
+    let waiter: (() => void) | null = null
+    const sub = { notify: () => { waiter?.() } }
+    task.subs.add(sub)
+    try {
+      while (true) {
+        while (cursor < task.events.length) {
+          const ev = task.events[cursor]!
+          cursor += 1
+          const cardId = ev?.choice?.id || ev?.confirm?.id || ''
+          if (cardId && isCardResolved(String(cardId))) continue
+          yield sse({ i: cursor - 1, ...ev })
+        }
+        if (task.done && cursor >= task.events.length) {
+          yield 'data: [DONE]\n\n'
+          return
+        }
+        await new Promise<void>((resolve) => {
+          let t: NodeJS.Timeout
+          const wake = () => {
+            clearTimeout(t)
+            if (waiter === wake) waiter = null
+            resolve()
+          }
+          t = setTimeout(wake, 15_000)
+          t.unref?.()
+          waiter = wake
+        })
+        if (cursor >= task.events.length && !task.done) yield ': ping\n\n'
+      }
+    } finally {
+      task.subs.delete(sub)
+    }
+  }
+
+  async dispose(): Promise<void> {
+    for (const t of this.tasks.values()) if (!t.done) this.failTask(t, '服务关闭')
+    if (this.client) await this.client.close().catch(() => {})
+    this.client = null
+  }
+}
+
+function writeCodexConfigToml(codexHome: string, gatewayBaseUrl: string, model: string): void {
+  const esc = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')
+  const lines = [
+    `model_provider = "aivoice-local"`,
+    ...(model ? [`model = "${esc(model)}"`] : []),
+    `preferred_auth_method = "apikey"`,
+    `web_search = "disabled"`,
+    `model_context_window = 200000`,
+    ``,
+    `[model_providers.aivoice-local]`,
+    `name = "AIVoice Responses Gateway"`,
+    `base_url = "${esc(gatewayBaseUrl)}"`,
+    `wire_api = "responses"`,
+    `env_key = "AIVOICE_CODEX_GW_KEY"`,
+    `requires_openai_auth = false`,
+    `request_max_retries = 2`,
+    `stream_max_retries = 2`,
+    ``,
+  ]
+  writeFileSync(join(codexHome, 'config.toml'), lines.join('\n'), 'utf8')
+}
+
+/**
+ * 注册桥接预处理器：必须在 registerChatRoutes 之前调用。
+ * 未命中 codex-rs 或未命中 Codex 任务时一律 `await next()` 交给原 chat.ts 路由处理。
+ */
+export function registerCodexLegacyBridge(app: Hono, deps: CodexLegacyBridgeDeps): CodexLegacyBridge {
+  const bridge = new CodexLegacyBridge(deps)
+  const engineOf = (body: Cfg) => resolveAgentEngine(body, loadConfig(deps.store))
+
+  const runStreamResponse = (c: Context, task: BridgeTask, withHello: boolean) => {
+    return stream(c, async (s) => {
+      c.header('Content-Type', 'text/event-stream; charset=utf-8')
+      c.header('Cache-Control', 'no-cache')
+      c.header('X-Accel-Buffering', 'no')
+      try {
+        for await (const frame of bridge.eventStream(task, withHello ? { task_id: task.id } : null, withHello ? 0 : Math.max(0, Math.trunc(Number(c.req.query('from')) || 0)))) {
+          await s.write(frame)
+        }
+      } catch {
+        /* 客户端断开，Codex 任务继续服务端跑 */
+      }
+    })
+  }
+
+  // 关键：使用 Hono 标准前置中间件 app.use（而非重复 app.post 注册），满足路由契约测试「每个路径只注册一次」红线。
+  // 所有中间件内部都严格限定精确的 c.req.method 与 pathname（防 app.use('/api/chat') 前缀误伤 /api/chat/compact 等）。
+  type MwFn = (c: Context, next: Next) => Promise<any>
+  const exact = (method: string, pathname: string, fn: MwFn) => async (c: Context, next: Next) => {
+    if (c.req.method !== method || c.req.path !== pathname) return next()
+    return fn(c, next)
+  }
+
+  const handleStartOrChat: MwFn = async (c, next) => {
+    // Hono 的 c.req.json() 自带解析缓存：此处读过后，若 return next() 落给 chat.ts，下游 c.req.json() 仍拿到同一解析结果
+    let body: Cfg = {}
+    try { body = await c.req.json() } catch { return next() }
+    if (engineOf(body) !== 'codex-rs') return next()
+    try {
+      const task = await bridge.startTask(body)
+      return runStreamResponse(c, task, true)
+    } catch (e: any) {
+      // 二进制缺失/启动失败：在发任何 SSE 帧之前安全回落旧引擎，用户无感
+      console.warn(`[codex-bridge] Codex 启动失败，本次请求自动回落 legacy：${String(e?.message || e).slice(0, 200)}`)
+      return next()
+    }
+  }
+
+  app.use('/api/chat/start', exact('POST', '/api/chat/start', handleStartOrChat))
+  app.use('/api/chat', exact('POST', '/api/chat', handleStartOrChat))
+
+  app.use('/api/chat/stream/*', async (c: Context, next: Next) => {
+    const m = /^\/api\/chat\/stream\/([^/]+)$/.exec(c.req.path)
+    if (c.req.method !== 'GET' || !m) return next()
+    const taskId = decodeURIComponent(m[1] || '')
+    const task = bridge.getTask(taskId)
+    if (!task) return next()
+    return runStreamResponse(c, task, false)
+  })
+
+  app.use('/api/chat/inject', exact('POST', '/api/chat/inject', async (c, next) => {
+    let body: Cfg = {}
+    try { body = await c.req.json() } catch { return next() }
+    const taskId = str(body.task_id || '').trim()
+    const text = str(body.text || '').trim().slice(0, 4000)
+    if (!taskId || !text || !bridge.hasTask(taskId)) return next()
+    const r = await bridge.inject(taskId, text)
+    return c.json(r)
+  }))
+
+  app.use('/api/chat/cancel', exact('POST', '/api/chat/cancel', async (c, next) => {
+    let body: Cfg = {}
+    try { body = await c.req.json() } catch { return next() }
+    const taskId = str(body.task_id || '').trim()
+    const convId = str(body.conv_id || '').trim()
+    const hasMatch = (taskId && bridge.hasTask(taskId)) || (convId && bridge.hasActiveConv(convId))
+    if (!hasMatch) return next()
+    const n = bridge.cancelByQuery(taskId, convId)
+    return c.json({ ok: true, cancelled: n })
+  }))
+
+  app.use('/api/sync', exact('POST', '/api/sync', async (c, next) => {
+    try {
+      const body = await c.req.json()
+      if (Array.isArray(body?.deleted_ids) && body.deleted_ids.length) {
+        bridge.cancelConvs(body.deleted_ids.map((x: any) => String(x)))
+      }
+    } catch { /* 忽略解析异常交给原路由报错 */ }
+    return next()
+  }))
+
+  // 将 bridge 实例挂在 deps 供关闭清理（测试/退出时调 dispose）
+  ;(deps as any).__codexBridgeInstance = bridge
+  return bridge
+}
