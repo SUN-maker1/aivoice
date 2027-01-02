@@ -585,5 +585,91 @@ console.log('== 2B. 重启持久化 thread/resume 恢复、计划进度、压缩
   }
 }
 
+console.log('== 2C. turn/start 持续性报错时重建 thread 最多重试 1 次，立即发致命 error 帧并收尾（防无限递归空转） ==')
+{
+  const dirR = mkdtempSync(join(tmpdir(), 'aivoice-cx-retry-guard-'))
+  const rMock = createServer(async (req, res) => {
+    let raw = ''
+    for await (const c of req) raw += c
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({
+      id: 'chatcmpl_r1', object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: 'm-retry',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 },
+    }))
+  })
+  await new Promise((r) => rMock.listen(0, '127.0.0.1', r))
+  writeFileSync(join(dirR, 'config.json'), JSON.stringify({
+    access_token: 'retry-token', model: 'm-retry',
+    providers: [{ id: 'p1', name: 'p1', base_url: `http://127.0.0.1:${rMock.address().port}/v1`, api_key: 'k', models: ['m-retry'] }],
+    skills: [], commands: [], hooks: [], mcp_servers: [], jobs: [], push_subscriptions: [], memory_notes: [],
+  }))
+  let threadSeq = 0, turnSeq = 0
+  let failAllTurns = false
+  const allRequests = []
+  const factory = (opts) => ({
+    isRunning() { return true },
+    async start() {},
+    onNotification(fn) { this.onN = fn },
+    onServerRequest(fn) { this.onS = fn },
+    onExit() {},
+    async request(method, params = {}) {
+      allRequests.push({ method, params })
+      if (method === 'thread/start') { threadSeq++; return { thread: { id: `th_retry_${threadSeq}` } } }
+      if (method === 'thread/resume') return { thread: { id: params.threadId } }
+      if (method === 'turn/start') {
+        turnSeq++
+        if (failAllTurns) throw new Error('MODEL_NOT_FOUND persistent upstream rejection')
+        const tid = params.threadId, turnId = `turn_retry_${turnSeq}`
+        setTimeout(() => {
+          const emit = (m, p) => { if (opts.onNotification) opts.onNotification(m, p) }
+          emit('item/agentMessage/delta', { threadId: tid, turnId, itemId: 'am_r', delta: '首轮正常' })
+          emit('turn/completed', { threadId: tid, turn: { id: turnId, status: 'completed' } })
+        }, 10)
+        return { turn: { id: turnId, status: 'inProgress' } }
+      }
+      return {}
+    },
+    async close() {},
+  })
+  let srvR = null
+  try {
+    srvR = await startServer({ port: 0, host: '127.0.0.1', dataDir: dirR, _testHooks: { createCodexClient: factory } })
+    const baseR = `http://127.0.0.1:${srvR.port}`
+    const headersR = { 'Content-Type': 'application/json', 'X-Access-Token': 'retry-token' }
+    const rFirst = await fetch(`${baseR}/api/chat/start`, {
+      method: 'POST', headers: headersR,
+      body: JSON.stringify({ conv_id: 'conv_retry_guard', agent_engine: 'codex-rs', messages: [{ role: 'user', content: '第一轮建立线程映射' }] }),
+    })
+    const firstRaw = await rFirst.text()
+    check('前置：首轮正常完成并建立 conv_id -> thread 映射', firstRaw.includes('[DONE]') && threadSeq === 1, firstRaw.slice(0, 300))
+
+    failAllTurns = true
+    const turnBefore = allRequests.filter((q) => q.method === 'turn/start').length
+    const startBefore = allRequests.filter((q) => q.method === 'thread/start').length
+    const t0 = Date.now()
+    const rFail = await fetch(`${baseR}/api/chat/start`, {
+      method: 'POST', headers: headersR,
+      body: JSON.stringify({ conv_id: 'conv_retry_guard', agent_engine: 'codex-rs', messages: [{ role: 'user', content: '触发持续报错' }] }),
+    })
+    const readerFail = new SseReader(rFail)
+    const resAll = await readerFail.readAll(10_000)
+    const elapsed = Date.now() - t0
+    const turnAfter = allRequests.filter((q) => q.method === 'turn/start').length
+    const startAfter = allRequests.filter((q) => q.method === 'thread/start').length - startBefore
+    check('turn/start 持续报错只尝试 2 次（原 thread 1 次 + 重建新 thread 重试 1 次），不无限递归',
+      turnAfter - turnBefore === 2 && startAfter === 1, JSON.stringify({ turnDelta: turnAfter - turnBefore, startDelta: startAfter }))
+    const hasFatalError = resAll.evs.some((e) => typeof e?.error === 'string' && e.error.includes('启动 Codex 轮次失败'))
+    check('持续报错快速下发顶层 error 帧与 [DONE] 收尾（不挂死 SSE 流）',
+      elapsed < 8000 && hasFatalError && resAll.doneSeen && resAll.ended,
+      JSON.stringify({ elapsed, hasFatalError, doneSeen: resAll.doneSeen, ended: resAll.ended, tail: resAll.evs.slice(-3) }))
+  } finally {
+    if (srvR) await srvR.close().catch(() => {})
+    try { srvR?.sessions?.close?.() } catch {}
+    await new Promise((r) => rMock.close(r))
+    try { rmSync(dirR, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch {}
+  }
+}
+
 console.log(`\n=== legacyRustBridge 适配器测试：${pass} 通过 / ${fail} 失败 / ${skipped} 跳过 ===`)
 process.exit(fail ? 1 : 0)

@@ -9,7 +9,7 @@
 //         CI / GITHUB_ACTIONS 或未找到官方二进制时自动 skip，绝不让云端 CI 红。
 
 import { createServer } from 'node:http'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { mkdirSync } from 'node:fs'
@@ -22,7 +22,7 @@ import {
   ChatToResponsesTranslator,
   sanitizePatchText,
 } from './src/coreCodex/responsesBridge.ts'
-import { buildModelInfoEntry, collectCatalogModelInputs, AUTO_COMPACT_MAX_LIMIT } from './src/coreCodex/modelCatalog.ts'
+import { buildModelInfoEntry, collectCatalogModelInputs, writeCodexModelCatalog, AUTO_COMPACT_MAX_LIMIT } from './src/coreCodex/modelCatalog.ts'
 import { findCodexBinary } from './src/coreCodex/appServerClient.ts'
 
 let passed = 0
@@ -253,6 +253,35 @@ console.log('== A. namespace 拍平/还原、freeform custom_tool_call 与 Model
   const inputs = collectCatalogModelInputs({ model: 'm-a', providers: [{ id: 'p1', models: ['m-a'], model_meta: { 'm-a': { ctx: 999000, ctx_source: 'manual' } } }] }, ['m-extra'])
   check('collectCatalogModelInputs 汇总 extra/model/providers 并取 manual 上下文窗口',
     inputs.some((x) => x.slug === 'm-extra') && inputs.find((x) => x.slug === 'm-a')?.ctx === 999000, JSON.stringify(inputs))
+  check('base_instructions 包含防同参数重复工具调用死循环红线',
+    entry.base_instructions.includes('Never re-run the exact same command with the exact same arguments'))
+
+  // writeCodexModelCatalog 内容未变跳过落盘重写（避免每轮同步写 ~1.8MB JSON 卡事件循环），内容变化才重写
+  const dirCat = mkdtempSync(join(tmpdir(), 'aivoice-cat-skip-'))
+  try {
+    const homeCat = join(dirCat, 'codex_home')
+    mkdirSync(homeCat, { recursive: true })
+    const cfgPath = join(dirCat, 'config.json')
+    writeFileSync(cfgPath, JSON.stringify({ model: 'm-cat-a', providers: [{ id: 'p1', models: ['m-cat-a'] }] }), 'utf8')
+    const storeStub = { configPath: cfgPath }
+    const catFile = writeCodexModelCatalog(homeCat, storeStub, [])
+    const firstJson = JSON.parse(readFileSync(catFile, 'utf8'))
+    const sentinel = new Date('2024-01-01T00:00:00Z')
+    utimesSync(catFile, sentinel, sentinel)
+    const mtSentinel = statSync(catFile).mtimeMs
+    writeCodexModelCatalog(homeCat, storeStub, [])
+    const mtAfterUnchanged = statSync(catFile).mtimeMs
+    writeCodexModelCatalog(homeCat, storeStub, ['m-cat-added-later'])
+    const mtAfterChanged = statSync(catFile).mtimeMs
+    const changedJson = JSON.parse(readFileSync(catFile, 'utf8'))
+    check('writeCodexModelCatalog 内容未变时跳过重写（mtime 不变），目录变化时才重写并含新模型',
+      Array.isArray(firstJson.models) && firstJson.models.length > 0 &&
+      mtAfterUnchanged === mtSentinel && mtAfterChanged !== mtSentinel &&
+      changedJson.models.some((m) => m.slug === 'm-cat-added-later'),
+      JSON.stringify({ mtSentinel, mtAfterUnchanged, mtAfterChanged }))
+  } finally {
+    try { rmSync(dirCat, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch {}
+  }
 }
 
 // ==================== B. 真实 HTTP MCP 端点 + Fake Codex 任务上下文 ====================

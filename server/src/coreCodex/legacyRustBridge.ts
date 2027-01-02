@@ -1015,7 +1015,7 @@ export class CodexLegacyBridge {
     return { threadId: tid, text: info.text, images: info.images }
   }
 
-  async startTask(body: Cfg): Promise<BridgeTask> {
+  async startTask(body: Cfg, _retryDepth = 0): Promise<BridgeTask> {
     this.writeConfigForCurrentGateway(str(body.model || ''))
     const client = await this.ensureClient()
     const convId = str(body.conv_id || '').trim()
@@ -1072,16 +1072,22 @@ export class CodexLegacyBridge {
         model: task.model, userChars: prep.text.length,
       })
     } catch (e: any) {
-      // 复用旧 thread 时若 Codex 侧 thread 已丢失，重建一次新 thread 再试（不重复塞旧 threadId）
+      // 复用旧 thread 时若 Codex 侧 thread 已丢失，重建一次新 thread 再试（不重复塞旧 threadId）。
+      // 红线：最多重建重试 1 次——若失败是持续性的（模型名非法/网关宕机/配置拒绝），无限递归会让
+      // thread/start + turn/start 每 ~1s 空转一轮且前端永远看不到错误帧，必须立即 failTask 收尾。
       const entry = convId ? this.convThreads.get(convId) : undefined
-      if (entry && entry.threadId === prep.threadId && !task.cancelled) {
+      if (_retryDepth < 1 && entry && entry.threadId === prep.threadId && !task.cancelled) {
         task.done = true
         if (convId && this.activeTaskByConv.get(convId) === task) this.activeTaskByConv.delete(convId)
         this.convThreads.delete(convId)
         this.threadToConv.delete(prep.threadId)
+        // 必须同时清掉 persistedThreads 并落盘：否则递归重试会被 prepareThread 第 0 步按旧持久化 threadId 去 thread/resume，
+        // 把同一个坏 thread 捞回来重试（假重建）。清掉后 prepareThread 走 startNew 新建 thread 并播种前情。
+        this.persistedThreads.delete(convId)
+        this.savePersistedThreads()
         this.tasks.delete(taskId)
         this.taskByThread.delete(prep.threadId)
-        return this.startTask(body)
+        return this.startTask(body, _retryDepth + 1)
       }
       this.failTask(task, `启动 Codex 轮次失败：${String(e?.message || e).slice(0, 300)}`)
     }

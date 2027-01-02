@@ -123,14 +123,20 @@ export function buildModelInfoEntry(m: CatalogModelInput): Cfg {
   }
 }
 
-/** 生成并落盘 model_catalog.json，返回绝对路径（写入 CODEX_HOME/config.toml 的 model_catalog_json 指向它）。 */
+/** 生成并落盘 model_catalog.json，返回绝对路径（写入 CODEX_HOME/config.toml 的 model_catalog_json 指向它）。
+ *  每轮 /api/chat 都会调用（writeConfigForCurrentGateway），而 80 个模型 × 完整 base_instructions 的目录可达 ~1.8MB；
+ *  内容未变化时跳过 stringify+writeFileSync，避免每轮在事件循环上同步写 1.8MB 磁盘文件。 */
+const lastCatalogWrite = new Map<string, string>()
+
 export function writeCodexModelCatalog(codexHome: string, store: ConfigStore, extraSlugs: string[] = []): string {
   const cfg = loadConfig(store)
   const inputs = collectCatalogModelInputs(cfg, extraSlugs)
   // 极端情况（config 尚未配置任何模型）：至少放一个占位模型满足「models 数组非空」校验（manager 未命中时会回退 slug 默认构造）
   if (!inputs.length) inputs.push({ slug: extraSlugs[0] || 'aivoice-default', ctx: 200_000, vision: true })
-  const catalog = { models: inputs.map(buildModelInfoEntry) }
+  const json = JSON.stringify({ models: inputs.map(buildModelInfoEntry) }, null, 2)
   const file = join(codexHome, 'model_catalog.json')
-  writeFileSync(file, JSON.stringify(catalog, null, 2), 'utf8')
+  if (lastCatalogWrite.get(codexHome) === json) return file
+  writeFileSync(file, json, 'utf8')
+  lastCatalogWrite.set(codexHome, json)
   return file
 }
