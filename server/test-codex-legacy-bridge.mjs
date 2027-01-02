@@ -1,11 +1,12 @@
 // legacyRustBridge 离线测试：验证 Codex 引擎桥接旧 /api/chat/* 契约正确，且默认 legacy 与异常回落绝不影响现有聊天。
 // 1/2/3 部分用注入的 Fake Codex 客户端 + 本地 mock LLM HTTP（任何机器与 CI 均可跑，确定性无外部进程依赖）；
 // 第 4 部分真拉起官方 codex.exe 走完整 /api/chat/start HTTP 接口（本机有官方二进制且非 CI 时跑，CI 自动 skip）。
-import { mkdtempSync, writeFileSync, rmSync, existsSync } from 'node:fs'
+import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer } from 'node:http'
 import { startServer } from './src/index.ts'
+import { loadConfig, saveConfig } from './src/config.ts'
 import { CodexAppServerClient } from './src/coreCodex/appServerClient.ts'
 
 let pass = 0, fail = 0, skipped = 0
@@ -217,6 +218,33 @@ console.log('== 1. Fake Codex 客户端：契约映射、去重、会话复用�
     check('结束下发 usage 对象（model/prompt/completion 齐全供前端气泡展示）', evs1.some((e) => e.usage && Number(e.usage.completion) === 30 && Number(e.usage.prompt) === 400), JSON.stringify(evs1.filter((e) => e.usage)))
     check('Codex 收到 thread/start（隔离 provider）与 turn/start（只带本轮新输入）', fake.requests.filter((q) => q.method === 'thread/start').length === 1 && fake.requests.some((q) => q.method === 'turn/start' && q.params.modelProvider === undefined && Array.isArray(q.params.input)), JSON.stringify(fake.requests.slice(0, 2)).slice(0, 300))
 
+    // 2.5) plan 只读权限与思考档位逐轮映射（防 Codex 列表中间档覆盖用户思考档）
+    const prevOnTurn = fake.onTurn
+    fake.onTurn = (_t, _turn, _p, ctx) => { ctx.emitN('item/agentMessage/delta', { threadId: _t, turnId: _turn, itemId: 'm_pol', delta: 'ok' }); ctx.finish('completed') }
+    const reqMark1 = fake.requests.length
+    const rPlan = await fetch(`${base}/api/chat/start`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ conv_id: 'conv_pol_plan', agent_engine: 'codex-rs', perm_mode: 'plan', thinking: 'off', messages: [{ role: 'user', content: '只读计划模式测试' }] }),
+    })
+    await rPlan.text()
+    const planTurn = fake.requests.slice(reqMark1).find((q) => q.method === 'turn/start')
+    check('perm_mode=plan 映射为只读沙箱（turn/start approvalPolicy=never + sandboxPolicy.type=readOnly）',
+      !!planTurn && planTurn.params.approvalPolicy === 'never' && planTurn.params.sandboxPolicy?.type === 'readOnly' && planTurn.params.sandboxPolicy?.writableRoots === undefined, JSON.stringify(planTurn?.params))
+    check('thinking=off 在 turn/start 下发 effort=none（不会被 Codex 替换为中间档 medium）', planTurn?.params.effort === 'none', JSON.stringify(planTurn?.params))
+
+    // /api/config 白名单不接收 thinking 字段（前端切档直接随 /api/chat 带 body.thinking）；此处直接写配置测 body.thinking='auto' 回落全局档
+    saveConfig(srv.store, { ...loadConfig(srv.store), thinking: 'xhigh' })
+    const reqMark2 = fake.requests.length
+    const rAutoThink = await fetch(`${base}/api/chat/start`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ conv_id: 'conv_pol_think', agent_engine: 'codex-rs', thinking: 'auto', messages: [{ role: 'user', content: 'auto 档测试' }] }),
+    })
+    await rAutoThink.text()
+    const autoTurn = fake.requests.slice(reqMark2).find((q) => q.method === 'turn/start')
+    check('thinking=auto 时回落项目全局思考档 xhigh 下发（不被 Codex 列表中间档覆盖）', autoTurn?.params.effort === 'xhigh', JSON.stringify(autoTurn?.params))
+    await fetch(`${base}/api/config`, { method: 'POST', headers, body: JSON.stringify({ thinking: 'auto' }) })
+    fake.onTurn = prevOnTurn
+
     // 3) 全局开启 codex-rs（通过 /api/config 白名单持久化）验证跨轮复用 thread，不带 agent_engine 的普通请求也走 Codex
     const cfgSet = await fetch(`${base}/api/config`, { method: 'POST', headers, body: JSON.stringify({ agent_engine: 'codex-rs' }) }).then((r) => r.json())
     const cfgOnDisk = JSON.parse(await (await import('node:fs')).promises.readFile(join(dir, 'config.json'), 'utf8'))
@@ -404,6 +432,156 @@ console.log('== 3. 真官方 codex.exe 走完整 /api/chat/start HTTP 接口端�
       await new Promise((r) => llmMock.close(r))
       try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch {}
     }
+  }
+}
+
+console.log('== 2B. 重启持久化 thread/resume 恢复、计划进度、压缩卡片与手动压缩同步 ==')
+{
+  const dirP = mkdtempSync(join(tmpdir(), 'aivoice-cx-persist-'))
+  const traceMock = createServer(async (req, res) => {
+    let raw = ''
+    for await (const c of req) raw += c
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.end(JSON.stringify({
+      id: 'chatcmpl_trace1', object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: 'm-persist',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'pong-trace' }, finish_reason: 'stop' }],
+      usage: { prompt_tokens: 42, completion_tokens: 5, total_tokens: 47, prompt_tokens_details: { cached_tokens: 10 } },
+    }))
+  })
+  await new Promise((r) => traceMock.listen(0, '127.0.0.1', r))
+  const traceMockPort = traceMock.address().port
+  writeFileSync(join(dirP, 'config.json'), JSON.stringify({
+    access_token: 'persist-token', model: 'm-persist',
+    providers: [{ id: 'p1', name: 'p1', base_url: `http://127.0.0.1:${traceMockPort}/v1`, api_key: 'k', models: ['m-persist'] }],
+    skills: [], commands: [], hooks: [], mcp_servers: [], jobs: [], push_subscriptions: [], memory_notes: [],
+  }))
+  const fakes = []
+  const makeFactory = () => (opts) => {
+    const f = {
+      requests: [],
+      running: false,
+      closed: false,
+      onN: opts.onNotification,
+      onS: opts.onServerRequest,
+      isRunning() { return this.running && !this.closed },
+      async start() { this.running = true; return {} },
+      onNotification(fn) { this.onN = fn },
+      onServerRequest(fn) { this.onS = fn },
+      onExit(fn) { this._exit = fn },
+      async request(method, params = {}) {
+        this.requests.push({ method, params })
+        if (method === 'thread/start') return { thread: { id: 'th_persist_100' } }
+        if (method === 'thread/resume') return { thread: { id: params.threadId } }
+        if (method === 'thread/inject_items' || method === 'thread/compact/start' || method === 'thread/unsubscribe' || method === 'turn/interrupt') return {}
+        if (method === 'turn/start') {
+          const threadId = params.threadId
+          const turnId = 'turn_p_' + this.requests.length
+          setTimeout(() => {
+            const emit = (m, p) => { if (this.onN) this.onN(m, p) }
+            emit('turn/plan/updated', { threadId, turnId, explanation: '计划', plan: [{ step: '分析需求', status: 'completed' }, { step: '编写代码', status: 'inProgress' }] })
+            emit('item/started', { threadId, turnId, item: { id: 'cc_item_1', type: 'contextCompaction' } })
+            emit('item/completed', { threadId, turnId, item: { id: 'cc_item_1', type: 'contextCompaction', status: 'completed' } })
+            emit('item/agentMessage/delta', { threadId, turnId, itemId: 'am_1', delta: '恢复完成' })
+            emit('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } })
+          }, 10)
+          return { turn: { id: turnId, status: 'inProgress' } }
+        }
+        return {}
+      },
+      async close() { this.closed = true; this.running = false },
+      async dispose() { this.closed = true; this.running = false },
+      kill() { this.closed = true; this.running = false },
+    }
+    fakes.push(f)
+    return f
+  }
+  let srv1 = null, srv2 = null
+  try {
+    srv1 = await startServer({ port: 0, host: '127.0.0.1', dataDir: dirP, _testHooks: { createCodexClient: makeFactory() } })
+    const base1 = `http://127.0.0.1:${srv1.port}`
+    const headers = { 'Content-Type': 'application/json', 'X-Access-Token': 'persist-token' }
+    const r1 = await fetch(`${base1}/api/chat/start`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ conv_id: 'conv_persist_1', agent_engine: 'codex-rs', messages: [{ role: 'user', content: '第一轮建立持久化' }] }),
+    })
+    const raw1 = await r1.text()
+    const evs1 = parseSseText(raw1)
+    const todos = evs1.filter((e) => Array.isArray(e.todo))
+    check('turn/plan/updated 映射为前端 obj.todo 进度事件（text/done 结构正确）',
+      todos.some((e) => e.todo.some((p) => p.text === '编写代码' && p.done === false) && e.todo.some((p) => p.text === '分析需求' && p.done === true)),
+      JSON.stringify(todos))
+    const compactTools = evs1.filter((e) => e.tool && String(e.tool.label || '').includes('上下文'))
+    check('contextCompaction item 映射为工具卡片 running + done 且不误发 obj.compact 裁剪前端历史',
+      compactTools.some((t) => t.tool.status === 'running') && compactTools.some((t) => t.tool.status === 'done') && !evs1.some((e) => e.compact),
+      JSON.stringify(compactTools))
+
+    const mapFile = join(dirP, 'codex_thread_map.json')
+    const mapText = existsSync(mapFile) ? readFileSync(mapFile, 'utf8') : ''
+    check('conv_id -> threadId 映射持久化写入 codex_thread_map.json', mapText.includes('conv_persist_1') && mapText.includes('th_persist_100'), mapText.slice(0, 200))
+
+    // 离线溯源验证（CI 必跑）：桥接层写入 codex_trace.jsonl，网关按 prompt_cache_key(thread_id) 反查 conv_id 落 usage_log
+    {
+      const traceFile = join(dirP, 'codex_trace.jsonl')
+      const readTrace = () => (existsSync(traceFile) ? readFileSync(traceFile, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean) : [])
+      const t1 = readTrace()
+      check('离线 Fake 轮次写入 codex_trace.jsonl（turn_start / tool_start / tool_end / turn_end 携带 convId+threadId+turnId+itemId）',
+        t1.some((e) => e.type === 'turn_start' && e.convId === 'conv_persist_1' && e.threadId === 'th_persist_100' && e.turnId) &&
+        t1.some((e) => e.type === 'tool_start' && e.itemId === 'cc_item_1') &&
+        t1.some((e) => e.type === 'tool_end' && e.itemId === 'cc_item_1' && typeof e.durationMs === 'number') &&
+        t1.some((e) => e.type === 'turn_end' && e.convId === 'conv_persist_1' && e.status === 'completed'),
+        JSON.stringify(t1.slice(0, 6)))
+
+      const gwInfo = srv1.getCodexGatewayInfo()
+      const gwRes = await fetch(`${base1}/internal/codex/v1/responses`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${gwInfo.token}` },
+        body: JSON.stringify({ model: 'm-persist', input: 'ping trace', stream: false, prompt_cache_key: 'th_persist_100' }),
+      })
+      await gwRes.text()
+      const uRows = srv1.sessions.open().prepare(`SELECT conv_id, prompt, completion FROM usage_log WHERE conv_id = ?`).all('conv_persist_1')
+      check('网关按 prompt_cache_key(=thread_id) 反查到 conv_id 并写入 usage_log（conv_id 不再为空串）',
+        gwRes.status === 200 && uRows.length === 1 && uRows[0].prompt === 42 && uRows[0].completion === 5, JSON.stringify({ status: gwRes.status, uRows }))
+      const t2 = readTrace()
+      const llmEnd = t2.find((e) => e.type === 'llm_call_end' && e.convId === 'conv_persist_1')
+      check('codex_trace.jsonl 记录 llm_req_start 与 llm_call_end 且 responseId/requestId/convId/threadId/turnId 完整关联',
+        t2.some((e) => e.type === 'llm_req_start' && e.convId === 'conv_persist_1' && e.threadId === 'th_persist_100') &&
+        !!llmEnd && String(llmEnd.responseId).startsWith('resp_') && String(llmEnd.requestId).length >= 8 &&
+        !!llmEnd.turnId && llmEnd.turnId === t1.find((e) => e.type === 'turn_start').turnId, JSON.stringify(llmEnd))
+    }
+
+    // 手动压缩 HTTP 走原压缩（JSON 结构），同时后台触发 Codex thread/compact/start
+    const rComp = await fetch(`${base1}/api/chat/compact`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ conv_id: 'conv_persist_1', messages: Array.from({ length: 10 }, (_, i) => ({ role: i % 2 === 0 ? 'user' : 'assistant', content: '历史第' + i + '轮问题与回答内容填充文本' })) }),
+    })
+    const compJson = await rComp.json().catch(() => null)
+    await sleep(300)
+    check('/api/chat/compact 仍返回标准 JSON 且后台触发 Codex thread/compact/start',
+      !!compJson && typeof compJson === 'object' && fakes[0].requests.some((q) => q.method === 'thread/compact/start' && q.params.threadId === 'th_persist_100'),
+      JSON.stringify({ compJson, methods: fakes[0].requests.map((q) => q.method) }))
+
+    await srv1.close(); srv1 = null
+
+    // 模拟进程重启：全新 server 实例、空内存 Map，加载同一 dataDir 的 codex_thread_map.json
+    srv2 = await startServer({ port: 0, host: '127.0.0.1', dataDir: dirP, _testHooks: { createCodexClient: makeFactory() } })
+    const base2 = `http://127.0.0.1:${srv2.port}`
+    const r2 = await fetch(`${base2}/api/chat/start`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ conv_id: 'conv_persist_1', agent_engine: 'codex-rs', messages: [{ role: 'user', content: '第一轮建立持久化' }, { role: 'assistant', content: '恢复完成' }, { role: 'user', content: '重启后的第二轮追问' }] }),
+    })
+    await r2.text()
+    const f2 = fakes[1]
+    const resumeReq = f2.requests.find((q) => q.method === 'thread/resume')
+    check('后端重启后同一 conv_id 自动调用 thread/resume 挂载原生历史（不新建 thread、不重复文本播种）',
+      !!resumeReq && resumeReq.params.threadId === 'th_persist_100' && !f2.requests.some((q) => q.method === 'thread/start') && !f2.requests.some((q) => q.method === 'thread/inject_items'),
+      JSON.stringify(f2.requests.map((q) => q.method)))
+  } finally {
+    if (srv1) await srv1.close().catch(() => {})
+    if (srv2) await srv2.close().catch(() => {})
+    try { srv1?.sessions?.close?.() } catch {}
+    try { srv2?.sessions?.close?.() } catch {}
+    await new Promise((r) => traceMock.close(r))
+    try { rmSync(dirP, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) } catch {}
   }
 }
 

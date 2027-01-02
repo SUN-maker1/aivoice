@@ -247,7 +247,10 @@ export async function executeInternalMcpTool(
 
   return {
     content,
-    structuredContent: { ok: result.ok !== false, summary: str(result.summary || '').slice(0, 200) },
+    // Codex 0.180 MCP 适配层对带 structuredContent 的结果优先把 structuredContent 序列化给模型（丢弃 content 文本），
+    // 若这里只放短 summary，模型会只看到 {"ok":false,"summary":"浏览器 eval"} 而看不到动作错误与排障建议（实测因此弃用 ws_browser）。
+    // 因此把完整文本同步写进 for_model 字段；UI 侧 legacyRustBridge 只读 summary 不受影响。
+    structuredContent: { ok: result.ok !== false, summary: str(result.summary || '').slice(0, 200), for_model: text },
     isError: result.ok === false,
   }
 }

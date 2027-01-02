@@ -58,17 +58,25 @@ export function findCodexBinary(explicit?: string, opts?: { dataDir?: string }):
       ? (process.arch === 'arm64' ? '@openai/codex-darwin-arm64' : '@openai/codex-darwin-x64')
       : (process.arch === 'arm64' ? '@openai/codex-linux-arm64' : '@openai/codex-linux-x64')
 
-  // 1) 用户数据目录下已安装的官方运行时（按需下载安装器的落点）
+  // 0) 自编译定制内核（Fork codex-rs 构建产物）：优先级仅次于显式参数/AIVOICE_CODEX_BIN，高于官方自动下载版
+  //    - <dataDir>/codex_runtime_custom/vendor/<triple>/bin/codex.exe
+  //    - <dataDir>/codex_custom_runtime/vendor/<triple>/bin/codex.exe（别名兼容）
   const dataDir = String(opts?.dataDir || process.env.AIVOICE_DATA || '').trim()
-  if (dataDir) candidates.push(join(dataDir, 'codex_runtime', 'vendor', triple, 'bin', exeName))
+  if (dataDir) {
+    candidates.push(join(dataDir, 'codex_runtime_custom', 'vendor', triple, 'bin', exeName))
+    candidates.push(join(dataDir, 'codex_custom_runtime', 'vendor', triple, 'bin', exeName))
+  }
 
-  // 2) 环境变量显式指定的运行时 vendor 根目录（例如放在非系统盘）
+  // 1) 环境变量显式指定的运行时 vendor 根目录（例如自编译组装目录 D:\aivoice-codex\custom-runtime 或放到非系统盘的目录）
   const runtimeRootEnv = String(process.env.AIVOICE_CODEX_RUNTIME_DIR || '').trim()
   if (runtimeRootEnv) {
     candidates.push(join(runtimeRootEnv, 'vendor', triple, 'bin', exeName))
     candidates.push(join(runtimeRootEnv, triple, 'bin', exeName))
     candidates.push(join(runtimeRootEnv, 'bin', exeName))
   }
+
+  // 2) 用户数据目录下已安装的官方运行时（按需下载安装器的落点）
+  if (dataDir) candidates.push(join(dataDir, 'codex_runtime', 'vendor', triple, 'bin', exeName))
 
   // 3) 纯路径 node_modules 查找（不用 createRequire(import.meta.url)：esbuild 打 CJS 包时 import_meta.url 为 undefined 会抛错被吞！）
   const bases: string[] = [process.cwd()]
@@ -94,8 +102,9 @@ export function findCodexBinary(explicit?: string, opts?: { dataDir?: string }):
     }
   }
 
-  // 4) 开发机 D 盘隔离安装目录（仅本机存在时采用，不写死进生产必需路径）
+  // 4) 开发机 D 盘隔离安装目录（优先自编译定制运行时 custom-runtime，其次官方原版 npm-codex；仅本机存在时采用）
   if (isWin) {
+    candidates.push(`D:\\aivoice-codex\\custom-runtime\\vendor\\${triple}\\bin\\${exeName}`)
     candidates.push(`D:\\aivoice-codex\\npm-codex\\node_modules\\${pkgName}\\vendor\\${triple}\\bin\\${exeName}`)
   }
 

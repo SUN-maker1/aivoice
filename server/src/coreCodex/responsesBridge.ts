@@ -139,10 +139,40 @@ function extractFreeformInput(argsRaw: string): string {
   }
 }
 
+/**
+ * 非 GPT 系模型写 Codex apply_patch 常见脏格式清洗（纯函数，保守只做外层包装修正，绝不改动补丁内部 diff 行）：
+ * 1) 去掉补丁前后的引导语与 Markdown ```patch / ``` 围栏（截断到首个 *** Begin Patch 与最后一个 *** End Patch）；
+ * 2) 缺少 *** Begin Patch 但含 *** Update/Add/Delete File: 时补头；缺 *** End Patch 时补尾；
+ * 3) 完全不像 patch 的输入原样返回，交由 Codex 原生 parser 给出精确错误回喂模型重试。
+ */
+export function sanitizePatchText(raw: string): string {
+  if (typeof raw !== 'string') return ''
+  let s = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n')
+  const beginIdx = s.indexOf('*** Begin Patch')
+  const hasFileHeader = /\*\*\*\s+(?:Update|Add|Delete)\s+File:/.test(s)
+  if (beginIdx >= 0) {
+    s = s.slice(beginIdx)
+  } else if (hasFileHeader) {
+    // 去掉外层 markdown 围栏行后补 Begin Patch
+    s = s.split('\n').filter((l) => !/^\s*```(?:patch|diff)?\s*$/.test(l)).join('\n').replace(/^\n+/, '')
+    s = `*** Begin Patch\n${s}`
+  } else {
+    return raw
+  }
+  const endIdx = s.lastIndexOf('*** End Patch')
+  if (endIdx >= 0) {
+    s = s.slice(0, endIdx + '*** End Patch'.length)
+  } else {
+    s = `${s.replace(/\n+$/, '')}\n*** End Patch`
+  }
+  return s
+}
+
 /** 把模型返回的一条 Chat tool_call（{ id, name, arguments }）还原为 Codex ResponseItem 工具调用对象。 */
 export function buildResponsesToolCallItem(slot: { itemId?: string; callId: string; name: string; args: string }): Cfg {
   const route = lookupRoute(slot.name)
   if (route?.custom) {
+    const extracted = extractFreeformInput(slot.args)
     return {
       ...(slot.itemId ? { id: slot.itemId } : {}),
       type: 'custom_tool_call',
@@ -150,7 +180,7 @@ export function buildResponsesToolCallItem(slot: { itemId?: string; callId: stri
       call_id: slot.callId,
       name: route.name,
       ...(route.namespace ? { namespace: route.namespace } : {}),
-      input: extractFreeformInput(slot.args),
+      input: route.name === 'apply_patch' ? sanitizePatchText(extracted) : extracted,
     }
   }
   const targetName = route ? route.name : slot.name
@@ -245,6 +275,16 @@ function toolOutputImages(output: unknown): Cfg[] {
 }
 
 /**
+ * 历史工具截图最多保留最近几张图片实体（按图片张数计，不按工具消息条数计）。
+ * 视觉 agent 长跑会看几十上百张截图，若旧图永驻历史，每张 base64 PNG 都会在每轮请求里重新
+ * 走 Chat→Relay 上传外网（实测 58 张图 47MB base64 占请求体 95%），导致每轮模型调用拖到 40s+。
+ * 只保留最近几张新图给模型看细节；更早的图在对应 role:tool 消息里留文字占位（tool_call_id 配对不变），
+ * 模型确需复查某张旧图时可按原路径重新调用 view_image（现读仍是新鲜热缓存）。
+ * 用户自己上传的图片（message 里的 input_image）不在裁剪范围内，原样保留。
+ */
+export const MAX_HISTORY_TOOL_IMAGES = 4
+
+/**
  * Responses input（字符串或 ResponseItem 数组）→ Chat Completions messages。
  * 保持 system 前缀稳定；developer 映射为 system（openAIToAnthropicBody 会自动处理中段 system 与角色严格交替）；
  * 连续的 assistant 正文与 function_call 合并为一条带 tool_calls 的 assistant 消息。
@@ -259,6 +299,27 @@ export function responsesInputToChatMessages(input: unknown, instructions?: unkn
     : Array.isArray(input)
       ? input.filter((x): x is Cfg => !!x && typeof x === 'object')
       : []
+
+  // 预扫描需要保留图片实体的 tool output 下标：从后往前凑满 MAX_HISTORY_TOOL_IMAGES 张图为止。
+  const keepImgItem = new Set<number>()
+  {
+    let budget = MAX_HISTORY_TOOL_IMAGES
+    for (let i = items.length - 1; i >= 0 && budget > 0; i--) {
+      const it = items[i]!
+      const t = str(it.type)
+      if (t !== 'function_call_output' && t !== 'custom_tool_call_output') continue
+      const n = toolOutputImages(it.output).length
+      if (!n) continue
+      if (n <= budget) {
+        keepImgItem.add(i)
+        budget -= n
+      } else {
+        // 最近一次工具结果一次返回多图且超出剩余额度时，允许保留这一条工具结果的全部图（避免同一次截图集合残缺），随后预算归零
+        keepImgItem.add(i)
+        budget = 0
+      }
+    }
+  }
 
   let asstParts: Cfg[] = []
   let asstTools: Cfg[] = []
@@ -283,7 +344,8 @@ export function responsesInputToChatMessages(input: unknown, instructions?: unkn
     asstTools = []
   }
 
-  for (const item of items) {
+  for (let itemIdx = 0; itemIdx < items.length; itemIdx++) {
+    const item = items[itemIdx]!
     const t = str(item.type)
     if (t === 'reasoning') continue // 思考原文不灌回非推理 Chat 历史，避免污染上下文
 
@@ -304,8 +366,17 @@ export function responsesInputToChatMessages(input: unknown, instructions?: unkn
     if (t === 'function_call_output' || t === 'custom_tool_call_output') {
       flushAssistant()
       const callId = str(item.call_id)
-      out.push({ role: 'tool', tool_call_id: callId, content: toolOutputText(item.output) })
-      deferredImages.push(...toolOutputImages(item.output))
+      const baseText = toolOutputText(item.output)
+      const imgs = toolOutputImages(item.output)
+      if (imgs.length && keepImgItem.has(itemIdx)) {
+        out.push({ role: 'tool', tool_call_id: callId, content: baseText || '（工具返回图片见下方图片消息）' })
+        deferredImages.push(...imgs)
+      } else if (imgs.length) {
+        const note = '[较早的工具截图已省略以精简上下文（历史中仅保留最近几张截图原图）；如需复查该画面，请调用 view_image 重新读取当时的图片文件路径]'
+        out.push({ role: 'tool', tool_call_id: callId, content: baseText ? `${baseText}\n${note}` : note })
+      } else {
+        out.push({ role: 'tool', tool_call_id: callId, content: baseText })
+      }
       continue
     }
 

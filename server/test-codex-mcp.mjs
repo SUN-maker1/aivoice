@@ -20,8 +20,9 @@ import {
   responsesInputToChatMessages,
   buildResponsesToolCallItem,
   ChatToResponsesTranslator,
+  sanitizePatchText,
 } from './src/coreCodex/responsesBridge.ts'
-import { buildModelInfoEntry, collectCatalogModelInputs } from './src/coreCodex/modelCatalog.ts'
+import { buildModelInfoEntry, collectCatalogModelInputs, AUTO_COMPACT_MAX_LIMIT } from './src/coreCodex/modelCatalog.ts'
 import { findCodexBinary } from './src/coreCodex/appServerClient.ts'
 
 let passed = 0
@@ -229,6 +230,26 @@ console.log('== A. namespace 拍平/还原、freeform custom_tool_call 与 Model
     entry.auto_compact_token_limit === Math.floor(131072 * 0.85) && entry.supports_search_tool === false &&
     entry.prefer_websockets === false && entry.use_responses_lite === false && Array.isArray(entry.input_modalities) && !entry.input_modalities.includes('image'),
     JSON.stringify(entry).slice(0, 300))
+  check('auto_compact_token_limit 上限封顶 18 万：1M 标称窗口收敛到 AUTO_COMPACT_MAX_LIMIT，小窗口（13 万）保持原 0.85 比例不变',
+    buildModelInfoEntry({ slug: 'm-1m', ctx: 1_000_000, vision: true }).auto_compact_token_limit === AUTO_COMPACT_MAX_LIMIT &&
+    buildModelInfoEntry({ slug: 'm-1m', ctx: 1_000_000, vision: true }).auto_compact_token_limit === 180_000 &&
+    buildModelInfoEntry({ slug: 'm-128k', ctx: 131_072, vision: false }).auto_compact_token_limit === Math.floor(131_072 * 0.85))
+  check('base_instructions 保留官方 prompt 原文前缀并拼接防并行误用/yield 30s 上限/优先内置浏览器规则',
+    entry.base_instructions.includes('Never parallelize dependent file/image calls') &&
+    entry.base_instructions.includes('yield limit is 30 seconds') &&
+    entry.base_instructions.includes('ws_preview') && entry.base_instructions.startsWith('You are a coding agent running in the Codex CLI'))
+  const levelEfforts = (entry.supported_reasoning_levels || []).map((x) => x.effort)
+  check('ModelInfo supported_reasoning_levels 覆盖 none/minimal/low/medium/high/xhigh/max（防 Codex 把不支持档位强改成列表中间档）',
+    ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].every((e) => levelEfforts.includes(e)), JSON.stringify(levelEfforts))
+  check('sanitizePatchText 剥离 Markdown 围栏与引导/收尾废话',
+    sanitizePatchText('好的，修改如下：\n```patch\n*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** End Patch\n```\n以上是修改') === '*** Begin Patch\n*** Update File: a.ts\n@@\n-old\n+new\n*** End Patch')
+  check('sanitizePatchText 缺 Begin/End 标记时自动补齐且不改动内部 diff 行',
+    sanitizePatchText('*** Update File: a.ts\n@@\n-1\n+2') === '*** Begin Patch\n*** Update File: a.ts\n@@\n-1\n+2\n*** End Patch' && sanitizePatchText('not a patch') === 'not a patch')
+  const cleanTs = responsesToolsToChatTools([{ type: 'custom', name: 'apply_patch', description: 'patch' }])
+  void cleanTs
+  const cleanCall = buildResponsesToolCallItem({ callId: 'c_patch_clean', name: 'apply_patch', args: JSON.stringify({ input: '```patch\n*** Begin Patch\n*** Add File: p.txt\n+ok' }) })
+  check('buildResponsesToolCallItem 对 apply_patch 输出清洗后的 custom_tool_call（JSON 包裹 input 同样生效）',
+    cleanCall.type === 'custom_tool_call' && cleanCall.name === 'apply_patch' && cleanCall.input === '*** Begin Patch\n*** Add File: p.txt\n+ok\n*** End Patch', JSON.stringify(cleanCall))
   const inputs = collectCatalogModelInputs({ model: 'm-a', providers: [{ id: 'p1', models: ['m-a'], model_meta: { 'm-a': { ctx: 999000, ctx_source: 'manual' } } }] }, ['m-extra'])
   check('collectCatalogModelInputs 汇总 extra/model/providers 并取 manual 上下文窗口',
     inputs.some((x) => x.slug === 'm-extra') && inputs.find((x) => x.slug === 'm-a')?.ctx === 999000, JSON.stringify(inputs))
@@ -332,6 +353,9 @@ console.log('== B. 内置 MCP HTTP 协议、鉴权隔离、工具白名单与活
     const calc = await rpc('tools/call', { name: 'calculator', arguments: { expr: '17 * 23' } }, mcpHeaders, 10)
     const calcText = calc.body?.result?.content?.[0]?.text || ''
     check('MCP tools/call calculator 真实执行并返回 391', calc.status === 200 && calc.body?.result?.isError === false && calcText.includes('391'), JSON.stringify(calc.body?.result))
+    check('MCP structuredContent 同步携带完整 for_model 文本（防止 Codex 只序列化 structuredContent 导致模型看不到详情/报错原因）',
+      typeof calc.body?.result?.structuredContent?.for_model === 'string' && calc.body.result.structuredContent.for_model.includes('391') &&
+      calc.body.result.structuredContent.for_model === calcText && typeof calc.body.result.structuredContent.summary === 'string', JSON.stringify(calc.body?.result?.structuredContent))
 
     const tryShell = await rpc('tools/call', { name: 'ws_run_command', arguments: { command: 'echo HACKED' } }, mcpHeaders, 11)
     const tryCu = await rpc('tools/call', { name: 'cu_desktop', arguments: { action: 'screenshot' } }, mcpHeaders, 12)
@@ -592,6 +616,125 @@ if (isCI || !realCodexBin) {
     check('场景 B Codex 原生 ApplyPatchHandler 执行 custom_tool_call 在工作区真实创建文件（内容精确）且模型收到执行结果完成本轮',
       patchFileContent.includes('PATCH_WRITTEN_BY_CODEX_RUST') && textB.includes('APPLY_PATCH_SCENE_OK') && !errB,
       `file=${patchFileContent} text=${textB} err=${errB}`)
+  } finally {
+    await srv.close().catch(() => {})
+    try { srv.sessions.close() } catch { /* ignore */ }
+    await new Promise((r) => mock.close(r))
+    try { rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 }) } catch { /* ignore */ }
+    try { rmSync(wsDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 200 }) } catch { /* ignore */ }
+  }
+}
+
+// ==================== C2. 真实 codex.exe 自动压缩（经 model_catalog 生产阈值）+ 全链路 ID 溯源 E2E ====================
+if (isCI || !realCodexBin) {
+  skipped++
+  console.log('== C2. [SKIP] 自动压缩与全链路溯源 E2E（CI 环境跳过或缺 codex.exe） ==')
+} else {
+  console.log('== C2. 真实 codex.exe 触发 auto-compact（model_catalog 阈值）+ conv_id/thread_id/turn_id/response_id 溯源 E2E ==')
+  const MODEL_C = 'mock-codex-compact-model'
+  const verifyBase = resolve(process.cwd(), '..', '_verify_data')
+  mkdirSync(verifyBase, { recursive: true })
+  const dir = mkdtempSync(join(verifyBase, 'codex-compact-home-'))
+  const wsDir = mkdtempSync(join(verifyBase, 'codex-compact-ws-'))
+  const chatCalls = []
+  const sseChunkLocal = (obj) => `data: ${JSON.stringify(obj)}\n\n`
+  const sseWithUsage = (text, ptok, ctok) =>
+    sseChunkLocal({ choices: [{ index: 0, delta: { content: text }, finish_reason: null }] }) +
+    sseChunkLocal({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: ptok, completion_tokens: ctok } }) + 'data: [DONE]\n\n'
+  const toolSseWithUsage = (id, args, ptok) =>
+    sseChunkLocal({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id, type: 'function', function: { name: 'exec_command', arguments: args } }] }, finish_reason: null }] }) +
+    sseChunkLocal({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: ptok, completion_tokens: 40 } }) + 'data: [DONE]\n\n'
+
+  const mock = createServer(async (req, res) => {
+    let raw = ''
+    for await (const c of req) raw += c
+    if (!req.url?.includes('/chat/completions')) { res.writeHead(404); res.end('{}'); return }
+    const b = JSON.parse(raw || '{}')
+    chatCalls.push(b)
+    const msgs = Array.isArray(b.messages) ? b.messages : []
+    const tools = Array.isArray(b.tools) ? b.tools : []
+    res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' })
+    // 压缩摘要轮（codex 原生 local compact 走 tools=[] + CONTEXT CHECKPOINT COMPACTION user 提示）
+    if (tools.length === 0) {
+      res.end(sseWithUsage('交接摘要：已完成第一步核心修改，接下来输出最终验证结果。', 400, 60))
+      return
+    }
+    // 摘要已写回主循环历史：输出最终完成暗号（只有 auto-compact 真触发把摘要写进历史才会走到这里）
+    if (JSON.stringify(msgs).includes('交接摘要：已完成第一步核心修改')) {
+      res.end(sseWithUsage('COMPACT_E2E_FINAL_OK 已完成修复并验证。', 500, 60))
+      return
+    }
+    const toolOutCount = msgs.filter((m) => m.role === 'tool').length
+    // 第 2 个工具调用响应上报 prompt_tokens=18000（ctx=20000 → auto_compact_token_limit=17000，<19000 有效窗口）：
+    // codex 在工具循环中检测到超 17000 阈值时先自动压缩再继续下一轮主模型请求（不设步数上限、不打断用户）
+    if (toolOutCount < 2) {
+      const ptok = toolOutCount === 0 ? 2000 : 18000
+      res.end(toolSseWithUsage('call_cp_' + (toolOutCount + 1), JSON.stringify({ cmd: 'echo STEP_' + (toolOutCount + 1) + '_' + 'X'.repeat(300) }), ptok))
+      return
+    }
+    res.end(sseWithUsage('COMPACT_E2E_NO_COMPACT_HAPPENED', 18000, 40))
+  })
+  await new Promise((r) => mock.listen(0, '127.0.0.1', r))
+  const mockPort = mock.address().port
+
+  writeFileSync(join(dir, 'config.json'), JSON.stringify({
+    access_token: 'compact-e2e-token',
+    active: { provider: 'pCp', model: MODEL_C },
+    model: MODEL_C,
+    model_locked: true,
+    agent_engine: 'codex-rs',
+    perm_mode: 'bypass',
+    thinking: 'off',
+    providers: [{ id: 'pCp', name: 'pCp', base_url: `http://127.0.0.1:${mockPort}/v1`, api_key: 'k1', models: [MODEL_C], rpm: 600, model_meta: { [MODEL_C]: { ctx: 20000 } } }],
+    skills: [], commands: [], hooks: [], mcp_servers: [], jobs: [], push_subscriptions: [], memory_notes: [],
+  }))
+
+  const srv = await startServer({ port: 0, host: '127.0.0.1', dataDir: dir })
+  const base = `http://127.0.0.1:${srv.port}`
+  const headers = { 'Content-Type': 'application/json', 'X-Access-Token': 'compact-e2e-token' }
+  try {
+    const convId = 'conv_compact_e2e_1'
+    const r = await fetch(`${base}/api/chat/start`, {
+      method: 'POST', headers,
+      body: JSON.stringify({ conv_id: convId, cwd: wsDir, perm_mode: 'bypass', agent_engine: 'codex-rs', thinking: 'off', messages: [{ role: 'user', content: 'COMPACT_SCENE 请连续跑命令并完成任务' }] }),
+    })
+    const sr = new SseReader(r, { autoApprove: true, apiBase: base, apiHeaders: headers })
+    const evs = await sr.finish(90_000)
+    const text = evs.filter((e) => typeof e.delta === 'string').map((e) => e.delta).join('')
+    const err = evs.find((e) => e.error)?.error
+    const compactTools = evs.filter((e) => e.tool && (String(e.tool.label || '').includes('压缩') || String(e.tool.summary || '').includes('压缩')))
+    check('C2 生产 model_catalog（ctx=20000 → auto_compact=17000）驱动真实 codex.exe 自动触发上下文压缩并继续跑完本轮',
+      !err && text.includes('COMPACT_E2E_FINAL_OK') && chatCalls.some((c) => !(Array.isArray(c.tools) ? c.tools.length : 0)),
+      JSON.stringify({ err, text: text.slice(0, 200), calls: chatCalls.length }))
+    check('C2 自动压缩在前端映射为上下文压缩进度卡且不发送 obj.compact 裁剪前端展示记录',
+      compactTools.length >= 1 && !evs.some((e) => e.compact), JSON.stringify(compactTools))
+
+    // 溯源校验：codex_thread_map.json 映射、usage_log 非空 conv_id、codex_trace.jsonl 关联链
+    const mapPath = join(dir, 'codex_thread_map.json')
+    const mapObj = existsSync(mapPath) ? JSON.parse(readFileSync(mapPath, 'utf8')) : {}
+    const mappedTid = String(mapObj?.threads?.[convId]?.threadId || mapObj?.[convId]?.threadId || mapObj?.threads?.[convId] || '')
+    check('C2 codex_thread_map.json 持久化 conv_id → codex thread_id 映射（可跨进程 thread/resume 溯源）',
+      mappedTid.length > 0, JSON.stringify(mapObj).slice(0, 300))
+
+    const uRows = srv.sessions.open().prepare(`SELECT conv_id, prompt, completion, ttft_ms, gen_ms FROM usage_log WHERE conv_id = ? ORDER BY ts`).all(convId)
+    check('C2 usage_log 中本轮每次模型调用均写入真实 conv_id（不再落空串）与有效耗时指标（ttft_ms/gen_ms）',
+      uRows.length >= 3 && uRows.every((u) => u.conv_id === convId && Number(u.gen_ms) >= 0 && Number(u.ttft_ms) >= 0), JSON.stringify(uRows))
+
+    const tracePath = join(dir, 'codex_trace.jsonl')
+    const traceLines = existsSync(tracePath) ? readFileSync(tracePath, 'utf8').split(/\r?\n/).filter(Boolean).map((l) => { try { return JSON.parse(l) } catch { return null } }).filter(Boolean) : []
+    const convEvents = traceLines.filter((e) => e.convId === convId)
+    const turnStart = convEvents.find((e) => e.type === 'turn_start')
+    const llmEnds = convEvents.filter((e) => e.type === 'llm_call_end' && e.status === 'ok')
+    const toolEnds = convEvents.filter((e) => e.type === 'tool_end')
+    const turnEnd = convEvents.find((e) => e.type === 'turn_end')
+    const threadId = turnStart?.threadId || mappedTid
+    check('C2 codex_trace.jsonl 记录完整 turn_start / llm_req_start / llm_call_end / tool_end / turn_end 事件链',
+      !!turnStart && convEvents.some((e) => e.type === 'llm_req_start') && llmEnds.length >= 3 && toolEnds.length >= 2 && !!turnEnd && turnEnd.status === 'completed',
+      JSON.stringify({ counts: { all: convEvents.length, llmEnds: llmEnds.length, toolEnds: toolEnds.length }, types: [...new Set(convEvents.map((e) => e.type))] }))
+    check('C2 codex_trace 中 turn_id / thread_id / response_id / 上游请求 ID 全部对齐可双向 join',
+      !!threadId && convEvents.filter((e) => e.threadId).every((e) => e.threadId === threadId) &&
+      llmEnds.every((e) => e.turnId && e.turnId === turnStart.turnId && String(e.responseId || '').startsWith('resp_') && String(e.requestId || '').length >= 8),
+      JSON.stringify({ threadId, turnStart, sampleLlm: llmEnds[0] }))
   } finally {
     await srv.close().catch(() => {})
     try { srv.sessions.close() } catch { /* ignore */ }

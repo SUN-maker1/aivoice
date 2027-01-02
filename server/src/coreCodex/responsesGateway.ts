@@ -5,7 +5,9 @@
 //   - /api/codex/status 只读状态接口挂在 /api/ 下，走项目现有鉴权中间件。
 // 兼容目标：Codex 0.180.0 wire_api="responses"（codex-api/src/sse/responses.rs 严格核对过事件字段与 usage 结构）。
 
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { appendFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync } from 'node:fs'
+import { join } from 'node:path'
 import type { Hono, Context } from 'hono'
 import { getConnInfo } from '@hono/node-server/conninfo'
 import type { Cfg, ConfigStore } from '../config.js'
@@ -42,6 +44,46 @@ export interface CodexGatewayDeps {
   /** 测试覆盖：自定义 Codex 二进制路径探测（可选） */
   codexBinPath?: string
   log?: (msg: string) => void
+}
+
+/* ===== 全链路溯源（对齐 Codex thread_id / turn_id / item_id / response_id 模型） =====
+ * Codex 0.180 在每次 /responses 请求中固定带 prompt_cache_key = thread_id（已用真实 codex.exe 实测验证）。
+ * legacyRustBridge 启动时通过 bindCodexTraceResolver 注册反查器，网关由此把每次模型 HTTP 请求映射回
+ * AIVoice conv_id 与当前 codex turn_id / task_id；同时给本机 wb-relay 传会话/轮次稳定 key 与唯一请求 ID，
+ * 最终落到 usage_log（真实 conv_id/ttft_ms）与 <dataDir>/codex_trace.jsonl（元数据流水，可 1:1 join rollout）。
+ */
+export interface CodexThreadTraceInfo { convId?: string; turnId?: string; taskId?: string }
+let traceResolverFn: ((threadId: string) => CodexThreadTraceInfo | undefined) | null = null
+let codexTraceDir = ''
+let lastTraceRotateCheck = 0
+
+export function bindCodexTraceResolver(fn: ((threadId: string) => CodexThreadTraceInfo | undefined) | null): void {
+  traceResolverFn = fn
+}
+
+export function appendCodexTraceEvent(ev: Cfg): void {
+  try {
+    const dir = codexTraceDir
+    if (!dir) return
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true })
+    const file = join(dir, 'codex_trace.jsonl')
+    const now = Date.now()
+    if (now - lastTraceRotateCheck > 10_000) {
+      lastTraceRotateCheck = now
+      try {
+        if (statSync(file).size > 24 * 1024 * 1024) {
+          const bak = join(dir, 'codex_trace.1.jsonl')
+          try { rmSync(bak, { force: true }) } catch { /* ignore */ }
+          renameSync(file, bak)
+        }
+      } catch { /* 文件尚不存在 */ }
+    }
+    appendFileSync(file, JSON.stringify({ ts: now, time: new Date(now).toISOString(), ...ev }) + '\n', 'utf8')
+  } catch { /* 追踪日志异常绝不阻塞对话 */ }
+}
+
+function lookupThreadTrace(threadId: string): CodexThreadTraceInfo {
+  try { return (traceResolverFn && threadId ? traceResolverFn(threadId) : undefined) || {} } catch { return {} }
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -121,6 +163,7 @@ function sseFrame(ev: ResponsesSseEvent): string {
 }
 
 export function registerCodexGatewayRoutes(app: Hono, deps: CodexGatewayDeps): void {
+  codexTraceDir = String(deps.store.dataDir || '').trim()
   const log = deps.log || ((m: string) => console.log(`[codex-gateway] ${m}`))
   // 内部 token 指纹（sha256 前 12 位），仅用于 /api/codex/status 排查“Codex 连的是不是当前这个后端实例”，绝不暴露原文
   const tokenDigest = createHash('sha256').update(deps.internalToken).digest('hex').slice(0, 12)
@@ -195,8 +238,40 @@ export function registerCodexGatewayRoutes(app: Hono, deps: CodexGatewayDeps): v
     })
     if (pPrefs.omitStreamOptions && reqBody.stream_options) delete reqBody.stream_options
 
+    const tr = new ChatToResponsesTranslator()
+    // Codex 固定把 thread_id 放进 prompt_cache_key；据此反查 AIVoice conv_id 与当前活跃 turn_id / task_id
+    const threadId = String(body.prompt_cache_key || '').trim()
+    const link = lookupThreadTrace(threadId)
+    const convId = String(link.convId || '').trim()
+    const turnId = String(link.turnId || '').trim()
+    const taskId = String(link.taskId || '').trim()
+    const conversationKey = convId || threadId || 'codex-anon'
+    const turnKey = turnId || threadId || 'codex-anon-turn'
+    const requestId = randomUUID()
+    const reqBodyJson = JSON.stringify(reqBody)
+    const reqBytes = Buffer.byteLength(reqBodyJson, 'utf8')
+    const traceBase = {
+      convId, threadId, turnId, taskId,
+      responseId: tr.responseId, requestId, model,
+      reqBytes,
+    }
+
     const url = chatCompletionsUrl(prov)
-    const headers = llmHeaders(prov, wantStream)
+    const headers: Record<string, string> = { ...llmHeaders(prov, wantStream) }
+    // 仅本机 wb-relay 走内部追踪头（不污染其它第三方运营商请求头）；wb-relay 据此生成稳定上游会话 header 与原样透传 X-Request-ID
+    if (url.includes('/wb-relay/v1/chat/completions')) {
+      headers['x-aivoice-conv-key'] = conversationKey
+      headers['x-aivoice-turn-key'] = turnKey
+      headers['x-aivoice-msg-key'] = tr.responseId
+      headers['x-request-id'] = requestId
+    }
+    appendCodexTraceEvent({
+      type: 'llm_req_start',
+      ...traceBase,
+      provider: String(prov.id || ''),
+      msgCount: Array.isArray(chatPayload.messages) ? chatPayload.messages.length : 0,
+      toolCount: Array.isArray(chatPayload.tools) ? chatPayload.tools.length : 0,
+    })
     const controller = new AbortController()
     const onAbort = () => { try { controller.abort() } catch { /* ignore */ } }
     if (c.req.raw.signal.aborted) onAbort()
@@ -208,18 +283,20 @@ export function registerCodexGatewayRoutes(app: Hono, deps: CodexGatewayDeps): v
       upstream = await fetch(url, {
         method: 'POST',
         headers,
-        body: JSON.stringify(reqBody),
+        body: reqBodyJson,
         signal: controller.signal,
       })
     } catch (e: any) {
       c.req.raw.signal.removeEventListener('abort', onAbort)
       const msg = String(e?.message || e)
+      appendCodexTraceEvent({ type: 'llm_call_end', ...traceBase, provider: String(prov.id || ''), status: 'unreachable', error: msg, totalMs: Date.now() - t0, ttftMs: 0 })
       return c.json({ error: { message: `上游连接失败: ${msg}`, type: 'server_error', code: 'upstream_unreachable' } }, 502)
     }
 
     if (!upstream.ok) {
       const detail = await upstream.text().catch(() => '')
       c.req.raw.signal.removeEventListener('abort', onAbort)
+      appendCodexTraceEvent({ type: 'llm_call_end', ...traceBase, provider: String(prov.id || ''), status: 'http_' + upstream.status, error: detail.slice(0, 300), totalMs: Date.now() - t0, ttftMs: 0 })
       const mapped = mapUpstreamErrorForCodex(upstream.status, detail)
       return c.json(mapped.body, mapped.status as any)
     }
@@ -240,7 +317,6 @@ export function registerCodexGatewayRoutes(app: Hono, deps: CodexGatewayDeps): v
         return c.json(mapped.body, mapped.status as any)
       }
       const chatObj = parseNonStreamChatResponse(prov, parsed)
-      const tr = new ChatToResponsesTranslator()
       if (wantStream) {
         // Codex 请求流式但上游回了 JSON：按标准 Responses SSE 帧发出，避免 Codex SSE 解析失败
         tr.feed({ choices: chatObj.choices || [], usage: chatObj.usage })
@@ -250,19 +326,19 @@ export function registerCodexGatewayRoutes(app: Hono, deps: CodexGatewayDeps): v
       }
       const full = chatCompletionToResponsesObject(chatObj)
       const u = full.usage as Cfg | null
-      recordUsage(deps, prov, model, u, Date.now() - t0)
+      recordUsage(deps, prov, model, u, Date.now() - t0, { ...traceBase, provider: String(prov.id || ''), ttftMs: Date.now() - t0 })
       return c.json(full, 200)
     }
 
     const reader = upstream.body.getReader()
     const decoder = new TextDecoder('utf-8')
     const anthTr = nativeAnthropic ? new AnthropicStreamTranslator() : null
-    const tr = new ChatToResponsesTranslator()
 
     const stream = new ReadableStream<Uint8Array>({
       async start(ctrl) {
         const enc = new TextEncoder()
         let buf = ''
+        let ttftMs = 0
         const lastUsageRef: { last: Cfg | null } = { last: null }
         const send = (ev: ResponsesSseEvent) => {
           try { ctrl.enqueue(enc.encode(sseFrame(ev))) } catch { /* 流已关闭 */ }
@@ -302,11 +378,16 @@ export function registerCodexGatewayRoutes(app: Hono, deps: CodexGatewayDeps): v
                 const chunks = parseUpstreamSseData(joined, anthTr)
                 for (const ch of chunks) {
                   noteUsage(ch)
+                  if (!ttftMs) {
+                    const d = ch?.choices?.[0]?.delta || {}
+                    if (d.content || d.reasoning_content || d.reasoning || (Array.isArray(d.tool_calls) && d.tool_calls.length)) ttftMs = Date.now() - t0
+                  }
                   for (const ev of tr.feed(ch)) send(ev)
                 }
               } catch (e: any) {
                 const status = Number(e?.upstreamStatus) || 400
                 const msg = String(e?.message || e)
+                recordUsage(deps, prov, model, lastUsageRef.last || { input_tokens: 0, output_tokens: 0 }, Date.now() - t0, { ...traceBase, provider: String(prov.id || ''), ttftMs, status: 'stream_error', error: msg })
                 const mapped = mapUpstreamErrorForCodex(status, msg)
                 for (const ev of tr.fail(mapped.body.error.code, mapped.body.error.message)) send(ev)
                 try { ctrl.close() } catch { /* ignore */ }
@@ -338,9 +419,12 @@ export function registerCodexGatewayRoutes(app: Hono, deps: CodexGatewayDeps): v
             output_tokens: Number(lu.completion_tokens) || 0,
             input_tokens_details: { cached_tokens: Number(lu.prompt_tokens_details?.cached_tokens) || 0 },
           } : null)
-          recordUsage(deps, prov, model, usageObj, Date.now() - t0)
+          recordUsage(deps, prov, model, usageObj, Date.now() - t0, { ...traceBase, provider: String(prov.id || ''), ttftMs: ttftMs || Date.now() - t0 })
           try { ctrl.close() } catch { /* ignore */ }
         } catch (e: any) {
+          recordUsage(deps, prov, model, lastUsageRef.last || { input_tokens: 0, output_tokens: 0 }, Date.now() - t0, {
+            ...traceBase, provider: String(prov.id || ''), ttftMs, status: c.req.raw.signal.aborted ? 'aborted' : 'error', error: String(e?.message || e),
+          })
           if (!c.req.raw.signal.aborted) {
             for (const ev of tr.fail('server_error', String(e?.message || e))) send(ev)
             try { ctrl.close() } catch { /* ignore */ }
@@ -395,6 +479,7 @@ export function registerCodexGatewayRoutes(app: Hono, deps: CodexGatewayDeps): v
       engine: cfg.agent_engine === 'codex-rs' ? 'codex-rs' : 'legacy',
       canSwitch,
       binaryAvailable: !!bin,
+      runtimeKind: bin ? (bin.includes('custom-runtime') || bin.includes('codex_runtime_custom') || bin.includes('codex_custom_runtime') ? 'custom' : 'official') : 'none',
       runtimeVersion: CODEX_RUNTIME_VERSION,
       runtime: dataDir ? getCodexRuntimeState(dataDir) : null,
       autoDownloadSupported: process.platform === 'win32' && process.arch === 'x64',
@@ -421,28 +506,60 @@ export function registerCodexGatewayRoutes(app: Hono, deps: CodexGatewayDeps): v
   })
 }
 
-function recordUsage(deps: CodexGatewayDeps, prov: Cfg, model: string, usage: Cfg | null, genMs: number): void {
-  if (!deps.sessions || !usage) return
+interface CodexUsageTraceMeta {
+  convId?: string
+  threadId?: string
+  turnId?: string
+  taskId?: string
+  responseId?: string
+  requestId?: string
+  reqBytes?: number
+  provider?: string
+  ttftMs?: number
+  status?: string
+  error?: string
+}
+
+function recordUsage(deps: CodexGatewayDeps, prov: Cfg, model: string, usage: Cfg | null, genMs: number, meta?: CodexUsageTraceMeta): void {
   try {
-    const prompt = Math.trunc(Number(usage.input_tokens) || 0)
-    const completion = Math.trunc(Number(usage.output_tokens) || 0)
-    const cached = Math.trunc(Number(usage.input_tokens_details?.cached_tokens) || 0)
-    if (!prompt && !completion) return
-    const cfg = loadConfig(deps.store)
-    const [cost] = estimateCost(cfg, model, prompt, completion, cached)
-    deps.sessions.logUsage({
-      ts: Date.now() / 1000,
-      provider: String(prov.id || ''),
-      model,
-      prompt,
-      completion,
-      cached,
-      cost: cost == null ? null : Number(cost),
-      rounds: 1,
-      conv_id: '',
-      kind: 'chat',
-      gen_ms: Math.max(0, Math.round(genMs)),
-      status: 'ok',
+    const prompt = usage ? Math.trunc(Number(usage.input_tokens) || 0) : 0
+    const completion = usage ? Math.trunc(Number(usage.output_tokens) || 0) : 0
+    const cached = usage ? Math.trunc(Number(usage.input_tokens_details?.cached_tokens) || 0) : 0
+    const reasoningTokens = usage ? Math.trunc(Number(usage.output_tokens_details?.reasoning_tokens) || 0) : 0
+    const status = meta?.status || 'ok'
+    if (deps.sessions && (prompt || completion)) {
+      try {
+        const cfg = loadConfig(deps.store)
+        const [cost] = estimateCost(cfg, model, prompt, completion, cached)
+        deps.sessions.logUsage({
+          ts: Date.now() / 1000,
+          provider: String(prov.id || ''),
+          model,
+          prompt,
+          completion,
+          cached,
+          cost: cost == null ? null : Number(cost),
+          rounds: 1,
+          conv_id: meta?.convId || '',
+          kind: 'chat',
+          ttft_ms: Math.max(0, Math.round(Number(meta?.ttftMs) || 0)),
+          gen_ms: Math.max(0, Math.round(genMs)),
+          reasoning_tokens: Math.max(0, reasoningTokens),
+          status,
+        })
+      } catch { /* usage_log 写入失败不影响 trace 文件 */ }
+    }
+    appendCodexTraceEvent({
+      type: 'llm_call_end',
+      convId: meta?.convId || '', threadId: meta?.threadId || '', turnId: meta?.turnId || '', taskId: meta?.taskId || '',
+      responseId: meta?.responseId || '', requestId: meta?.requestId || '',
+      model, provider: meta?.provider || String(prov.id || ''),
+      prompt, cached, completion, reasoningTokens,
+      ttftMs: Math.max(0, Math.round(Number(meta?.ttftMs) || 0)),
+      totalMs: Math.max(0, Math.round(genMs)),
+      reqBytes: meta?.reqBytes || 0,
+      status,
+      ...(meta?.error ? { error: String(meta.error).slice(0, 300) } : {}),
     })
   } catch { /* 记账异常绝不打断用户流 */ }
 }

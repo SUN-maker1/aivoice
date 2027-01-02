@@ -17,6 +17,7 @@ export interface CodexStatusInfo {
   engine?: string
   canSwitch?: boolean
   binaryAvailable?: boolean
+  runtimeKind?: string
   runtimeVersion?: string
   autoDownloadSupported?: boolean
   runtime?: CodexRuntimeInfo | null
@@ -68,6 +69,7 @@ export function formatRuntimeProgressText(s: CodexStatusInfo | null | undefined)
     return `运行时自动安装未完成：${(r.error || '网络或磁盘原因').slice(0, 140)}（对话仍走默认引擎，不受影响）`
   }
   if (s.binaryAvailable) {
+    if (s.runtimeKind === 'custom') return '定制 Codex Rust 内核已就绪（自编译 codex-rs，含 AIVoice 补丁）'
     return `官方 Codex 运行时已就绪（版本 ${s.runtimeVersion || '0.180.0'}）`
   }
   if (s.autoDownloadSupported === false) {

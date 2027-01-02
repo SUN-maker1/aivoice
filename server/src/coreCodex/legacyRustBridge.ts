@@ -9,18 +9,19 @@
 //      正文 delta 按 itemId 去重，若已流过 delta 则 item/completed 不重复补发整段 text。
 
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { stream } from 'hono/streaming'
 import type { Hono, Context, Next } from 'hono'
-import type { Cfg, ConfigStore } from '../config.js'
-import { loadConfig } from '../config.js'
+import { loadConfig, type Cfg, type ConfigStore } from '../config.js'
+import { resolveThinking } from '../llm.js'
 import type { SessionStore } from '../store.js'
 import { isCardResolved, waitConfirm, sessionApproved } from '../tools.js'
 import { handleAskChoice } from '../lib/agent/chatToolHandlers.js'
 import { CodexAppServerClient, findCodexBinary, type ServerRequestResponder } from './appServerClient.js'
 import { resolveAgentEngine } from './engineSwitch.js'
 import { writeCodexModelCatalog } from './modelCatalog.js'
+import { appendCodexTraceEvent, bindCodexTraceResolver } from './responsesGateway.js'
 import { AIVOICE_INTERNAL_MCP_NAME, AIVOICE_MCP_TOKEN_ENV, type McpTaskBinding } from './internalMcp.js'
 
 interface BridgeTask {
@@ -38,6 +39,8 @@ interface BridgeTask {
   usage: { input: number; output: number; cached: number; reasoning: number }
   outputSeen: Set<string>
   itemOutBuf: Map<string, string>
+  /** 可选：itemId → 本进程观测到的开始时间戳（用于 trace 事件计算非命令类条目的耗时） */
+  itemStartAt?: Map<string, number>
   cancelHooks: Array<() => void>
   body: Cfg
 }
@@ -47,6 +50,8 @@ interface ConvThreadEntry {
   seenClientUsers: number
   model: string
   lastSentUserText: string
+  /** 进程重启后从磁盘映射恢复的 thread：首次发送前必须先 thread/resume 挂载原生 Rollout 历史 */
+  needsResume?: boolean
 }
 
 export interface CodexLegacyBridgeDeps {
@@ -160,6 +165,17 @@ function itemToLegacyTool(item: Cfg, forceRunning?: boolean): Cfg | null {
       diff: firstDiff ? { added, removed, lines: firstDiff.lines } : undefined,
     }
   }
+  if (type === 'contextCompaction' || type === 'compaction') {
+    return {
+      id: str(item.id),
+      name: 'ws_progress',
+      label: running ? '上下文 › 正在压缩历史…' : '上下文 › 历史压缩已完成',
+      summary: running ? 'Codex 正在压缩历史上下文…' : '上下文压缩完成（Codex 原生上下文已精简）',
+      status: running ? 'running' : 'done',
+      ok: true,
+      detail: 'Codex 内核上下文自动精简：早期对话已折叠为摘要，前端展示记录保持完整。',
+    }
+  }
   if (type === 'mcpToolCall') {
     const nm = str(item.tool || 'mcp_tool')
     const srv = str(item.server || '')
@@ -212,11 +228,98 @@ export class CodexLegacyBridge {
   private taskByThread = new Map<string, BridgeTask>()
   private activeTaskByConv = new Map<string, BridgeTask>()
   private convThreads = new Map<string, ConvThreadEntry>()
+  /** 跨进程重启持久化的 conv_id -> threadId 映射（存于 <dataDir>/codex_thread_map.json，配合官方 Rollout JSONL thread/resume 恢复完整上下文） */
+  private persistedThreads = new Map<string, string>()
+  private compactingThreads = new Set<string>()
   private threadToConv = new Map<string, string>()
+  /** thread_id → 最近观测到的 codex turn_id（含 turn/completed 与后台 compact 轮次通知），供网关溯源反查兜底 */
+  private lastTurnIdByThread = new Map<string, string>()
   private lastUsedByConv = new Map<string, number>()
 
   constructor(deps: CodexLegacyBridgeDeps) {
     this.deps = deps
+    this.loadPersistedThreads()
+    // 供 Responses 网关按 prompt_cache_key（= codex thread_id）反查 AIVoice conv_id 与当前活跃 turn_id/task_id
+    bindCodexTraceResolver((threadId: string) => {
+      const convId = this.threadToConv.get(threadId) || ''
+      const task = this.taskByThread.get(threadId)
+      return {
+        convId,
+        turnId: (task && str(task.turnId)) || this.lastTurnIdByThread.get(threadId) || '',
+        taskId: task && !task.done ? task.id : '',
+      }
+    })
+  }
+
+  private threadMapFile(): string {
+    return join(this.deps.dataDir, 'codex_thread_map.json')
+  }
+
+  private loadPersistedThreads(): void {
+    try {
+      const f = this.threadMapFile()
+      if (!existsSync(f)) return
+      const parsed = JSON.parse(readFileSync(f, 'utf8'))
+      const obj = parsed && typeof parsed === 'object' ? (parsed.threads || parsed) : {}
+      if (!obj || typeof obj !== 'object') return
+      for (const [k, v] of Object.entries(obj)) {
+        const tid = typeof v === 'string' ? v : str((v as Cfg)?.threadId || '')
+        if (k && tid) this.persistedThreads.set(String(k), tid)
+      }
+    } catch { /* 文件损坏时忽略，不影响新会话 */ }
+  }
+
+  private savePersistedThreads(): void {
+    try {
+      if (!this.deps.dataDir) return
+      mkdirSync(this.deps.dataDir, { recursive: true })
+      const obj: Cfg = {}
+      for (const [k, v] of this.persistedThreads) obj[k] = { threadId: v, updatedAt: Date.now() }
+      const f = this.threadMapFile()
+      const tmp = `${f}.${process.pid}.tmp`
+      writeFileSync(tmp, JSON.stringify({ version: 1, threads: obj }, null, 2), 'utf8')
+      renameSync(tmp, f)
+    } catch { /* 持久化失败不影响本轮聊天 */ }
+  }
+
+  private rememberThreadMapping(convId: string, threadId: string): void {
+    if (!convId || !threadId) return
+    this.persistedThreads.set(convId, threadId)
+    this.savePersistedThreads()
+  }
+
+  /**
+   * 手动压缩（/api/chat/compact）时后台同步触发 Codex 原生压缩：
+   * HTTP 响应仍由旧压缩逻辑原样产出（保证前端 digest/cutCount 裁剪与撤销契约 100% 不变），
+   * Codex 内部 thread 历史则由原生 thread/compact/start 压缩，避免两边上下文分叉。
+   */
+  triggerBackgroundCompact(convId: string): void {
+    const id = str(convId || '').trim()
+    if (!id) return
+    const threadId = this.convThreads.get(id)?.threadId || this.persistedThreads.get(id) || ''
+    if (!threadId || this.compactingThreads.has(threadId)) return
+    this.compactingThreads.add(threadId)
+    this.ensureClient()
+      .then(async (client) => {
+        const t = this.convThreads.get(id)
+        if (!this.taskByThread.has(threadId)) {
+          try {
+            const cfg = loadConfig(this.deps.store)
+            const pol = this.policyFor({}, cfg)
+            await client.request('thread/resume', {
+              threadId,
+              modelProvider: 'aivoice-local',
+              approvalPolicy: pol.approvalPolicy,
+              sandbox: pol.sandbox,
+              excludeTurns: true,
+            }, 30_000)
+          } catch { /* 若 resume 失败仍尝试 compact，失败静默忽略 */ }
+        }
+        void t
+        await client.request('thread/compact/start', { threadId }, 180_000)
+      })
+      .catch(() => { /* 原生压缩失败不影响 HTTP 旧压缩结果 */ })
+      .finally(() => { this.compactingThreads.delete(threadId) })
   }
 
   private bindingForTask(t: BridgeTask): McpTaskBinding {
@@ -287,6 +390,19 @@ export class CodexLegacyBridge {
     for (const task of this.tasks.values()) {
       if (!task.done && set.has(task.convId)) { this.cancelTask(task); n++ }
     }
+    let mapChanged = false
+    for (const id of set) {
+      const entry = this.convThreads.get(id)
+      const tid = entry?.threadId || this.persistedThreads.get(id) || ''
+      if (entry) { this.convThreads.delete(id); mapChanged = true }
+      if (this.persistedThreads.delete(id)) mapChanged = true
+      if (tid) {
+        this.threadToConv.delete(tid)
+        // 释放 Codex 侧内存中的线程（不物理删除用户 rollout 文件）
+        try { if (this.client && this.client.isRunning()) void this.client.request('thread/unsubscribe', { threadId: tid }, 10_000).catch(() => {}) } catch { /* ignore */ }
+      }
+    }
+    if (mapChanged) this.savePersistedThreads()
     return n
   }
 
@@ -399,9 +515,13 @@ export class CodexLegacyBridge {
     }
     this.convThreads.clear()
     this.threadToConv.clear()
+    this.lastTurnIdByThread.clear()
   }
 
   private onNotification(method: string, params: Cfg) {
+    const nThreadId = str(params.threadId || params.thread?.id || '')
+    const nTurnId = str(params.turnId || params.turn?.id || '')
+    if (nThreadId && nTurnId) this.lastTurnIdByThread.set(nThreadId, nTurnId)
     if (method === 'item/agentMessage/delta') {
       const task = this.taskByThread.get(str(params.threadId))
       if (task && !task.done) {
@@ -433,8 +553,22 @@ export class CodexLegacyBridge {
     if (method === 'item/started') {
       const task = this.taskByThread.get(str(params.threadId))
       if (task && !task.done) {
+        const it = params.item || {}
+        const iid = str(it.id)
+        if (iid) {
+          if (!task.itemStartAt) task.itemStartAt = new Map()
+          if (!task.itemStartAt.has(iid)) task.itemStartAt.set(iid, Date.now())
+        }
         const t = itemToLegacyTool(params.item, true)
-        if (t) { this.pushEvent(task, { tool: t }); this.notifyTask(task) }
+        if (t) {
+          this.pushEvent(task, { tool: t })
+          this.notifyTask(task)
+          appendCodexTraceEvent({
+            type: 'tool_start',
+            convId: task.convId, threadId: task.threadId, turnId: str(task.turnId || params.turnId || ''), taskId: task.id,
+            itemId: iid, toolType: str(it.type), toolName: str(t.name || ''), summary: str(t.summary || t.label || '').slice(0, 200),
+          })
+        }
       }
       return
     }
@@ -442,6 +576,18 @@ export class CodexLegacyBridge {
       const task = this.taskByThread.get(str(params.threadId))
       if (!task || task.done) return
       const item = params.item || {}
+      if (item.type === 'reasoning') {
+        const id = str(item.id)
+        const sumArr = Array.isArray(item.summary) ? item.summary : []
+        const chars = sumArr.map((s: any) => typeof s === 'string' ? s : str(s?.text || '')).join('').length
+        const stAt = task.itemStartAt?.get(id) || Date.now()
+        appendCodexTraceEvent({
+          type: 'reasoning_item',
+          convId: task.convId, threadId: task.threadId, turnId: str(task.turnId || params.turnId || ''), taskId: task.id,
+          itemId: id, chars, durationMs: Math.max(0, Date.now() - stAt),
+        })
+        return
+      }
       if (item.type === 'agentMessage') {
         const id = str(item.id)
         const text = str(item.text)
@@ -458,7 +604,31 @@ export class CodexLegacyBridge {
         if (buffered) item.aggregatedOutput = buffered
       }
       const t = itemToLegacyTool(item, false)
-      if (t) { this.pushEvent(task, { tool: t }); this.notifyTask(task) }
+      if (t) {
+        this.pushEvent(task, { tool: t })
+        this.notifyTask(task)
+        const id = str(item.id)
+        const dur = Number(item.durationMs) || Math.max(0, Date.now() - (task.itemStartAt?.get(id) || Date.now()))
+        appendCodexTraceEvent({
+          type: 'tool_end',
+          convId: task.convId, threadId: task.threadId, turnId: str(task.turnId || params.turnId || ''), taskId: task.id,
+          itemId: id, toolType: str(item.type), toolName: str(t.name || ''), status: str(item.status), ok: t.ok !== false,
+          durationMs: Math.round(dur),
+          ...(item.exitCode != null ? { exitCode: Number(item.exitCode) } : {}),
+        })
+      }
+      return
+    }
+    if (method === 'turn/plan/updated') {
+      const task = this.taskByThread.get(str(params.threadId))
+      if (task && !task.done) {
+        const steps = Array.isArray(params.plan) ? params.plan : []
+        const todo = steps
+          .map((p: Cfg) => ({ text: str(p?.step || '').trim(), done: str(p?.status) === 'completed' }))
+          .filter((p: Cfg) => p.text)
+          .slice(0, 30)
+        if (todo.length) { this.pushEvent(task, { todo }); this.notifyTask(task) }
+      }
       return
     }
     if (method === 'thread/tokenUsage/updated') {
@@ -486,6 +656,14 @@ export class CodexLegacyBridge {
       if (!task.turnId && tid) task.turnId = tid
       const status = str(turn.status)
       const cfg = loadConfig(this.deps.store)
+      appendCodexTraceEvent({
+        type: 'turn_end',
+        convId: task.convId, threadId: task.threadId, turnId: task.turnId || tid, taskId: task.id,
+        status: task.cancelled || status === 'interrupted' ? 'interrupted' : status,
+        totalMs: Math.max(0, Date.now() - task.startedAt),
+        inputTokens: task.usage.input, outputTokens: task.usage.output, cachedTokens: task.usage.cached,
+        ...(turn.error ? { error: (typeof turn.error === 'string' ? turn.error : str(turn.error.message || JSON.stringify(turn.error))).slice(0, 300) } : {}),
+      })
       this.pushEvent(task, {
         usage: {
           model: task.model || String(cfg.model || ''),
@@ -679,9 +857,19 @@ export class CodexLegacyBridge {
 
   private policyFor(body: Cfg, cfg: Cfg): { approvalPolicy: string; sandbox: string } {
     const pm = str(body.perm_mode || cfg.perm_mode || '').toLowerCase()
+    // plan（计划模式）与只读别名：严格只读沙箱 + 不弹审批，绝不放写权限（与 legacy plan 语义一致）
+    if (pm === 'plan' || pm === 'readonly' || pm === 'read-only' || pm === 'read_only') {
+      return { approvalPolicy: 'never', sandbox: 'read-only' }
+    }
     if (pm === 'bypass' || pm === 'full' || pm === 'danger-full-access') return { approvalPolicy: 'never', sandbox: 'danger-full-access' }
-    if (pm === 'readonly' || pm === 'read-only' || pm === 'read_only') return { approvalPolicy: 'on-request', sandbox: 'read-only' }
     return { approvalPolicy: 'on-request', sandbox: 'workspace-write' }
+  }
+
+  /** 把 pol.sandbox 转成 turn/start 要求的 SandboxPolicy 结构体（用于同 thread 中途切权限模式时逐轮覆盖生效） */
+  private sandboxPolicyObject(pol: { approvalPolicy: string; sandbox: string }, cwd: string): Cfg {
+    if (pol.sandbox === 'read-only') return { type: 'readOnly', networkAccess: true }
+    if (pol.sandbox === 'danger-full-access') return { type: 'dangerFullAccess' }
+    return { type: 'workspaceWrite', writableRoots: [cwd], networkAccess: true, excludeTmpdirEnvVar: false, excludeSlashTmp: false }
   }
 
   private workspaceCwd(body: Cfg): string {
@@ -695,10 +883,22 @@ export class CodexLegacyBridge {
     return this.deps.dataDir
   }
 
-  private effortFor(body: Cfg): string | undefined {
+  /**
+   * 计算传给 Codex turn/start 的 effort：
+   * - 优先 body.thinking（前端当前选择器值，非空非 auto 时）；
+   * - 否则用项目 resolveThinking 解析全局/模型默认思考档，绝不交给 Codex 用列表中间档 medium 覆盖全局设置！
+   * - 映射到网关 mapEff 可逆的 Codex 字面量：off->none、persistent->max（网关 max->persistent；注意绝不能给 Codex 传 persistent，它在 Codex 协议里代表 disabled）。
+   */
+  private effortFor(body: Cfg, cfg?: Cfg, model?: string): string {
     const raw = str(body.thinking || '').toLowerCase()
-    const map: Cfg = { off: 'none', none: 'none', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'high' }
-    return map[raw]
+    const map: Cfg = { off: 'none', none: 'none', minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max', persistent: 'max' }
+    if (raw && raw !== 'auto' && map[raw]) return map[raw]
+    try {
+      const resolved = String(resolveThinking(cfg || loadConfig(this.deps.store), model || str(body.model || ''), undefined) || '').toLowerCase()
+      return map[resolved] || 'medium'
+    } catch {
+      return map[raw] || 'medium'
+    }
   }
 
   /** 准备 Codex 线程（可能 thread/start + thread/inject_items 播种历史），全部在发出 SSE 前完成以便失败时安全回落 */
@@ -738,7 +938,55 @@ export class CodexLegacyBridge {
       return tid
     }
 
+    // 0) 进程重启后从磁盘映射恢复的 thread：先 thread/resume 挂载官方原生 Rollout 历史（含工具调用/补丁/思考上下文），只发本轮新输入
+    if (!existing && convId && this.persistedThreads.has(convId)) {
+      const tid = this.persistedThreads.get(convId)!
+      try {
+        await client.request('thread/resume', {
+          threadId: tid,
+          cwd,
+          modelProvider: 'aivoice-local',
+          approvalPolicy: pol.approvalPolicy,
+          sandbox: pol.sandbox,
+          excludeTurns: true,
+        }, 60_000)
+        this.convThreads.set(convId, { threadId: tid, seenClientUsers: info.users.length, model, lastSentUserText: info.text })
+        this.threadToConv.set(tid, convId)
+        return { threadId: tid, text: info.text, images: info.images }
+      } catch {
+        // Rollout 文件已被清理或损坏：丢弃映射走新建兜底（继续聊天不断线）
+        this.persistedThreads.delete(convId)
+        this.savePersistedThreads()
+      }
+    }
+
     if (existing && existing.threadId) {
+      if (existing.needsResume) {
+        try {
+          await client.request('thread/resume', {
+            threadId: existing.threadId,
+            cwd,
+            modelProvider: 'aivoice-local',
+            approvalPolicy: pol.approvalPolicy,
+            sandbox: pol.sandbox,
+            excludeTurns: true,
+          }, 60_000)
+          existing.needsResume = false
+          existing.seenClientUsers = info.users.length
+          existing.lastSentUserText = info.text
+          if (model) existing.model = model
+          this.threadToConv.set(existing.threadId, convId)
+          return { threadId: existing.threadId, text: info.text, images: info.images }
+        } catch {
+          this.convThreads.delete(convId)
+          this.persistedThreads.delete(convId)
+          this.savePersistedThreads()
+          const tid = await startNew()
+          this.rememberThreadMapping(convId, tid)
+          if (convId) { this.convThreads.set(convId, { threadId: tid, seenClientUsers: info.users.length, model, lastSentUserText: info.text }); this.threadToConv.set(tid, convId) }
+          return { threadId: tid, text: info.text, images: info.images }
+        }
+      }
       const newUsers = info.users.slice(existing.seenClientUsers)
       // 兼容两类客户端：全量历史客户端（users 增长）与增量客户端（只发最新一条 user 消息）
       const incrementalOnly = newUsers.length === 0 && info.users.length <= existing.seenClientUsers && info.text.trim() && info.text.trim() !== existing.lastSentUserText
@@ -759,6 +1007,7 @@ export class CodexLegacyBridge {
       if (prev) this.threadToConv.delete(prev.threadId)
       this.convThreads.set(convId, { threadId: tid, seenClientUsers: info.users.length, model, lastSentUserText: info.text })
       this.threadToConv.set(tid, convId)
+      this.rememberThreadMapping(convId, tid)
     } else {
       this.threadToConv.set(tid, '')
     }
@@ -804,13 +1053,24 @@ export class CodexLegacyBridge {
     if (convId) { this.activeTaskByConv.set(convId, task); this.lastUsedByConv.set(convId, Date.now()) }
 
     try {
+      const turnCfg = loadConfig(this.deps.store)
+      const turnModel = str(body.model || turnCfg.model || turnCfg.active?.model || '').trim()
+      const turnPol = this.policyFor(body, turnCfg)
+      const turnCwd = this.workspaceCwd(body)
       const turnRes = await client.request('turn/start', {
         threadId: prep.threadId,
         input: buildUserInput(prep.text, prep.images),
-        ...(this.effortFor(body) ? { effort: this.effortFor(body) } : {}),
+        effort: this.effortFor(body, turnCfg, turnModel),
+        approvalPolicy: turnPol.approvalPolicy,
+        sandboxPolicy: this.sandboxPolicyObject(turnPol, turnCwd),
         ...(body.model ? { model: str(body.model) } : {}),
       }, 60_000)
       task.turnId = str(turnRes?.turn?.id || '')
+      appendCodexTraceEvent({
+        type: 'turn_start',
+        convId: task.convId, threadId: task.threadId, turnId: task.turnId, taskId: task.id,
+        model: task.model, userChars: prep.text.length,
+      })
     } catch (e: any) {
       // 复用旧 thread 时若 Codex 侧 thread 已丢失，重建一次新 thread 再试（不重复塞旧 threadId）
       const entry = convId ? this.convThreads.get(convId) : undefined
@@ -1045,6 +1305,18 @@ export function registerCodexLegacyBridge(app: Hono, deps: CodexLegacyBridgeDeps
     if (!taskId || !text || !bridge.hasTask(taskId)) return next()
     const r = await bridge.inject(taskId, text)
     return c.json(r)
+  }))
+
+  // 手动压缩：Codex 引擎下后台并行触发 Codex 原生 thread/compact/start，同时仍 next() 走旧压缩保证前端响应契约 100% 不变
+  app.use('/api/chat/compact', exact('POST', '/api/chat/compact', async (c, next) => {
+    try {
+      const body = await c.req.json()
+      const convId = str(body?.conv_id || '').trim()
+      // 只要该 conv_id 存在 codex 线程映射即触发后台原生压缩（前端 /api/chat/compact 不一定带 body.agent_engine，
+      // 而配置也未必全局开启 codex-rs）；triggerBackgroundCompact 内部无 threadId 时立即返回，legacy 会话零影响。
+      if (convId) bridge.triggerBackgroundCompact(convId)
+    } catch { /* ignore */ }
+    return next()
   }))
 
   app.use('/api/chat/cancel', exact('POST', '/api/chat/cancel', async (c, next) => {

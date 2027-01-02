@@ -140,3 +140,7 @@ ios/ws_trash/
 opencode-work/
 
 ios/tool_shots/
+
+# Codex 运行时数据目录与会话映射（本机生成，绝不入库）
+ios/codex_home/
+ios/codex_thread_map.json

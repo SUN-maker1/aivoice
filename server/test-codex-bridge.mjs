@@ -68,6 +68,31 @@ console.log('== B. Responses ⇄ Chat 纯转换桥（含并行工具、图片、
   const toolMsgs = msgs.filter((m) => m.role === 'tool')
   check('工具结果转为 role=tool 且 tool_call_id 一一对应', toolMsgs.length === 2 && toolMsgs[0].tool_call_id === 'c1' && toolMsgs[1].tool_call_id === 'c2')
   check('工具输出图片单独作为后续 user 图片消息回传', msgs.some((m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((p) => p.type === 'image_url')))
+
+  // 历史工具图片限量保留（防几十上百张截图 base64 在每轮请求里全量重传拖慢/撑爆上下文）
+  {
+    const many = [
+      { type: 'message', role: 'user', content: [{ type: 'input_text', text: '任务开始' }, { type: 'input_image', image_url: 'data:image/png;base64,USER_IMG_KEEP' }] },
+    ]
+    for (let i = 1; i <= 6; i++) {
+      many.push({ type: 'function_call', name: 'view_image', arguments: JSON.stringify({ path: `shot_${i}.png` }), call_id: `vc_${i}` })
+      many.push({ type: 'function_call_output', call_id: `vc_${i}`, output: [{ type: 'input_image', image_url: `data:image/png;base64,IMG_${i}` }] })
+    }
+    const mMsgs = responsesInputToChatMessages(many, 'sys')
+    const tMsgs = mMsgs.filter((m) => m.role === 'tool')
+    const imgUrls = []
+    for (const m of mMsgs) {
+      if (m.role === 'user' && Array.isArray(m.content)) for (const p of m.content) if (p.type === 'image_url') imgUrls.push(p.image_url.url)
+    }
+    check('6 次工具看图历史：所有 6 条 role=tool 与 tool_call_id 配对完整保留（不产生悬空 tool_calls）',
+      tMsgs.length === 6 && tMsgs.every((t) => t.tool_call_id && typeof t.content === 'string' && t.content.length > 0))
+    check('工具截图实体只保留最近 4 张（IMG_3..IMG_6 保留、IMG_1/IMG_2 省略为文字占位），旧前缀稳定',
+      imgUrls.filter((u) => u.startsWith('data:image/png;base64,IMG_')).length === 4 &&
+      !imgUrls.includes('data:image/png;base64,IMG_1') && !imgUrls.includes('data:image/png;base64,IMG_2') &&
+      imgUrls.includes('data:image/png;base64,IMG_3') && imgUrls.includes('data:image/png;base64,IMG_6') &&
+      tMsgs.filter((t) => String(t.content).includes('已省略')).length === 2)
+    check('用户自己上传的图片不受工具截图限量影响，原样保留', imgUrls.includes('data:image/png;base64,USER_IMG_KEEP'))
+  }
   check('developer 角色映射为 system', msgs.some((m) => m.role === 'system' && String(m.content).includes('请简洁回答')))
 
   const anth = openAIToAnthropicBody({ model: 'claude-test', messages: msgs, tools: responsesToolsToChatTools([{ type: 'function', name: 'weather', description: '天气', parameters: { type: 'object', properties: { city: { type: 'string' } } } }, { type: 'web_search' }]) })

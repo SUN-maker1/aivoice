@@ -1,0 +1,136 @@
+From 01c52c304f6d3dd2e8cee49c7cdfdd06ff34d3cb Mon Sep 17 00:00:00 2001
+From: AIVoice Dev <dev@aivoice.local>
+Date: Sat, 2 Jan 2027 14:46:28 +0800
+Subject: [PATCH] feat(apply-patch): lenient wrapper rescue for non-GPT model
+ patches
+
+---
+ codex-rs/apply-patch/src/parser.rs | 97 +++++++++++++++++++++++++++++-
+ 1 file changed, 95 insertions(+), 2 deletions(-)
+
+diff --git a/codex-rs/apply-patch/src/parser.rs b/codex-rs/apply-patch/src/parser.rs
+index 619532c..dfb5c11 100644
+--- a/codex-rs/apply-patch/src/parser.rs
++++ b/codex-rs/apply-patch/src/parser.rs
+@@ -23,8 +23,8 @@
+ //!
+ //! The parser below is a little more lenient than the explicit spec and allows for
+ //! leading/trailing whitespace around patch markers.
+-use crate::ApplyPatchArgs;
+ use crate::streaming_parser::StreamingPatchParser;
++use crate::ApplyPatchArgs;
+ #[cfg(test)]
+ use codex_utils_absolute_path::test_support::PathBufExt;
+ use codex_utils_path_uri::PathUri;
+@@ -144,7 +144,67 @@ pub fn parse_patch(patch: &str) -> Result<ApplyPatchArgs, ParseError> {
+     } else {
+         ParseMode::Lenient
+     };
+-    parse_patch_text(patch, mode)
++    // aivoice fork: keep upstream parsing behavior untouched on success; only rescue
++    // non-GPT wrapper mistakes (markdown fences / prose around markers / missing End Patch)
++    // when upstream lenient parsing fails, and return the original error if rescue fails.
++    let allow_rescue = matches!(mode, ParseMode::Lenient);
++    match parse_patch_text(patch, mode) {
++        Ok(args) => Ok(args),
++        Err(original_err) => {
++            if allow_rescue {
++                if let Some(normalized) = normalize_loose_patch_wrapper(patch) {
++                    if let Ok(args) = parse_patch_text(&normalized, ParseMode::Lenient) {
++                        return Ok(args);
++                    }
++                }
++            }
++            Err(original_err)
++        }
++    }
++}
++
++/// Strip prose / markdown code fences outside `*** Begin Patch` ... `*** End Patch`
++/// and append missing boundary markers when the body clearly contains patch hunks.
++/// Only normalizes outer wrappers and never rewrites diff lines inside hunks.
++fn normalize_loose_patch_wrapper(raw: &str) -> Option<String> {
++    let s = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
++    let begin_idx = s.find(BEGIN_PATCH_MARKER);
++    let has_file_header = s.contains("*** Update File:")
++        || s.contains("*** Add File:")
++        || s.contains("*** Delete File:");
++    let mut body = if let Some(idx) = begin_idx {
++        s[idx..].to_string()
++    } else if has_file_header {
++        let mut filtered: Vec<&str> = s
++            .lines()
++            .filter(|l| {
++                let t = l.trim();
++                t != "```" && t != "```patch" && t != "```diff"
++            })
++            .collect();
++        while filtered.first().is_some_and(|l| l.trim().is_empty()) {
++            filtered.remove(0);
++        }
++        format!("{BEGIN_PATCH_MARKER}\n{}", filtered.join("\n"))
++    } else {
++        return None;
++    };
++
++    if let Some(end_idx) = body.rfind(END_PATCH_MARKER) {
++        body.truncate(end_idx + END_PATCH_MARKER.len());
++    } else {
++        while body.ends_with('\n') {
++            body.pop();
++        }
++        body.push('\n');
++        body.push_str(END_PATCH_MARKER);
++    }
++
++    if body == raw.trim() {
++        None
++    } else {
++        Some(body)
++    }
+ }
+ 
+ enum ParseMode {
+@@ -268,6 +328,39 @@ fn check_start_and_end_lines_strict(
+     }
+ }
+ 
++#[test]
++fn test_aivoice_rescues_markdown_fence_with_prose() {
++    let input = "Sure, here is the patch:\n```patch\n*** Begin Patch\n*** Update File: README.md\n@@\n-old line\n+new line\n*** End Patch\n```\nHope this helps!";
++    let args = parse_patch(input).expect("markdown wrapped patch should be rescued");
++    assert_eq!(args.hunks.len(), 1);
++    assert!(args.patch.starts_with("*** Begin Patch"));
++    assert!(args.patch.ends_with("*** End Patch"));
++    assert!(!args.patch.contains("```"));
++}
++
++#[test]
++fn test_aivoice_rescues_missing_end_marker_and_missing_begin() {
++    let missing_end = "*** Begin Patch\n*** Add File: foo.txt\n+hello";
++    let args1 = parse_patch(missing_end).expect("missing End Patch should be rescued");
++    assert_eq!(args1.hunks.len(), 1);
++    assert!(args1.patch.ends_with("*** End Patch"));
++
++    let no_markers = "*** Update File: foo.txt\n@@\n-a\n+b";
++    let args2 = parse_patch(no_markers).expect("missing Begin/End should be rescued");
++    assert_eq!(args2.hunks.len(), 1);
++    assert!(args2.patch.starts_with("*** Begin Patch"));
++    assert!(args2.patch.ends_with("*** End Patch"));
++}
++
++#[test]
++fn test_aivoice_non_patch_still_returns_original_error() {
++    let err = parse_patch("hello world, not a patch").unwrap_err();
++    assert_eq!(
++        err.to_string(),
++        "invalid patch: The first line of the patch must be '*** Begin Patch'"
++    );
++}
++
+ #[test]
+ fn test_parse_patch() {
+     assert_eq!(
+-- 
+2.55.0.windows.3
+

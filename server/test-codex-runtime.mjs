@@ -70,6 +70,11 @@ try {
     check('findCodexBinary 优先命中 dataDir/codex_runtime 下已安装二进制（不依赖 import.meta.url 的 require.resolve）',
       findCodexBinary('', { dataDir: d }) === fakeBin && installedRuntimeBinary(d) === fakeBin, `${findCodexBinary('', { dataDir: d })} vs ${fakeBin}`)
     check('显式 explicit 参数优先级高于 dataDir', findCodexBinary(fakeBin, { dataDir: tmpDir('cx-empty-') }) === fakeBin)
+    const customBin = join(d, 'codex_runtime_custom', 'vendor', triple, 'bin', exeName)
+    mkdirSync(join(d, 'codex_runtime_custom', 'vendor', triple, 'bin'), { recursive: true })
+    writeFileSync(customBin, Buffer.alloc(1_100_000, 66))
+    check('自编译定制内核目录 codex_runtime_custom 优先级高于官方 codex_runtime，低于 explicit',
+      findCodexBinary('', { dataDir: d }) === customBin && findCodexBinary(fakeBin, { dataDir: d }) === fakeBin, findCodexBinary('', { dataDir: d }))
     check('getCodexRuntimeState 对空 dataDir 下无安装记录时返回 idle 初始态',
       getCodexRuntimeState(tmpDir('cx-fresh-state-')).phase === 'idle')
 
@@ -206,6 +211,8 @@ try {
       const raw1 = JSON.stringify(s1)
       check('/api/codex/status 返回 engine=legacy 默认、canSwitch、binaryAvailable、runtimeVersion、autoDownloadSupported 字段',
         s1.ok === true && s1.engine === 'legacy' && typeof s1.canSwitch === 'boolean' && typeof s1.binaryAvailable === 'boolean' && s1.runtimeVersion === CODEX_RUNTIME_VERSION && typeof s1.autoDownloadSupported === 'boolean', raw1.slice(0, 300))
+      check('/api/codex/status 返回 runtimeKind（custom/official/none）标识当前二进制为自编译还是官方原版',
+        ['custom', 'official', 'none'].includes(s1.runtimeKind), String(s1.runtimeKind))
       check('/api/codex/status 绝不泄露模型网关内部 token 或 MCP 内部 token（含 tokenDigest 仅为摘要）',
         !raw1.includes(srv.getCodexGatewayInfo().token) && !raw1.includes(srv.getCodexMcpInfo().token))
 

@@ -47,6 +47,7 @@ describe('codexEngine 引擎开关与运行时进度纯函数', () => {
     expect(dl).toContain('50 / 100 MB')
 
     expect(formatRuntimeProgressText({ binaryAvailable: true, runtime: { phase: 'ready', percent: 100, receivedBytes: 0, totalBytes: 0, message: '', error: '' } })).toContain('已就绪')
+    expect(formatRuntimeProgressText({ binaryAvailable: true, runtimeKind: 'custom' })).toContain('自编译')
     expect(formatRuntimeProgressText({ binaryAvailable: false, runtime: { phase: 'error', percent: 0, receivedBytes: 0, totalBytes: 0, message: '', error: '磁盘剩余空间不足' } })).toContain('磁盘剩余空间不足')
     expect(formatRuntimeProgressText({ binaryAvailable: false, autoDownloadSupported: true, runtime: { phase: 'idle', percent: 0, receivedBytes: 0, totalBytes: 0, message: '', error: '' } })).toContain('自动下载')
   })
